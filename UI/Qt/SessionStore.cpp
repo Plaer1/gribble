@@ -1510,55 +1510,78 @@ ErrorOr<Vector<SessionStore::ClosedUnit>> SessionStore::PersistedStorage::load_c
     return units;
 }
 
+ErrorOr<Vector<ClosedSessionTab>> SessionStore::PersistedStorage::read_closed_unit(SessionWindowId unit_id)
+{
+    Vector<ClosedSessionTab> tabs;
+    struct TabRow {
+        SessionTabId tab_id { 0 };
+        URL::URL active_url;
+        size_t current_used_step_index { 0 };
+        bool pinned { false };
+    };
+    Vector<TabRow> tab_rows;
+    TRY(database->try_execute_bound_statement(
+        statements.select_session_tabs,
+        [&](auto& bind) -> ErrorOr<void> {
+            return bind("session_id"sv, unit_id);
+        },
+        [&](Database::ResultRow& row) -> ErrorOr<void> {
+            auto validated_row = [&]() -> ErrorOr<TabRow> {
+                auto tab_id = TRY(row.read_integer<i64>("id"sv));
+                auto current_used_step_index = TRY(row.read_integer<size_t>("current_used_step_index"sv));
+                auto url = URL::Parser::basic_parse(TRY(row.read_text("active_url"sv, MAX_ACTIVE_URL_BYTES)));
+                if (!url.has_value())
+                    return Error::from_string_literal("Closed session tab row is not restorable");
+                return TabRow {
+                    .tab_id = tab_id,
+                    .active_url = url.release_value(),
+                    .current_used_step_index = current_used_step_index,
+                    .pinned = TRY(row.read_integer<i64>("pinned"sv)) != 0,
+                };
+            }();
+            // Skip corrupt tabs without making the closed unit unreopenable.
+            if (!validated_row.is_error())
+                tab_rows.append(validated_row.release_value());
+            return {};
+        }));
+
+    for (auto const& tab_row : tab_rows) {
+        auto history = load_session_history_snapshot(database, statements.snapshot_statements, tab_row.tab_id, tab_row.current_used_step_index);
+        tabs.append({
+            .active_url = tab_row.active_url,
+            .history = history.is_error() ? Optional<WebView::SessionHistorySnapshot> {} : Optional<WebView::SessionHistorySnapshot> { history.release_value() },
+            .pinned = tab_row.pinned,
+        });
+    }
+    return tabs;
+}
+
+ErrorOr<Vector<ClosedSessionTab>> SessionStore::PersistedStorage::load_closed_unit(SessionWindowId unit_id)
+{
+    Vector<ClosedSessionTab> tabs;
+    TRY(database->transaction([&]() -> ErrorOr<void> {
+        tabs = TRY(read_closed_unit(unit_id));
+        return {};
+    }));
+    return tabs;
+}
+
 ErrorOr<Vector<ClosedSessionTab>> SessionStore::PersistedStorage::take_closed_unit(SessionWindowId unit_id)
 {
     Vector<ClosedSessionTab> tabs;
     TRY(database->transaction([&]() -> ErrorOr<void> {
-        struct TabRow {
-            SessionTabId tab_id { 0 };
-            URL::URL active_url;
-            size_t current_used_step_index { 0 };
-            bool pinned { false };
-        };
-        Vector<TabRow> tab_rows;
-        TRY(database->try_execute_bound_statement(
-            statements.select_session_tabs,
-            [&](auto& bind) -> ErrorOr<void> {
-                return bind("session_id"sv, unit_id);
-            },
-            [&](Database::ResultRow& row) -> ErrorOr<void> {
-                auto validated_row = [&]() -> ErrorOr<TabRow> {
-                    auto tab_id = TRY(row.read_integer<i64>("id"sv));
-                    auto current_used_step_index = TRY(row.read_integer<size_t>("current_used_step_index"sv));
-                    auto url = URL::Parser::basic_parse(TRY(row.read_text("active_url"sv, MAX_ACTIVE_URL_BYTES)));
-                    if (!url.has_value())
-                        return Error::from_string_literal("Closed session tab row is not restorable");
-                    return TabRow {
-                        .tab_id = tab_id,
-                        .active_url = url.release_value(),
-                        .current_used_step_index = current_used_step_index,
-                        .pinned = TRY(row.read_integer<i64>("pinned"sv)) != 0,
-                    };
-                }();
-                // Skip corrupt tabs without making the closed unit unreopenable.
-                if (!validated_row.is_error())
-                    tab_rows.append(validated_row.release_value());
-                return {};
-            }));
-
-        for (auto const& tab_row : tab_rows) {
-            auto history = load_session_history_snapshot(database, statements.snapshot_statements, tab_row.tab_id, tab_row.current_used_step_index);
-            tabs.append({
-                .active_url = tab_row.active_url,
-                .history = history.is_error() ? Optional<WebView::SessionHistorySnapshot> {} : Optional<WebView::SessionHistorySnapshot> { history.release_value() },
-                .pinned = tab_row.pinned,
-            });
-        }
-        return database->try_execute_bound_statement(statements.delete_session, [&](auto& bind) -> ErrorOr<void> {
-            return bind("id"sv, unit_id);
-        });
+        tabs = TRY(read_closed_unit(unit_id));
+        TRY(delete_closed_unit(unit_id));
+        return {};
     }));
     return tabs;
+}
+
+ErrorOr<void> SessionStore::PersistedStorage::delete_closed_unit(SessionWindowId unit_id)
+{
+    return database->try_execute_bound_statement(statements.delete_session, [&](auto& bind) -> ErrorOr<void> {
+        return bind("id"sv, unit_id);
+    });
 }
 
 static UnixDateTime canonicalized_to_milliseconds(UnixDateTime time)
@@ -2881,7 +2904,7 @@ void SessionStore::mark_clean_exit()
 
 bool SessionStore::has_closed_units() const
 {
-    return m_transient_storage.has_closed_units();
+    return any_of(m_transient_storage.closed_units(), [&](auto const& unit) { return !m_reserved_closed_units.contains(unit.session_id); });
 }
 
 Vector<RestoredSessionWindow> SessionStore::take_launch_plan()
@@ -2909,9 +2932,12 @@ Optional<WebView::SessionHistorySnapshot> SessionStore::load_tab_history(Session
 ErrorOr<Optional<ClosedSessionUnit>> SessionStore::take_most_recently_closed()
 {
     auto const& closed_units = m_transient_storage.closed_units();
-    if (closed_units.is_empty())
-        return Optional<ClosedSessionUnit> {};
-    return take_closed_unit(closed_units.last().session_id);
+    for (size_t i = closed_units.size(); i > 0; --i) {
+        auto id = closed_units[i - 1].session_id;
+        if (!m_reserved_closed_units.contains(id))
+            return take_closed_unit(id);
+    }
+    return Optional<ClosedSessionUnit> {};
 }
 
 Vector<RecentlyClosedSessionUnit> SessionStore::recently_closed_units(size_t limit) const
@@ -2920,7 +2946,7 @@ Vector<RecentlyClosedSessionUnit> SessionStore::recently_closed_units(size_t lim
     auto const& closed_units = m_transient_storage.closed_units();
     for (size_t i = closed_units.size(); i > 0 && units.size() < limit; --i) {
         auto const& unit = closed_units[i - 1];
-        if (unit.tabs.is_empty())
+        if (unit.tabs.is_empty() || m_reserved_closed_units.contains(unit.session_id))
             continue;
         auto active_tab_index = clamp(unit.active_tab_index, 0, index_as_i64(unit.tabs.size() - 1));
         units.append({
@@ -2937,11 +2963,14 @@ Vector<RecentlyClosedSessionUnit> SessionStore::recently_closed_units(size_t lim
 
 ErrorOr<Optional<ClosedSessionUnit>> SessionStore::take_closed_unit(SessionWindowId unit_id)
 {
+    if (m_reserved_closed_units.contains(unit_id))
+        return Optional<ClosedSessionUnit> {};
     auto unit = m_transient_storage.closed_units().first_matching([&](auto const& unit) { return unit.session_id == unit_id; });
     if (!unit.has_value())
         return Optional<ClosedSessionUnit> {};
 
     ClosedSessionUnit result {
+        .id = unit_id,
         .tabs = {},
         .active_tab_index = unit->active_tab_index,
         .was_window = unit->kind == UnitKind::ClosedWindow,
@@ -2964,6 +2993,101 @@ ErrorOr<Optional<ClosedSessionUnit>> SessionStore::take_closed_unit(SessionWindo
         return Optional<ClosedSessionUnit> {};
     result.active_tab_index = min(result.active_tab_index, index_as_i64(result.tabs.size() - 1));
     return Optional<ClosedSessionUnit> { move(result) };
+}
+
+ErrorOr<Optional<ClosedSessionUnit>> SessionStore::reserve_closed_unit(SessionWindowId unit_id)
+{
+    if (m_reserved_closed_units.contains(unit_id))
+        return Optional<ClosedSessionUnit> {};
+    auto unit = m_transient_storage.closed_units().first_matching([&](auto const& unit) { return unit.session_id == unit_id; });
+    if (!unit.has_value())
+        return Optional<ClosedSessionUnit> {};
+
+    ClosedSessionUnit result {
+        .id = unit_id,
+        .tabs = {},
+        .active_tab_index = unit->active_tab_index,
+        .was_window = unit->kind == UnitKind::ClosedWindow,
+        .source_window_id = unit->source_window_id,
+        .source_tab_index = unit->source_tab_index,
+        .origin = unit->origin,
+        .geometry = unit->geometry,
+    };
+    if (m_persisted_storage.has_value()) {
+        result.tabs = TRY(m_persisted_storage->load_closed_unit(unit_id));
+    } else {
+        for (auto const& tab : unit->tabs)
+            result.tabs.append({ .active_url = tab.active_url, .history = tab.history, .pinned = tab.pinned });
+    }
+    if (result.tabs.is_empty())
+        return Optional<ClosedSessionUnit> {};
+    result.active_tab_index = min(result.active_tab_index, index_as_i64(result.tabs.size() - 1));
+    m_reserved_closed_units.set(unit_id);
+    if (on_closed_units_changed)
+        on_closed_units_changed();
+    return Optional<ClosedSessionUnit> { move(result) };
+}
+
+ErrorOr<void> SessionStore::complete_closed_unit_restore(SessionWindowId unit_id, Vector<SessionTabId> const& restored_tab_ids)
+{
+    if (!m_reserved_closed_units.contains(unit_id))
+        return {};
+    auto closed_unit = m_transient_storage.closed_units().first_matching([&](auto const& unit) { return unit.session_id == unit_id; });
+    if (!closed_unit.has_value())
+        return Error::from_string_literal("The reserved closed unit is no longer available");
+    if (restored_tab_ids.size() != closed_unit->tabs.size())
+        return Error::from_string_literal("Not every tab in the closed unit finished restoring");
+
+    Vector<ClosedSessionTab> original_tabs;
+    if (m_persisted_storage.has_value()) {
+        if (restored_tab_ids.is_empty())
+            return Error::from_string_literal("A persisted closed unit cannot be consumed before its restored tabs are saved");
+        original_tabs = TRY(m_persisted_storage->load_closed_unit(unit_id));
+    } else {
+        for (auto const& tab : closed_unit->tabs)
+            original_tabs.append({ .active_url = tab.active_url, .history = tab.history, .pinned = tab.pinned });
+    }
+    if (original_tabs.size() != restored_tab_ids.size())
+        return Error::from_string_literal("The closed unit no longer has a complete set of restorable tabs");
+
+    for (size_t i = 0; i < restored_tab_ids.size(); ++i) {
+        auto tab_id = restored_tab_ids[i];
+        auto const* tab = m_transient_storage.find_tab(tab_id);
+        if (!tab)
+            return Error::from_string_literal("A restored session tab closed before it was persisted");
+        if (tab->url != original_tabs[i].active_url)
+            return Error::from_string_literal("A restored session tab has not reached its saved URL");
+        if (original_tabs[i].history.has_value()) {
+            if (!tab->history.has_value() || tab->history->current_used_step_index >= tab->history->used_steps.size())
+                return Error::from_string_literal("A restored session tab has not saved its session history");
+            auto current_step = tab->history->used_steps[tab->history->current_used_step_index];
+            auto current_entry = tab->history->entries.first_matching([&](auto const& entry) { return entry.step == current_step; });
+            if (!current_entry.has_value() || current_entry->url != original_tabs[i].active_url)
+                return Error::from_string_literal("A restored session tab has not saved the expected history entry");
+        }
+    }
+
+    if (m_persisted_storage.has_value()) {
+        for (auto tab_id : restored_tab_ids) {
+            auto const* tab = m_transient_storage.find_tab(tab_id);
+            TRY(flush_tab(tab_id, *tab));
+        }
+    }
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->delete_closed_unit(unit_id));
+    (void)m_transient_storage.take_closed_unit(unit_id);
+    m_reserved_closed_units.remove(unit_id);
+    if (on_closed_units_changed)
+        on_closed_units_changed();
+    return {};
+}
+
+void SessionStore::cancel_closed_unit_restore(SessionWindowId unit_id)
+{
+    if (!m_reserved_closed_units.remove(unit_id))
+        return;
+    if (on_closed_units_changed)
+        on_closed_units_changed();
 }
 
 ErrorOr<void> SessionStore::remove_entries_accessed_since(UnixDateTime since)

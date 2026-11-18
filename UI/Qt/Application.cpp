@@ -1906,7 +1906,13 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
 
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
     auto& session = target_window ? target_window->session() : session_store(WebView::IsPrivate::No);
-    auto closed_unit = unit_id.has_value() ? session.take_closed_unit(*unit_id) : session.take_most_recently_closed();
+    if (!unit_id.has_value()) {
+        auto most_recent = session.recently_closed_units(1);
+        if (most_recent.is_empty())
+            return;
+        unit_id = most_recent[0].id;
+    }
+    auto closed_unit = session.reserve_closed_unit(*unit_id);
     if (closed_unit.is_error()) {
         dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());
         return;
@@ -1945,6 +1951,18 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
         next_insertion_index = static_cast<int>(clamp(*unit.source_tab_index, 0, static_cast<i64>(window->tab_count())));
 
     QPointer<Tab> tab_to_activate;
+    auto pending_tab_restores = QSharedPointer<size_t>::create(unit.tabs.size());
+    auto restored_session_tab_ids = QSharedPointer<Vector<SessionTabId>>::create();
+    auto reservation_finished = QSharedPointer<bool>::create(false);
+    auto* session_store = &session;
+    auto reserved_unit_id = unit.id;
+    QTimer::singleShot(60'000, QApplication::instance(), [this, session_store, reserved_unit_id, reservation_finished] {
+        if (*reservation_finished)
+            return;
+        *reservation_finished = true;
+        session_store->cancel_closed_unit_restore(reserved_unit_id);
+        update_reopen_recently_closed_actions();
+    });
     i64 restored_tab_index = 0;
     for (auto& closed_tab : unit.tabs) {
         auto location = next_insertion_index.has_value() ? BrowserWindow::TabLocation::at_index(*next_insertion_index) : BrowserWindow::TabLocation::end();
@@ -1957,18 +1975,63 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
             tab_ptr = window->try_create_new_tab(Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
             if (!tab_ptr) {
                 dbgln("Unable to create an unfenced window for recently closed tabs");
+                *reservation_finished = true;
+                session.cancel_closed_unit_restore(unit.id);
                 return;
             }
         }
         auto& tab = *tab_ptr;
+        if (auto session_tab_id = tab.session_tab_id(); session_tab_id.has_value())
+            restored_session_tab_ids->append(*session_tab_id);
         if (next_insertion_index.has_value())
             ++*next_insertion_index;
 
         if (restored_tab_index == unit.active_tab_index)
             tab_to_activate = &tab;
 
-        if (!closed_tab.history.has_value() || tab.view().restore_session_history_from_snapshot(closed_tab.history.release_value()).is_error())
+        auto completion_seen = QSharedPointer<bool>::create(false);
+        QPointer<Tab> restored_tab = &tab;
+        auto expected_url = closed_tab.active_url;
+        auto on_tab_restored = [this, session_store, reserved_unit_id, pending_tab_restores, restored_session_tab_ids, reservation_finished, completion_seen, restored_tab, expected_url]() mutable {
+            if (*reservation_finished || *completion_seen || !restored_tab || restored_tab->view().url() != expected_url)
+                return;
+            *completion_seen = true;
+            VERIFY(*pending_tab_restores > 0);
+            if (--*pending_tab_restores == 0) {
+                *reservation_finished = true;
+                if (auto result = session_store->complete_closed_unit_restore(reserved_unit_id, *restored_session_tab_ids); result.is_error()) {
+                    dbgln("Unable to consume restored closed session unit: {}", result.error());
+                    session_store->cancel_closed_unit_restore(reserved_unit_id);
+                }
+                update_reopen_recently_closed_actions();
+            }
+        };
+        bool restored_history = closed_tab.history.has_value();
+        auto waiting_for_history_restore = QSharedPointer<bool>::create(restored_history);
+        if (restored_history) {
+            auto previous = move(tab.view().on_browser_history_traversal_complete);
+            tab.view().on_browser_history_traversal_complete = [previous = move(previous), on_tab_restored, waiting_for_history_restore]() mutable {
+                if (previous)
+                    previous();
+                if (*waiting_for_history_restore)
+                    on_tab_restored();
+            };
+            restored_history = !tab.view().restore_session_history_from_snapshot(closed_tab.history.release_value()).is_error();
+            if (!restored_history)
+                *waiting_for_history_restore = false;
+        }
+        if (!restored_history) {
+            auto fallback_navigation_started = QSharedPointer<bool>::create(false);
+            auto previous = move(tab.view().on_load_finish);
+            tab.view().on_load_finish = [previous = move(previous), on_tab_restored, fallback_navigation_started](auto const& url) mutable {
+                if (previous)
+                    previous(url);
+                if (*fallback_navigation_started)
+                    on_tab_restored();
+            };
             tab.navigate(closed_tab.active_url);
+            *fallback_navigation_started = true;
+        }
 
         if (closed_tab.pinned) {
             // Back in its own window, a pinned tab goes back to its place in the pinned group.

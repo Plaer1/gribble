@@ -52,6 +52,7 @@ struct ClosedSessionUnit {
         StartupRecovery = 1,
     };
 
+    SessionWindowId id { 0 };
     Vector<ClosedSessionTab> tabs;
     i64 active_tab_index { 0 };
     bool was_window { false };
@@ -219,6 +220,9 @@ public:
 
     bool has_closed_units() const;
     ErrorOr<Optional<ClosedSessionUnit>> take_most_recently_closed();
+    ErrorOr<Optional<ClosedSessionUnit>> reserve_closed_unit(SessionWindowId);
+    ErrorOr<void> complete_closed_unit_restore(SessionWindowId, Vector<SessionTabId> const& restored_tab_ids);
+    void cancel_closed_unit_restore(SessionWindowId);
     // The closed units, most recently closed first.
     Vector<RecentlyClosedSessionUnit> recently_closed_units(size_t limit) const;
     ErrorOr<Optional<ClosedSessionUnit>> take_closed_unit(SessionWindowId);
@@ -482,6 +486,9 @@ private:
         ErrorOr<WebView::SessionHistorySnapshot> load_tab_snapshot(SessionTabId, size_t current_used_step_index);
         ErrorOr<Vector<ClosedUnit>> load_closed_units();
         ErrorOr<Vector<ClosedSessionTab>> take_closed_unit(SessionWindowId);
+        ErrorOr<Vector<ClosedSessionTab>> read_closed_unit(SessionWindowId);
+        ErrorOr<Vector<ClosedSessionTab>> load_closed_unit(SessionWindowId);
+        ErrorOr<void> delete_closed_unit(SessionWindowId);
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
@@ -598,6 +605,7 @@ private:
     static u32 max_closed_units(UnitKind);
 
     Optional<PersistedStorage> m_persisted_storage;
+    HashTable<SessionWindowId> m_reserved_closed_units;
     WebView::TabModel m_tab_model;
     HashMap<SessionTabId, String> m_transient_tab_incarnations;
     HashMap<SessionWindowId, String> m_transient_tab_model_stack_snapshots;

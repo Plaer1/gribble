@@ -935,6 +935,72 @@ TEST_CASE(any_recently_closed_unit_can_be_reopened)
     EXPECT(!store->has_closed_units());
 }
 
+TEST_CASE(reserved_closed_units_survive_incomplete_restore_and_finalize_after_success)
+{
+    auto database = create_session_database();
+    SessionWindowId unit_id { 0 };
+    {
+        auto store = TRY_OR_FAIL(SessionStore::create(*database));
+        auto older_tab = TRY_OR_FAIL(store->tab_opened({ .window_id = {}, .initial_url = parse_url("https://older-reservation.example/"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::No }));
+        TRY_OR_FAIL(store->tab_closed({ .tab_id = older_tab, .closed_at = UnixDateTime::from_seconds_since_epoch(122) }));
+        auto newest_tab = TRY_OR_FAIL(store->tab_opened({ .window_id = {}, .initial_url = parse_url("https://newest-reservation.example/"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::No }));
+        store->update_tab_state({ .tab_id = newest_tab, .history = make_snapshot({ "https://newest-reservation.example/"sv }), .url = parse_url("https://newest-reservation.example/"sv) });
+        TRY_OR_FAIL(store->tab_closed({ .tab_id = newest_tab, .closed_at = UnixDateTime::from_seconds_since_epoch(123) }));
+        auto units = store->recently_closed_units(2);
+        ASSERT(units.size() == 2uz);
+        unit_id = units[0].id;
+        auto next_unit_id = units[1].id;
+
+        auto reserved = TRY_OR_FAIL(store->reserve_closed_unit(unit_id));
+        ASSERT(reserved.has_value());
+        EXPECT_EQ(reserved->id, unit_id);
+        EXPECT(store->has_closed_units());
+        EXPECT_EQ(store->recently_closed_units(1)[0].id, next_unit_id);
+        EXPECT(!TRY_OR_FAIL(store->reserve_closed_unit(unit_id)).has_value());
+        auto next_reserved = TRY_OR_FAIL(store->reserve_closed_unit(next_unit_id));
+        ASSERT(next_reserved.has_value());
+        auto reopened_tab = TRY_OR_FAIL(store->tab_opened({ .window_id = {}, .initial_url = parse_url("about:blank"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::Yes }));
+        store->update_tab_state({ .tab_id = reopened_tab, .history = make_snapshot({ "https://older-reservation.example/"sv }), .url = parse_url("https://older-reservation.example/"sv) });
+        Vector<SessionTabId> reopened_tab_ids { reopened_tab };
+        TRY_OR_FAIL(store->complete_closed_unit_restore(next_unit_id, reopened_tab_ids));
+        TRY_OR_FAIL(store->tab_closed({ .tab_id = reopened_tab, .closed_at = UnixDateTime::now(), .keep_for_reopening = SessionStore::KeepForReopening::No }));
+        EXPECT(!store->has_closed_units());
+        // Simulate process interruption before the traversal completion callback.
+    }
+
+    {
+        auto restarted = TRY_OR_FAIL(SessionStore::create(*database));
+        auto recovered = restarted->recently_closed_units(1);
+        ASSERT(recovered.size() == 1uz);
+        EXPECT_EQ(recovered[0].id, unit_id);
+        // A failed restore releases the reservation back to the current process stack.
+        auto reserved = TRY_OR_FAIL(restarted->reserve_closed_unit(unit_id));
+        ASSERT(reserved.has_value());
+        restarted->cancel_closed_unit_restore(unit_id);
+        EXPECT(restarted->has_closed_units());
+        EXPECT_EQ(restarted->recently_closed_units(1)[0].id, unit_id);
+
+        reserved = TRY_OR_FAIL(restarted->reserve_closed_unit(unit_id));
+        ASSERT(reserved.has_value());
+        auto reopened_tab = TRY_OR_FAIL(restarted->tab_opened({ .window_id = {}, .initial_url = parse_url("about:blank"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::Yes }));
+        Vector<SessionTabId> reopened_tab_ids { reopened_tab };
+        auto stale_url_result = restarted->complete_closed_unit_restore(unit_id, reopened_tab_ids);
+        EXPECT(stale_url_result.is_error());
+        EXPECT(!restarted->has_closed_units());
+        restarted->update_tab_state({ .tab_id = reopened_tab, .history = make_snapshot({ "https://stale-reservation.example/"sv }), .url = parse_url("https://newest-reservation.example/"sv) });
+        auto stale_history_result = restarted->complete_closed_unit_restore(unit_id, reopened_tab_ids);
+        EXPECT(stale_history_result.is_error());
+        restarted->update_tab_state({ .tab_id = reopened_tab, .history = make_snapshot({ "https://newest-reservation.example/"sv }), .url = parse_url("https://newest-reservation.example/"sv) });
+        TRY_OR_FAIL(restarted->complete_closed_unit_restore(unit_id, reopened_tab_ids));
+        TRY_OR_FAIL(restarted->tab_closed({ .tab_id = reopened_tab, .closed_at = UnixDateTime::now(), .keep_for_reopening = SessionStore::KeepForReopening::No }));
+        EXPECT(!restarted->has_closed_units());
+    }
+
+    auto after_success = TRY_OR_FAIL(SessionStore::create(*database));
+    EXPECT(!after_success->has_closed_units());
+    EXPECT(after_success->recently_closed_units(1).is_empty());
+}
+
 TEST_CASE(crashed_pending_close_recovers_a_contiguous_window)
 {
     auto database = create_session_database();
