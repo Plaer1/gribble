@@ -272,7 +272,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     element_links->addWidget(blocking_settings_link);
 
-    m_site_customizations_link = create_link(*m_site_page, "Scripts and user CSS for this site…");
+    m_site_customizations_link = create_link(*m_site_page, "Scripts and CSS…");
     m_site_customizations_link->setAccessibleName("Open scripts and user CSS for this site");
     m_site_customizations_link->setMinimumHeight(36);
     m_site_customizations_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -340,12 +340,16 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     force_dark_row->addWidget(m_force_dark_icon);
     auto* force_dark_label = new QLabel("Force dark mode", m_site_page);
     force_dark_label->setFixedHeight(ROW_HEIGHT);
+    force_dark_label->setMinimumWidth(0);
+    force_dark_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     force_dark_row->addWidget(force_dark_label, 1);
     m_force_dark_override = new QComboBox(m_site_page);
     m_force_dark_override->setAccessibleName("Website dark appearance override for this site");
     m_force_dark_override->setMinimumContentsLength(10);
     m_force_dark_override->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_force_dark_override->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_force_dark_override->setMinimumWidth(0);
+    m_force_dark_override->setMaximumWidth(136);
     m_force_dark_override->addItem("Use global rule", -1);
     m_force_dark_override->addItem("Always request dark", 1);
     m_force_dark_override->addItem("Never request dark", 0);

@@ -23,12 +23,13 @@ TEST_CASE(gnome_window_control_shape_follows_chrome_roundness)
 
     Ladybird::Theme::set_chrome_roundness(0);
     button.render(&image);
-    EXPECT(image.pixelColor(7, 4).alpha() > 0);
+    auto square_corner = image.pixelColor(7, 4);
 
     image.fill(Qt::transparent);
     Ladybird::Theme::set_chrome_roundness(50);
     button.render(&image);
-    EXPECT_EQ(image.pixelColor(7, 4).alpha(), 0);
+    // QWidget renders an opaque backing surface, so compare the filled square corner with the untouched rounded corner.
+    EXPECT_NE(image.pixelColor(7, 4), square_corner);
 
     Ladybird::Theme::set_chrome_roundness(50);
 }
