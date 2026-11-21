@@ -1601,10 +1601,10 @@ void Application::reset_force_dark_data(Badge<SettingsUI>, Optional<String> requ
     }
 
     auto checked_path = force_dark_data_last_checked_path(profile());
-    if (FileSystem::exists(checked_path) && Core::System::unlink(checked_path).is_error())
+    if (FileSystem::exists(checked_path) && FileSystem::remove(checked_path, FileSystem::RecursionMode::Disallowed).is_error())
         warnln("Unable to remove force-dark check metadata during reset");
     auto path = force_dark_data_cache_path(profile());
-    if (FileSystem::exists(path) && Core::System::unlink(path).is_error()) {
+    if (FileSystem::exists(path) && FileSystem::remove(path, FileSystem::RecursionMode::Disallowed).is_error()) {
         auto status = m_force_dark_data_status;
         status.set("state"sv, "error"sv);
         status.set("error"sv, "The previous force-dark cache could not be removed"sv);
@@ -3568,7 +3568,7 @@ ErrorOr<void> Application::launch_services()
         // between the preflight and an apply above, none of them may persist this session, even if
         // an earlier store already migrated. Otherwise, we would keep writing to a vetoed database.
         if (cookies_outcome != Database::MigrationOutcome::Success || hsts_outcome != Database::MigrationOutcome::Success || storage_outcome != Database::MigrationOutcome::Success || downloads_outcome != Database::MigrationOutcome::Success) {
-            warnln("Browsing database was created by a newer Ladybird version; cookies, web storage, HSTS policies and unfinished downloads will not be persisted this session");
+            warnln("Browsing database was created by a newer Gribble version; cookies, web storage, HSTS policies and unfinished downloads will not be persisted this session");
             cookies_outcome = Database::MigrationOutcome::DatabaseTooNew;
             hsts_outcome = Database::MigrationOutcome::DatabaseTooNew;
             storage_outcome = Database::MigrationOutcome::DatabaseTooNew;

@@ -74,7 +74,7 @@ CrashReportReviewWidget::CrashReportReviewWidget(QString exit_text, QWidget* par
 
     auto* contents = new QWidget(m_review_page);
     auto* contents_layout = create_group_layout(contents);
-    auto* contents_summary = create_label(tr("The local report contains technical crash details, your Ladybird version and platform. It is not added to the issue draft."), contents);
+    auto* contents_summary = create_label(tr("The local report contains technical crash details, your Gribble version and platform. It is not added to the issue draft."), contents);
     contents_summary->setForegroundRole(QPalette::PlaceholderText);
     contents_layout->addWidget(contents_summary);
     m_details = create_details_panel(contents);

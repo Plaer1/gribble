@@ -204,7 +204,7 @@ static Vector<BookmarkItem> create_default_bookmarks()
             .last_modified = now,
             .data = BookmarkItem::Bookmark {
                 .url = URL::Parser::basic_parse("https://ladybird.org/"sv).release_value(),
-                .title = "Ladybird"_string,
+                .title = "Ladybird Project"_string,
                 .favicon_hash = {},
             },
         },
@@ -213,8 +213,8 @@ static Vector<BookmarkItem> create_default_bookmarks()
             .date_added = now,
             .last_modified = now,
             .data = BookmarkItem::Bookmark {
-                .url = URL::Parser::basic_parse("https://github.com/LadybirdBrowser/ladybird"sv).release_value(),
-                .title = "Ladybird GitHub"_string,
+                .url = URL::Parser::basic_parse("https://github.com/Plaer1/gribble"sv).release_value(),
+                .title = "Gribble GitHub"_string,
                 .favicon_hash = {},
             },
         },

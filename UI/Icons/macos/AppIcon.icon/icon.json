@@ -23,15 +23,15 @@
           "glass" : false,
           "image-name-specializations" : [
             {
-              "value" : "mark.svg"
+              "value" : "gribble.png"
             },
             {
               "appearance" : "dark",
-              "value" : "mark-dark.svg"
+              "value" : "gribble-dark.png"
             },
             {
               "appearance" : "tinted",
-              "value" : "mark-mono.svg"
+              "value" : "gribble-mono.png"
             }
           ],
           "name" : "Mark"

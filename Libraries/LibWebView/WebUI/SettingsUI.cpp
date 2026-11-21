@@ -340,7 +340,7 @@ void SettingsUI::register_interfaces()
     register_interface("setTabSettings"sv, [this](auto const& data) {
         set_tab_settings(data);
     });
-    register_interface("setStartupSettings"sv, [this](auto const& data) {
+    register_interface("setStartupSettings"sv, [](auto const& data) {
         if (!data.is_object())
             return;
         auto& settings = Application::settings();

@@ -29,7 +29,6 @@
 
 namespace WebView::Customization {
 
-static constexpr u32 SCHEMA_VERSION = 9;
 static constexpr size_t MAX_INSTALLATIONS = 10'000;
 static constexpr size_t MAX_PAGE_SIZE = 500;
 static constexpr size_t MAX_SEARCH_QUERY_BYTES = 128;

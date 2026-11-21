@@ -1232,7 +1232,7 @@ void IdentityUI::fetch_remote_configuration(JsonValue const& data)
             diagnostics.must_append(move(item));
         }
         preview.set("diagnostics"sv, move(diagnostics));
-        String default_label = "Ladybird (native identity)"_string;
+        String default_label = "Browser default (native identity)"_string;
         if (accepted.default_profile_id.has_value()) {
             if (auto profile = accepted.profiles.first_matching([&](auto const& item) { return item.id == *accepted.default_profile_id; }); profile.has_value())
                 default_label = profile->label;

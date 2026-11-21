@@ -33,7 +33,7 @@ def main():
     platform = Platform()
     (default_cc, default_cxx) = platform.default_compiler()
 
-    parser = argparse.ArgumentParser(description="Ladybird")
+    parser = argparse.ArgumentParser(description="Gribble browser build helper")
     subparsers = parser.add_subparsers(dest="command")
 
     preset_parser = argparse.ArgumentParser(add_help=False)

@@ -29,7 +29,6 @@
 namespace WebView {
 
 static constexpr size_t max_proc_stat_bytes = 4096;
-static constexpr size_t max_boot_id_bytes = 64;
 
 static void close_pidfd_if_open(int fd)
 {
@@ -40,6 +39,9 @@ static void close_pidfd_if_open(int fd)
     (void)fd;
 #endif
 }
+
+#if defined(__linux__)
+static constexpr size_t max_boot_id_bytes = 64;
 
 static bool is_canonical_boot_id(StringView view)
 {
@@ -58,7 +60,6 @@ static bool is_canonical_boot_id(StringView view)
     return true;
 }
 
-#if defined(__linux__)
 static ErrorOr<int> open_pidfd(pid_t pid)
 {
 #    if defined(SYS_pidfd_open)

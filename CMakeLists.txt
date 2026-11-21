@@ -28,8 +28,8 @@ endif()
 project(ladybird
     VERSION 0.1.0
     LANGUAGES C CXX
-    DESCRIPTION "Ladybird Web Browser"
-    HOMEPAGE_URL "https://ladybird.org"
+    DESCRIPTION "Gribble Web Browser"
+    HOMEPAGE_URL "https://github.com/Plaer1/gribble"
 )
 
 if (ANDROID OR IOS)

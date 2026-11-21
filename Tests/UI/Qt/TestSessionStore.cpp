@@ -1823,7 +1823,7 @@ TEST_CASE(a_second_unclean_exit_in_a_row_stops_launch_restore)
     EXPECT_EQ(unit->origin, ClosedSessionUnit::Origin::StartupRecovery);
 }
 
-TEST_CASE(only_the_last_run_counts_as_leaving_windows_open)
+TEST_CASE(unrestored_recovery_windows_keep_their_origin_across_launches)
 {
     auto database = create_session_database();
     // Two crashes in a row, each with a window of its own.
@@ -1839,7 +1839,7 @@ TEST_CASE(only_the_last_run_counts_as_leaving_windows_open)
     EXPECT_EQ(units[0].active_url.serialize(), "https://b.example/"sv);
     EXPECT(units[0].from_startup_recovery);
     EXPECT_EQ(units[1].active_url.serialize(), "https://a.example/"sv);
-    EXPECT(!units[1].from_startup_recovery);
+    EXPECT(units[1].from_startup_recovery);
 }
 
 TEST_CASE(a_clean_exit_resumes_launch_restore)
@@ -1864,6 +1864,10 @@ TEST_CASE(a_clean_exit_resumes_launch_restore)
     auto plan = store->take_launch_plan();
     EXPECT_EQ(plan.size(), 1uz);
     EXPECT_EQ(plan[0].window_id, window);
+    auto units = store->recently_closed_units(10);
+    ASSERT(units.size() == 2);
+    EXPECT(units[0].from_startup_recovery);
+    EXPECT(units[1].from_startup_recovery);
 }
 
 TEST_CASE(everything_moves_pinned_tabs_ahead_of_unpinned_ones)
@@ -2167,6 +2171,47 @@ TEST_CASE(retention_keeps_the_newest_closed_units)
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE kind = 2;"_string), 5);
 
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabs;"_string), 30);
+}
+
+TEST_CASE(ordinary_closed_window_retention_preserves_all_pending_startup_recovery_windows)
+{
+    auto database = create_session_database();
+    {
+        auto store = TRY_OR_FAIL(SessionStore::create(*database));
+        for (size_t index = 0; index < 7; ++index) {
+            auto window = TRY_OR_FAIL(store->window_opened());
+            auto url = MUST(String::formatted("https://pending{}.example/", index));
+            (void)open_tab(*store, window, url);
+        }
+    }
+
+    {
+        auto store = TRY_OR_FAIL(SessionStore::create(*database));
+        EXPECT(store->take_launch_plan().is_empty());
+        EXPECT_EQ(store->recently_closed_units(20).size(), 7uz);
+        for (size_t index = 0; index < 6; ++index) {
+            auto window = TRY_OR_FAIL(store->window_opened());
+            auto url = MUST(String::formatted("https://ordinary{}.example/", index));
+            (void)open_tab(*store, window, url);
+            TRY_OR_FAIL(store->window_closing({ .window_id = window, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+        }
+        EXPECT_EQ(store->recently_closed_units(20).size(), 12uz);
+        store->mark_clean_exit();
+    }
+
+    auto store = TRY_OR_FAIL(SessionStore::create(*database));
+    EXPECT_EQ(store->consecutive_unclean_exits(), 0u);
+    EXPECT(store->take_launch_plan().is_empty());
+    auto units = store->recently_closed_units(20);
+    ASSERT(units.size() == 12);
+    EXPECT_EQ(units[0].active_url.serialize(), "https://ordinary5.example/"sv);
+    EXPECT(!units[4].from_startup_recovery);
+    EXPECT_EQ(units[4].active_url.serialize(), "https://ordinary1.example/"sv);
+    EXPECT(units[5].from_startup_recovery);
+    EXPECT_EQ(units[5].active_url.serialize(), "https://pending6.example/"sv);
+    EXPECT_EQ(units[11].active_url.serialize(), "https://pending0.example/"sv);
+    EXPECT(TRY_OR_FAIL(store->take_closed_unit(units[11].id)).has_value());
+    EXPECT_EQ(store->recently_closed_units(20).size(), 11uz);
 }
 
 TEST_CASE(remove_entries_accessed_since_deletes_closed_units)

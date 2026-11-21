@@ -44,6 +44,9 @@ Application::~Application()
 ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 {
     TRY(WebView::Application::initialize(arguments));
+    if (should_exit_after_profile_coordination())
+        return {};
+
     m_hibernation_coordinator = HibernationCoordinator::create(*this);
 
     auto& process_manager = WebView::Application::process_manager();

@@ -40,9 +40,11 @@ static constexpr size_t maximum_modify_var_count = 256;
 static constexpr size_t maximum_modify_var_name_bytes = 128;
 static constexpr size_t maximum_modify_var_value_bytes = 8 * 1024;
 static constexpr size_t maximum_output_bytes = 2 * 1024 * 1024;
+#if defined(AK_OS_LINUX)
 // Private anonymous mappings, including MAP_FIXED commits inside pre-reserved GC cages, are bounded separately from
 // total virtual address space. This is an allocation-growth bound, not a total RSS limit.
 static constexpr size_t maximum_private_data_growth_bytes = 256 * 1024 * 1024;
+#endif
 
 static bool is_less_identifier_byte(u8 byte)
 {
@@ -352,6 +354,8 @@ ErrorOr<void> Compiler::initialize(Optional<ResourceMeasurementFiles> measuremen
     m_has_resource_limit_baseline = true;
     m_data_limit_baseline_bytes = data_baseline;
     m_has_data_limit_baseline = true;
+#else
+    (void)measurement_files;
 #endif
     return {};
 }

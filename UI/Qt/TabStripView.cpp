@@ -53,6 +53,15 @@ namespace Ladybird {
 
 static constexpr auto tab_drag_mime_type = "application/x-ladybird-tab-drag";
 
+static QString show_on_screen_action()
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    return QAccessibleActionInterface::showOnScreenAction();
+#else
+    return QStringLiteral("Show on Screen");
+#endif
+}
+
 class TabStripItemAccessible final : public QAccessibleInterface
     , public QAccessibleActionInterface {
 public:
@@ -216,8 +225,8 @@ public:
     QStringList actionNames() const override
     {
         if (m_item.kind == WebView::ModelItemId::Kind::Stack)
-            return { QAccessibleActionInterface::pressAction(), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
-        auto actions = QStringList { QAccessibleActionInterface::pressAction(), QStringLiteral("Close tab"), QAccessibleActionInterface::setFocusAction(), QAccessibleActionInterface::showOnScreenAction() };
+            return { QAccessibleActionInterface::pressAction(), QAccessibleActionInterface::setFocusAction(), show_on_screen_action() };
+        auto actions = QStringList { QAccessibleActionInterface::pressAction(), QStringLiteral("Close tab"), QAccessibleActionInterface::setFocusAction(), show_on_screen_action() };
         if (m_view.audio_state_for(m_item).has_value())
             actions.append(QStringLiteral("Toggle tab audio"));
         return actions;
@@ -230,7 +239,7 @@ public:
         if (action_name == QAccessibleActionInterface::setFocusAction()) {
             m_view.setFocus(Qt::OtherFocusReason);
             m_view.set_selected(m_item);
-        } else if (action_name == QAccessibleActionInterface::showOnScreenAction()) {
+        } else if (action_name == show_on_screen_action()) {
             m_view.ensure_visible(m_item);
             QAccessibleEvent event(this, QAccessible::LocationChanged);
             QAccessible::updateAccessibility(&event);

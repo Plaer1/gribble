@@ -68,7 +68,7 @@ struct RecentlyClosedSessionUnit {
     URL::URL active_url;
     size_t tab_count { 0 };
     bool was_window { false };
-    // Left open by the last run, which ended without closing it, rather than closed by the user.
+    // Kept for explicit recovery by a previous startup and still awaiting restoration.
     bool from_startup_recovery { false };
     UnixDateTime closed_at;
 };
@@ -97,9 +97,9 @@ struct RestoredSessionWindow {
     Optional<SessionWindowGeometry> geometry;
 };
 
-// Persists live windows and tabs plus a bounded recently-closed stack. State updates coalesce; lifecycle mutations
-// write through. At startup, recovery hands the windows the last run left open to the frontend, or to the closed stack,
-// as its launch policy says.
+// Persists live windows and tabs, bounded ordinary close history, and pending recovery windows. State updates
+// coalesce; lifecycle mutations write through. At startup, recovery hands leftover windows to the frontend or keeps
+// them for explicit restoration according to the launch policy.
 class SessionStore {
     AK_MAKE_NONCOPYABLE(SessionStore);
     AK_MAKE_NONMOVABLE(SessionStore);
@@ -293,7 +293,6 @@ private:
         Database::StatementID select_open_sessions;
         Database::StatementID select_restore_at_launch_session;
         Database::StatementID clear_restore_at_launch;
-        Database::StatementID clear_startup_recovery_origin;
         Database::StatementID reopen_closed_session;
         Database::StatementID recover_open_session;
         Database::StatementID delete_empty_open_sessions;
@@ -477,7 +476,6 @@ private:
         ErrorOr<void> clear_closed_units(ClearClosedUnitsWrite const&);
         ErrorOr<RecoveryResult> recover_open_windows(RecoveryWrite const&, IdAllocator& session_id_allocator, IdAllocator& close_sequence_allocator);
         ErrorOr<void> clear_restore_at_launch();
-        ErrorOr<void> clear_startup_recovery_origin();
         ErrorOr<void> delete_session_rows(SessionWindowId);
         ErrorOr<void> prune_closed_units(UnitKind, u32 max_units);
         ErrorOr<void> write_lifecycle(bool clean_exit, u32 consecutive_unclean_exits);

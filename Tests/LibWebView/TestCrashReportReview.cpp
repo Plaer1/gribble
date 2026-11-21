@@ -95,7 +95,7 @@ TEST_CASE(opening_a_report_shows_what_crashed)
         { "Crash date"sv, "2026-10-01 14:34:56"sv, false },
         { "Verification failed"sv, "value != 0"sv, true },
         { "Termination signal"sv, "SIGTRAP (5)"sv, false },
-        { "Ladybird version"sv, "1.0"sv, true },
+        { "Gribble version"sv, "1.0"sv, true },
         { "Platform"sv, "macOS 26.0"sv, false },
         { "Process"sv, "WebContent"sv, false },
         { "Architecture"sv, "arm64"sv, false },

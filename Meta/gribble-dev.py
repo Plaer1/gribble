@@ -238,7 +238,7 @@ def start(args: argparse.Namespace) -> dict[str, Any]:
         app_prefix = Path(args.app_prefix).expanduser().resolve() if args.app_prefix else Path(__file__).resolve().parents[2]
         webdriver_binary = app_prefix / "bin/WebDriver"
         if not webdriver_binary.is_file() or not os.access(webdriver_binary, os.X_OK):
-            raise RuntimeError(f"The selected Ladybird prefix has no executable WebDriver: {webdriver_binary}")
+            raise RuntimeError(f"The selected Gribble prefix has no executable WebDriver: {webdriver_binary}")
         webdriver_path = str(webdriver_binary.resolve())
         webdriver_log = temporary_root / "webdriver.log"
         webdriver_output = webdriver_log.open("wb")
@@ -425,7 +425,7 @@ def run_command(args: argparse.Namespace) -> Any:
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Control an isolated Gribble dev session; unavailable without explicit --dev-mode")
     result.add_argument("--dev-mode", action="store_true", required=True, help="explicitly opt into the local dev controller")
-    result.add_argument("--app-prefix", help="Ladybird install prefix (defaults to this CLI's release)")
+    result.add_argument("--app-prefix", help="Gribble install prefix (defaults to this CLI's release)")
     subparsers = result.add_subparsers(dest="command", required=True)
     start_parser = subparsers.add_parser("start")
     start_parser.add_argument("--display", help="use an already-owned X display; otherwise start a private Xvfb")

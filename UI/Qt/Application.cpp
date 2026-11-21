@@ -77,6 +77,10 @@
 #include <UI/Qt/VersionPage.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
+#ifdef GRIBBLE_ENABLE_TIDAL
+#    include <UI/Qt/Tidal/TidalPage.h>
+#    include <UI/Qt/Tidal/TidalRoute.h>
+#endif
 
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/ApplicationIcon.h>
@@ -105,6 +109,7 @@
 #include <QFileOpenEvent>
 #include <QFont>
 #include <QFontDatabase>
+#include <QIcon>
 #include <QKeySequence>
 #include <QLocale>
 #include <QLoggingCategory>
@@ -512,15 +517,7 @@ public:
 
         m_quit_action = make_action("&Quit");
         m_quit_action->setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Quit));
-#if defined(AK_OS_MACOS)
         QObject::connect(m_quit_action, &QAction::triggered, this, []() { Application::the().quit(); });
-#else
-        QObject::connect(m_quit_action, &QAction::triggered, this, []() {
-            // If there are no active windows, we are certainly already in the process of quitting.
-            if (auto* window = Application::the().active_window_if_any())
-                window->close();
-        });
-#endif
 
         m_bookmarks_menu = create_application_menu(*m_application_widget, Application::bookmarks().menu());
         QObject::connect(m_bookmarks_menu, &QMenu::aboutToShow, this, [this] {
@@ -748,8 +745,8 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
 #else
     application->m_hub = TRY(Hub::Application::create(arguments, static_cast<Hub::ApplicationHost*>(application.ptr())));
 
-    // Headless mode has no UI to connect to the Hub.
-    if (browser_options().headless_mode.has_value())
+    // Headless runs and launches forwarded to an existing browser never create a UI connection.
+    if (application->m_hub->should_exit_after_profile_coordination() || browser_options().headless_mode.has_value())
         return application;
 
     auto transports = TRY(IPC::TransportHandle::create_pair());
@@ -1181,6 +1178,12 @@ void Application::create_platform_actions()
     m_web_ui_pages->register_page("newtab"_string, "New Tab"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
         return make<NewTabPage>(web_ui_id, is_private, owner_view_id);
     });
+#ifdef GRIBBLE_ENABLE_TIDAL
+    TidalRoute::initialize(m_data_directory.view());
+    m_web_ui_pages->register_page("tidal"_string, "TIDAL Music"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
+        return make<TidalPage>(web_ui_id, is_private, owner_view_id);
+    });
+#endif
 
     m_open_task_manager_action = Action::create("Open Task Manager"sv, ActionID::OpenTaskManager, [this]() {
         show_process_manager();
@@ -1213,6 +1216,8 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     qputenv("NO_AT_BRIDGE", "1");
 #endif
     m_application = make<LadybirdQApplication>(arguments);
+    m_application->setApplicationDisplayName(QStringLiteral("Gribble"));
+    m_application->setWindowIcon(QIcon(QStringLiteral(":/Icons/gribble.png")));
     // Keep the platform font used by ordinary WebContent system-ui independent of browser UI preferences.
     m_platform_ui_font = QGuiApplication::font();
 #if defined(AK_OS_MACOS)
@@ -1277,8 +1282,10 @@ void Application::apply_browser_ui_appearance()
         font.setPixelSize(*appearance.browser_font_size);
     QApplication::setFont(font);
 
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     if (auto* hub = HubConnection::the_if_connected())
         hub->async_ui_info_changed(current_ui_info());
+#endif
 }
 
 // The widgets' palette follows the interface theme, and the system's appearance when the theme follows the system.
@@ -1439,7 +1446,7 @@ void Application::create_session_store(ByteString const& data_directory, bool pe
         // Fall back without modifying the existing Sessions database.
         auto session_database = TRY(Database::Database::create(data_directory, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
         if (TRY(SessionStore::migrate_schema(session_database)) != Database::MigrationOutcome::Success)
-            return Error::from_string_literal("Sessions database was created by a newer Ladybird version");
+            return Error::from_string_literal("Sessions database was created by a newer Gribble version");
         return SessionStore::create(session_database, launch_restore_policy());
     }();
     if (session_store.is_error()) {
@@ -1506,7 +1513,7 @@ void Application::create_history_store(ByteString const& data_directory, bool us
     if (created.is_error())
         dbgln("Unable to open the History database: {}", created.error());
     else
-        dbgln("History database was created by a newer Ladybird version; favicons and history will not be persisted this session");
+        dbgln("History database was created by a newer Gribble version; favicons and history will not be persisted this session");
     m_favicon_store = WebView::FaviconStore::create();
     m_history_store = WebView::HistoryStore::create(*m_favicon_store);
     create_autocomplete_service({});
@@ -1652,14 +1659,17 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
 
 void Application::offer_to_restore_unexpectedly_closed_tabs(BrowserWindow& window)
 {
+    if (window.is_private() == WebView::IsPrivate::Yes)
+        return;
+
     auto& store = session_store(WebView::IsPrivate::No);
-    if (store.consecutive_unclean_exits() == 0)
+    if (store.consecutive_unclean_exits() == 0 && launch_restore_policy() != SessionLaunchPolicy::Everything)
         return;
 
     Vector<SessionWindowId> unit_ids;
     size_t tab_count = 0;
     for (auto const& unit : store.recently_closed_units(NumericLimits<size_t>::max())) {
-        if (!unit.from_startup_recovery)
+        if (!unit.was_window || !unit.from_startup_recovery)
             continue;
         unit_ids.append(unit.id);
         tab_count += unit.tab_count;

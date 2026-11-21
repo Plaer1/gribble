@@ -53,6 +53,7 @@ class QToolButton;
 class QTimer;
 class QVariantAnimation;
 class QWheelEvent;
+class QMenuBar;
 
 namespace Ladybird {
 
@@ -368,6 +369,8 @@ public:
 
     LadybirdButton& ladybird_button() const { return *m_ladybird_button; }
 
+    void set_embedded_menu_bar(QMenuBar*, bool visible);
+
     TabBar* tab_bar() const { return m_tab_bar; }
 
     // Whether a tab dragged to a position, in the given widget, lands in the tab strip rather than leaving it.
@@ -481,6 +484,7 @@ private:
     bool cursor_is_over_vertical_tabs() const;
     bool vertical_tabs_are_on_right() const;
     bool window_controls_are_on_left() const;
+    bool tabs_are_on_top() const { return m_tabs_on_top && !m_embedded_menu_bar_visible; }
     int vertical_tabs_layout_width() const;
     bool should_show_window_controls_in_tab_toolbar() const;
     bool vertical_tabs_hold_window_controls() const;
@@ -576,6 +580,8 @@ private:
     SandboxOffBar* m_sandbox_off_bar { nullptr };
     QWidget* m_page_column { nullptr };
     QWidget* m_toolbar_placeholder { nullptr };
+    QMenuBar* m_embedded_menu_bar { nullptr };
+    bool m_embedded_menu_bar_visible { false };
     bool m_toolbar_follows_page_column { false };
     QWidget* m_tab_bar_row { nullptr };
     QWidget* m_vertical_tabs_reserved_space { nullptr };

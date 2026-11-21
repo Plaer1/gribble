@@ -88,8 +88,8 @@
             <h1>Identity</h1>
         </header>
         <p class="note">
-            Identity switching changes how Ladybird identifies itself to websites (the User-Agent header, client hints and
-            the navigator object). It does not change the rendering engine, so sites can still tell Ladybird apart.
+            Identity switching changes how Gribble identifies itself to websites (the User-Agent header, client hints and
+            the navigator object). It does not change the underlying Ladybird rendering engine, so sites can still tell this browser apart.
         </p>
         <p id="status" class="status" role="status" aria-live="polite"></p>
         <button id="reload-policy" type="button">Reload policy and discard local edits</button>
@@ -243,12 +243,12 @@
                     <select id="profile-mode">
                         <option value="native">Native (no override)</option>
                         <option value="replace">Replace with</option>
-                        <option value="append">Append to Ladybird's</option>
+                        <option value="append">Append to browser's default User-Agent</option>
                         <option value="empty">Send an empty string</option>
                     </select>
                 </div>
                 <div class="row"><label for="profile-ua">HTTP User-Agent string</label><input id="profile-ua" type="text" class="ua" placeholder="Mozilla/5.0 (...) — ${platform} and ${userAgent} expand" /></div>
-                <div id="profile-append-space-row" class="row hidden"><label for="profile-append-space"><input id="profile-append-space" type="checkbox" /> Add one space between Ladybird's User-Agent and this suffix</label></div>
+                <div id="profile-append-space-row" class="row hidden"><label for="profile-append-space"><input id="profile-append-space" type="checkbox" /> Add one space between the browser's default User-Agent and this suffix</label></div>
                 <p id="profile-mode-note" class="note" aria-live="polite"></p>
                 <div class="row"><label for="profile-platform-state">navigator.platform</label><select id="profile-platform-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-platform" type="text" placeholder="derived from the string" /></div>
                 <div class="row"><label for="profile-vendor-state">navigator.vendor</label><select id="profile-vendor-state"><option value="default">Default</option><option value="set">Set</option><option value="hide">Hide</option></select><input id="profile-vendor" type="text" placeholder="derived from the string" /></div>

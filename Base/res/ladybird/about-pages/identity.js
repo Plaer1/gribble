@@ -39,7 +39,7 @@ function profileOptions(select, { includeDefault = false, includeNative = true, 
         select.append(option);
     };
     if (includeDefault) add("default", "Follow identity settings");
-    if (includeNative) add("native", "Ladybird (native identity)");
+    if (includeNative) add("native", "Browser default identity");
     if (includeExclude) add("exclude", "Exception: always native, overriding tabs");
     const groups = new Map();
     for (const profile of configuration.profiles) {
@@ -108,8 +108,8 @@ function renderCustomPools(state) {
     $("custom-pool-fields").classList.toggle("hidden", configuration.selectorMode !== "custom");
     const descriptions = {
         structured: "Structured site rules keep their existing precedence behavior.",
-        blacklist: "The default profile applies except on listed hosts, which use Ladybird's native identity. Explicit tab and window choices still take priority.",
-        whitelist: "The default profile applies only on listed hosts. Other sites use Ladybird's native identity unless a higher-priority explicit choice applies.",
+        blacklist: "The default profile applies except on listed hosts, which use the browser's default identity. Explicit tab and window choices still take priority.",
+        whitelist: "The default profile applies only on listed hosts. Other sites use the browser's default identity unless a higher-priority explicit choice applies.",
         custom: "The first matching host group supplies a stable profile choice. The wildcard/global pool is used when no group matches; the default profile is the final fallback.",
     };
     $("selector-mode-note").textContent = descriptions[configuration.selectorMode] ?? descriptions.structured;
@@ -232,7 +232,7 @@ function renderDiagnostics(table, diagnostics) {
         const pool = configuration.customPools?.find(pool => pool.id === diagnostics.matchedRuleId);
         addRow(table, [pool ? "Winning host pool" : "Winning rule", rule ? `${rule.hostPattern}${rule.pathGlob === "*" ? "" : " " + rule.pathGlob}` : pool ? pool.hosts.join(", ") : diagnostics.matchedRuleId]);
     }
-    addRow(table, ["Profile", diagnostics.native ? "Ladybird (native)" : diagnostics.profileLabel ?? diagnostics.profileId ?? ""]);
+    addRow(table, ["Profile", diagnostics.native ? "Browser default" : diagnostics.profileLabel ?? diagnostics.profileId ?? ""]);
     const ua = document.createElement("span");
     ua.className = "ua";
     ua.textContent = diagnostics.userAgent;
@@ -350,7 +350,7 @@ function render(state) {
             rule.enabled = enabled.checked;
             save("Rule updated");
         });
-        const identity = rule.action === "profile" ? profileById(rule.profileId)?.label ?? rule.profileId : rule.action === "exclude" ? "Exception (native)" : "Ladybird (native)";
+        const identity = rule.action === "profile" ? profileById(rule.profileId)?.label ?? rule.profileId : rule.action === "exclude" ? "Exception (native)" : "Browser default (native)";
         const actions = document.createElement("span");
         actions.append(
             button("Edit", () => editRule(rule)),
@@ -600,8 +600,8 @@ function updateProfileModeVisibility() {
         $("profile-mode-note").textContent = "The literal HTTP User-Agent value ‘empty’ cannot be combined with navigator overrides. Choose Default for each field before saving.";
     } else if (appendMode) {
         $("profile-mode-note").textContent = $("profile-append-space").checked
-            ? "Append this suffix after one space when both Ladybird's native User-Agent and the suffix are nonempty. Existing suffix whitespace is preserved."
-            : "Append this suffix literally to Ladybird's native User-Agent. Select the space option only when this suffix should be separated.";
+            ? "Append this suffix after one space when both the browser's default User-Agent and the suffix are nonempty. Existing suffix whitespace is preserved."
+            : "Append this suffix literally to the browser's default User-Agent. Select the space option only when this suffix should be separated.";
     } else {
         $("profile-mode-note").textContent = "Each navigator property can use its default, an explicit string (including empty), or Hide. navigator.userAgent affects JavaScript only; the HTTP User-Agent is set above.";
     }

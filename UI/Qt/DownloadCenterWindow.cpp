@@ -1025,7 +1025,7 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     QObject::connect(m_table, &QTableView::customContextMenuRequested, this, [this](QPoint const& position) {
         show_context_menu(position);
     });
-    QObject::connect(m_table, &QTableView::doubleClicked, this, [this](QModelIndex const& index) {
+    QObject::connect(m_table, &QTableView::doubleClicked, this, [](QModelIndex const& index) {
         auto path = index.sibling(index.row(), DownloadCenterTableModel::Destination).data().toString();
         if (!path.isEmpty() && QFileInfo::exists(path))
             QDesktopServices::openUrl(QUrl::fromLocalFile(path));

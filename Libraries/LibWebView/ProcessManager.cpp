@@ -114,6 +114,7 @@ ProcessManager::ProcessManager()
               observe_hibernation_state(child, wait_status, sequence);
               on_process_state_observed({ child, kind, wait_status, sequence });
 #else
+              (void)this;
               (void)pid;
               (void)wait_status;
               (void)sequence;
@@ -334,8 +335,13 @@ void ProcessManager::observe_hibernation_terminal(ChildIdentity child, Optional<
 ErrorOr<HibernationOperationTicket> ProcessManager::reserve_hibernation_operation(ChildIdentity child, u64 nonce)
 {
     verify_event_loop();
-    if (m_removing_all_processes)
+    if (m_removing_all_processes) {
+#if defined(AK_OS_WINDOWS)
+        return Error::from_string_literal("Process manager is shutting down");
+#else
         return Error::from_errno(ESHUTDOWN);
+#endif
+    }
     if (nonce == 0 || child.child_id == 0 || child.pid <= 0)
         return Error::from_errno(EINVAL);
     if (auto last_nonce = m_last_hibernation_nonce_by_child.get(child.child_id); last_nonce.has_value() && nonce <= *last_nonce)

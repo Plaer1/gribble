@@ -76,9 +76,9 @@ function(create_ladybird_bundle target_name)
             set(icon_composer_icon "${LADYBIRD_SOURCE_DIR}/UI/Icons/macos/AppIcon.icon")
             set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS
                 "${icon_composer_icon}/icon.json"
-                "${icon_composer_icon}/Assets/mark.svg"
-                "${icon_composer_icon}/Assets/mark-dark.svg"
-                "${icon_composer_icon}/Assets/mark-mono.svg"
+                "${icon_composer_icon}/Assets/gribble.png"
+                "${icon_composer_icon}/Assets/gribble-dark.png"
+                "${icon_composer_icon}/Assets/gribble-mono.png"
             )
 
             set(asset_catalog_dir "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_asset_catalog")

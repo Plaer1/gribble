@@ -8,6 +8,24 @@ if (CPACK_GENERATOR MATCHES "^(DEB|RPM)$")
     set(CPACK_COMPONENT_LADYBIRD_SYSTEMSYMBOLS_GROUP DebugSymbols)
 endif()
 
+if (CPACK_GENERATOR STREQUAL "NSIS")
+    set(CPACK_COMPONENTS_ALL ladybird_Runtime)
+    set(CPACK_NSIS_COMPONENT_INSTALL ON)
+    set(CPACK_COMPONENT_LADYBIRD_RUNTIME_REQUIRED ON)
+    set(CPACK_COMPONENT_LADYBIRD_RUNTIME_DISPLAY_NAME "Gribble browser")
+    set(CPACK_COMPONENT_LADYBIRD_RUNTIME_DESCRIPTION "The browser and the files it needs to run.")
+    set(CPACK_STRIP_FILES OFF)
+    set(CPACK_PACKAGE_NAME Gribble)
+    set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_LIST_DIR}/../../LICENSE")
+    set(CPACK_PACKAGE_FILE_NAME "Gribble-${CPACK_PACKAGE_VERSION}-Windows-x64")
+    set(CPACK_PACKAGE_INSTALL_DIRECTORY Gribble)
+    set(CPACK_NSIS_PACKAGE_NAME "Gribble")
+    set(CPACK_NSIS_DISPLAY_NAME "Gribble")
+    set(CPACK_NSIS_INSTALL_ROOT "$PROGRAMFILES64")
+    set(CPACK_NSIS_EXECUTABLES_DIRECTORY bin)
+    set(CPACK_PACKAGE_EXECUTABLES "Ladybird;Gribble")
+endif()
+
 # A Linux package links the Qt of the distribution version that built it, so its version names that distribution
 # version: Debian packages like Ubuntu's backports do, RPM packages with the dist tag of rpmbuild. Builds for several
 # versions of a distribution can then share a repository, and upgrading the distribution also moves Ladybird to the

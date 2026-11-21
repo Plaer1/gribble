@@ -429,7 +429,7 @@ ErrorOr<RayIdentityImportPreview> RayConfigurationImport::preview(StringView inp
         }
     }
     if (parser_value.has_value() && parser_value->as_object().size() > 0)
-        TRY(add_diagnostic(result, omitted_diagnostics, "parser"sv, "Only listed navigator properties are overridden; unlisted properties use Ladybird defaults"sv));
+        TRY(add_diagnostic(result, omitted_diagnostics, "parser"sv, "Only listed navigator properties are overridden; unlisted properties use browser defaults"sv));
     if (custom_value.has_value() && custom_value->as_object().size() > 0)
         TRY(add_diagnostic(result, omitted_diagnostics, "custom"sv, "Ray custom rows are imported only as standalone profiles; their host scope and random selection are not applied"sv));
     if (omitted_diagnostics > 0) {

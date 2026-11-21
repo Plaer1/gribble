@@ -65,6 +65,7 @@
 #include <QLabel>
 #include <QLayoutItem>
 #include <QLinearGradient>
+#include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPaintEvent>
@@ -4712,6 +4713,24 @@ void TabWidget::set_vertical_tabs_enabled(bool enabled)
     rebuild_layout();
 }
 
+void TabWidget::set_embedded_menu_bar(QMenuBar* menu_bar, bool visible)
+{
+    auto bar_changed = m_embedded_menu_bar != menu_bar;
+    if (bar_changed) {
+        if (m_embedded_menu_bar)
+            m_embedded_menu_bar->hide();
+        m_embedded_menu_bar = menu_bar;
+        if (m_embedded_menu_bar)
+            m_embedded_menu_bar->setParent(this);
+    }
+    if (m_embedded_menu_bar)
+        m_embedded_menu_bar->setVisible(visible);
+    if (!bar_changed && m_embedded_menu_bar_visible == visible)
+        return;
+    m_embedded_menu_bar_visible = visible;
+    rebuild_layout();
+}
+
 void TabWidget::set_tabs_on_top(bool value)
 {
     if (m_tabs_on_top == value)
@@ -4777,6 +4796,10 @@ void TabWidget::set_everything_in_sidebar(bool everything_in_sidebar)
 // the window, as without.
 bool TabWidget::toolbar_is_in_sidebar() const
 {
+    // The visible menu bar must sit between the address toolbar and the vertical tabs, so the toolbar returns to the
+    // full-width chrome row until the menu bar is hidden again.
+    if (m_embedded_menu_bar_visible)
+        return false;
     if (m_tab_count_for_strip_visibility <= 1 || !m_everything_in_sidebar || !m_vertical_tabs_enabled || !m_vertical_tabs_expanded)
         return false;
     // NB: While the sidebar opens or closes, the toolbar moves once its contents have faded out of where it was.
@@ -5533,14 +5556,14 @@ int TabWidget::vertical_tabs_layout_width() const
 
 bool TabWidget::should_show_window_controls_in_tab_toolbar() const
 {
-    return m_window_controls_visible && (m_primary_strip_row_transition_active || (m_tab_bar->tab_layout() == TabLayout::Horizontal && (m_horizontal_tabs_at_bottom || !m_tabs_on_top || m_tab_bar->count() <= 1)) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
+    return m_window_controls_visible && (m_primary_strip_row_transition_active || (m_tab_bar->tab_layout() == TabLayout::Horizontal && (m_horizontal_tabs_at_bottom || !tabs_are_on_top() || m_tab_bar->count() <= 1)) || (m_tab_bar->tab_layout() != TabLayout::Horizontal && !vertical_tabs_hold_window_controls() && !toolbar_is_in_sidebar()));
 }
 
 // The expanded sidebar holds the window controls when they are on its side. With everything in the sidebar, they stay
 // on the left so they remain visible without a toolbar row and keep their place as the sidebar toggles.
 bool TabWidget::vertical_tabs_hold_window_controls() const
 {
-    return m_window_controls_visible && m_vertical_tabs_expanded && (window_controls_are_on_left() != vertical_tabs_are_on_right());
+    return !m_embedded_menu_bar_visible && m_window_controls_visible && m_vertical_tabs_expanded && (window_controls_are_on_left() != vertical_tabs_are_on_right());
 }
 
 // The Ladybird button keeps clear of the controls held by the expanded sidebar.
@@ -5557,6 +5580,10 @@ int TabWidget::sidebar_ladybird_button_inset(bool after_window_controls) const
 // under it. The open sidebar's tabs start as far down as the collapsed sidebar's, so they stay in place as it toggles.
 int TabWidget::vertical_tabs_header_spacing() const
 {
+    // With the embedded menu bar visible, the address row and menu bar are full-width rows above the sidebar itself.
+    if (m_embedded_menu_bar_visible)
+        return VERTICAL_TABS_TOP_MARGIN - VERTICAL_TAB_BAR_END_ROOM;
+
     // NB: While the toolbar moves with the toggling sidebar, the tabs go from below the toolbar's row to below the
     //     toolbar in the sidebar. They make room for it before it fades in, and take it after it has faded out.
     if (toggle_moves_toolbar()) {
@@ -5650,12 +5677,18 @@ void TabWidget::rebuild_layout()
     if (m_tab_bar->tab_layout() != TabLayout::Horizontal) {
         rebuild_layout_for_vertical_tabs();
 
+        auto menu_bar_precedes_vertical_tabs = m_embedded_menu_bar_visible && m_embedded_menu_bar;
+
         // The open sidebar runs the full height of the window, with the toolbar beside it above the page. The collapsed
         // sidebar sits below a toolbar across the whole window.
         // NB: The page stays in the page column either way, as a page that moves to another parent is shown at a stale
         //     place for a few frames on macOS.
         QWidget* page = m_page_column;
-        if (m_vertical_tabs_expanded) {
+        if (menu_bar_precedes_vertical_tabs) {
+            m_toolbar_follows_page_column = false;
+            m_toolbar_placeholder->hide();
+            rebuild_page_column();
+        } else if (m_vertical_tabs_expanded) {
             rebuild_page_column();
         } else {
             m_toolbar_follows_page_column = false;
@@ -5681,6 +5714,10 @@ void TabWidget::rebuild_layout()
             m_vertical_tabs_content_layout->addWidget(page, 1);
             m_vertical_tabs_reserved_space->show();
         }
+        if (menu_bar_precedes_vertical_tabs) {
+            m_main_layout->addWidget(m_toolbar);
+            m_main_layout->addWidget(m_embedded_menu_bar);
+        }
         m_main_layout->addWidget(m_vertical_tabs_content, 1);
         m_vertical_tabs_content->show();
         if (slides_page_with_toggling_sidebar()) {
@@ -5696,6 +5733,10 @@ void TabWidget::rebuild_layout()
             if (m_tab_stack_strip)
                 m_main_layout->addWidget(m_tab_stack_strip);
             m_main_layout->addWidget(m_tab_bar_row);
+        } else if (m_tabs_on_top && m_embedded_menu_bar_visible) {
+            // The address toolbar heads the page column. With the optional menu bar visible, that column also holds
+            // the bar and tab strip, in that order; hiding the bar restores the normal tabs-on-top ordering below.
+            m_main_layout->addWidget(m_page_column, 1);
         } else if (m_tabs_on_top) {
             m_main_layout->addWidget(m_tab_bar_row);
             if (m_tab_stack_strip)
@@ -5714,6 +5755,11 @@ void TabWidget::rebuild_layout()
     place_toolbar_sidebar_buttons();
     m_main_layout->activate();
     place_toolbar_over_page_column();
+    if (m_embedded_menu_bar_visible && m_tab_bar->tab_layout() != TabLayout::Horizontal) {
+        update_vertical_tabs_overlay_geometry();
+        update_vertical_tabs_resize_handle();
+        update_vertical_tabs_content_separator();
+    }
 }
 
 void TabWidget::rebuild_layout_for_horizontal_tabs()
@@ -5725,7 +5771,7 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
     m_tab_bar_row->setMaximumHeight(QWIDGETSIZE_MAX);
     m_tab_bar_row_layout->setSpacing(0);
     // Reserve the traffic-light gap only when native window controls share the tab row.
-    auto leading_margin = use_native_macos_window_controls() && (m_horizontal_tabs_at_bottom || m_tabs_on_top) ? HORIZONTAL_TAB_STRIP_LEADING_MARGIN : 0;
+    auto leading_margin = use_native_macos_window_controls() && (m_horizontal_tabs_at_bottom || tabs_are_on_top()) ? HORIZONTAL_TAB_STRIP_LEADING_MARGIN : 0;
     m_tab_bar_row_layout->setContentsMargins(leading_margin,
         m_horizontal_tabs_at_bottom ? 0 : row_height - tab_height,
         HORIZONTAL_TAB_STRIP_TRAILING_MARGIN,
@@ -5756,7 +5802,7 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         // at the bottom of the window.
         m_window_controls->setParent(this);
         m_window_controls->hide();
-    } else if (m_tabs_on_top) {
+    } else if (tabs_are_on_top()) {
         m_window_controls->setParent(m_tab_bar_row);
         m_window_controls->show();
     } else {
@@ -5764,7 +5810,7 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         m_window_controls->hide();
     }
     if constexpr (use_native_macos_window_controls()) {
-        if (!m_horizontal_tabs_at_bottom && m_tabs_on_top)
+        if (!m_horizontal_tabs_at_bottom && tabs_are_on_top())
             m_tab_bar_row_layout->addWidget(m_window_controls, 0, window_controls_alignment);
         m_tab_bar_row_layout->addWidget(horizontal_tabs_widget, 0, tab_contents_alignment);
         if (!m_tab_stack_strip)
@@ -5775,7 +5821,7 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
         if (!m_tab_stack_strip)
             m_tab_bar_row_layout->addSpacing(new_tab_button_room);
         m_tab_bar_row_layout->addStretch(1);
-        if (!m_horizontal_tabs_at_bottom && m_tabs_on_top)
+        if (!m_horizontal_tabs_at_bottom && tabs_are_on_top())
             m_tab_bar_row_layout->addWidget(m_window_controls, 0, Qt::AlignTop);
     }
     place_horizontal_new_tab_button();
@@ -6212,11 +6258,24 @@ void TabWidget::update_vertical_tabs_column_margins()
 //     field. Instead, it is placed over a stand-in at the top of the page column.
 void TabWidget::rebuild_page_column()
 {
+    if (m_embedded_menu_bar_visible && m_tab_bar->tab_layout() != TabLayout::Horizontal) {
+        m_toolbar_follows_page_column = false;
+        m_toolbar_placeholder->hide();
+        if (m_toolbar->parentWidget() != this) {
+            m_toolbar->setParent(this);
+            m_toolbar->setVisible(m_tab_bar_visible);
+        }
+        add_page_to_page_column();
+        return;
+    }
+
     // NB: The open sidebar that holds the toolbar is a native view on macOS, which a widget lying over it cannot draw on,
     //     so the toolbar moves into the sidebar after all. It comes back here when the sidebar no longer holds it.
     if (toolbar_is_in_sidebar()) {
         m_toolbar_follows_page_column = false;
         m_toolbar_placeholder->hide();
+        if (m_embedded_menu_bar_visible && m_embedded_menu_bar)
+            m_page_column_layout->addWidget(m_embedded_menu_bar);
         add_page_to_page_column();
         return;
     }
@@ -6228,6 +6287,8 @@ void TabWidget::rebuild_page_column()
     if (toggle_moves_toolbar()) {
         m_toolbar_follows_page_column = false;
         m_toolbar_placeholder->hide();
+        if (m_embedded_menu_bar_visible && m_embedded_menu_bar)
+            m_page_column_layout->addWidget(m_embedded_menu_bar);
         add_page_to_page_column();
         return;
     }
@@ -6235,7 +6296,9 @@ void TabWidget::rebuild_page_column()
     m_toolbar_follows_page_column = true;
     m_toolbar_placeholder->setVisible(m_tab_bar_visible);
     m_page_column_layout->addWidget(m_toolbar_placeholder);
-    if (m_tab_bar->tab_layout() == TabLayout::Horizontal && !m_horizontal_tabs_at_bottom && !m_tabs_on_top) {
+    if (m_embedded_menu_bar_visible && m_embedded_menu_bar)
+        m_page_column_layout->addWidget(m_embedded_menu_bar);
+    if (m_tab_bar->tab_layout() == TabLayout::Horizontal && !m_horizontal_tabs_at_bottom && !tabs_are_on_top()) {
         m_page_column_layout->addWidget(m_tab_bar_row);
         if (m_tab_stack_strip)
             m_page_column_layout->addWidget(m_tab_stack_strip);
@@ -6397,7 +6460,8 @@ void TabWidget::update_vertical_tabs_content_separator()
         palette.setColor(QPalette::Window, Theme::chrome(*this).sidebar);
         m_collapsed_sidebar_top_edge->setPalette(palette);
         auto sidebar_width = current_vertical_tabs_width();
-        m_collapsed_sidebar_top_edge->setGeometry(vertical_tabs_are_on_right() ? width() - sidebar_width : 0, max(0, m_toolbar->height() - 1), sidebar_width, 1);
+        auto sidebar_top = vertical_tabs_chrome_rect().y();
+        m_collapsed_sidebar_top_edge->setGeometry(vertical_tabs_are_on_right() ? width() - sidebar_width : 0, max(0, sidebar_top - 1), sidebar_width, 1);
         m_collapsed_sidebar_top_edge->raise();
     }
 
@@ -6410,7 +6474,7 @@ void TabWidget::update_vertical_tabs_content_separator()
         return;
 
     auto separator_x = vertical_tabs_are_on_right() ? 0 : max(0, current_vertical_tabs_width() - 1);
-    auto separator_y = max(0, (toggle_moves_toolbar() ? toolbar_row_height_while_toggling() : m_toolbar->height()) - 1);
+    auto separator_y = max(0, (m_embedded_menu_bar_visible ? vertical_tabs_chrome_rect().y() : (toggle_moves_toolbar() ? toolbar_row_height_while_toggling() : m_toolbar->height())) - 1);
     auto separator_width = vertical_tabs_are_on_right() ? max(0, width() - current_vertical_tabs_width()) : max(0, width() - separator_x);
     m_vertical_tabs_content_separator->setGeometry(separator_x, separator_y, separator_width, 1);
     m_vertical_tabs_content_separator->raise();
@@ -6432,8 +6496,10 @@ void TabWidget::update_vertical_tabs_hover_layout()
 
 QRect TabWidget::vertical_tabs_chrome_rect() const
 {
-    // NB: The open sidebar runs the full height of the window, and the collapsed one starts below the toolbar.
+    // NB: Without an embedded menu bar, the open sidebar runs the full height of the window, and the collapsed one starts below the toolbar.
     auto chrome_height = m_vertical_tabs_expanded ? 0 : m_toolbar->height();
+    if (m_embedded_menu_bar_visible)
+        chrome_height = m_vertical_tabs_content->geometry().top();
     auto chrome_width = current_vertical_tabs_width();
     return {
         vertical_tabs_are_on_right() ? max(0, width() - chrome_width) : 0,
@@ -6586,7 +6652,7 @@ void TabWidget::update_tab_chrome_visibility()
     auto show_window_controls = m_window_controls_visible
         && m_tab_bar_visible
         && !m_primary_strip_row_transition_active
-        && ((show_tab_strips && is_horizontal && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
+        && ((show_tab_strips && is_horizontal && !m_horizontal_tabs_at_bottom && tabs_are_on_top()) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
     if (m_window_controls_reveal) {
         // In unified mode the open sidebar's top row hosts these controls; ordinary vertical layouts reveal them over the page.
         if (show_window_controls && !is_horizontal && !toolbar_is_in_sidebar()) {
@@ -6711,7 +6777,7 @@ void TabWidget::update_brand_band_host()
         return;
     }
 
-    if (m_tabs_on_top) {
+    if (tabs_are_on_top()) {
         auto page_column_index = m_main_layout->indexOf(m_page_column);
         if (page_column_index >= 0) {
             m_toolbar->set_brand_band_host(m_main_layout, page_column_index);
@@ -6741,7 +6807,7 @@ void TabWidget::update_all_tabs_button_host()
 
     auto is_horizontal = m_tab_bar->tab_layout() == TabLayout::Horizontal;
     auto tab_controls_visible = m_window_controls_visible && m_tab_bar_visible && !m_primary_strip_row_transition_active
-        && ((is_horizontal && m_tab_count_for_strip_visibility > 1 && !m_horizontal_tabs_at_bottom && m_tabs_on_top) || (!is_horizontal && toolbar_is_in_sidebar()));
+        && ((is_horizontal && m_tab_count_for_strip_visibility > 1 && !m_horizontal_tabs_at_bottom && tabs_are_on_top()) || (!is_horizontal && toolbar_is_in_sidebar()));
     auto toolbar_controls_visible = m_tab_bar_visible && should_show_window_controls_in_tab_toolbar() && !toolbar_is_in_sidebar();
 
     if (toolbar_controls_visible) {

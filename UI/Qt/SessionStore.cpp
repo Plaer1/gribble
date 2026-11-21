@@ -362,20 +362,23 @@ ErrorOr<SessionStore::PersistedStorage> SessionStore::PersistedStorage::create(D
     statements.delete_session = TRY(database.prepare_statement("DELETE FROM Sessions WHERE id = :id;"sv));
     statements.delete_tab = TRY(database.prepare_statement("DELETE FROM SessionTabs WHERE id = :id;"sv));
     statements.prune_closed = TRY(database.prepare_statement(R"#(
-        DELETE FROM Sessions WHERE kind = :kind AND id NOT IN (
-            SELECT id FROM Sessions WHERE kind = :kind ORDER BY close_sequence DESC, closed_time DESC, id DESC LIMIT :max_units);
+        DELETE FROM Sessions
+        WHERE kind = :kind AND NOT (kind = :closed_window_kind AND origin = :startup_recovery_origin)
+        AND id NOT IN (
+            SELECT id FROM Sessions
+            WHERE kind = :kind AND NOT (kind = :closed_window_kind AND origin = :startup_recovery_origin)
+            ORDER BY close_sequence DESC, closed_time DESC, id DESC LIMIT :max_units);
     )#"sv));
     statements.select_max_session_id = TRY(database.prepare_statement("SELECT MAX(id) AS maximum_id FROM Sessions;"sv));
     statements.select_max_tab_id = TRY(database.prepare_statement("SELECT MAX(id) AS maximum_id FROM SessionTabs;"sv));
     statements.select_max_close_sequence = TRY(database.prepare_statement("SELECT MAX(close_sequence) AS maximum_id FROM Sessions;"sv));
-    statements.select_closed_sessions = TRY(database.prepare_statement("SELECT id, closed_time, close_sequence, source_window_id, source_tab_index, origin, active_tab_index, x, y, width, height, maximized FROM Sessions WHERE kind = :kind ORDER BY close_sequence DESC, closed_time DESC, id DESC LIMIT :max_units;"sv));
+    statements.select_closed_sessions = TRY(database.prepare_statement("SELECT id, closed_time, close_sequence, source_window_id, source_tab_index, origin, active_tab_index, x, y, width, height, maximized FROM Sessions WHERE kind = :kind ORDER BY close_sequence DESC, closed_time DESC, id DESC;"sv));
     statements.select_session_tabs = TRY(database.prepare_statement("SELECT id, tab_ordinal, active_url, current_used_step_index, pinned FROM SessionTabs WHERE session_id = :session_id ORDER BY tab_ordinal;"sv));
     statements.select_max_activation_sequence = TRY(database.prepare_statement("SELECT MAX(activation_sequence) AS maximum_id FROM Sessions;"sv));
     statements.update_session_geometry = TRY(database.prepare_statement("UPDATE Sessions SET x = :x, y = :y, width = :width, height = :height, maximized = :maximized WHERE id = :id;"sv));
     statements.select_open_sessions = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :open_window_kind ORDER BY activation_sequence, id;"sv));
-    statements.select_restore_at_launch_session = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :closed_window_kind AND restore_at_launch != 0 ORDER BY close_sequence DESC, id DESC LIMIT 1;"sv));
+    statements.select_restore_at_launch_session = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :closed_window_kind AND origin = :close_action_origin AND restore_at_launch != 0 ORDER BY close_sequence DESC, id DESC LIMIT 1;"sv));
     statements.clear_restore_at_launch = TRY(database.prepare_statement("UPDATE Sessions SET restore_at_launch = 0 WHERE restore_at_launch != 0;"sv));
-    statements.clear_startup_recovery_origin = TRY(database.prepare_statement("UPDATE Sessions SET origin = :close_action_origin WHERE origin = :startup_recovery_origin;"sv));
     statements.reopen_closed_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :open_window_kind, closed_time = 0, close_sequence = 0, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
     statements.recover_open_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :closed_window_kind, closed_time = :closed_time, close_sequence = :close_sequence, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
     statements.delete_empty_open_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind = :open_window_kind AND NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id);"sv));
@@ -667,13 +670,16 @@ Optional<SessionStore::ClosedUnit> SessionStore::TransientStorage::take_closed_u
 
 void SessionStore::TransientStorage::prune_closed_units(UnitKind kind, u32 max_units)
 {
+    auto is_ordinary_closed_unit = [kind](auto const& unit) {
+        return unit.kind == kind && (kind != UnitKind::ClosedWindow || unit.origin != ClosedSessionUnit::Origin::StartupRecovery);
+    };
     size_t count = 0;
     for (auto const& unit : m_closed_units) {
-        if (unit.kind == kind)
+        if (is_ordinary_closed_unit(unit))
             ++count;
     }
     for (size_t i = 0; count > max_units && i < m_closed_units.size();) {
-        if (m_closed_units[i].kind == kind) {
+        if (is_ordinary_closed_unit(m_closed_units[i])) {
             m_closed_units.remove(i);
             --count;
         } else {
@@ -1077,15 +1083,6 @@ ErrorOr<void> SessionStore::PersistedStorage::clear_restore_at_launch()
     return database->try_execute_bound_statement(statements.clear_restore_at_launch, [](auto&) -> ErrorOr<void> { return {}; });
 }
 
-ErrorOr<void> SessionStore::PersistedStorage::clear_startup_recovery_origin()
-{
-    return database->try_execute_bound_statement(statements.clear_startup_recovery_origin, [](auto& bind) -> ErrorOr<void> {
-        TRY(bind("close_action_origin"sv, to_underlying(ClosedSessionUnit::Origin::CloseAction)));
-        TRY(bind("startup_recovery_origin"sv, to_underlying(ClosedSessionUnit::Origin::StartupRecovery)));
-        return {};
-    });
-}
-
 ErrorOr<void> SessionStore::PersistedStorage::demote_to_startup_recovery_unit(SessionWindowId window_id, UnixDateTime recovered_at, IdAllocator& close_sequence_allocator)
 {
     auto close_sequence = TRY(close_sequence_allocator.allocate());
@@ -1170,10 +1167,6 @@ ErrorOr<SessionStore::RecoveryResult> SessionStore::PersistedStorage::recover_op
         result.consecutive_unclean_exits = TRY(record_run_start());
         auto policy = result.consecutive_unclean_exits >= UNCLEAN_EXITS_THAT_STOP_LAUNCH_RESTORE ? SessionLaunchPolicy::None : write.policy;
 
-        // Only the windows that the last run left open count as left open. Those of the runs before it were already
-        // offered back, so they are ordinary closed windows now.
-        TRY(clear_startup_recovery_origin());
-
         TRY(database->try_execute_bound_statement(statements.delete_empty_open_sessions, [&](auto& bind) -> ErrorOr<void> {
             return bind("open_window_kind"sv, to_underlying(UnitKind::OpenWindow));
         }));
@@ -1209,7 +1202,9 @@ ErrorOr<SessionStore::RecoveryResult> SessionStore::PersistedStorage::recover_op
             TRY(database->try_execute_bound_statement(
                 statements.select_restore_at_launch_session,
                 [&](auto& bind) -> ErrorOr<void> {
-                    return bind("closed_window_kind"sv, to_underlying(UnitKind::ClosedWindow));
+                    TRY(bind("closed_window_kind"sv, to_underlying(UnitKind::ClosedWindow)));
+                    TRY(bind("close_action_origin"sv, to_underlying(ClosedSessionUnit::Origin::CloseAction)));
+                    return {};
                 },
                 [&](Database::ResultRow& row) { return read_candidate(row, false); }));
         }
@@ -1283,6 +1278,8 @@ ErrorOr<SessionStore::RecoveryResult> SessionStore::PersistedStorage::recover_op
             }
         }
 
+        // Pending recovery windows stay in the closed stack until the user restores or clears them. Only
+        // windows that are still open (or the latest ordinary close marked for launch) enter the launch plan.
         TRY(prune_closed_units(UnitKind::ClosedTab, write.closed_tab_limit));
         return prune_closed_units(UnitKind::ClosedWindow, write.closed_window_limit);
     }));
@@ -1341,6 +1338,8 @@ ErrorOr<void> SessionStore::PersistedStorage::prune_closed_units(UnitKind kind, 
 {
     return database->try_execute_bound_statement(statements.prune_closed, [&](auto& bind) -> ErrorOr<void> {
         TRY(bind("kind"sv, to_underlying(kind)));
+        TRY(bind("closed_window_kind"sv, to_underlying(UnitKind::ClosedWindow)));
+        TRY(bind("startup_recovery_origin"sv, to_underlying(ClosedSessionUnit::Origin::StartupRecovery)));
         TRY(bind("max_units"sv, max_units));
         return {};
     });
@@ -1403,9 +1402,7 @@ ErrorOr<Vector<SessionStore::ClosedUnit>> SessionStore::PersistedStorage::load_c
         TRY(database->try_execute_bound_statement(
             statements.select_closed_sessions,
             [&](auto& bind) -> ErrorOr<void> {
-                TRY(bind("kind"sv, to_underlying(kind)));
-                TRY(bind("max_units"sv, kind == UnitKind::ClosedTab ? MAX_CLOSED_TABS : MAX_CLOSED_WINDOWS));
-                return {};
+                return bind("kind"sv, to_underlying(kind));
             },
             [&](Database::ResultRow& row) -> ErrorOr<void> {
                 auto active_tab_index = row.read_integer<i64>("active_tab_index"sv);

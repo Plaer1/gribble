@@ -59,7 +59,7 @@ TEST_CASE(ray_import_converts_literal_ua_custom_and_exact_parser_metadata)
     }
     EXPECT(any_of(preview.diagnostics, [](auto const& d) { return d.message.contains("Empty Ray User-Agent"sv); }));
     EXPECT(any_of(preview.diagnostics, [](auto const& d) { return d.path == "remote-address"_string; }));
-    EXPECT(any_of(preview.diagnostics, [](auto const& d) { return d.message.contains("unlisted properties use Ladybird defaults"sv); }));
+    EXPECT(any_of(preview.diagnostics, [](auto const& d) { return d.message.contains("unlisted properties use browser defaults"sv); }));
     EXPECT(any_of(preview.diagnostics, [](auto const& d) { return d.path == "custom"_string && d.message.contains("scope"sv); }));
     IdentityPolicyConfiguration combined;
     combined.profiles = preview.profiles;

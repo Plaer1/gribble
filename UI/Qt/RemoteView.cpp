@@ -26,6 +26,9 @@
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/RemoteView.h>
+#ifdef GRIBBLE_ENABLE_TIDAL
+#    include <UI/Qt/Tidal/TidalRoute.h>
+#endif
 
 namespace Ladybird {
 
@@ -881,6 +884,12 @@ void RemoteView::load_from_user_input(URL::URL const& url)
     if (on_load_from_user_input)
         on_load_from_user_input();
 
+#ifdef GRIBBLE_ENABLE_TIDAL
+    if (auto route = TidalRoute::redirect(url, is_private()); route.has_value()) {
+        load(*route);
+        return;
+    }
+#endif
     if (!WebView::is_url_handled_internally(url)) {
         open_external_url_from_user_input(url);
         return;
@@ -902,6 +911,15 @@ void RemoteView::load_from_user_input(StringView input, Optional<URL::URL> fallb
 
     auto classified_input = WebView::classify_user_input(input);
 
+#ifdef GRIBBLE_ENABLE_TIDAL
+    auto const& tidal_candidate = classified_input.classification == WebView::UserInputClassification::ExternalURL ? classified_input.url : fallback_url;
+    if (tidal_candidate.has_value()) {
+        if (auto route = TidalRoute::redirect(*tidal_candidate, is_private()); route.has_value()) {
+            load(*route);
+            return;
+        }
+    }
+#endif
     if (classified_input.classification != WebView::UserInputClassification::ExternalURL) {
         if (fallback_url.has_value())
             load(*fallback_url);
@@ -931,6 +949,12 @@ void RemoteView::load_from_user_input(StringView input, Optional<URL::URL> fallb
 
 void RemoteView::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
 {
+#ifdef GRIBBLE_ENABLE_TIDAL
+    if (auto route = TidalRoute::redirect(url, is_private()); route.has_value()) {
+        HubConnection::the().async_view_open_url_in_new_tab(view_id(), *route, activate_tab);
+        return;
+    }
+#endif
     if (!WebView::is_url_handled_internally(url)) {
         open_external_url_from_user_input(url);
         return;
@@ -940,6 +964,12 @@ void RemoteView::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab
 
 void RemoteView::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate is_private)
 {
+#ifdef GRIBBLE_ENABLE_TIDAL
+    if (auto route = TidalRoute::redirect(url, is_private); route.has_value()) {
+        HubConnection::the().async_view_open_url_in_new_window(view_id(), *route, is_private);
+        return;
+    }
+#endif
     if (!WebView::is_url_handled_internally(url)) {
         open_external_url_from_user_input(url);
         return;

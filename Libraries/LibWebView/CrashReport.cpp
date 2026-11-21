@@ -27,14 +27,14 @@ namespace WebView {
 
 using namespace Core::CrashReportData;
 
+#if !defined(AK_OS_WINDOWS)
+
 static DisableSandbox s_disable_sandbox { DisableSandbox::No };
 
 void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)
 {
     s_disable_sandbox = disable_sandbox;
 }
-
-#if !defined(AK_OS_WINDOWS)
 
 // A record keeps a description of the build that wrote it after its last frame, where the crash handler never writes,
 // as its length followed by its text.
@@ -163,7 +163,7 @@ ErrorOr<void> CrashReport::save(int wait_status, ByteString const& path, Optiona
     auto crashed_time = crashed_at.value_or(UnixDateTime::now());
 
     StringBuilder builder;
-    builder.appendff("Ladybird crash report, format 1\nProcess: {}\n", process_name_from_type(m_process_type));
+    builder.appendff("Gribble crash report, format 1\nProcess: {}\n", process_name_from_type(m_process_type));
     if (auto time = crashed_time.to_string("%Y-%m-%dT%H:%M:%SZ"sv, UnixDateTime::LocalTime::No); !time.is_error())
         builder.appendff("Crashed at: {}\n", time.value());
     if (m_process_type == ProcessType::Browser) {
@@ -241,6 +241,8 @@ ErrorOr<void> CrashReport::save(int wait_status, ByteString const& path, Optiona
 }
 
 #else
+
+void CrashReport::set_sandbox_is_disabled(DisableSandbox) { }
 
 ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType)
 {

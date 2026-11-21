@@ -3006,8 +3006,8 @@ Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentPage::
     using Response = Messages::WebContentClient::DidRequestBrowserNavigationResponse;
     constexpr u8 declined = 0;
     constexpr u8 issued = 1;
-    constexpr u8 failed = 2;
-    auto failure = [failed] { return Response { failed, -1, 0 }; };
+    static constexpr u8 failed = 2;
+    auto failure = [] { return Response { failed, -1, 0 }; };
 
     if (!is_open()) {
         return failure();

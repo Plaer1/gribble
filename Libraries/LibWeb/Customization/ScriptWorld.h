@@ -11,19 +11,13 @@
 #include <AK/String.h>
 #include <AK/Utf16View.h>
 #include <LibGC/Cell.h>
+#include <LibJS/Forward.h>
 #include <LibJS/Runtime/Completion.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
-
-namespace JS {
-
-class ExecutionContext;
-class Realm;
-
-}
 
 namespace Web::Customization {
 

@@ -303,7 +303,7 @@ ErrorOr<void> HibernationJournal::begin_release(Badge<HibernationCoordinator>, H
     TRY(validate_same_site_status(same_site_status));
     if (storage.payload.is_empty() || storage.payload.size() > WebView::SessionStorageSnapshot::maximum_serialized_bytes || storage.digest.is_empty())
         return Error::from_string_literal("Invalid hibernation sessionStorage snapshot");
-    TRY(WebView::StorageJar::create_from_session_storage_snapshot(storage));
+    (void)TRY(WebView::StorageJar::create_from_session_storage_snapshot(storage));
     TRY(Ladybird::validate_session_history_snapshot_storable(history));
     if (history.current_used_step_index >= history.used_steps.size())
         return Error::from_string_literal("Hibernation history has no current used step");
@@ -418,7 +418,7 @@ ErrorOr<Optional<HibernationCandidate>> HibernationJournal::load(WebView::Logica
                 return Error::from_string_literal("Non-pending hibernation candidate contains wake state");
             }
             TRY(validate_ticket(value.ticket));
-            TRY(WebView::StorageJar::create_from_session_storage_snapshot(value.session_storage));
+            (void)TRY(WebView::StorageJar::create_from_session_storage_snapshot(value.session_storage));
             value.history = TRY(Ladybird::load_session_history_snapshot(*m_database, m_snapshot_statements, identity.tab_id, value.history.current_used_step_index));
             if (value.history.current_used_step_index >= value.history.used_steps.size())
                 return Error::from_string_literal("Persisted hibernation history index is out of range");

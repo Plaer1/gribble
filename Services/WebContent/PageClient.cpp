@@ -3024,25 +3024,24 @@ void PageClient::update_page_default_scrollbar_style()
     if (!m_page_user_style_with_open_clank_scrollbars.has_value())
         m_page_user_style_before_open_clank_scrollbars = current_user_style;
 
-    static auto open_clank_scrollbar_layer_declaration = Utf16String::from_utf8(
-        "@layer gribble-scrollbar-default;\n"sv);
-    static auto open_clank_scrollbar_rules = Utf16String::from_utf8(
-        "@layer gribble-scrollbar-default {\n"
-        "  :root { scrollbar-color: #A56B00 #F3EEDB; }\n"
-        "  @media (prefers-color-scheme: dark) { :root { scrollbar-color: #F6BE48 #25272C; } }\n"
-        "}\n"sv);
+    constexpr auto open_clank_scrollbar_layer_declaration = u"@layer gribble-scrollbar-default;\n"sv;
+    constexpr auto open_clank_scrollbar_rules =
+        u"@layer gribble-scrollbar-default {\n"
+        u"  :root { scrollbar-color: #A56B00 #F3EEDB; }\n"
+        u"  @media (prefers-color-scheme: dark) { :root { scrollbar-color: #F6BE48 #25272C; } }\n"
+        u"}\n"sv;
     Utf16StringBuilder combined_style;
     // CSS Cascade explicitly ignores @layer statement rules when checking @import placement.
     // Declaring this layer before preserved user CSS makes it the lowest-priority named layer;
     // unlayered user rules also outrank it. Place the rule block after the preserved source so
     // any original @import rules remain valid. These are normal User-origin defaults, so author
     // origin rules continue to win.
-    combined_style.append(open_clank_scrollbar_layer_declaration.utf16_view());
+    combined_style.append(open_clank_scrollbar_layer_declaration);
     if (m_page_user_style_before_open_clank_scrollbars.has_value()) {
         combined_style.append(m_page_user_style_before_open_clank_scrollbars->utf16_view());
         combined_style.append_ascii('\n');
     }
-    combined_style.append(open_clank_scrollbar_rules.utf16_view());
+    combined_style.append(open_clank_scrollbar_rules);
     auto replacement = combined_style.to_string();
     bool replacement_is_current = current_user_style.has_value() && current_user_style.value() == replacement;
     if (!replacement_is_current)

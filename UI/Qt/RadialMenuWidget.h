@@ -159,7 +159,9 @@ private:
     QTimer m_silhouette_mask_timer;
     QRegion m_last_silhouette_mask;
     bool m_has_silhouette_blend_state { false };
+#if defined(AK_OS_LINUX)
     bool m_silhouette_blends_with_background { true };
+#endif
     QVector<QPointF> m_offsets;
     QVector<QPointF> m_velocities;
     bool m_pointer_moved_since_anchor { false };

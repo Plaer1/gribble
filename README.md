@@ -1,16 +1,16 @@
-# Ladybird
+# Gribble
 
-[Ladybird](https://ladybird.org) is a truly independent web browser, using a novel engine based on web standards.
+Gribble is a browser fork built on the [Ladybird](https://ladybird.org) web engine.
 
 > [!IMPORTANT]
-> Ladybird is in a pre-alpha state, and only suitable for use by developers
+> Gribble is in a pre-alpha state, and only suitable for use by developers
 >
 
 ## Features
 
 We aim to build a complete, usable browser for the modern web.
 
-Ladybird uses a [multi-process architecture](Documentation/ProcessArchitecture.md) with a main UI process,
+Gribble uses a [multi-process architecture](Documentation/ProcessArchitecture.md) with a main UI process,
 WebContent renderer processes, and helper processes for tasks such as networking, image decoding, compositing and media.
 
 Documents from different sites run in separate renderer processes, each sandboxed from the rest of the system.
@@ -32,9 +32,9 @@ At the moment, many core library support components are inherited from SerenityO
 
 ## How do I build and run this?
 
-See [build instructions](Documentation/BuildInstructionsLadybird.md) for information on how to build Ladybird.
+See the [build instructions](Documentation/BuildInstructionsLadybird.md) for information on how to build Gribble.
 
-Ladybird runs on Linux, macOS, Windows (with WSL2), and many other \*Nixes.
+Gribble runs on Linux, macOS, Windows (with WSL2), and many other \*Nixes.
 
 ## How do I read the documentation?
 
@@ -42,9 +42,9 @@ Code-related documentation can be found in the [documentation](Documentation/) f
 
 ## Get in touch and participate!
 
-Join [our Discord server](https://discord.gg/nvfjVJ4Svh) to participate in issue and development discussions.
+Report Gribble issues in the [Gribble repository](https://github.com/Plaer1/gribble/issues). For upstream engine discussions, join the [Ladybird Discord server](https://discord.gg/nvfjVJ4Svh).
 
-Please read [Getting involved with Ladybird](Documentation/GettingStartedContributing.md) if you're new to Ladybird and want to help.
+Please read [Getting involved with Ladybird](Documentation/GettingStartedContributing.md) for upstream project background and contribution guidance.
 
 Before opening an issue, please see the [issue policy](CONTRIBUTING.md#issue-policy) and the [detailed issue-reporting guidelines](ISSUES.md).
 
@@ -52,4 +52,4 @@ The project participation guidelines can be found in [`CONTRIBUTING.md`](CONTRIB
 
 ## License
 
-Ladybird is licensed under a 2-clause BSD license.
+Gribble is licensed under a 2-clause BSD license.

@@ -1,4 +1,7 @@
 set(CPACK_GENERATOR "TGZ")
+if (WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    list(APPEND CPACK_GENERATOR NSIS)
+endif()
 set(CPACK_STRIP_FILES TRUE)
 set(CPACK_ARCHIVE_COMPONENT_INSTALL ON)
 set(CPACK_COMPONENTS_ALL js wasm)
@@ -22,10 +25,9 @@ set(CPACK_ARCHIVE_LADYBIRD_RUNTIME_FILE_NAME "ladybird-${ladybird_package_name}"
 set(CPACK_ARCHIVE_LADYBIRD_SYMBOLS_FILE_NAME "ladybird-symbols-${ladybird_package_name}")
 
 set(CPACK_PACKAGE_VERSION "${LADYBIRD_BROWSER_VERSION}")
-set(CPACK_PACKAGE_VENDOR "Ladybird Browser Initiative")
-set(CPACK_PACKAGE_CONTACT "Ladybird Browser Initiative <contact@ladybird.org>")
+set(CPACK_PACKAGE_VENDOR "Gribble")
 set(CPACK_PACKAGE_DESCRIPTION
-    "Ladybird is a truly independent web browser, using a novel engine based on web standards.")
+    "Gribble is a browser fork based on the Ladybird web engine.")
 set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_CURRENT_LIST_DIR}/cpack_project_config.cmake")
 set(CPACK_LADYBIRD_PACKAGE_INSTALL_PREFIX "${LADYBIRD_PACKAGE_INSTALL_PREFIX}")
 
@@ -41,7 +43,7 @@ set(CPACK_DEBIAN_BROWSER_PACKAGE_DEPENDS fonts-liberation2)
 set(CPACK_DEBIAN_BROWSER_PACKAGE_RECOMMENDS "libavcodec63 | libavcodec62 | libavcodec61 | libavcodec60")
 set(CPACK_DEBIAN_DEBUGSYMBOLS_PACKAGE_NAME ladybird-dbgsym)
 set(CPACK_DEBIAN_DEBUGSYMBOLS_PACKAGE_SECTION debug)
-set(CPACK_DEBIAN_DEBUGSYMBOLS_DESCRIPTION "Debug symbols for Ladybird, which debuggers find by build ID.")
+set(CPACK_DEBIAN_DEBUGSYMBOLS_DESCRIPTION "Debug symbols for Gribble, which debuggers find by build ID.")
 
 set(CPACK_RPM_COMPONENT_INSTALL ON)
 set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
@@ -54,8 +56,8 @@ set(CPACK_RPM_BROWSER_PACKAGE_RECOMMENDS libavcodec-free)
 set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_NAME ladybird-debuginfo)
 set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_REQUIRES "ladybird = %{version}-%{release}")
 set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_AUTOREQPROV OFF)
-set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_SUMMARY "Debug symbols for Ladybird")
-set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_DESCRIPTION "Debug symbols for Ladybird, which debuggers find by build ID.")
+set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_SUMMARY "Debug symbols for Gribble")
+set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_DESCRIPTION "Debug symbols for Gribble, which debuggers find by build ID.")
 
 # The binaries are stripped and their debug symbols laid out by CPack already, so keep rpmbuild from doing it again.
 # rpmbuild compresses on a single thread by default, which takes many minutes for packages of our size.

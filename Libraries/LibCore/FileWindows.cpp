@@ -46,11 +46,6 @@ ErrorOr<void> File::open_path(StringView filename, mode_t)
     // NOTE: Windows files have no POSIX permission bits, so the mode argument is ignored
     //       instead of being approximated.
 
-    if (has_flag(m_mode, OpenMode::Nonblocking)) {
-        dbgln("Core::File::OpenMode::Nonblocking is not implemented on Windows");
-        VERIFY_NOT_REACHED();
-    }
-
     DWORD desired_access = 0;
     if (has_flag(m_mode, OpenMode::Read))
         desired_access |= GENERIC_READ;
@@ -103,6 +98,13 @@ ErrorOr<void> File::open_path(StringView filename, mode_t)
         nullptr);
     if (handle == INVALID_HANDLE_VALUE)
         return open_error_from_windows_error();
+
+    // Nonblocking mode has no effect on disk files on POSIX. Reject other handle types until
+    // this backend can provide their nonblocking I/O semantics.
+    if (has_flag(m_mode, OpenMode::Nonblocking) && GetFileType(handle) != FILE_TYPE_DISK) {
+        CloseHandle(handle);
+        return Error::from_errno(ENOTSUP);
+    }
 
     m_fd = to_fd(handle);
 

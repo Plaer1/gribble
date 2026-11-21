@@ -4,6 +4,7 @@ set(CMAKE_AUTOUIC ON)
 
 if (LINUX AND NOT ANDROID)
     find_package(PkgConfig REQUIRED)
+    option(GRIBBLE_ENABLE_TIDAL "Build the optional Gribble TIDAL music client" ON)
     pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
     # NB: Without the Wayland client library, a tab dragged out of a window does not take a window along with it.
     pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
@@ -109,6 +110,35 @@ endif()
 
 target_link_libraries(ladybird_impl PUBLIC Qt::Core Qt::Gui Qt::Widgets)
 target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibUnicode session_history_snapshot_storage)
+
+if (LINUX AND NOT ANDROID AND GRIBBLE_ENABLE_TIDAL)
+    find_package(Qt6 QUIET COMPONENTS Network)
+    pkg_check_modules(TIDAL_GSTREAMER QUIET IMPORTED_TARGET gstreamer-1.0>=1.20)
+    if (TARGET Qt6::Network AND TIDAL_GSTREAMER_FOUND)
+        target_sources(ladybird_impl PRIVATE
+            Tidal/TidalPage.cpp
+            Tidal/TidalPlayer.cpp
+            Tidal/TidalPlayer.h
+            Tidal/TidalProvider.cpp
+            Tidal/TidalProvider.h
+            Tidal/TidalRoute.cpp
+            Tidal/TidalSoneCatalog.cpp
+            Tidal/TidalSoneLibrary.cpp
+        )
+        target_link_libraries(ladybird_impl PRIVATE Qt6::Network PkgConfig::TIDAL_GSTREAMER)
+        target_compile_definitions(ladybird_impl PRIVATE GRIBBLE_ENABLE_TIDAL=1)
+        add_library(gribble_tidal_account_store OBJECT Tidal/TidalAccountStore.cpp)
+        target_link_libraries(gribble_tidal_account_store PRIVATE Qt6::Core)
+        target_link_libraries(ladybird_impl PRIVATE gribble_tidal_account_store)
+        pkg_check_modules(TIDAL_SECRET_SERVICE QUIET IMPORTED_TARGET libsecret-1)
+        if (TIDAL_SECRET_SERVICE_FOUND)
+            target_link_libraries(gribble_tidal_account_store PRIVATE PkgConfig::TIDAL_SECRET_SERVICE)
+            target_compile_definitions(gribble_tidal_account_store PRIVATE GRIBBLE_HAVE_TIDAL_SECRET_SERVICE=1)
+        endif()
+    else()
+        message(STATUS "Skipping the optional Gribble TIDAL client (requires Qt Network and GStreamer)")
+    endif()
+endif()
 
 if (TARGET Qt6::Positioning)
     target_sources(ladybird_impl PRIVATE GeolocationProviderQt.cpp GeolocationProviderQt.h)

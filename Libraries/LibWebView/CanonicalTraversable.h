@@ -26,10 +26,12 @@
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/ApplyHistoryStep.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/SessionHistoryTraversalQueue.h>
+#include <LibWebView/StorageJar.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace Core {
@@ -41,8 +43,6 @@ class HibernationCoordinator;
 }
 
 namespace WebView {
-
-class BrowserOwnedNavigation;
 
 // NB: The HTML Standard spells this algorithm argument "checkForCancelation".
 enum class CheckForCancelation : u8 {

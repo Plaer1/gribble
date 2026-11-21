@@ -36,6 +36,7 @@ set(LADYBIRD_BRAND_RESOURCES
     OPEN-CLANK-ASSET-PROVENANCE.txt
 )
 list(TRANSFORM LADYBIRD_BRAND_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/icons/")
+list(APPEND LADYBIRD_BRAND_RESOURCES "${LADYBIRD_SOURCE_DIR}/UI/Icons/gribble.png")
 
 set(RADIAL_COMMAND_ICONS
     browser-action.svg
@@ -245,6 +246,13 @@ set(ABOUT_PAGES
     welcome.js
 )
 list(TRANSFORM ABOUT_PAGES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/")
+
+set(ABOUT_TIDAL_PAGE "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/tidal.html")
+set(ABOUT_TIDAL_RESOURCES
+    client.css
+    client.js
+)
+list(TRANSFORM ABOUT_TIDAL_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/tidal/")
 
 set(ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES
     ATTRIBUTION.md
@@ -727,6 +735,15 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
+    if (LINUX AND NOT ANDROID AND GRIBBLE_ENABLE_TIDAL)
+        copy_resource_set(ladybird/about-pages RESOURCES ${ABOUT_TIDAL_PAGE}
+            DESTINATION ${base_directory} TARGET ${bundle_target}
+        )
+        copy_resource_set(ladybird/about-pages/tidal RESOURCES ${ABOUT_TIDAL_RESOURCES}
+            DESTINATION ${base_directory} TARGET ${bundle_target}
+        )
+    endif()
+
     copy_resource_set(ladybird/about-pages/settings RESOURCES ${ABOUT_SETTINGS_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -798,6 +815,10 @@ function(install_ladybird_resources destination component)
     install(FILES ${RADIAL_COMMAND_ICONS} DESTINATION "${destination}/ladybird/icons/commands" COMPONENT ${component})
     install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
+    if (LINUX AND NOT ANDROID AND GRIBBLE_ENABLE_TIDAL)
+        install(FILES ${ABOUT_TIDAL_PAGE} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
+        install(FILES ${ABOUT_TIDAL_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/tidal" COMPONENT ${component})
+    endif()
     install(FILES ${ABOUT_SETTINGS_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/settings" COMPONENT ${component})
     install(FILES ${DARK_APPEARANCE_RESOURCES} DESTINATION "${destination}/ladybird/dark-appearance" COMPONENT ${component})
     install(FILES ${ABOUT_NEWTAB_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/newtab" COMPONENT ${component})

@@ -37,6 +37,7 @@ class QFrame;
 class QLabel;
 class QListWidget;
 class QMenu;
+class QMenuBar;
 class QPropertyAnimation;
 class QTimer;
 class QToolButton;
@@ -193,6 +194,7 @@ public:
     bool logical_tab_is_pinned_at(int index) const;
     TabWidget& tab_widget() const { return *m_tabs_container; }
     WindowToolbar& toolbar() const { return m_tabs_container->toolbar(); }
+    QMenuBar& application_menu_bar() const { return *m_application_menu_bar; }
     BookmarksBar& bookmarks_bar() const { return m_tabs_container->bookmarks_bar(); }
     // Closes a tab that isn't worth reopening, such as an empty tab that other tabs took the place of.
     void close_tab_without_keeping_it(int index);
@@ -474,13 +476,10 @@ private:
     void pinned_state_changed(Tab&);
 
     void initialize_tab_buttons(Tab*);
-    void create_menu_bar_window_controls();
     void update_tab_button_icons();
     QIcon icon_for_page_mute_state(Tab&) const;
     QString tool_tip_for_page_mute_state(Tab&) const;
     void update_menu_bar_visibility();
-    void update_menu_bar_window_control_icons();
-    void update_tab_chrome_window_control_icons();
     void update_window_decoration_state();
     static bool uses_client_side_decorations();
     void toggle_window_maximized();
@@ -534,15 +533,7 @@ private:
     HashMap<WebView::SessionTabId, WebView::SessionTabId> m_opener_by_tab;
     DevToolsBanner* m_devtools_banner { nullptr };
 
-    QWidget* m_menu_bar_window_controls { nullptr };
-    QToolButton* m_menu_bar_minimize_window_button { nullptr };
-    QToolButton* m_menu_bar_maximize_window_button { nullptr };
-    QToolButton* m_menu_bar_close_window_button { nullptr };
-
-    QWidget* m_tab_chrome_window_controls { nullptr };
-    QToolButton* m_tab_chrome_minimize_button { nullptr };
-    QToolButton* m_tab_chrome_maximize_button { nullptr };
-    QToolButton* m_tab_chrome_close_button { nullptr };
+    QMenuBar* m_application_menu_bar { nullptr };
 
     QMenu* m_ladybird_menu { nullptr };
     QMenu* m_user_script_commands_menu { nullptr };

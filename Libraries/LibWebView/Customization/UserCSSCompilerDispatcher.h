@@ -83,7 +83,9 @@ private:
     HashMap<u64, Delivery> m_deliveries;
     size_t m_pending_payload_bytes { 0 };
     u64 m_next_request_id { 1 };
+#if defined(AK_OS_LINUX)
     u64 m_next_delivery_id { 1 };
+#endif
     bool m_next_scheduled { false };
     bool m_is_shutting_down { false };
 };

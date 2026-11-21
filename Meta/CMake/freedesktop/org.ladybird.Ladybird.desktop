@@ -1,5 +1,5 @@
 [Desktop Entry]
-Name=Ladybird
+Name=Gribble
 GenericName=Web Browser
 GenericName[eo]=Retumilo
 GenericName[fr]=Navigateur Web
@@ -10,7 +10,7 @@ Icon=org.ladybird.Ladybird
 DBusActivatable=false
 Type=Application
 Categories=Network;WebBrowser;
-Keywords=Qt;KDE;
+Keywords=Gribble;Qt;KDE;
 StartupNotify=false
 MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
 Actions=new-window;

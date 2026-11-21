@@ -198,8 +198,6 @@ static ErrorOr<void> set_tab_pin_and_root_order(WebView::TabModel& model, WebVie
     return {};
 }
 static constexpr auto AUDIO_STATE_BUTTON_POSITION = QTabBar::LeftSide;
-static constexpr auto TAB_CLOSE_BUTTON_POSITION = QTabBar::RightSide;
-static constexpr int MENU_BAR_LEADING_ROOM = 8;
 #if defined(AK_OS_MACOS)
 // NB: AppKit puts the traffic lights 10 px in, so they move this far to sit NATIVE_MACOS_WINDOW_CONTROLS_INSET in.
 static constexpr int NATIVE_WINDOW_CONTROL_X_OFFSET = NATIVE_MACOS_WINDOW_CONTROLS_INSET - 10;
@@ -469,7 +467,7 @@ static QIcon const& app_icon(WebView::IsPrivate is_private)
     auto& cached_icon = is_private == WebView::IsPrivate::Yes ? private_icon : icon;
     if (cached_icon.isNull()) {
         QPixmap pixmap;
-        pixmap.load(is_private == WebView::IsPrivate::Yes ? ":/Icons/ladybird-private.png" : ":/Icons/ladybird.png");
+        pixmap.load(is_private == WebView::IsPrivate::Yes ? ":/Icons/gribble-private.png" : ":/Icons/gribble.png");
         cached_icon = QIcon(pixmap);
     }
     return cached_icon;
@@ -943,6 +941,11 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
 
 BrowserWindow::~BrowserWindow()
 {
+    // Tabs are descendants of m_tabs_container, whose QObject teardown happens after BrowserWindow's C++ members have
+    // been destroyed. Don't let their synchronous destroyed() signals call window callbacks during that base teardown.
+    for (auto* tab : m_tabs_container->findChildren<Tab*>())
+        QObject::disconnect(tab, &QObject::destroyed, this, nullptr);
+
     qApp->removeEventFilter(this);
     flush_tab_model_snapshot();
     if (m_tab_model_observer_id.has_value())
@@ -1012,10 +1015,19 @@ void BrowserWindow::initialize_application_actions()
 
 void BrowserWindow::initialize_application_menu()
 {
-    setMenuBar(Application::the().create_application_menu_bar(Application::ForBrowserWindow::Yes, this));
-    menuBar()->setObjectName("LadybirdMenuBar");
+    m_application_menu_bar = Application::the().create_application_menu_bar(Application::ForBrowserWindow::Yes, this);
+    m_application_menu_bar->setObjectName("LadybirdMenuBar");
+    if constexpr (show_menu_bar_option_available())
+        m_application_menu_bar->setNativeMenuBar(false);
+    if constexpr (show_menu_bar_option_available()) {
+        // The in-window menu bar belongs between the address toolbar and tab strip, so TabWidget places it in its chrome
+        // layout rather than QMainWindow's fixed top-menu slot.
+        m_tabs_container->set_embedded_menu_bar(m_application_menu_bar, Application::settings().appearance().show_menu_bar);
+    } else {
+        // Keep the native macOS menu bar owned by QMainWindow/the platform.
+        setMenuBar(m_application_menu_bar);
+    }
 
-    create_menu_bar_window_controls();
     update_menu_bar_visibility();
 }
 
@@ -1055,7 +1067,7 @@ void BrowserWindow::initialize_ladybird_menu()
     downloads_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_J));
 #endif
     downloads_action->setShortcutContext(Qt::WidgetShortcut);
-    QObject::connect(downloads_action, &QAction::triggered, this, [this] {
+    QObject::connect(downloads_action, &QAction::triggered, this, [] {
         ApplicationActions::the().open_downloads_page_action().activate();
     });
     m_ladybird_menu->addSeparator();
@@ -1072,6 +1084,16 @@ void BrowserWindow::initialize_ladybird_menu()
     m_ladybird_menu->addMenu(application.inspect_menu());
     m_ladybird_menu->addMenu(application.debug_menu());
     m_ladybird_menu->addMenu(application.help_menu());
+    // Share the menu bar's existing QMenus, actions and dynamic providers. This keeps every menu-bar command available
+    // from the primary toolbar button without registering a second shortcut or handler.
+    for (auto* menu_bar_action : m_application_menu_bar->actions()) {
+        auto* menu = menu_bar_action->menu();
+        if (!menu)
+            continue;
+        auto already_present = any_of(m_ladybird_menu->actions(), [&](auto* action) { return action->menu() == menu; });
+        if (!already_present)
+            m_ladybird_menu->addMenu(menu);
+    }
     // NB: On macOS, the application menu has Quit.
 #if !defined(AK_OS_MACOS)
     m_ladybird_menu->addAction(application.quit_action());
@@ -6594,7 +6616,8 @@ void BrowserWindow::update_chrome_style()
     status_palette.setColor(QPalette::Text, chrome.text);
     statusBar()->setPalette(status_palette);
     statusBar()->setAutoFillBackground(true);
-    menuBar()->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
+    if (m_application_menu_bar)
+        m_application_menu_bar->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
     update_tab_cycler_chrome();
     if (m_tabs_container) {
         for (auto* strip : m_tabs_container->tab_strip().visible_projection_views())
@@ -6615,81 +6638,18 @@ void BrowserWindow::update_tab_button_icons()
     m_tabs_container->update();
 }
 
-void BrowserWindow::create_menu_bar_window_controls()
-{
-    if constexpr (!use_native_macos_window_controls()) {
-        auto window_control_buttons = create_window_control_buttons(*menuBar(), "LadybirdMenuBarWindowControls", { 16, 16 }, { 34, 30 });
-        m_menu_bar_window_controls = window_control_buttons.container;
-        m_menu_bar_minimize_window_button = window_control_buttons.minimize;
-        m_menu_bar_maximize_window_button = window_control_buttons.maximize;
-        m_menu_bar_close_window_button = window_control_buttons.close;
-        auto on_left = window_controls_on_left();
-        if (!on_left)
-            menuBar()->setCornerWidget(m_menu_bar_window_controls, Qt::TopRightCorner);
-
-        // NB: A menu bar insets its corner widgets by its leading padding, so the room before the first menu comes from
-        //     a corner widget of its own, and the window controls can reach the window's edge.
-        auto* leading_room = new QWidget(menuBar());
-        auto* leading_room_layout = new QHBoxLayout(leading_room);
-        leading_room_layout->setContentsMargins(on_left ? 0 : MENU_BAR_LEADING_ROOM, 0, 0, 0);
-        if (on_left) {
-            leading_room_layout->setSpacing(0);
-            leading_room_layout->addWidget(m_menu_bar_window_controls);
-            leading_room_layout->addSpacing(MENU_BAR_LEADING_ROOM);
-        }
-        menuBar()->setCornerWidget(leading_room, Qt::TopLeftCorner);
-
-        connect(m_menu_bar_minimize_window_button, &QToolButton::clicked, this, [this] {
-            showMinimized();
-        });
-        connect(m_menu_bar_maximize_window_button, &QToolButton::clicked, this, [this] {
-            toggle_window_maximized();
-        });
-        connect(m_menu_bar_close_window_button, &QToolButton::clicked, this, [this] {
-            close();
-        });
-
-        update_menu_bar_window_control_icons();
-    }
-}
-
 void BrowserWindow::update_menu_bar_visibility()
 {
-    auto show_menu_bar = show_menu_bar_option_available() && Application::settings().appearance().show_menu_bar;
-    menuBar()->setVisible(show_menu_bar);
+    if (!m_application_menu_bar)
+        return;
+    auto show_menu_bar = !show_menu_bar_option_available() || Application::settings().appearance().show_menu_bar;
+    if constexpr (show_menu_bar_option_available())
+        m_tabs_container->set_embedded_menu_bar(m_application_menu_bar, show_menu_bar);
+    else
+        m_application_menu_bar->setVisible(show_menu_bar);
 
-    if (m_menu_bar_window_controls)
-        m_menu_bar_window_controls->setVisible(show_menu_bar && uses_client_side_decorations());
-    if (m_tab_chrome_window_controls) {
-        m_tab_chrome_window_controls->setVisible(!show_menu_bar && !isFullScreen());
-        update_tab_chrome_window_control_icons();
-    }
     // NB: A full-screen window has no window controls of its own on display, so the chrome leaves no room for them.
-    m_tabs_container->set_window_controls_visible(!show_menu_bar && has_chrome_in_titlebar() && !isFullScreen());
-}
-
-void BrowserWindow::update_menu_bar_window_control_icons()
-{
-    if (!m_menu_bar_minimize_window_button || !m_menu_bar_maximize_window_button || !m_menu_bar_close_window_button)
-        return;
-
-    auto is_maximized = this->isMaximized();
-    m_menu_bar_minimize_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowMinimize, Theme::chrome_palette(*this)));
-    m_menu_bar_maximize_window_button->setIcon(create_chrome_icon(is_maximized ? ChromeIcon::WindowRestore : ChromeIcon::WindowMaximize, Theme::chrome_palette(*this)));
-    m_menu_bar_maximize_window_button->setToolTip(is_maximized ? "Restore" : "Maximize");
-    m_menu_bar_close_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowClose, Theme::chrome_palette(*this)));
-    update_tab_chrome_window_control_icons();
-}
-
-void BrowserWindow::update_tab_chrome_window_control_icons()
-{
-    if (!m_tab_chrome_minimize_button || !m_tab_chrome_maximize_button || !m_tab_chrome_close_button)
-        return;
-    auto is_maximized = this->isMaximized();
-    m_tab_chrome_minimize_button->setIcon(create_chrome_icon(ChromeIcon::WindowMinimize, Theme::chrome_palette(*this)));
-    m_tab_chrome_maximize_button->setIcon(create_chrome_icon(is_maximized ? ChromeIcon::WindowRestore : ChromeIcon::WindowMaximize, Theme::chrome_palette(*this)));
-    m_tab_chrome_maximize_button->setToolTip(is_maximized ? "Restore" : "Maximize");
-    m_tab_chrome_close_button->setIcon(create_chrome_icon(ChromeIcon::WindowClose, Theme::chrome_palette(*this)));
+    m_tabs_container->set_window_controls_visible(has_chrome_in_titlebar() && !isFullScreen());
 }
 
 void BrowserWindow::update_window_decoration_state()
@@ -6726,7 +6686,6 @@ void BrowserWindow::toggle_window_maximized()
         showNormal();
     else
         showMaximized();
-    update_menu_bar_window_control_icons();
 }
 
 bool BrowserWindow::start_window_move()
@@ -7577,7 +7536,7 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 
         auto* context_menu_event = static_cast<QContextMenuEvent*>(event);
         auto position = context_menu_event->pos();
-        auto is_empty_menu_bar_area = widget == menuBar() && menuBar()->actionAt(position) == nullptr;
+        auto is_empty_menu_bar_area = widget == m_application_menu_bar && m_application_menu_bar->actionAt(position) == nullptr;
         if (!is_empty_window_drag_region(*widget, position) && !is_empty_menu_bar_area)
             return QMainWindow::eventFilter(object, event);
 
@@ -7652,7 +7611,7 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
             return true;
     }
 
-    if (isFullScreen() || widget != menuBar() || menuBar()->actionAt(mouse_event->position().toPoint()) != nullptr)
+    if (isFullScreen() || widget != m_application_menu_bar || m_application_menu_bar->actionAt(mouse_event->position().toPoint()) != nullptr)
         return QMainWindow::eventFilter(object, event);
 
     if (event->type() == QEvent::MouseButtonDblClick) {
@@ -7779,14 +7738,12 @@ void BrowserWindow::changeEvent(QEvent* event)
     //     palette as it was, so that only a ThemeChange arrives.
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange) {
         update_chrome_style();
-        update_menu_bar_window_control_icons();
         update_tab_button_icons();
     } else if (event->type() == QEvent::WindowStateChange) {
         if (m_inline_tab_address_target.has_value())
             cancel_inline_tab_address_editor(m_inline_tab_address_target);
         apply_tab_presentation_settings();
         update_menu_bar_visibility();
-        update_menu_bar_window_control_icons();
         update_tab_button_icons();
         update_window_border();
         report_session_window_geometry();
@@ -8264,7 +8221,7 @@ void BrowserWindow::add_stack_presentation_submenu(QMenu& menu)
         action->setCheckable(true);
         action->setActionGroup(group);
         action->setChecked(current == presentation);
-        QObject::connect(action, &QAction::triggered, this, [this, presentation] {
+        QObject::connect(action, &QAction::triggered, this, [presentation] {
             auto settings = Application::settings().tab_settings();
             settings.stack_presentation = presentation;
             Application::settings().set_tab_settings(settings);
@@ -8468,7 +8425,7 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
     automatic->setObjectName("AutomaticHibernationAction");
     automatic->setCheckable(true);
     automatic->setChecked(tab_settings.automatic_hibernation_enabled);
-    QObject::connect(automatic, &QAction::toggled, this, [this](bool checked) {
+    QObject::connect(automatic, &QAction::toggled, this, [](bool checked) {
         auto settings = Application::settings().tab_settings();
         settings.automatic_hibernation_enabled = checked;
         Application::settings().set_tab_settings(settings);
@@ -8499,7 +8456,7 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
             action->setChecked(true);
             matched_preset = true;
         }
-        QObject::connect(action, &QAction::triggered, this, [this, minutes = preset.minutes] {
+        QObject::connect(action, &QAction::triggered, this, [minutes = preset.minutes] {
             auto settings = Application::settings().tab_settings();
             settings.automatic_hibernation_timeout_minutes = minutes;
             settings.automatic_hibernation_enabled = true;

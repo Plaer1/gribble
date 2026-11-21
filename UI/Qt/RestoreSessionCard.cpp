@@ -32,7 +32,7 @@ RestoreSessionCard::RestoreSessionCard(QWidget& parent, QWidget& page, size_t ta
     , m_page(page)
 {
     setObjectName("LadybirdRestoreSessionCard");
-    setAccessibleName("Ladybird quit unexpectedly");
+    setAccessibleName("Gribble quit unexpectedly");
 #if defined(AK_OS_MACOS)
     setAttribute(Qt::WA_DontCreateNativeAncestors);
     setAttribute(Qt::WA_NativeWindow);
@@ -46,7 +46,7 @@ RestoreSessionCard::RestoreSessionCard(QWidget& parent, QWidget& page, size_t ta
 
     auto* text = new QVBoxLayout;
     text->setSpacing(3);
-    auto* title = new QLabel("Ladybird quit unexpectedly", this);
+    auto* title = new QLabel("Gribble quit unexpectedly", this);
     title->setObjectName("LadybirdRestoreSessionTitle");
     text->addWidget(title);
     auto* question = new QLabel(tab_count == 1 ? QStringLiteral("Restore the tab you had open?") : qformatted("Restore the {} tabs you had open?", tab_count), this);

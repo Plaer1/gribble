@@ -47,7 +47,7 @@ ErrorOr<Optional<DiskCache>> DiskCache::create(Mode mode, LexicalPath const& cac
         // Entry file names are derived from the cache key, so writing into the existing cache directory without its
         // index would corrupt entries the newer build's index refers to. (A fresh memory-backed database always
         // migrates, so this is necessarily Mode::Normal.)
-        dbgln("Disk cache index was created by a newer Ladybird version; disabling disk cache for this session");
+        dbgln("Disk cache index was created by a newer Gribble version; disabling disk cache for this session");
         return OptionalNone {};
     }
 
