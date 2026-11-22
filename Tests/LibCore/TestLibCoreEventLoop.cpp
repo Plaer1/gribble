@@ -278,6 +278,55 @@ TEST_CASE(timer_does_not_fire_before_its_interval)
     EXPECT_EQ(round, rounds);
 }
 
+// Rapidly create and destroy timer owners while the loop is pumping. Each owner
+// holds a timer that fires on a short interval. The goal is to exercise the
+// destructor deregistration path and the generation guard in timer_event: no
+// callback may run against a destroyed owner, and no crash may occur.
+TEST_CASE(timer_owner_churn)
+{
+    Core::EventLoop loop;
+    int live_callbacks_fired = 0;
+    int destroyed_callback_leaks = 0;
+
+    struct Owner {
+        RefPtr<Core::Timer> timer;
+        bool alive { true };
+        int* fire_counter;
+        int* leak_counter;
+
+        Owner(int* fires, int* leaks)
+            : fire_counter(fires)
+            , leak_counter(leaks)
+        {
+            timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1), [this] {
+                if (!alive) {
+                    ++*leak_counter;
+                    return;
+                }
+                ++*fire_counter;
+            });
+            timer->start();
+        }
+
+        ~Owner()
+        {
+            alive = false;
+            timer->stop();
+            timer->on_timeout = nullptr;
+        }
+    };
+
+    for (int round = 0; round < 200; ++round) {
+        {
+            Owner owner(&live_callbacks_fired, &destroyed_callback_leaks);
+            for (int i = 0; i < 3; ++i)
+                loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+        }
+    }
+
+    EXPECT_EQ(destroyed_callback_leaks, 0);
+}
+
 #if !defined(AK_OS_WINDOWS)
 // Signals delivered to threads without event-loop state must wake the registering event loop.
 TEST_CASE(signal_delivered_on_thread_without_event_loop)

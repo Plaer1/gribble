@@ -57,6 +57,8 @@ static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(
 static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(6);
 static constexpr auto skia_resource_cache_high_watermark = 384 * MiB;
 static constexpr auto skia_resource_cache_critical_watermark = 512 * MiB;
+static constexpr u32 submit_failure_give_up_threshold = 10;
+static constexpr auto submit_failure_log_interval = AK::Duration::from_seconds(1);
 
 static auto& main_thread_context()
 {
@@ -69,7 +71,9 @@ static void invoke_async_flush_callback(void* context)
     auto* callback = static_cast<Function<void()>*>(context);
     auto callback_to_invoke = move(*callback);
     delete callback;
-    callback_to_invoke();
+    // The submit-failure path moves the callable out first; skip the empty husk.
+    if (callback_to_invoke)
+        callback_to_invoke();
 }
 
 static SkSurfaces::BackendSurfaceAccess backend_access_for(PaintingSurface const& surface)
@@ -83,6 +87,27 @@ void SkiaBackendContext::check_async_work_completion()
 {
     if (auto* context = sk_context())
         context->checkAsyncWorkCompletion();
+}
+
+void SkiaBackendContext::note_submit_failure()
+{
+    ++m_consecutive_submit_failures;
+    auto const now = MonotonicTime::now();
+    if (!m_last_submit_failure_log_time.has_value() || now - *m_last_submit_failure_log_time >= submit_failure_log_interval) {
+        m_last_submit_failure_log_time = now;
+        if (m_consecutive_submit_failures < submit_failure_give_up_threshold) {
+            dbgln("SkiaBackendContext: GPU submit failed ({} consecutive), dropping frame", m_consecutive_submit_failures);
+        } else if (m_consecutive_submit_failures == submit_failure_give_up_threshold) {
+            dbgln("SkiaBackendContext: GPU submit has failed {} consecutive times. Rendering is degraded. "
+                  "This may indicate a GPU driver issue (e.g. RADV/Mesa). Consider restarting the application or updating GPU drivers.",
+                  submit_failure_give_up_threshold);
+        }
+    }
+}
+
+void SkiaBackendContext::note_submit_success()
+{
+    m_consecutive_submit_failures = 0;
 }
 
 #ifdef USE_VULKAN
@@ -115,33 +140,68 @@ static void flush_surface(SkiaBackendContext& backend_context, PaintingSurface& 
 
 void SkiaBackendContext::flush_and_submit(PaintingSurface& surface)
 {
-    auto& context = *sk_context();
+    auto* sk = sk_context();
+    if (!sk)
+        return;
+    auto& context = *sk;
     flush_surface(*this, surface, {});
-    context.submit(GrSyncCpu::kYes);
+    if (context.submit(GrSyncCpu::kYes))
+        note_submit_success();
+    else
+        note_submit_failure();
 
     perform_post_flush_cleanup();
 }
 
 void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Function<void()>&& callback)
 {
-    auto& context = *sk_context();
+    auto* sk = sk_context();
+    if (!sk) {
+        callback();
+        return;
+    }
+    auto& context = *sk;
     GrFlushInfo flush_info {};
     flush_info.fFinishedProc = invoke_async_flush_callback;
     flush_info.fFinishedContext = new Function<void()>(move(callback));
     flush_surface(*this, surface, flush_info);
-    VERIFY(context.submit(GrSyncCpu::kNo));
+    if (!context.submit(GrSyncCpu::kNo)) {
+        // Submit failed: the GPU work is lost. Move the callable out and run it so
+        // the caller is not left waiting. The heap Function is left empty for
+        // invoke_async_flush_callback to clean up if Skia ever calls it.
+        auto* pending = static_cast<Function<void()>*>(flush_info.fFinishedContext);
+        auto lost_callback = move(*pending);
+        note_submit_failure();
+        if (lost_callback)
+            lost_callback();
+    } else {
+        note_submit_success();
+    }
 
     perform_post_flush_cleanup();
 }
 
 void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)
 {
-    auto& context = *sk_context();
+    auto* sk = sk_context();
+    if (!sk) {
+        callback();
+        return;
+    }
+    auto& context = *sk;
     GrFlushInfo flush_info {};
     flush_info.fFinishedProc = invoke_async_flush_callback;
     flush_info.fFinishedContext = new Function<void()>(move(callback));
     context.flush(flush_info);
-    VERIFY(context.submit(GrSyncCpu::kNo));
+    if (!context.submit(GrSyncCpu::kNo)) {
+        auto* pending = static_cast<Function<void()>*>(flush_info.fFinishedContext);
+        auto lost_callback = move(*pending);
+        note_submit_failure();
+        if (lost_callback)
+            lost_callback();
+    } else {
+        note_submit_success();
+    }
 
     perform_post_flush_cleanup();
 }

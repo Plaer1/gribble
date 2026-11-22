@@ -58,6 +58,8 @@ void EventReceiver::stop_timer()
         return;
     Core::EventLoop::unregister_timer(m_timer_id);
     m_timer_id = 0;
+    // Invalidate any timer event already queued for the old registration.
+    ++m_timer_generation;
 }
 
 void EventReceiver::deferred_invoke(Function<void()> invokee)

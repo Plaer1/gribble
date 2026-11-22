@@ -3,6 +3,7 @@ ladybird_test_suite(Compositor)
 set(TEST_SOURCES
     TestBitmapExport.cpp
     TestCanvasSurfaceRegistry.cpp
+    TestSkiaSubmitDegrade.cpp
     TestVideoFrameHolds.cpp
     TestVSyncScheduler.cpp
 )

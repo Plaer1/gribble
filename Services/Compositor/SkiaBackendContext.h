@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
+#include <AK/Time.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 
@@ -74,8 +75,12 @@ public:
 
 private:
     void perform_post_flush_cleanup();
+    void note_submit_failure();
+    void note_submit_success();
 
     RefPtr<Core::Timer> m_idle_cleanup_timer;
+    u32 m_consecutive_submit_failures { 0 };
+    Optional<MonotonicTime> m_last_submit_failure_log_time;
 };
 
 }

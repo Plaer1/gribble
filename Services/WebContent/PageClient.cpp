@@ -198,7 +198,31 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
     });
 }
 
-PageClient::~PageClient() = default;
+PageClient::~PageClient()
+{
+    // Stop every timer and drop its callback so a queued timer event cannot invoke
+    // a lambda that captures this after the PageClient is gone.
+    if (m_frame_timer) {
+        m_frame_timer->stop();
+        m_frame_timer->on_timeout = nullptr;
+    }
+    if (m_accessibility_focus_timer) {
+        m_accessibility_focus_timer->stop();
+        m_accessibility_focus_timer->on_timeout = nullptr;
+    }
+    if (m_accessibility_update_timer) {
+        m_accessibility_update_timer->stop();
+        m_accessibility_update_timer->on_timeout = nullptr;
+    }
+    if (m_content_blocking_log_flush_timer) {
+        m_content_blocking_log_flush_timer->stop();
+        m_content_blocking_log_flush_timer->on_timeout = nullptr;
+    }
+    if (m_reported_content_blocking_count_timer) {
+        m_reported_content_blocking_count_timer->stop();
+        m_reported_content_blocking_count_timer->on_timeout = nullptr;
+    }
+}
 
 void PageClient::finalize()
 {
@@ -2165,6 +2189,12 @@ void PageClient::page_did_close()
 
     // The heap sweeps a closed page in slices, so its timers can still fire once the cells they would use are gone.
     m_is_closed = true;
+    if (m_frame_timer)
+        m_frame_timer->stop();
+    if (m_accessibility_focus_timer)
+        m_accessibility_focus_timer->stop();
+    if (m_accessibility_update_timer)
+        m_accessibility_update_timer->stop();
     if (m_content_blocking_log_flush_timer)
         m_content_blocking_log_flush_timer->stop();
     if (m_reported_content_blocking_count_timer)
