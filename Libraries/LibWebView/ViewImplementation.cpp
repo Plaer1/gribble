@@ -144,16 +144,77 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
 
 ViewImplementation::~ViewImplementation()
 {
+    // Gate: derived members are dead by the time this runs. No callback may serialize state from a partially
+    // destroyed view. This must be the first statement so every subsequent cleanup path sees it.
+    m_is_tearing_down = true;
+
     // The frontend may be torn down already, so clearing the ongoing navigation must not report a URL change to it, nor
     // cancelling the view's location requests or closing the view's page (which revokes its audio playback and capture)
     // a change in what the tab shows.
+    // Detach every frontend-facing callback before any cleanup that could invoke one. Derived frontends capture their
+    // own `this` in these; a single surviving lambda reaching into destroyed derived state is a use-after-free.
     on_url_change = nullptr;
+    on_tab_indicator_change = nullptr;
+    on_audio_activity_change = nullptr;
+    on_favicon_change = nullptr;
+    on_title_change = nullptr;
+    on_load_start = nullptr;
+    on_load_finish = nullptr;
+    on_loading_state_change = nullptr;
+    on_top_level_navigation_commit = nullptr;
+    on_browser_history_traversal_complete = nullptr;
+    on_cursor_change = nullptr;
+    on_input_method_state_change = nullptr;
+    on_enter_tooltip_area = nullptr;
+    on_leave_tooltip_area = nullptr;
+    on_content_blocking_change = nullptr;
+    on_site_customizations_activity_changed = nullptr;
+    on_request_alert = nullptr;
+    on_request_confirm = nullptr;
+    on_request_prompt = nullptr;
+    on_request_set_prompt_text = nullptr;
+    on_before_browser_initiated_navigation = nullptr;
+    on_request_accept_dialog = nullptr;
+    on_request_dismiss_dialog = nullptr;
+    on_request_website_issue_report = nullptr;
+    on_request_screenshot = nullptr;
+    on_request_external_url_confirmation = nullptr;
+    on_request_file_picker = nullptr;
+    on_request_select_dropdown = nullptr;
+    on_request_color_picker = nullptr;
+    on_request_date_picker = nullptr;
+    on_request_permission = nullptr;
+    on_cancel_permission_prompt = nullptr;
+    on_request_before_unload = nullptr;
+    on_new_web_view = nullptr;
+    on_activate_tab = nullptr;
+    on_close = nullptr;
+    on_link_hover = nullptr;
+    on_link_unhover = nullptr;
+    on_finish_handling_key_event = nullptr;
+    on_finish_handling_mouse_event = nullptr;
+    on_finish_handling_drag_event = nullptr;
+    on_picture_in_picture_control_activated = nullptr;
+    on_find_in_page = nullptr;
+    on_page_background_color_change = nullptr;
+    on_screen_wake_lock_state_changed = nullptr;
+    on_web_content_crashed = nullptr;
+    on_crash_overlay_state_change = nullptr;
+    on_crash_report_saved = nullptr;
+    on_performance_stats = nullptr;
+    on_restore_window = nullptr;
+    on_reposition_window = nullptr;
+    on_resize_window = nullptr;
+    on_maximize_window = nullptr;
+    on_minimize_window = nullptr;
+    on_fullscreen_window = nullptr;
+    on_exit_fullscreen_window = nullptr;
+    on_accessibility_tree_received = nullptr;
+    on_accessibility_tree_changed = nullptr;
+    on_accessibility_focus_changed = nullptr;
+
     if (auto* identity_service = m_session->identity_service_if_initialized())
         identity_service->forget_tab(view_id());
-    on_tab_indicator_change = nullptr;
-    // Derived frontends can capture their own `this` here. Disarm this callback before page closure
-    // can call into derived state that has already been destroyed.
-    on_audio_activity_change = nullptr;
     answer_pending_console_input_completions();
     TabPerformanceMonitor::forget_view(view_id());
     // Leave the views before the permission manager hears: a one-time grant that ends with this view has it revoke
@@ -4411,6 +4472,11 @@ void ViewImplementation::dump_session_history(StringView reason, SessionHistoryD
 
 void ViewImplementation::handle_web_content_process_crash()
 {
+    // A child death during partial teardown has no live traversable or view state to recover. Reacting would
+    // touch dead surface/view state. Let the destructor finish its cleanup instead.
+    if (is_tearing_down() || !m_top_level_traversable)
+        return;
+
     auto failed_url = url();
     if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value())
         failed_url = *browser_ui_load_url;
@@ -4500,6 +4566,10 @@ void ViewImplementation::handle_web_content_process_crash()
 
 void ViewImplementation::respawn_web_content_process_after_crash()
 {
+    // Partial teardown: no traversable to host a replacement page, and no point launching one for a dying view.
+    if (is_tearing_down() || !m_top_level_traversable)
+        return;
+
     // Nothing answers the crashed page's requests.
     fail_pending_debugger_requests();
     reject_pending_selection_requests();
@@ -4512,8 +4582,19 @@ void ViewImplementation::respawn_web_content_process_after_crash()
 
     // The tab is displayed by a page of a new process, standing in for the document the crashed process destroyed
     // until a document activates in the tab: the traversal recovering the tab populates one in that page.
-    // FIXME: Fail the tab, rather than crashing the whole application, if no process can be launched.
-    auto page = MUST(traversable().obtain_page_to_host_traversable({}));
+    auto page_or_error = traversable().obtain_page_to_host_traversable({});
+    if (page_or_error.is_error()) {
+        // Process launch failed or the traversable lost its view during partial teardown. Show the crash
+        // interstitial rather than trapping: the tab is failed, not the whole application.
+        dbgln("respawn_web_content_process_after_crash: could not obtain replacement page: {}", page_or_error.error());
+        traversable().abandon_history_operations();
+        set_crash_state(CrashState {
+            .failed_url = url(),
+            .navigation_to_retry = {},
+        });
+        return;
+    }
+    auto page = page_or_error.release_value();
     traversable().set_page_standing_in_for_lost_document({}, page);
     display_page_changed({});
 }

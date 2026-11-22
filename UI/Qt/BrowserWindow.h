@@ -117,7 +117,7 @@ private:
     BrowserWindow* m_window;
     ExitFullscreenButton* m_exit_button;
     // Never access this directly. First check m_window->tab_index(m_fullscreen_tab) != -1, to verify it's liveness.
-    Tab* m_fullscreen_tab { nullptr };
+    QPointer<Tab> m_fullscreen_tab;
     FullscreenDebounce m_debounce;
 };
 
@@ -509,7 +509,7 @@ private:
     void dispatch_chrome_radial_press(bool radial);
     bool is_chrome_context_source(QWidget const&) const;
     HashMap<Tab*, WebView::SessionTabId> m_logical_id_by_tab;
-    Tab* m_current_tab { nullptr };
+    QPointer<Tab> m_current_tab;
     QPointer<TabStripAddressEditor> m_inline_tab_address_editor;
     Optional<WebView::SessionTabId> m_inline_tab_address_target;
     Optional<WebView::LogicalTabIdentity> m_inline_tab_address_identity;

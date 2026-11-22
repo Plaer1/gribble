@@ -254,7 +254,7 @@ void FullscreenMode::exit(ExitInitiatedBy initiated_by, Tab const* requesting_ta
 
     qApp->removeEventFilter(this);
     // NB: The tab is let go of first, so the window leaving full screen below doesn't end it a second time.
-    auto* tab = exchange(m_fullscreen_tab, nullptr);
+    auto* tab = exchange(m_fullscreen_tab, nullptr).data();
     // NB: The tab that went full screen is told it left, even when another tab is current by now.
     if (m_window->tab_index(tab) != -1) {
         if (initiated_by == ExitInitiatedBy::UI)
@@ -6722,7 +6722,7 @@ void BrowserWindow::tab_audio_state_changed(int index)
 
 void BrowserWindow::update_audio_policy()
 {
-    auto* policy_active_tab = m_current_tab;
+    Tab* policy_active_tab = m_current_tab;
     if (auto focused_tile = m_tabs_container->focused_tile_tab_id(); focused_tile.has_value()) {
         if (auto* focused_tab = tab_host_for_id(focused_tile.value()))
             policy_active_tab = focused_tab;

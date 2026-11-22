@@ -904,6 +904,11 @@ ViewState View::current_state() const
 
 void View::push_state_to_ui()
 {
+    // During base teardown the derived members this serializes are already dead. The base destructor detaches
+    // callbacks, but a notification that slipped through must still not encode freed state.
+    if (is_tearing_down())
+        return;
+
     auto* ui = ConnectionFromUI::the();
     if (!ui || !has_traversable())
         return;

@@ -146,6 +146,7 @@ public:
     static Optional<ViewImplementation&> find_view_by_id(u64);
 
     IsPrivate is_private() const { return m_is_private; }
+    bool is_tearing_down() const { return m_is_tearing_down; }
     BrowsingSession& session() const { return *m_session; }
 
     // Asks the user, unless an identical prompt is already up, in which case its answer goes to every request for it.
@@ -960,6 +961,7 @@ protected:
     bool m_accessibility_tree_requested { false };
 
     IsPrivate m_is_private { IsPrivate::No };
+    bool m_is_tearing_down { false };
     NonnullRefPtr<BrowsingSession> m_session;
 
     // A load the browser's UI started, whose URL the address bar shows while it is the ongoing navigation.
