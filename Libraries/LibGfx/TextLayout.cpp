@@ -412,6 +412,13 @@ static hb_buffer_t* setup_text_shaping(Utf16View const& string, Font const& font
 {
     hb_buffer_t* buffer = hb_buffer_create();
 
+    // NB: The HarfBuzz buffer APIs carry the text length as a signed 32-bit count. A longer text
+    //     would truncate to a negative count, which HarfBuzz answers by scanning past the buffer
+    //     for a NUL, so no text goes into the buffer past that bound.
+    if (string.length_in_code_units() > static_cast<size_t>(NumericLimits<int>::max()))
+        return buffer;
+
+    auto const text_length = static_cast<int>(string.length_in_code_units());
     // A zero width joiner as context before or after the text gives the letters at its edges the forms that join them
     // to letters outside it.
     static constexpr hb_codepoint_t ZERO_WIDTH_JOINER = 0x200D;
@@ -419,15 +426,15 @@ static hb_buffer_t* setup_text_shaping(Utf16View const& string, Font const& font
         hb_buffer_add_codepoints(buffer, &ZERO_WIDTH_JOINER, 1, 1, 0);
 
     if (string.has_ascii_storage()) {
-        hb_buffer_add_utf8(buffer, string.ascii_span().data(), string.length_in_code_units(), 0, -1);
+        hb_buffer_add_utf8(buffer, string.ascii_span().data(), text_length, 0, -1);
         // Fast path for ASCII: we know it's Latin script, LTR direction.
         hb_buffer_set_script(buffer, HB_SCRIPT_LATIN);
         hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
     } else {
         if (string.has_latin1_storage())
-            hb_buffer_add_latin1(buffer, string.latin1_span().data(), string.length_in_code_units(), 0, -1);
+            hb_buffer_add_latin1(buffer, string.latin1_span().data(), text_length, 0, -1);
         else
-            hb_buffer_add_utf16(buffer, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units(), 0, -1);
+            hb_buffer_add_utf16(buffer, reinterpret_cast<u16 const*>(string.utf16_span().data()), text_length, 0, -1);
         // For non-ASCII, set direction from text_type if known, otherwise guess.
         if (text_type == FFI::TextType::Ltr) {
             hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
@@ -631,6 +638,17 @@ void ladybird_gfx_glyph_run_ink_bounding_box(void const*, Gfx::FFI::ShapedGlyph 
 void ladybird_gfx_glyph_run_glyph_intercepts(void const*, Gfx::FFI::ShapedGlyph const*, size_t, float, float, float, void*, void (*)(void*, float));
 }
 
+// The text of a shaping entry, as its count of UTF-16 code units where the shaping APIs can carry
+// it: HarfBuzz takes the length as a signed 32-bit count. An empty view stands for one too long to
+// shape, which the entries answer as no text rather than truncating the count.
+static Utf16View shaping_text(u16 const* text_utf16, size_t length_in_code_units)
+{
+    VERIFY(text_utf16 || length_in_code_units == 0);
+    if (length_in_code_units == 0 || length_in_code_units > static_cast<size_t>(NumericLimits<int>::max()))
+        return {};
+    return Utf16View { reinterpret_cast<char16_t const*>(text_utf16), length_in_code_units };
+}
+
 extern "C" void ladybird_gfx_shape_text_uncached(
     void const* font,
     u16 const* text_utf16,
@@ -643,11 +661,8 @@ extern "C" void ladybird_gfx_shape_text_uncached(
     void (*emit)(void*, Gfx::FFI::ShapedGlyph const*, size_t, float, size_t, float))
 {
     VERIFY(font);
-    VERIFY(text_utf16 || length_in_code_units == 0);
     VERIFY(emit);
-    auto text = length_in_code_units == 0
-        ? Utf16View {}
-        : Utf16View { reinterpret_cast<char16_t const*>(text_utf16), length_in_code_units };
+    auto text = shaping_text(text_utf16, length_in_code_units);
     auto shape = Gfx::build_origin_relative_shape(
         text,
         *static_cast<Gfx::Font const*>(font),
@@ -670,10 +685,7 @@ extern "C" float ladybird_gfx_font_measure_text_width(
     size_t length_in_code_units)
 {
     VERIFY(font);
-    VERIFY(text_utf16 || length_in_code_units == 0);
-    auto text = length_in_code_units == 0
-        ? Utf16View {}
-        : Utf16View { reinterpret_cast<char16_t const*>(text_utf16), length_in_code_units };
+    auto text = shaping_text(text_utf16, length_in_code_units);
     return Gfx::measure_text_width(text, *static_cast<Gfx::Font const*>(font));
 }
 

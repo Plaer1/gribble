@@ -242,12 +242,18 @@ pub struct FfiRecordDemandAnswer {
 }
 
 /// Answer a read of one element's style, or one of its pseudo-elements', the host makes before
-/// the next style update.
+/// the next style update. One that would read an input the next transaction has yet to take, as an
+/// ancestor owes a computation, is deferred instead: it answers nothing, which leaves the read to
+/// the host and the element keeps what it holds until a style update takes the input. The strict
+/// demand below asserts in that state rather than answer a record the pending input would move.
 pub(crate) fn answer_record_demand(
     engine: &mut StyleEngine,
     style_node: StyleNodeID,
     demand: crate::css::style::publication::RecordDemand,
 ) -> FfiRecordDemandAnswer {
+    if !engine.record_demand_reads_current_inputs(style_node, &engine.host) {
+        return FfiRecordDemandAnswer::default();
+    }
     let answer = engine.answer_record_demand(style_node, demand);
     ffi_record_demand_answer(engine, answer)
 }

@@ -1116,3 +1116,57 @@ impl RetainedState {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{add_feature, allocate_nodes, hosted_engine, relations, start_live};
+    use super::*;
+
+    /// The pending-read condition a getComputedStyle chain read hit in the wild: the installation
+    /// of an element's record records input beside it, as where it composes the element's
+    /// animations, and a read of an element below it would read that input before a style update
+    /// takes it. The demands answer it (the strict installation as pending, the host read as
+    /// deferred) rather than assert that none is pending.
+    #[test]
+    fn a_read_under_pending_chain_input_is_answered_pending_and_deferred() {
+        use crate::css::style::bridge::{FfiRecordDemand, answer_record_demand};
+        use crate::css::style::input_types::STYLE_REACTION_RECOMPUTE_STYLE;
+        use crate::css::style::publication::{PendingDemandInput, RecordDemand};
+
+        let mut engine = hosted_engine();
+        let nodes = allocate_nodes(&mut engine, 4);
+        // The chain the elements inherit through: nodes[0] → nodes[1] → nodes[2] → nodes[3].
+        engine.record_tree_delta(nodes[0], None, Some(relations(None, None, None)));
+        for index in 1..nodes.len() {
+            engine.record_tree_delta(nodes[index], None, Some(relations(Some(nodes[index - 1]), None, None)));
+        }
+        for &node in &nodes {
+            add_feature(&mut engine, node, LocalFeatureKey::TagName);
+        }
+        start_live(&mut engine, nodes[0]);
+
+        engine.record_derived_element_style_input(nodes[1], STYLE_REACTION_RECOMPUTE_STYLE, 0);
+        let pending = engine
+            .retained
+            .pending_input_of_record_demand(nodes[2], &engine.host)
+            .expect("the read below the element finds the input it owes");
+        assert!(matches!(
+            pending,
+            PendingDemandInput::Ancestor { ancestor, owes_deferred_input: true, .. } if ancestor == nodes[1]
+        ));
+
+        // The strict installation answers the pending input and computes nothing: the host runs a
+        // style update and reads again, for a bounded number of rounds.
+        assert!(engine.demand_installation(nodes[2]).is_err());
+
+        // A host read that cannot run one is deferred instead: it answers nothing, which leaves
+        // the read to the host, and the element keeps what it holds.
+        let answer = answer_record_demand(
+            &mut engine,
+            nodes[2],
+            RecordDemand::Element(FfiRecordDemand::ElementRead),
+        );
+        assert_eq!(answer.record.style_record, 0);
+        assert!(!answer.is_absent);
+    }
+}

@@ -539,8 +539,15 @@ Typeface::BoundingBoxInFontUnits Typeface::bounding_box_in_font_units() const
 
 hb_face_t* Typeface::create_harfbuzz_face() const
 {
-    if (!m_harfbuzz_blob)
-        m_harfbuzz_blob = hb_blob_create(reinterpret_cast<char const*>(font_data().data()), font_data().size(), HB_MEMORY_MODE_READONLY, nullptr, [](void*) { });
+    if (!m_harfbuzz_blob) {
+        // NB: A HarfBuzz face or font that references the blob can outlive this typeface, as one
+        //     its owner keeps past the typeface's last reference. The blob holds the backing of
+        //     the font data for as long as they read it, instead of the typeface's own reference.
+        auto* keep_alive = new RefPtr<FontDataBacking>(m_font_data);
+        m_harfbuzz_blob = hb_blob_create(reinterpret_cast<char const*>(font_data().data()), font_data().size(), HB_MEMORY_MODE_READONLY, keep_alive, [](void* keep_alive) {
+            delete static_cast<RefPtr<FontDataBacking>*>(keep_alive);
+        });
+    }
     return hb_face_create(m_harfbuzz_blob, m_ttc_index);
 }
 

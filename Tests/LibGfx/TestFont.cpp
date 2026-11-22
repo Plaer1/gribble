@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
 #include <AK/ConditionVariable.h>
 #include <AK/MemoryStream.h>
+#include <AK/NumericLimits.h>
 #include <AK/Queue.h>
 #include <LibCore/MappedFile.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontDatabase.h>
+#include <LibGfx/Font/FontTable.h>
 #include <LibGfx/Font/PathFontProvider.h>
 #include <LibGfx/Font/SystemFallbackFonts.h>
 #include <LibGfx/Font/Typeface.h>
@@ -17,6 +20,7 @@
 #    include <LibGfx/Font/TypefaceCoreText.h>
 #endif
 #include <LibGfx/FontCascadeList.h>
+#include <LibGfx/RustFFI.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibTest/TestCase.h>
@@ -623,4 +627,84 @@ TEST_CASE(frozen_cascade_comparison_includes_fallback_fonts)
     };
     EXPECT(!build(first_font)->equals(*build(second_font)));
     EXPECT(build(first_font)->equals(*build(first_font)));
+}
+
+static void count_emitted_glyphs(void* sink, Gfx::FFI::ShapedGlyph const*, size_t glyph_count, float, size_t, float)
+{
+    *static_cast<size_t*>(sink) += glyph_count;
+}
+
+// The text length a shaping entry takes is one HarfBuzz's buffer APIs carry as a signed 32-bit
+// count: one past that bound must shape nothing, not truncate to a negative count that has
+// HarfBuzz scan past the text.
+TEST_CASE(shaping_rejects_a_text_longer_than_the_harfbuzz_length)
+{
+    auto font = load_text_font(16);
+    u16 const text[] = { u'A', u'B', u'C' };
+    Gfx::FFI::JoiningContext const joining { false, false };
+    size_t emitted_glyphs = 0;
+
+    Gfx::FFI::ladybird_gfx_shape_text_uncached(font.ptr(), text, 3, Gfx::FFI::TextType::Common, 0, 0, joining, &emitted_glyphs, count_emitted_glyphs);
+    EXPECT(emitted_glyphs > 0);
+
+    emitted_glyphs = 0;
+    auto const too_long = static_cast<size_t>(NumericLimits<int>::max()) + 1;
+    Gfx::FFI::ladybird_gfx_shape_text_uncached(font.ptr(), text, too_long, Gfx::FFI::TextType::Common, 0, 0, joining, &emitted_glyphs, count_emitted_glyphs);
+    EXPECT_EQ(emitted_glyphs, 0u);
+    EXPECT_EQ(Gfx::FFI::ladybird_gfx_font_measure_text_width(font.ptr(), text, too_long), 0.0f);
+}
+
+static Optional<size_t> sfnt_table_span(Gfx::FontDataReader const& data, Gfx::FourCC tag, size_t& length)
+{
+    if (!data.contains(0, 12))
+        return {};
+    size_t table_count = data.u16_at(4);
+    for (size_t index = 0; index < table_count; ++index) {
+        auto record = 12 + index * 16;
+        if (!data.contains(record, 16))
+            return {};
+        if (data.u32_at(record) == tag.to_u32()) {
+            length = data.u32_at(record + 12);
+            return data.u32_at(record + 8);
+        }
+    }
+    return {};
+}
+
+// The F4 shaping crash reached hb_ot_layout_table_find_feature_variations through the shape plan,
+// which looks up the FeatureVariations table a layout table declares. A face whose GSUB or GPOS
+// declares that table past its own end must be rejected at load or shaped safely, never read out
+// of bounds.
+TEST_CASE(shaping_a_face_with_out_of_bounds_feature_variations_does_not_crash)
+{
+    auto file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/text.ttf"sv)));
+    size_t patched_tables = 0;
+    for (auto tag : { Gfx::FourCC { "GSUB" }, Gfx::FourCC { "GPOS" } }) {
+        auto bytes = MUST(ByteBuffer::copy(file->bytes()));
+        auto table_bytes = bytes.bytes();
+        Gfx::FontDataReader data { table_bytes };
+        size_t table_length = 0;
+        auto table_offset = sfnt_table_span(data, tag, table_length);
+        if (!table_offset.has_value() || table_length < 14)
+            continue;
+        // Version 1.1 with a FeatureVariations offset past the end of the layout table.
+        table_bytes[*table_offset + 2] = 0;
+        table_bytes[*table_offset + 3] = 1;
+        table_bytes[*table_offset + 10] = 0xFF;
+        table_bytes[*table_offset + 11] = 0xFF;
+        table_bytes[*table_offset + 12] = 0xFF;
+        table_bytes[*table_offset + 13] = 0xF0;
+        ++patched_tables;
+
+        // Load-time validation rejecting the face leaves nothing to shape, which survives too.
+        auto typeface = Gfx::Typeface::try_load_from_temporary_memory(table_bytes);
+        if (typeface.is_error())
+            continue;
+        auto font = adopt_ref(*new Gfx::Font(typeface.release_value(), 16, 16, {}, {}));
+        u16 const text[] = { u'A', u'B', u'C' };
+        Gfx::FFI::JoiningContext const joining { false, false };
+        size_t emitted_glyphs = 0;
+        Gfx::FFI::ladybird_gfx_shape_text_uncached(font.ptr(), text, 3, Gfx::FFI::TextType::Common, 0, 0, joining, &emitted_glyphs, count_emitted_glyphs);
+    }
+    EXPECT_EQ(patched_tables, 2u);
 }
