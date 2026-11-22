@@ -174,6 +174,9 @@ private:
     wl_surface* m_parent_surface { nullptr };
     QMetaObject::Connection m_parent_surface_destroyed_connection;
     QMetaObject::Connection m_parent_surface_created_connection;
+    // Incremented whenever the parent surface's lifetime transitions (destroy or create), so
+    // callbacks armed for one generation are discarded after the next transition.
+    u64 m_parent_surface_generation { 0 };
     Optional<QPoint> m_position;
     bool m_position_needs_parent_commit { false };
     Buffer const* m_presented_buffer { nullptr };
