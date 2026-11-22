@@ -114,6 +114,9 @@ private:
     QNetworkAccessManager m_network;
     QHash<quint64, Pending> m_pending;
     QSet<QString> m_ownedPlaylists;
+    // State retained by the superseded Qt TIDAL sources; not part of the current provider design.
+    QHash<QString, QString> m_searchIds;
+    QSet<QString> m_createdPlaylists;
     QPointer<QTcpServer> m_callbackServer;
     QPointer<QNetworkReply> m_authReply;
     QPointer<QNetworkReply> m_accountReply;

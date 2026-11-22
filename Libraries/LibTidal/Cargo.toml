@@ -1,0 +1,28 @@
+[package]
+name = "tidal"
+version = "0.1.0"
+edition = "2024"
+description = "TIDAL integration for Gribble: auth, stream resolution, playback reporting"
+license = "BSD-2-Clause"
+
+# Standalone crate: not a member of the tree root workspace yet. The empty
+# [workspace] table below makes `cargo test` work inside this directory without
+# touching the root workspace. Whoever wires this crate into the root
+# `workspace.members` must remove that table (a package cannot be a member of
+# another workspace while it declares its own).
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+futures = "0.3"
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["form", "query", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

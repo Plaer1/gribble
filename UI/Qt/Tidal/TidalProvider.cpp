@@ -44,8 +44,6 @@ static bool valid_refresh_token(QByteArray const& token)
         if (byte < '!' || byte > '~')
             return false;
     }
-    if (auto reply = std::exchange(m_accountReply, {}))
-        reply->abort();
     return true;
 }
 
@@ -86,15 +84,6 @@ static QByteArray random_base64url()
         auto word = QRandomGenerator::system()->generate();
         for (qsizetype byte = 0; byte < 4; ++byte)
             bytes[offset + byte] = static_cast<char>((word >> (8 * byte)) & 0xff);
-    }
-    if (operation == u"artwork" && !resource_type(kind).isEmpty()
-        && args.value(u"cursor"_s).toString().isEmpty() && !find_item(id, kind).isEmpty()) {
-        finish(request_id, success({
-            { u"artwork"_s, u"resource://ladybird/about-pages/tidal/fixture-cover-640.svg"_s },
-            { u"width"_s, 640 },
-            { u"height"_s, 640 },
-        }));
-        return;
     }
     return bytes.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
 }
@@ -222,6 +211,8 @@ void TidalProvider::clearSession()
         auto reply = std::exchange(m_authReply, {});
         reply->abort();
     }
+    if (auto reply = std::exchange(m_accountReply, {}))
+        reply->abort();
     for (auto id : m_pending.keys())
         cancel(id);
     m_accessToken.clear();
@@ -234,7 +225,6 @@ void TidalProvider::clearSession()
     m_accountRetryDelay = {};
     m_accountDenied = false;
     m_accountLoading = false;
-    m_playbackAccessDenied = false;
     m_accountId.clear();
     m_accountCountry.clear();
     m_accountError.clear();
@@ -648,12 +638,16 @@ static QString account_country(QJsonValue const& value)
     return country != u"ZZ" && pattern.match(country).hasMatch() ? country : QString {};
 }
 
-void TidalProvider::ensureAccount(quint64 request_id)
+bool TidalProvider::ensureAccount(quint64 request_id, bool needs_self_id)
 {
+    if (!m_accountId.isEmpty())
+        return true;
     if (m_accountDenied || !m_accountRetryDelay.hasExpired() || !m_rateLimit.hasExpired()) {
+        if (!needs_self_id)
+            return true;
         auto const message = m_accountError.isEmpty() ? u"TIDAL account information is temporarily unavailable."_s : m_accountError;
         finish(request_id, failure(u"accountContextUnavailable"_s, message));
-        return;
+        return false;
     }
     m_pending[request_id].waitingForAccount = true;
     if (!m_accountLoading) {
@@ -662,6 +656,7 @@ void TidalProvider::ensureAccount(quint64 request_id)
         requestAccount(false);
         Q_EMIT accountChanged(accountStatus());
     }
+    return false;
 }
 
 void TidalProvider::retryAccountContext()
@@ -709,13 +704,13 @@ void TidalProvider::requestAccount(bool use_open_api)
     });
 }
 
-void TidalProvider::finishAccount(QString id, QString country, QString error, bool deny)
+void TidalProvider::finishAccount(QString id, QString country, QString error, int status)
 {
     m_accountLoading = false;
     m_accountId = std::move(id);
     m_accountCountry = std::move(country);
     m_accountError = std::move(error);
-    m_accountDenied = deny;
+    m_accountDenied = status == 401 || status == 403;
     if (!m_accountError.isEmpty())
         m_accountRetryDelay = QDeadlineTimer(30'000);
     Q_EMIT accountChanged(accountStatus());
@@ -1294,7 +1289,7 @@ void TidalProvider::issue(quint64 request_id)
                 finish(request_id, failure(u"unsupportedFormat"_s, u"TIDAL returned an invalid stream."_s));
                 return;
             }
-            Q_EMIT playbackResolved(request_id, url, u"dash"_s);
+            Q_EMIT playbackResolved(request_id, url, u"dash"_s, {});
             finish(request_id, success());
             return;
         }
@@ -1487,6 +1482,15 @@ void TidalProvider::fixtureRequest(quint64 request_id)
         finish(request_id, success(list_result(entries)));
         return;
     }
+    if (operation == u"artwork" && !resource_type(kind).isEmpty()
+        && args.value(u"cursor"_s).toString().isEmpty() && !find_item(id, kind).isEmpty()) {
+        finish(request_id, success({
+            { u"artwork"_s, u"resource://ladybird/about-pages/tidal/fixture-cover-640.svg"_s },
+            { u"width"_s, 640 },
+            { u"height"_s, 640 },
+        }));
+        return;
+    }
     if (operation == u"detail") {
         auto item = find_item(id, kind);
         if (!item.isEmpty()) {
@@ -1499,7 +1503,8 @@ void TidalProvider::fixtureRequest(quint64 request_id)
     }
     if (operation == u"playback" && !find_item(id, u"track"_s).isEmpty()) {
         auto const preview = id == u"fixture-track-2";
-        Q_EMIT playbackResolved(request_id, QUrl(u"gribble-tidal-fixture:/tone.wav"_s), preview ? u"preview-wav"_s : u"wav"_s);
+        Q_EMIT playbackResolved(request_id, QUrl(u"gribble-tidal-fixture:/tone.wav"_s), preview ? u"preview-wav"_s : u"wav"_s,
+            { { u"isPreview"_s, preview }, { u"quality"_s, u"WAV"_s } });
         finish(request_id, success({ { u"isPreview"_s, preview } }));
         return;
     }

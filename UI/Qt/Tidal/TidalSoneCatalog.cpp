@@ -46,12 +46,6 @@ static QString provider_id(QJsonValue const& value)
     auto number = value.toDouble();
     if (number <= 0 || number > 9007199254740991.0 || std::floor(number) != number)
         return {};
-    if (edge <= 320 && !small_variant) {
-        static QRegularExpression const dimensions(u"^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})\\.(?:jpe?g|png|webp|avif)$"_s, QRegularExpression::CaseInsensitiveOption);
-        auto match = dimensions.match(url.fileName());
-        if (!match.hasMatch() || match.captured(1).toInt() > 640 || match.captured(2).toInt() > 640)
-            return {};
-    }
     return QString::number(static_cast<quint64>(number));
 }
 
@@ -242,6 +236,12 @@ static QString cdn_artwork(QString const& input, int edge, bool small_variant = 
         || url.authority().contains(u'@') || url.hasFragment() || (url.port() != -1 && url.port() != 443)
         || !safe_path.match(path).hasMatch() || url.adjusted(QUrl::NormalizePathSegments).path(QUrl::FullyEncoded) != path)
         return {};
+    if (edge <= 320 && !small_variant) {
+        static QRegularExpression const dimensions(u"^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})\\.(?:jpe?g|png|webp|avif)$"_s, QRegularExpression::CaseInsensitiveOption);
+        auto match = dimensions.match(url.fileName());
+        if (!match.hasMatch() || match.captured(1).toInt() > 640 || match.captured(2).toInt() > 640)
+            return {};
+    }
     return url.toString(QUrl::FullyEncoded);
 }
 

@@ -5756,6 +5756,8 @@ void TabWidget::rebuild_layout()
     m_main_layout->activate();
     place_toolbar_over_page_column();
     if (m_embedded_menu_bar_visible && m_tab_bar->tab_layout() != TabLayout::Horizontal) {
+        // The sidebar is a native overlay with geometry outside the main layout, so resync it after the toolbar and menu
+        // rows have received their final heights.
         update_vertical_tabs_overlay_geometry();
         update_vertical_tabs_resize_handle();
         update_vertical_tabs_content_separator();

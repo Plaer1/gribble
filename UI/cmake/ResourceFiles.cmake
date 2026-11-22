@@ -251,6 +251,9 @@ set(ABOUT_TIDAL_PAGE "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/tidal
 set(ABOUT_TIDAL_RESOURCES
     client.css
     client.js
+    visualizer.js
+    fixture-cover-96.svg
+    fixture-cover-640.svg
 )
 list(TRANSFORM ABOUT_TIDAL_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/tidal/")
 

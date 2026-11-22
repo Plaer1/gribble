@@ -84,8 +84,6 @@ public:
             if (valid_client_configuration(client_id, redirect, redirect_url)) {
                 m_config.clientId = move(client_id);
                 m_config.redirectUri = move(redirect_url);
-            } else if (action == u"retryRestore") {
-                m_provider.restoreRememberedAccount(true);
             } else {
                 m_config.clientId = QString::fromLatin1(gribble_client_id);
                 m_config.redirectUri = QUrl(QString::fromLatin1(default_redirect));
@@ -316,6 +314,8 @@ public:
                 if (m_provider.accountStatus().value(u"state"_s).toString() != u"signingIn")
                     m_sign_in_owner = &page;
                 m_provider.signIn();
+            } else if (action == u"retryRestore") {
+                m_provider.restoreRememberedAccount(true);
             } else {
                 stop();
                 cancel_requests();
