@@ -179,7 +179,15 @@ h2 { margin-bottom: 0; font-size: 1.08rem; }
 .settings-form input:focus-visible { outline: 2px solid var(--music-focus); outline-offset: 2px; }
 .secret-stored { display: flex; align-items: center; gap: .8rem; margin: .35rem 0 .15rem; color: var(--music-muted); font-size: .86rem; }
 .secret-stored button { color: var(--danger); }
+.check-label { display: flex !important; align-items: center; gap: .55rem; margin: .55rem 0; font-size: .88rem; color: var(--music-muted); }
+.check-label input { width: auto; }
+.test-result {
+    margin: .65rem 0 0; padding: .55rem .7rem; border: 1px solid var(--music-edge); border-radius: var(--panel-radius);
+    background: var(--music-bg); color: var(--music-text); font: inherit; font-size: .82rem; white-space: pre-wrap;
+    word-break: break-word; max-height: 12rem; overflow: auto;
+}
 .settings-note { margin: .55rem 0 0; color: var(--music-muted); font-size: .82rem; line-height: 1.45; max-width: 42rem; }
+.settings-note a { color: var(--music-accent); }
 #connection-form { margin-top: .25rem; }
 .sign-in-panel {
     display: flex;

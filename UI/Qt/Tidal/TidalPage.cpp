@@ -21,6 +21,7 @@
 #include <UI/Qt/Tidal/TidalPlayer.h>
 #include <UI/Qt/Tidal/TidalProvider.h>
 #include <UI/Qt/Tidal/TidalRoute.h>
+#include <UI/Qt/Tidal/TidalSecret.h>
 #include <cmath>
 #include <utility>
 
@@ -85,15 +86,18 @@ public:
             auto& settings = TidalRoute::settings();
             m_config.profileSettingsFile = settings.fileName();
             auto client_id = settings.value(u"clientId"_s).toString().trimmed();
-            auto client_secret = settings.value(u"clientSecret"_s).toString();
+            auto secret_stored = settings.value(u"clientSecret"_s).toString();
             auto redirect = settings.value(u"redirectUri"_s).toString().trimmed();
             QUrl redirect_url(redirect, QUrl::StrictMode);
             // BYO developer registration: only a stored, well-formed client id is
             // used. Empty is a valid state (no credentials bundled). The secret is
-            // stored for token requests and never echoed back to the UI.
+            // stored for token requests and never echoed back to the UI. It may be
+            // lightly obfuscated (obf1:) at rest; decode it to plaintext in memory.
             if (valid_client_id(client_id))
                 m_config.clientId = client_id;
-            m_config.clientSecret = client_secret;
+            m_secret_protected = TidalSecret::is_obfuscated(secret_stored);
+            m_config.clientSecret = TidalSecret::decode(secret_stored);
+            m_protect_secret = settings.value(u"protectClientSecret"_s, true).toBool();
             if (valid_redirect(redirect, redirect_url))
                 m_config.redirectUri = redirect_url;
             else
@@ -190,9 +194,11 @@ public:
         account.insert(u"visualizationEnabled"_s, m_visualization_enabled);
         account.insert(u"clientId"_s, m_config.clientId);
         account.insert(u"redirectUri"_s, m_config.redirectUri.toString());
-        // Never echo the secret back; only whether one is stored (for the
-        // write-only field's masked placeholder).
+        // Never echo the secret back; only storage state (for the write-only
+        // field's placeholder and the storage-status line).
         account.insert(u"hasClientSecret"_s, !m_config.clientSecret.isEmpty());
+        account.insert(u"clientSecretProtected"_s, m_secret_protected);
+        account.insert(u"protectClientSecret"_s, m_protect_secret);
         return account;
     }
 
@@ -311,8 +317,9 @@ public:
             auto client_id = args.value(u"clientId"_s).toString().trimmed();
             auto client_secret = args.value(u"clientSecret"_s).toString();
             auto clear_secret = args.value(u"clearSecret"_s).toBool();
+            auto protect_secret = args.value(u"protectSecret"_s).toBool(true);
             auto redirect = args.value(u"redirectUri"_s).toString().trimmed();
-            if (!configure(client_id, client_secret, redirect, clear_secret)) {
+            if (!configure(client_id, client_secret, redirect, clear_secret, protect_secret)) {
                 reject(u"settings"_s, u"Enter the public client ID and the registered 127.0.0.1 HTTP callback with a port and path."_s);
                 return;
             }
@@ -387,6 +394,15 @@ public:
             return;
         }
 
+        if (action == u"testCredentials") {
+            if (!page.consume_user_activation()) {
+                reject(u"activationRequired"_s, u"Test your app settings directly."_s);
+                return;
+            }
+            m_provider.request(next_request(page, id, false), action, args);
+            return;
+        }
+
         auto const artwork = action == u"artwork";
         auto const read = action == u"search" || action == u"detail" || action == u"items" || action == u"playlistItems"
             || action == u"library" || action == u"ownedPlaylists" || action == u"playlistFolders" || action == u"section" || artwork;
@@ -414,7 +430,7 @@ private:
         bool resolver { false };
     };
 
-    bool configure(QString const& client_id, QString const& client_secret, QString const& redirect, bool clear_secret)
+    bool configure(QString const& client_id, QString const& client_secret, QString const& redirect, bool clear_secret, bool protect_secret)
     {
         if (m_config.fixtureMode)
             return true;
@@ -435,16 +451,22 @@ private:
             secret = {};
         else if (!client_secret.isEmpty())
             secret = client_secret;
+        // Store the secret lightly obfuscated when protection is on. Keeping a
+        // legacy plaintext secret with protection on migrates it to obf1 here.
+        auto const stored_secret = protect_secret ? TidalSecret::encode(secret) : secret;
         auto& settings = TidalRoute::settings();
         settings.setValue(u"clientId"_s, id);
-        settings.setValue(u"clientSecret"_s, secret);
+        settings.setValue(u"clientSecret"_s, stored_secret);
         settings.setValue(u"redirectUri"_s, redirect_url.toString());
+        settings.setValue(u"protectClientSecret"_s, protect_secret);
         settings.sync();
         if (settings.status() != QSettings::NoError)
             return false;
         stop();
         m_config.clientId = id;
         m_config.clientSecret = secret;
+        m_secret_protected = protect_secret && !secret.isEmpty();
+        m_protect_secret = protect_secret;
         m_config.redirectUri = redirect_url;
         m_provider.configure(m_config);
         m_provider.restoreRememberedAccount();
@@ -573,6 +595,8 @@ private:
     QJsonObject m_playback_details;
     bool m_visualization_enabled { false };
     bool m_visualization_active { false };
+    bool m_secret_protected { false };
+    bool m_protect_secret { true };
 };
 
 static TidalService& tidal_service()

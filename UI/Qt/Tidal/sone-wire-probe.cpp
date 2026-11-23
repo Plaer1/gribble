@@ -17,6 +17,7 @@
 #include <iostream>
 #include <UI/Qt/Tidal/TidalSoneCatalog.h>
 #include <UI/Qt/Tidal/TidalSoneLibrary.h>
+#include <UI/Qt/Tidal/TidalSecret.h>
 #include <UI/Qt/Tidal/TidalWire.h>
 
 using namespace Qt::StringLiterals;
@@ -181,6 +182,24 @@ int main(int argc, char** argv)
         assert(Ladybird::TidalWire::isV2Path("/v2/home/feed/static"));
         assert(Ladybird::TidalWire::isV2Path("/v2/my-collection/playlists/folders"));
         assert(!Ladybird::TidalWire::isV2Path("/v1/pages/home"));
+    }
+
+    // ---- light secret obfuscation (obf1: repeating XOR + base64) ----
+    {
+        namespace S = Ladybird::TidalSecret;
+        assert(QByteArray(S::kKey).size() == 32);
+        auto const secret = QString::fromUtf8("my-secret-\xC3\xA9&\"quotes\"");
+        auto const stored = S::encode(secret);
+        assert(stored.startsWith("obf1:"));
+        assert(S::is_obfuscated(stored));
+        assert(S::decode(stored) == secret);
+        // Legacy plaintext passes through unchanged and is not flagged.
+        assert(S::decode("plain-legacy-secret") == "plain-legacy-secret");
+        assert(!S::is_obfuscated("plain-legacy-secret"));
+        assert(S::encode(QString()) == QString());
+        // Known-shape check: XOR is symmetric and self-inverse on the bytes.
+        auto const round = S::xor_bytes(S::xor_bytes("hello"));
+        assert(round == QByteArray("hello"));
     }
 
     std::cout << "Native playlist folders and Home tests passed\n";

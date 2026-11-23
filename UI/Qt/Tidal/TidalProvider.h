@@ -102,6 +102,7 @@ private:
     void requestCatalog(quint64 requestId, TidalSoneCatalog::Stage);
     void requestLibrary(quint64 requestId, TidalSoneLibrary::RequestPlan);
     void requestPlaylistMetadataWrite(quint64 requestId, bool create);
+    void testCredentials(quint64 requestId);
     void requestPlayback(quint64 requestId, QString const& trackId, bool preferLossless);
     void finishPlayback(quint64 requestId, QUrl const&, QString const& format, QJsonObject details);
     void fixtureRequest(quint64 id);

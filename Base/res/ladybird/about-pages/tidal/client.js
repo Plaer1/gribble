@@ -442,10 +442,15 @@ function updateAccount(state, reloadView = true) {
         byId("client-id").value = state.clientId;
     if (typeof state.redirectUri === "string" && document.activeElement !== byId("redirect-uri"))
         byId("redirect-uri").value = state.redirectUri;
-    // The secret is write-only: never prefill it. Only reflect stored state.
+    // The secret is write-only: never prefill it. Reflect storage state only.
     const secretStored = state.hasClientSecret === true;
-    byId("secret-stored-row").hidden = !secretStored;
+    const secretProtected = state.clientSecretProtected === true;
     byId("client-secret").placeholder = secretStored ? "Stored — leave blank to keep" : "Optional — not stored";
+    byId("clear-secret").hidden = !secretStored;
+    byId("secret-storage-status").textContent = !secretStored ? "Not stored"
+        : secretProtected ? "Stored — lightly obfuscated" : "Stored — plaintext";
+    if (document.activeElement !== byId("protect-secret"))
+        byId("protect-secret").checked = state.protectClientSecret !== false;
 
     const signInMessage = restoring ? "Checking your saved session…" : account.busy
         ? "Complete sign-in in the TIDAL tab."
@@ -488,6 +493,7 @@ byId("connection-form").addEventListener("submit", async event => {
         clientId: byId("client-id").value.trim(),
         clientSecret: byId("client-secret").value,
         clearSecret: false,
+        protectSecret: byId("protect-secret").checked,
         redirectUri: byId("redirect-uri").value.trim(),
     };
     try {
@@ -504,6 +510,7 @@ byId("clear-secret").addEventListener("click", async () => {
         clientId: byId("client-id").value.trim(),
         clientSecret: "",
         clearSecret: true,
+        protectSecret: byId("protect-secret").checked,
         redirectUri: byId("redirect-uri").value.trim(),
     };
     try {
@@ -514,6 +521,33 @@ byId("clear-secret").addEventListener("click", async () => {
         setStatus("account-status", error.message, true);
     }
 });
+byId("test-credentials").addEventListener("click", async () => {
+    const button = byId("test-credentials");
+    const out = byId("test-credentials-result");
+    button.disabled = true;
+    out.hidden = false;
+    out.textContent = "Testing…";
+    try {
+        const result = await request("testCredentials");
+        out.textContent = `HTTP ${result.status}\n\n${result.body || "(empty response)"}`;
+    } catch (error) {
+        out.textContent = `Could not run the test: ${error.message}`;
+    } finally {
+        button.disabled = false;
+    }
+});
+// Paste/import helper: drop surrounding whitespace and stray quotes that
+// often ride along when copying a value out of a developer console.
+function sanitizePasted(field) {
+    field.addEventListener("paste", () => {
+        setTimeout(() => {
+            field.value = field.value.trim().replace(/^["']+|["']+$/g, "");
+        }, 0);
+    });
+}
+sanitizePasted(byId("client-id"));
+sanitizePasted(byId("client-secret"));
+sanitizePasted(byId("redirect-uri"));
 async function startSignIn(statusId, button) {
     const retryRestore = account.canRetryRestore === true;
     button.disabled = true;

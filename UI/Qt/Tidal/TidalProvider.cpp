@@ -770,6 +770,14 @@ void TidalProvider::request(quint64 id, QString const& operation, QJsonObject co
         Q_EMIT requestFinished(id, failure(u"busy"_s, u"Too many TIDAL requests are active."_s));
         return;
     }
+    // Credential test is a diagnostic that runs before/without sign-in; it never
+    // touches the live session tokens.
+    if (operation == u"testCredentials") {
+        auto const serial = ++m_requestSerial;
+        m_pending.insert(id, Pending { .operation = operation, .args = args, .serial = serial });
+        testCredentials(id);
+        return;
+    }
     if (m_state != u"ready") {
         Q_EMIT requestFinished(id, failure(u"authRequired"_s, u"Sign in to TIDAL first."_s));
         return;
@@ -1062,19 +1070,21 @@ static QJsonObject list_result(QJsonArray items, QString const& cursor = {})
     return data;
 }
 
-// A short, token-redacted view of an error body so the panel can name the bad
-// parameter instead of only "HTTP 400". Caps length; strips bearer tokens and
-// JWT-shaped strings.
-static QString redacted_excerpt(QByteArray const& bytes)
+// A short, token-redacted view of a response body so the panel can name the bad
+// parameter (or show a test result) instead of only "HTTP 400". Caps length;
+// strips JSON credential fields, bearer tokens and JWT-shaped strings.
+static QString redacted_body(QByteArray const& bytes, int cap = 240)
 {
     if (bytes.isEmpty())
         return {};
-    auto text = QString::fromUtf8(bytes.left(240)).trimmed();
+    auto text = QString::fromUtf8(bytes.left(cap));
+    static QRegularExpression const fields(u"\"(access_token|refresh_token|id_token|client_secret|code)\"\\s*:\\s*\"[^\"]*\""_s);
+    text.replace(fields, u"\"\\1\":\"[redacted]\""_s);
     static QRegularExpression const bearer(u"(?i)bearer\\s+[A-Za-z0-9._~+/-]+=*"_s);
     text.replace(bearer, u"Bearer [redacted]"_s);
     static QRegularExpression const jwt(u"[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}"_s);
     text.replace(jwt, u"[redacted]"_s);
-    return text.left(240);
+    return text.left(cap);
 }
 
 static QJsonObject network_failure(int status, bool mutation, QByteArray const& body = {})
@@ -1116,7 +1126,7 @@ static QJsonObject network_failure(int status, bool mutation, QByteArray const& 
             result = failure(u"requestFailed"_s, u"TIDAL returned an unexpected response (HTTP "_s + QString::number(status) + u"). Try again."_s);
         break;
     }
-    auto excerpt = redacted_excerpt(body);
+    auto excerpt = redacted_body(body);
     if (!excerpt.isEmpty()) {
         auto error = result.value(u"error"_s).toObject();
         error.insert(u"message"_s, error.value(u"message"_s).toString() + u" · "_s + excerpt);
@@ -1604,6 +1614,35 @@ void TidalProvider::requestPlaylistMetadataWrite(quint64 request_id, bool create
         });
     if (auto it = m_pending.find(request_id); it != m_pending.end() && it->serial == serial)
         it->reply = reply;
+}
+
+void TidalProvider::testCredentials(quint64 request_id)
+{
+    if (m_config.clientId.isEmpty()) {
+        finish(request_id, failure(u"settings"_s, u"Enter your developer.tidal.com client ID first."_s));
+        return;
+    }
+    // Validate the registration with a real token request (client_credentials).
+    // Response tokens are redacted; the raw body tells the user whether the
+    // client id/secret is accepted. The live session tokens are untouched.
+    QList<QPair<QString, QString>> fields {
+        { u"grant_type"_s, u"client_credentials"_s },
+        { u"client_id"_s, m_config.clientId },
+        { u"scope"_s, QString::fromUtf8(TidalWire::kAuthScope) },
+    };
+    if (!m_config.clientSecret.isEmpty())
+        fields.append({ u"client_secret"_s, m_config.clientSecret });
+    auto const generation = m_generation;
+    auto const serial = m_pending.value(request_id).serial;
+    send(QUrl(u"https://auth.tidal.com/v1/oauth2/token"_s), "POST", form_encode(fields), false,
+        [this, request_id, generation, serial](int status, QByteArray bytes) {
+            if (generation != m_generation || m_pending.value(request_id).serial != serial)
+                return;
+            finish(request_id, success({
+                { u"status"_s, status },
+                { u"body"_s, redacted_body(bytes, 2000) },
+            }));
+        });
 }
 
 static QJsonObject fixture_item(QString const& id, QString const& kind, QString const& title, QString const& subtitle = {})

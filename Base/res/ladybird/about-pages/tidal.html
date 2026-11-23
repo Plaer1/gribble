@@ -50,17 +50,23 @@ SPDX-License-Identifier: BSD-2-Clause
                 </div>
                 <form id="connection-form" class="settings-block settings-form">
                     <h3>App registration</h3>
+                    <p class="settings-note">Where do I get these? Create a desktop app at
+                        <a href="https://developer.tidal.com" target="_blank" rel="noopener">developer.tidal.com</a>
+                        and use its Client ID (and Client secret if it is a confidential client).</p>
                     <label>Client ID <input id="client-id" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Your developer.tidal.com client ID"></label>
                     <label>Client secret <input id="client-secret" type="password" maxlength="256" autocomplete="off" spellcheck="false" placeholder="Optional — not stored"></label>
-                    <div id="secret-stored-row" class="secret-stored" hidden>
-                        <span id="secret-stored-note">A secret is stored. Leave blank to keep it.</span>
-                        <button id="clear-secret" type="button">Clear secret</button>
+                    <div id="secret-stored-row" class="secret-stored">
+                        <span id="secret-storage-status">Not stored</span>
+                        <button id="clear-secret" type="button" hidden>Clear secret</button>
                     </div>
+                    <label class="check-label"><input id="protect-secret" type="checkbox" checked> Protect stored secret (light obfuscation)</label>
                     <label>Registered redirect <input id="redirect-uri" type="url" maxlength="256" autocomplete="off" spellcheck="false"></label>
                     <div class="connection-options">
                         <button id="save-connection" type="submit">Save app settings</button>
+                        <button id="test-credentials" type="button">Test credentials</button>
                     </div>
-                    <p class="settings-note">Use your own app registration from developer.tidal.com. Gribble bundles no third-party app credentials. The client secret is saved in Gribble’s profile settings on this device (plaintext) and sent only to TIDAL’s token endpoint.</p>
+                    <pre id="test-credentials-result" class="test-result" role="status" hidden></pre>
+                    <p class="settings-note">Use your own app registration from developer.tidal.com. Gribble bundles no third-party app credentials. The client secret is saved in Gribble’s profile settings on this device, lightly obfuscated (repeating XOR) so a casual grep of the file misses it — this is NOT encryption. It is sent only to TIDAL’s token endpoint.</p>
                 </form>
             </section>
             <main class="workspace" id="workspace">
