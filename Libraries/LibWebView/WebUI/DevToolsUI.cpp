@@ -318,8 +318,6 @@ void DevToolsUI::unregister_inspect_listeners()
 
 void DevToolsUI::initialize(JsonValue const& data)
 {
-    send_tabs();
-
     auto preferred_tab_id = data.is_object() ? data.as_object().get_u64("preferredTabId"sv) : Optional<u64> {};
     Optional<DevTools::TabDescription> candidate;
 
@@ -335,13 +333,16 @@ void DevToolsUI::initialize(JsonValue const& data)
     }
 
     if (!candidate.has_value()) {
+        send_tabs();
         JsonObject message;
         message.set("error"sv, "No inspectable tab is open. Open a web page, then use the tab picker."sv);
         async_send_message("status"sv, move(message));
         return;
     }
 
+    // Bind before listing so the tab listing that follows already reports the bound tab id.
     bind_tab(*candidate);
+    send_tabs();
 }
 
 void DevToolsUI::select_tab(JsonValue const& data)

@@ -31,6 +31,10 @@ const state = {
     debuggerAttached: false,
 };
 
+// The debugger surface (threads, watch, breakpoints, scope, call stack, step controls) is intentionally
+// dormant pending the user's go-ahead; the delegate plumbing stays in place behind this flag.
+const SHOW_DEBUGGER_UI = false;
+
 function send(name, data) {
     if (window.ladybird)
         ladybird.sendMessage(name, data ?? null);
@@ -41,6 +45,22 @@ function setStatus(text, isError = false) {
     status.textContent = text;
     status.classList.toggle("error", isError);
 }
+
+// The tab picker is primed synchronously from the page URL so the first paint already shows the bound
+// tab; the authoritative tab list replaces this placeholder when the bridge answers (see "tabs" below).
+(function primeTabPickerFromUrl() {
+    const params = new URLSearchParams(location.search);
+    const tabId = Number(params.get("tab"));
+    const hasId = Number.isFinite(tabId) && tabId > 0;
+    const title = params.get("title");
+    if (!title && !hasId)
+        return;
+    const option = document.createElement("option");
+    option.value = hasId ? String(tabId) : "";
+    option.textContent = title || `Tab ${tabId}`;
+    $("tab-picker").append(option);
+    $("tab-picker").value = option.value;
+})();
 
 function escapeText(value) {
     return String(value ?? "");
@@ -279,12 +299,22 @@ function renderAppliedRules(rules) {
         return;
     }
 
-    for (const rule of list) {
+    for (const entry of list) {
+        // The backend wraps each rule as {rule: {...}, isSystem, matchedSelectorIndexes, inheritedNodeId?} —
+        // older call sites passed the bare rule, so unwrap defensively.
+        const rule = entry && typeof entry === "object" && entry.rule ? entry.rule : entry;
         const block = document.createElement("div");
         block.className = "rule-block";
 
         const selectors = Array.isArray(rule.selectors) ? rule.selectors.join(", ") : (rule.cssText || "\u2026");
         block.append(Object.assign(document.createElement("div"), { className: "rule-selector", textContent: selectors }));
+
+        if (entry && entry.inheritedNodeId !== undefined && entry.inheritedNodeId !== null) {
+            block.append(Object.assign(document.createElement("div"), {
+                className: "rule-source",
+                textContent: `Inherited from node ${entry.inheritedNodeId}`,
+            }));
+        }
 
         const ruleId = rule.ruleId;
         if (ruleId && ruleId.url) {
@@ -352,7 +382,10 @@ function renderComputedFilter() {
         if (swatch)
             nameCell.append(swatch);
         nameCell.append(document.createTextNode(name));
-        row.append(nameCell, Object.assign(document.createElement("span"), { className: "style-value", textContent: value }));
+        const valueCell = document.createElement("span");
+        valueCell.className = "style-value";
+        valueCell.textContent = typeof value === "string" ? value : JSON.stringify(value);
+        row.append(nameCell, valueCell);
         container.append(row);
         shown++;
     }
@@ -654,7 +687,7 @@ function loadSourcesPanel() {
         send("loadSources");
     if (state.resources.length === 0)
         send("loadResourceList");
-    if (!state.debuggerAttached) {
+    if (SHOW_DEBUGGER_UI && !state.debuggerAttached) {
         send("attachDebugger");
         state.debuggerAttached = true;
         $("debugger-state").textContent = "Debugger attached";
@@ -805,10 +838,14 @@ function renderSourceContent(data) {
         gutter.className = "line-gutter";
         const lineNumber = index + 1;
         const bpKey = breakpointKey(data.documentId, data.scriptId, lineNumber);
-        if (state.breakpoints.has(bpKey))
-            gutter.classList.add("breakpoint");
-        gutter.textContent = state.breakpoints.has(bpKey) ? `\u25cf ${lineNumber}` : `${lineNumber}`;
-        gutter.addEventListener("click", () => toggleBreakpoint(data.documentId, data.scriptId, lineNumber));
+        if (SHOW_DEBUGGER_UI) {
+            if (state.breakpoints.has(bpKey))
+                gutter.classList.add("breakpoint");
+            gutter.textContent = state.breakpoints.has(bpKey) ? `\u25cf ${lineNumber}` : `${lineNumber}`;
+            gutter.addEventListener("click", () => toggleBreakpoint(data.documentId, data.scriptId, lineNumber));
+        } else {
+            gutter.textContent = `${lineNumber}`;
+        }
 
         const text = document.createElement("span");
         text.className = "line-text";
@@ -1276,6 +1313,9 @@ function handleMessage(name, data) {
     }
     case "boundTab":
         state.boundTab = data;
+        // Keep the picker on the bound tab even if the list has not arrived yet.
+        if (Array.from($("tab-picker").options).some(option => option.value === String(data.id)))
+            $("tab-picker").value = String(data.id);
         setStatus(`Inspecting ${data.title || data.url}`);
         break;
     case "domTree":
@@ -1488,18 +1528,40 @@ $("console-input").addEventListener("keydown", event => {
     $("console-input").value = "";
 });
 
-for (const [id, mode] of [
-    ["debugger-continue", "continue"],
-    ["debugger-step-over", "stepOver"],
-    ["debugger-step-into", "stepInto"],
-    ["debugger-step-out", "stepOut"],
-]) {
-    $(id).addEventListener("click", () => send("resumeDebugger", { mode }));
-}
-$("debugger-pause").addEventListener("click", () => send("interruptDebugger"));
+if (SHOW_DEBUGGER_UI) {
+    for (const [id, mode] of [
+        ["debugger-continue", "continue"],
+        ["debugger-step-over", "stepOver"],
+        ["debugger-step-into", "stepInto"],
+        ["debugger-step-out", "stepOut"],
+    ]) {
+        $(id).addEventListener("click", () => send("resumeDebugger", { mode }));
+    }
+    $("debugger-pause").addEventListener("click", () => send("interruptDebugger"));
 
-$("pause-uncaught").addEventListener("change", sendDebuggerConfiguration);
-$("pause-caught").addEventListener("change", sendDebuggerConfiguration);
+    $("pause-uncaught").addEventListener("change", sendDebuggerConfiguration);
+    $("pause-caught").addEventListener("change", sendDebuggerConfiguration);
+
+    $("watch-add").addEventListener("click", () => {
+        const input = $("watch-input");
+        const expr = input.value.trim();
+        if (!expr)
+            return;
+        const expression = { expr, result: "\u2026", requestId: null };
+        state.watchExpressions.push(expression);
+        input.value = "";
+        renderWatchList();
+        evaluateWatch(expression);
+    });
+    $("watch-input").addEventListener("keydown", event => {
+        if (event.key === "Enter")
+            $("watch-add").click();
+    });
+} else {
+    // Dormant: the debugger chrome leaves the DOM entirely while the code above stays ready to re-enable.
+    document.querySelector(".sources-toolbar")?.remove();
+    document.querySelector(".debugger-sidebar")?.remove();
+}
 
 function sendDebuggerConfiguration() {
     // 'Pause on uncaught' = pauseOnExceptions with ignoreCaught; 'Pause on caught' lifts the ignore.
@@ -1507,22 +1569,6 @@ function sendDebuggerConfiguration() {
     const ignoreCaughtExceptions = !$("pause-caught").checked;
     send("configureDebugger", { pauseOnExceptions, ignoreCaughtExceptions });
 }
-
-$("watch-add").addEventListener("click", () => {
-    const input = $("watch-input");
-    const expr = input.value.trim();
-    if (!expr)
-        return;
-    const expression = { expr, result: "\u2026", requestId: null };
-    state.watchExpressions.push(expression);
-    input.value = "";
-    renderWatchList();
-    evaluateWatch(expression);
-});
-$("watch-input").addEventListener("keydown", event => {
-    if (event.key === "Enter")
-        $("watch-add").click();
-});
 
 for (const button of document.querySelectorAll(".app-section-button")) {
     button.addEventListener("click", () => {

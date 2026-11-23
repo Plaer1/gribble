@@ -3017,6 +3017,20 @@ static bool is_devtools_panel_tab(Tab const& tab)
     return tab.url().serialize().starts_with_bytes("about:devtools"sv);
 }
 
+// The title rides along in the panel URL so the tab picker can show the bound tab on first paint,
+// before any bridge round-trip completes.
+static Optional<URL::URL> devtools_panel_url(u64 target_view_id, StringView title)
+{
+    auto url = URL::Parser::basic_parse("about:devtools"sv);
+    if (!url.has_value())
+        return {};
+    if (target_view_id == 0)
+        return url;
+    if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}&title={}", target_view_id, URL::percent_encode(title)))); with_target.has_value())
+        return with_target;
+    return url;
+}
+
 // One lifecycle for DevTools: the toggle opens the panel tab, and closing the panel tab toggles DevTools
 // off. The flag keeps the disable-driven close from toggling a second time.
 static bool s_devtools_enabled = false;
@@ -3058,9 +3072,6 @@ void Application::did_enable_devtools() const
 
     // The panel opens as a new tab tiled to the right of the tab it will inspect.
     auto* previous_tab = m_active_window->current_tab();
-    auto panel_url = URL::Parser::basic_parse("about:devtools"sv);
-    if (!panel_url.has_value())
-        return;
     u64 target_view_id = 0;
     if (s_pending_inspector_view_id.has_value()) {
         target_view_id = *s_pending_inspector_view_id;
@@ -3068,10 +3079,17 @@ void Application::did_enable_devtools() const
     } else if (previous_tab && previous_tab->is_loaded()) {
         target_view_id = previous_tab->view().view_id();
     }
-    if (target_view_id != 0) {
-        if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}", target_view_id))); with_target.has_value())
-            panel_url = with_target.release_value();
-    }
+    String target_title;
+    m_active_window->for_each_tab([&](Tab& tab) {
+        if (target_title.is_empty() && tab.is_loaded() && tab.view().view_id() == target_view_id)
+            target_title = ak_string_from_qstring(tab.title());
+    });
+    if (target_title.is_empty() && previous_tab)
+        target_title = ak_string_from_qstring(previous_tab->title());
+
+    auto panel_url = devtools_panel_url(target_view_id, target_title);
+    if (!panel_url.has_value())
+        return;
 
     auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
     hook_panel_tab_for_auto_disable(panel_tab);
@@ -3119,19 +3137,18 @@ void Application::open_devtools_inspector(Optional<u64> target_view_id) const
 
     // Reuse the existing panel tab (never a second one): focus it and reload it to the Inspector landing
     // state — the Inspector tool tab active, bound to the target tab, no node preselected.
-    auto panel_url = URL::Parser::basic_parse("about:devtools"sv);
-    if (!panel_url.has_value())
-        return;
-    if (target != 0) {
-        if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}", target))); with_target.has_value())
-            panel_url = with_target.release_value();
-    }
-
+    String target_title;
     Tab* panel = nullptr;
     m_active_window->for_each_tab([&](Tab& tab) {
         if (!panel && is_devtools_panel_tab(tab))
             panel = &tab;
+        if (target_title.is_empty() && tab.is_loaded() && tab.view().view_id() == target)
+            target_title = ak_string_from_qstring(tab.title());
     });
+
+    auto panel_url = devtools_panel_url(target, target_title);
+    if (!panel_url.has_value())
+        return;
 
     if (panel) {
         if (auto index = m_active_window->tab_index(panel); index >= 0)
