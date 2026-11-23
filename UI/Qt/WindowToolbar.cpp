@@ -1444,11 +1444,18 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     leading_controls_layout->setContentsMargins(0, 0, 0, 0);
     leading_controls_layout->setSpacing(2);
     m_site_customizations_button = new SiteCustomizationsButton(m_location_leading_controls);
-    QObject::connect(m_site_customizations_button, &QToolButton::clicked, this, [this] {
+    m_site_customizations_button->on_section_clicked = [this](SiteCustomizationsButton::Section section) {
         if (m_tab && m_tab->is_loaded())
-            m_tab->show_site_customizations_popover(m_site_customizations_button);
-    });
+            m_tab->show_site_customizations_popover(m_site_customizations_button, section == SiteCustomizationsButton::Section::Styles);
+    };
     leading_controls_layout->addWidget(m_site_customizations_button);
+    // Empty grab space beside the compact icon so the pill area is easy to
+    // click and drag (resolves to ~2-3x the button's length in the common
+    // case; yields to the feedback button when that shows).
+    auto* leading_grab_gap = new QWidget(m_location_leading_controls);
+    leading_grab_gap->setObjectName("LadybirdLocationLeadingGrabGap");
+    leading_grab_gap->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    leading_controls_layout->addWidget(leading_grab_gap);
     if (m_feedback_button) {
         m_feedback_button->setParent(m_location_leading_controls);
         m_feedback_button->set_size({ 28, 22 });

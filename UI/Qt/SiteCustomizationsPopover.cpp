@@ -6,6 +6,8 @@
 
 #include <AK/StringView.h>
 #include <AK/LexicalPath.h>
+#include <QGraphicsOpacityEffect>
+#include <QVariantAnimation>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/SiteCustomizationsPopover.h>
@@ -767,6 +769,25 @@ void SiteCustomizationsPopover::update_chrome_style(QPalette const& palette)
     m_favicon->update();
     update();
     fit_to_page();
+}
+
+void SiteCustomizationsPopover::emphasize_section(bool styles)
+{
+    auto* section = styles ? m_styles_section : m_scripts_section;
+    if (!section)
+        return;
+    auto* effect = new QGraphicsOpacityEffect(section);
+    section->setGraphicsEffect(effect);
+    auto* pulse = new QVariantAnimation(effect);
+    pulse->setDuration(520);
+    pulse->setStartValue(1.0);
+    pulse->setKeyValueAt(0.5, 0.55);
+    pulse->setEndValue(1.0);
+    QObject::connect(pulse, &QVariantAnimation::finished, section, [section, pulse] {
+        section->setGraphicsEffect(nullptr);
+        pulse->deleteLater();
+    });
+    pulse->start();
 }
 
 }

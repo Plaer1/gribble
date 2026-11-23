@@ -33,6 +33,9 @@ public:
     void set_activity(u64 revision, String const& url, u32 executed_scripts, u32 active_styles, bool complete);
     void set_reload_required(bool, QString message = {});
     void update_chrome_style(QPalette const&);
+    // Briefly pulses the Scripts or Styles column so a half-click on the split
+    // icon visibly opens the matching side.
+    void emphasize_section(bool styles);
 
     Function<void(u64 offset)> on_request_page;
     // `enabled` is positive UI state; Tab performs the backend's disabled = !enabled mapping.

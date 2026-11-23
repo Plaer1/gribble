@@ -186,7 +186,7 @@ public:
     };
     void show_private_session_popover();
     void show_site_settings_popover(QWidget* anchor = nullptr);
-    void show_site_customizations_popover(QWidget* anchor = nullptr);
+    void show_site_customizations_popover(QWidget* anchor = nullptr, bool emphasize_styles = false);
     void update_site_customizations_activity_button();
     void refresh_site_settings_popover();
     void show_zoom_popover();

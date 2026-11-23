@@ -2188,7 +2188,7 @@ void Tab::update_site_customizations_activity_button()
     m_window->toolbar().set_site_customizations_activity(m_executed_script_count, m_active_style_count, supported, m_site_activity_complete);
 }
 
-void Tab::show_site_customizations_popover(QWidget* anchor)
+void Tab::show_site_customizations_popover(QWidget* anchor, bool emphasize_styles)
 {
     auto url = view().url().serialize();
     auto origin = view().permission_origin();
@@ -2284,6 +2284,7 @@ void Tab::show_site_customizations_popover(QWidget* anchor)
     m_site_customizations_popover->show();
     move_popover_below(*m_site_customizations_popover, *popover_anchor, PopoverAlignment::Leading);
     m_site_customizations_popover->raise();
+    m_site_customizations_popover->emphasize_section(emphasize_styles);
     if (supported) {
         m_site_customizations_popover->expect_page(0);
         auto request_id = ++m_site_customization_request_id;

@@ -7,6 +7,7 @@
 #include <UI/Qt/SiteCustomizationsButton.h>
 #include <UI/Qt/Theme.h>
 
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -22,7 +23,8 @@ SiteCustomizationsButton::SiteCustomizationsButton(QWidget* parent)
     setAutoRaise(true);
     setCursor(Qt::PointingHandCursor);
     setFocusPolicy(Qt::StrongFocus);
-    setFixedSize(38, 30);
+    // About as wide as the glyph's interior square (18px ink) plus breathing room.
+    setFixedSize(20, 30);
     setAccessibleName("Scripts and user CSS for this site");
     update_accessible_description();
 }
@@ -75,6 +77,12 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     style()->drawPrimitive(QStyle::PE_PanelButtonTool, &option, &painter, this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
+    // The glyph is painted in its historical 38-wide coordinate space and
+    // centered in the compact button here, so the paint geometry below is
+    // unchanged. Badges use real button coordinates and stay at the corners.
+    painter.save();
+    painter.translate((width() - glyph_paint_width) / 2.0, 0);
+
     auto script_active = m_site_supported && m_executed_scripts > 0;
     auto style_active = m_site_supported && m_active_styles > 0;
     auto script_ink = script_active ? colors.icon : colors.disabled;
@@ -124,6 +132,7 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     painter.drawLine(QPointF(20, 18), QPointF(27, 18));
     painter.drawLine(QPointF(19, 21), QPointF(26, 21));
     painter.restore();
+    painter.restore();
 
     auto script_badge = script_active ? Theme::accent_fill() : colors.toolbar;
     auto style_badge = style_active ? Theme::accent_fill() : colors.toolbar;
@@ -160,6 +169,19 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
         focus.backgroundColor = colors.field;
         style()->drawPrimitive(QStyle::PE_FrameFocusRect, &focus, &painter, this);
     }
+}
+
+void SiteCustomizationsButton::mouseReleaseEvent(QMouseEvent* event)
+{
+    if (event->button() == Qt::LeftButton && rect().contains(event->pos()) && on_section_clicked) {
+        // The glyph is split along x + y = 35 in its paint coordinate space:
+        // the upper-left triangle is the Scripts half, the lower-right the
+        // Styles half.
+        auto glyph_x = event->position().x() - (width() - glyph_paint_width) / 2.0;
+        on_section_clicked(glyph_x + event->position().y() < 35.0 ? Section::Scripts : Section::Styles);
+        return;
+    }
+    QToolButton::mouseReleaseEvent(event);
 }
 
 }
