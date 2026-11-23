@@ -2097,10 +2097,22 @@ void WindowToolbar::set_all_tabs_button(QWidget* button, bool visible)
             auto* layout = qobject_cast<QBoxLayout*>(m_toolbar->layout());
             VERIFY(layout);
             auto index = m_menu_button ? layout->indexOf(m_menu_button) : layout->indexOf(m_downloads_button) + 1;
-            layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
+            if (!m_all_tabs_button_gap) {
+                m_all_tabs_button_gap = new QWidget(m_toolbar);
+                m_all_tabs_button_gap->setObjectName("LadybirdAllTabsButtonGap");
+                m_all_tabs_button_gap->setFixedWidth(24);
+            }
+            layout->insertWidget(max(0, index), m_all_tabs_button_gap, 0, Qt::AlignVCenter);
+            layout->insertWidget(max(0, index + 1), button, 0, Qt::AlignVCenter);
         } else if (m_field_row_layout) {
             auto index = m_menu_button ? m_field_row_layout->indexOf(m_menu_button) : m_field_row_layout->indexOf(m_search_field_container) + 1;
-            m_field_row_layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
+            if (!m_all_tabs_button_gap) {
+                m_all_tabs_button_gap = new QWidget(m_toolbar);
+                m_all_tabs_button_gap->setObjectName("LadybirdAllTabsButtonGap");
+                m_all_tabs_button_gap->setFixedWidth(24);
+            }
+            m_field_row_layout->insertWidget(max(0, index), m_all_tabs_button_gap, 0, Qt::AlignVCenter);
+            m_field_row_layout->insertWidget(max(0, index + 1), button, 0, Qt::AlignVCenter);
         }
         button->show();
         return;
@@ -2111,6 +2123,10 @@ void WindowToolbar::set_all_tabs_button(QWidget* button, bool visible)
             m_all_tabs_button->parentWidget()->layout()->removeWidget(m_all_tabs_button);
         m_all_tabs_button->hide();
     }
+    if (m_all_tabs_button_gap && m_all_tabs_button_gap->parentWidget() && m_all_tabs_button_gap->parentWidget()->layout()) {
+        m_all_tabs_button_gap->parentWidget()->layout()->removeWidget(m_all_tabs_button_gap);
+        m_all_tabs_button_gap->hide();
+    }
     m_all_tabs_button = button;
     if (!button)
         return;
@@ -2119,6 +2135,10 @@ void WindowToolbar::set_all_tabs_button(QWidget* button, bool visible)
             if (auto* controls_layout = m_window_controls->layout())
                 controls_layout->removeWidget(button);
             button->setParent(m_toolbar);
+        }
+        if (m_all_tabs_button_gap && m_all_tabs_button_gap->parentWidget() && m_all_tabs_button_gap->parentWidget()->layout()) {
+            m_all_tabs_button_gap->parentWidget()->layout()->removeWidget(m_all_tabs_button_gap);
+            m_all_tabs_button_gap->hide();
         }
         button->hide();
         return;

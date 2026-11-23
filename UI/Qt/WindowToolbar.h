@@ -173,6 +173,8 @@ private:
     QHBoxLayout* m_field_row_layout { nullptr };
     QPointer<QWidget> m_menu_button;
     QPointer<QWidget> m_all_tabs_button;
+    // Empty padding between the address field and the all-tabs button.
+    QPointer<QWidget> m_all_tabs_button_gap;
     QWidget* m_search_field_container { nullptr };
     QWidget* m_menu_drag_region { nullptr };
     QLineEdit* m_search_field { nullptr };
