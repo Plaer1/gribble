@@ -34,6 +34,7 @@ add_library(ladybird_impl STATIC
     BrowserWindow.cpp
     BrowserCommandDispatcher.cpp
     ChromeStyle.cpp
+    CloseFade.cpp
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
     DashboardMemoryDiagnostics.cpp

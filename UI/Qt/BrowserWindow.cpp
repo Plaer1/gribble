@@ -38,6 +38,7 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/CloseFade.h>
 #include <UI/Qt/DevToolsBanner.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
@@ -7937,6 +7938,10 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         event->ignore();
         return;
     }
+
+    // Cover the tab-strip teardown flash: fade the window to black before any
+    // views are torn down. Look and duration come from the CloseFade seam.
+    run_close_fade(*this);
 
     Vector<Function<void()>> close_requests;
     for_each_tab([&](auto& tab) {
