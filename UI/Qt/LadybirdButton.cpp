@@ -34,7 +34,7 @@ static constexpr qreal TILE_LEADING_PADDING = 7;
 static constexpr qreal TILE_TRAILING_PADDING = 6;
 static constexpr qreal MARK_CHEVRON_GAP = 3;
 static constexpr qreal LOGOMARK_WIDTH = 26;
-static constexpr qreal LOGOMARK_HEIGHT = LOGOMARK_WIDTH * 106.0 / 208.0;
+static constexpr qreal LOGOMARK_HEIGHT = LOGOMARK_WIDTH * 473.0 / 1158.0;
 static constexpr QSizeF LOGOMARK_SIZE { LOGOMARK_WIDTH, LOGOMARK_HEIGHT };
 static constexpr qreal PRIVATE_GLYPH_SIZE = 20;
 static constexpr qreal CHEVRON_SIZE = 10;
@@ -48,13 +48,14 @@ static qreal mark_width(WebView::IsPrivate is_private)
     return is_private == WebView::IsPrivate::Yes ? PRIVATE_GLYPH_SIZE : LOGOMARK_SIZE.width();
 }
 
-// Keep the original silver shading, including the front/back crossings, and let QPainter scale the source directly.
+// Keep the original silver shading, including the front/back crossings, and let
+// QIcon's SVG engine render the aviator artwork crisply at any scale.
 static void paint_gribble_glasses(QPainter& painter, QRectF const& rect)
 {
-    static QImage const glasses { ":/Icons/gribble-glasses.png" };
+    static QIcon const aviators { ":/Icons/gribble-aviators.svg" };
     painter.save();
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.drawImage(rect, glasses);
+    aviators.paint(&painter, rect.toRect(), Qt::AlignCenter);
     painter.restore();
 }
 
