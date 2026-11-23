@@ -54,38 +54,11 @@ Optional<size_t> TileHost::index_of(Tab const& tab) const
     return {};
 }
 
-Optional<size_t> TileHost::depth_of_pane(size_t pane_index) const
-{
-    if (!m_root_node.has_value())
-        return {};
-    Optional<size_t> found_depth;
-    auto find_depth = [&](auto&& self, u32 node_index, size_t depth) -> void {
-        if (node_index >= m_nodes.size() || found_depth.has_value())
-            return;
-        auto const& node = m_nodes[node_index];
-        if (node.pane_index.has_value()) {
-            if (node.pane_index.value() == pane_index)
-                found_depth = depth;
-            return;
-        }
-        if (node.first_child.has_value())
-            self(self, node.first_child.value(), depth + 1);
-        if (node.second_child.has_value())
-            self(self, node.second_child.value(), depth + 1);
-    };
-    find_depth(find_depth, m_root_node.value(), 0);
-    return found_depth;
-}
-
 bool TileHost::can_split_tab(Tab const& tab) const
 {
-    if (m_panes.size() >= 4)
+    if (m_panes.size() >= MAX_PANES)
         return false;
-    auto pane_index = index_of(tab);
-    if (!pane_index.has_value())
-        return false;
-    auto depth = depth_of_pane(pane_index.value());
-    return depth.has_value() && depth.value() < 2;
+    return index_of(tab).has_value();
 }
 
 Vector<SessionTabId> TileHost::visible_tab_ids() const
@@ -136,7 +109,7 @@ QRect TileHost::pane_rect(Tab const& tab) const
 
 bool TileHost::add_tab(Tab& tab, Qt::Orientation orientation, Tab* split_target)
 {
-    if (contains(tab) || m_panes.size() >= 4 || !tab.session_tab_id().has_value())
+    if (contains(tab) || m_panes.size() >= MAX_PANES || !tab.session_tab_id().has_value())
         return false;
     if (!tab.is_loaded() || tab.view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed)
         return false;
@@ -236,15 +209,6 @@ bool TileHost::add_tab(Tab& tab, Qt::Orientation orientation, Tab* split_target)
         };
         find_target_leaf(find_target_leaf, m_root_node.value());
         if (!target_node.has_value()) {
-            QObject::disconnect(m_panes.last().title_connection);
-            QObject::disconnect(m_panes.last().favicon_connection);
-            tab.restore_view_from_tile();
-            delete pane_container;
-            m_panes.take_last();
-            return false;
-        }
-        auto target_depth = depth_of_pane(target_pane_index.value());
-        if (!target_depth.has_value() || target_depth.value() >= 2) {
             QObject::disconnect(m_panes.last().title_connection);
             QObject::disconnect(m_panes.last().favicon_connection);
             tab.restore_view_from_tile();
@@ -413,7 +377,7 @@ void TileHost::set_title_bars_visible(bool visible)
 
 WebView::TabModelStackSnapshotTiling TileHost::tiling_snapshot() const
 {
-    VERIFY(m_root_node.has_value() && m_panes.size() >= 2 && m_panes.size() <= 4);
+    VERIFY(m_root_node.has_value() && m_panes.size() >= 2 && m_panes.size() <= MAX_PANES);
     VERIFY(m_focused_tab && m_focused_tab->session_tab_id().has_value());
     WebView::TabModelStackSnapshotTiling tiling;
     tiling.focused_tab = *m_focused_tab->session_tab_id();
@@ -443,7 +407,7 @@ WebView::TabModelStackSnapshotTiling TileHost::tiling_snapshot() const
 
 bool TileHost::restore_layout(WebView::TabModelStackSnapshotTiling const& tiling, Function<Tab*(SessionTabId)> const& resolve_tab)
 {
-    if (tiling.nodes.size() < 3 || tiling.nodes.size() > 7 || tiling.root_node >= tiling.nodes.size())
+    if (tiling.nodes.size() < 3 || tiling.nodes.size() > WebView::TabModelStackSnapshotTiling::maximum_nodes || tiling.root_node >= tiling.nodes.size())
         return false;
     clear();
     HashMap<SessionTabId, size_t> pane_by_id;
@@ -511,7 +475,7 @@ bool TileHost::restore_layout(WebView::TabModelStackSnapshotTiling const& tiling
         });
         pane_by_id.set(node.tab.value(), pane_index);
     }
-    if (m_panes.size() < 2 || m_panes.size() > 4 || !pane_by_id.contains(tiling.focused_tab)) {
+    if (m_panes.size() < 2 || m_panes.size() > MAX_PANES || !pane_by_id.contains(tiling.focused_tab)) {
         clear();
         return false;
     }
@@ -520,7 +484,7 @@ bool TileHost::restore_layout(WebView::TabModelStackSnapshotTiling const& tiling
     HashMap<u32, bool> visited_nodes;
     HashMap<size_t, bool> restored_panes;
     auto restore_node = [&](auto&& self, u32 index, size_t depth) -> Optional<u32> {
-        if (index >= tiling.nodes.size() || depth > 2 || visited_nodes.contains(index))
+        if (index >= tiling.nodes.size() || depth > WebView::TabModelStackSnapshotTiling::maximum_depth || visited_nodes.contains(index))
             return {};
         visited_nodes.set(index, true);
         auto const& saved = tiling.nodes[index];

@@ -277,6 +277,7 @@ static constexpr auto OPEN_LINKS_IN_BACKGROUND_KEY = "openLinksInBackground"sv;
 static constexpr auto KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY = "keepWindowOpenOnLastTab"sv;
 static constexpr auto CONFIRM_CLOSE_TABS_KEY = "confirmCloseTabs"sv;
 static constexpr auto CONFIRM_CLOSE_TAB_THRESHOLD_KEY = "confirmCloseTabThreshold"sv;
+static constexpr auto CONFIRM_TILE_GROWTH_KEY = "confirmTileGrowth"sv;
 static constexpr auto LEAF_DOUBLE_CLICK_ACTION_KEY = "leafDoubleClickAction"sv;
 static constexpr auto INLINE_ADDRESS_EDITING_KEY = "inlineAddressEditing"sv;
 static constexpr auto STARTUP_SETTINGS_KEY = "startup"sv;
@@ -1046,7 +1047,7 @@ static bool is_known_tab_settings_key(StringView key)
         STACKING_ENABLED_KEY, STACKING_DROP_DELAY_MS_KEY, OPEN_NEW_TABS_IN_CURRENT_STACK_KEY,
         ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, CLOSE_TAB_ACTIVATION_POLICY_KEY, FOCUS_PAGE_ON_NEW_TAB_KEY,
         NEW_TAB_POSITION_KEY, DUPLICATE_TAB_POSITION_KEY, OPEN_LINKS_IN_BACKGROUND_KEY, KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY,
-        CONFIRM_CLOSE_TABS_KEY, CONFIRM_CLOSE_TAB_THRESHOLD_KEY, LEAF_DOUBLE_CLICK_ACTION_KEY, INLINE_ADDRESS_EDITING_KEY,
+        CONFIRM_CLOSE_TABS_KEY, CONFIRM_CLOSE_TAB_THRESHOLD_KEY, CONFIRM_TILE_GROWTH_KEY, LEAF_DOUBLE_CLICK_ACTION_KEY, INLINE_ADDRESS_EDITING_KEY,
         VERTICAL_TABS_ENABLED_KEY, VERTICAL_TABS_EXPANDED_KEY, VERTICAL_TABS_EXPAND_ON_HOVER_KEY,
         VERTICAL_TABS_POSITION_KEY, VERTICAL_TABS_EXPANDED_WIDTH_KEY, EVERYTHING_IN_SIDEBAR_KEY,
         TAB_STACK_PRESENTATION_KEY, AUTOMATIC_HIBERNATION_ENABLED_KEY, AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY,
@@ -2088,6 +2089,7 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY, m_tab_settings.keep_window_open_on_last_tab);
     tab_settings.set(CONFIRM_CLOSE_TABS_KEY, m_tab_settings.confirm_close_tabs);
     tab_settings.set(CONFIRM_CLOSE_TAB_THRESHOLD_KEY, m_tab_settings.confirm_close_tab_threshold);
+    tab_settings.set(CONFIRM_TILE_GROWTH_KEY, m_tab_settings.confirm_tile_growth);
     tab_settings.set(LEAF_DOUBLE_CLICK_ACTION_KEY, leaf_double_click_action_to_string(m_tab_settings.leaf_double_click_action));
     tab_settings.set(REMOVE_TAB_SPACING_MAXIMIZED_KEY, m_tab_settings.remove_tab_spacing_maximized);
     tab_settings.set(ALIGN_NEXT_CLOSE_BUTTON_KEY, m_tab_settings.align_next_close_button);
@@ -2856,6 +2858,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
         tab_settings.confirm_close_tabs = *confirm;
     if (auto threshold = settings.as_object().get_integer<u16>(CONFIRM_CLOSE_TAB_THRESHOLD_KEY); threshold.has_value())
         tab_settings.confirm_close_tab_threshold = clamp(*threshold, static_cast<u16>(1), static_cast<u16>(9999));
+    if (auto confirm_tiles = settings.as_object().get_bool(CONFIRM_TILE_GROWTH_KEY); confirm_tiles.has_value())
+        tab_settings.confirm_tile_growth = *confirm_tiles;
     if (auto action = settings.as_object().get_string(LEAF_DOUBLE_CLICK_ACTION_KEY); action.has_value()) {
         if (auto parsed = leaf_double_click_action_from_string(*action); parsed.has_value())
             tab_settings.leaf_double_click_action = *parsed;

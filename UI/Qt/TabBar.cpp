@@ -44,6 +44,7 @@
 #include <UI/Qt/WindowControlsReveal.h>
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QContextMenuEvent>
 #include <QCursor>
 #include <QDataStream>
@@ -67,6 +68,7 @@
 #include <QLinearGradient>
 #include <QMenuBar>
 #include <QMimeData>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
@@ -2723,7 +2725,8 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
     auto tile_drop_orientation = s_pending_tile_drop_orientation;
 
     if (tile_drop_target && dragged_tab && action == Qt::MoveAction) {
-        if (!tile_drop_target->add_tab_to_tile_group(*dragged_tab, tile_drop_orientation, tile_split_target))
+        bool declined_by_user = false;
+        if (!tile_drop_target->add_tab_to_tile_group(*dragged_tab, tile_drop_orientation, tile_split_target, &declined_by_user) && !declined_by_user)
             if (auto* target_window = qobject_cast<BrowserWindow*>(tile_drop_target->window()))
                 target_window->statusBar()->showMessage("The selected page could not be added to split view", 6000);
     }
@@ -4369,7 +4372,7 @@ bool TabWidget::can_add_tab_to_tile_group(Tab const& tab, Tab const* split_targe
 
 bool TabWidget::can_add_tab_to_tile_group(SessionTabId tab_id, Tab const* split_target) const
 {
-    if (tab_id <= 0 || visible_tile_tab_ids().contains_slow(tab_id) || m_tab_bar->count() <= 1 || !m_tile_host || m_tile_host->tile_count() >= 4)
+    if (tab_id <= 0 || visible_tile_tab_ids().contains_slow(tab_id) || m_tab_bar->count() <= 1 || !m_tile_host || m_tile_host->tile_count() >= TileHost::MAX_PANES)
         return false;
     if (m_tile_host->tile_count() < 2)
         return true;
@@ -4466,10 +4469,37 @@ Optional<SessionTabId> TabWidget::focused_tile_tab_id() const
     return m_tile_host ? m_tile_host->focused_tab_id() : Optional<SessionTabId> {};
 }
 
-bool TabWidget::add_tab_to_tile_group(Tab& tab, Qt::Orientation orientation, Tab* split_target)
+bool TabWidget::add_tab_to_tile_group(Tab& tab, Qt::Orientation orientation, Tab* split_target, bool* declined_by_user)
 {
     if (!can_add_tab_to_tile_group(tab, split_target) || !m_tile_materializer)
         return false;
+
+    // Growing past the warning threshold is deliberate for some setups; ask unless the user has said not to.
+    constexpr size_t tile_growth_warning_threshold = 20;
+    if (m_tile_host && m_tile_host->tile_count() + 1 > tile_growth_warning_threshold) {
+        auto const& tab_settings = Application::settings().tab_settings();
+        if (tab_settings.confirm_tile_growth) {
+            auto* confirmation = new QMessageBox(QMessageBox::Question, QStringLiteral("Tile Tabs"),
+                qformatted("This tiles {} tabs at once in one split view. Tile anyway?", m_tile_host->tile_count() + 1),
+                QMessageBox::Yes | QMessageBox::Cancel, this);
+            confirmation->setDefaultButton(QMessageBox::Cancel);
+            auto* never_ask_again = new QCheckBox(QStringLiteral("Never ask me again"));
+            confirmation->setCheckBox(never_ask_again);
+            auto response = confirmation->exec();
+            auto disable_future_confirmations = never_ask_again->isChecked();
+            delete confirmation;
+            if (disable_future_confirmations) {
+                auto updated_tab_settings = Application::settings().tab_settings();
+                updated_tab_settings.confirm_tile_growth = false;
+                Application::settings().set_tab_settings(updated_tab_settings);
+            }
+            if (response != QMessageBox::Yes) {
+                if (declined_by_user)
+                    *declined_by_user = true;
+                return false;
+            }
+        }
+    }
 
     auto resolve_live_tab = [this](Tab* candidate) -> Tab* {
         if (!candidate || !candidate->session_tab_id().has_value())
@@ -5240,9 +5270,9 @@ bool TabWidget::handle_tile_drag_event(QObject* watched, QEvent* event)
         update_tile_drop_hint({}, Qt::Horizontal, false);
         if (is_drop) {
             s_pending_tile_drop_rejected = true;
-            auto message = m_tile_host->tile_count() >= 4
-                ? "Split view is limited to four panes"
-                : "That pane has reached the maximum split depth; drop on a shallower pane to add another tab";
+            auto message = m_tile_host->tile_count() >= TileHost::MAX_PANES
+                ? qformatted("Split view is limited to {} panes", TileHost::MAX_PANES)
+                : QStringLiteral("That pane could not take another split tab");
             target_window->statusBar()->showMessage(message, 6000);
         }
         drop_event->acceptProposedAction();

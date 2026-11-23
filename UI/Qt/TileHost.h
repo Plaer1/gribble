@@ -36,6 +36,9 @@ public:
     explicit TileHost(TabWidget&, QWidget* parent = nullptr);
     virtual ~TileHost() override;
 
+    // How many panes one tile host holds; the split tree's shape is unbounded below this count.
+    static constexpr size_t MAX_PANES = WebView::TabModelStackSnapshotTiling::maximum_panes;
+
     bool contains(Tab const&) const;
     size_t tile_count() const { return m_panes.size(); }
     bool can_split_tab(Tab const&) const;
@@ -89,7 +92,6 @@ private:
     };
 
     Optional<size_t> index_of(Tab const&) const;
-    Optional<size_t> depth_of_pane(size_t pane_index) const;
     QWidget* build_widget(u32);
     void rebuild_widgets();
     void destroy_tree_widgets();

@@ -60,6 +60,7 @@
 #endif
 #include <UI/Qt/TabWindowDragRegistry.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/TileHost.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WindowControlButton.h>
 
@@ -720,10 +721,10 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                     if (is_drop) {
                         auto visible_tiles = m_tabs_container->visible_tile_tab_ids();
                         auto message = visible_tiles.contains_slow(id)
-                            ? "That tab is already in split view"
-                            : visible_tiles.size() >= 4
-                            ? "Split view is limited to four panes"
-                            : "That pane has reached the maximum split depth; drop on a shallower pane to add another tab";
+                            ? QStringLiteral("That tab is already in split view")
+                            : visible_tiles.size() >= TileHost::MAX_PANES
+                            ? qformatted("Split view is limited to {} panes", TileHost::MAX_PANES)
+                            : QStringLiteral("That pane could not take another split tab");
                         statusBar()->showMessage(message, 6000);
                     }
                     return true;
@@ -743,7 +744,8 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                         return true;
                     }
                 }
-                if (!m_tabs_container->add_tab_to_tile_group(*source_tab, target->orientation, target_tab))
+                bool declined_by_user = false;
+                if (!m_tabs_container->add_tab_to_tile_group(*source_tab, target->orientation, target_tab, &declined_by_user) && !declined_by_user)
                     statusBar()->showMessage("That pane could not be split at its current size", 6000);
                 return true;
         });
@@ -4183,11 +4185,11 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     split_above_below->setEnabled(can_split_tab);
     if (!can_split_tab && tile_tab) {
         auto visible_panes = m_tabs_container->visible_tile_tab_ids();
-        auto reason = visible_panes.size() >= 4
-            ? "Split view is limited to four panes"
+        auto reason = visible_panes.size() >= TileHost::MAX_PANES
+            ? qformatted("Split view is limited to {} panes", TileHost::MAX_PANES)
             : visible_panes.size() >= 2
-            ? "The focused pane is at maximum split depth; focus a shallower pane first"
-            : "Open another tab before adding a split pane";
+            ? QStringLiteral("That pane could not take another split tab")
+            : QStringLiteral("Open another tab before adding a split pane");
         split_side_by_side->setToolTip(reason);
         split_above_below->setToolTip(reason);
     }
@@ -4305,7 +4307,8 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
             statusBar()->showMessage("This tab could not be safely loaded for split view", 5000);
         } else {
             auto orientation = selected == split_side_by_side ? Qt::Horizontal : Qt::Vertical;
-            if (!m_tabs_container->add_tab_to_tile_group(*current, orientation))
+            bool declined_by_user = false;
+            if (!m_tabs_container->add_tab_to_tile_group(*current, orientation, nullptr, &declined_by_user) && !declined_by_user)
                 statusBar()->showMessage("This tab or its target pane could not be safely loaded for split view", 5000);
         }
     } else if (selected == remove_from_split && current_tab_is_present()) {

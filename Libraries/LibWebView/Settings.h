@@ -236,6 +236,7 @@ struct TabSettings {
     bool keep_window_open_on_last_tab { true };
     bool confirm_close_tabs { true };
     u16 confirm_close_tab_threshold { 10 };
+    bool confirm_tile_growth { true };
     LeafDoubleClickAction leaf_double_click_action { LeafDoubleClickAction::Rename };
     bool vertical_tabs_enabled { false };
     bool vertical_tabs_expanded { true };

@@ -684,7 +684,7 @@ static ErrorOr<void> validate_stack_snapshot(TabModelStackSnapshot const& snapsh
     if (snapshot.tiling.has_value()) {
         auto const& tiling = snapshot.tiling.value();
         if (snapshot.version < 2 || tiling.version != TabModelStackSnapshotTiling::current_version
-            || tiling.nodes.size() < 3 || tiling.nodes.size() > 7 || tiling.root_node >= tiling.nodes.size())
+            || tiling.nodes.size() < 3 || tiling.nodes.size() > TabModelStackSnapshotTiling::maximum_nodes || tiling.root_node >= tiling.nodes.size())
             return invalid_snapshot();
         struct PendingTileNode {
             u32 index;
@@ -695,7 +695,7 @@ static ErrorOr<void> validate_stack_snapshot(TabModelStackSnapshot const& snapsh
         HashMap<SessionTabId, bool> tiled_tabs;
         while (!pending.is_empty()) {
             auto current = pending.take_last();
-            if (current.index >= tiling.nodes.size() || current.depth > 2 || visited_nodes.contains(current.index))
+            if (current.index >= tiling.nodes.size() || current.depth > TabModelStackSnapshotTiling::maximum_depth || visited_nodes.contains(current.index))
                 return invalid_snapshot();
             visited_nodes.set(current.index, true);
             auto const& node = tiling.nodes[current.index];
@@ -714,7 +714,7 @@ static ErrorOr<void> validate_stack_snapshot(TabModelStackSnapshot const& snapsh
             pending.append({ node.second_child.value(), current.depth + 1 });
             pending.append({ node.first_child.value(), current.depth + 1 });
         }
-        if (visited_nodes.size() != tiling.nodes.size() || tiled_tabs.size() < 2 || tiled_tabs.size() > 4 || !tiled_tabs.contains(tiling.focused_tab))
+        if (visited_nodes.size() != tiling.nodes.size() || tiled_tabs.size() < 2 || tiled_tabs.size() > TabModelStackSnapshotTiling::maximum_panes || !tiled_tabs.contains(tiling.focused_tab))
             return invalid_snapshot();
     }
     return {};
@@ -949,7 +949,7 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
         tiling.version = tiling_version.value();
         tiling.focused_tab = focused_tab;
         auto decode_node = [&](auto&& self, JsonValue const& value, size_t depth) -> ErrorOr<u32> {
-            if (!value.is_object() || depth > 2 || tiling.nodes.size() >= 7)
+            if (!value.is_object() || depth > TabModelStackSnapshotTiling::maximum_depth || tiling.nodes.size() >= TabModelStackSnapshotTiling::maximum_nodes)
                 return invalid_snapshot();
             auto const& object = value.as_object();
             auto node_index = static_cast<u32>(tiling.nodes.size());

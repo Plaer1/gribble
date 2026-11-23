@@ -391,7 +391,7 @@ public:
     bool can_add_tab_to_tile_group(SessionTabId, Tab const* split_target = nullptr) const;
     Optional<TileDropTarget> tile_drop_target_at(QPoint global_position, Optional<SessionTabId> dragged_tab = {}) const;
     bool is_tiled(Tab const&) const;
-    bool add_tab_to_tile_group(Tab&, Qt::Orientation = Qt::Horizontal, Tab* split_target = nullptr);
+    bool add_tab_to_tile_group(Tab&, Qt::Orientation = Qt::Horizontal, Tab* split_target = nullptr, bool* declined_by_user = nullptr);
     bool untile_tab(Tab&);
     void clear_tile_layout();
     Optional<WebView::TabModelStackSnapshotTiling> tile_layout_snapshot() const;

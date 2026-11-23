@@ -90,6 +90,10 @@ struct WEBVIEW_API TabModelStackSnapshotTileNode {
 
 struct WEBVIEW_API TabModelStackSnapshotTiling {
     static constexpr u32 current_version = 1;
+    // A tile host holds up to this many panes; its binary split tree has at most (2 * panes) - 1 nodes and that depth.
+    static constexpr size_t maximum_panes = 64;
+    static constexpr size_t maximum_nodes = (2 * maximum_panes) - 1;
+    static constexpr size_t maximum_depth = maximum_panes - 1;
     u32 version { current_version };
     SessionTabId focused_tab { 0 };
     u32 root_node { 0 };
