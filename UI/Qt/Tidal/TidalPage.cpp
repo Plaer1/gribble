@@ -28,7 +28,8 @@ namespace Ladybird {
 
 using namespace Qt::StringLiterals;
 
-static constexpr auto gribble_client_id = "kBBA3lxkbnPS1HET";
+// BYO developer registration only. No client id or secret is bundled; the user
+// supplies their own developer.tidal.com credentials through the Settings panel.
 static constexpr auto default_redirect = "http://127.0.0.1:18476/tidal/callback";
 static constexpr int visualization_protocol_version = 1;
 static constexpr int visualization_visibility_interval_ms = 250;
@@ -59,11 +60,16 @@ static Optional<URL::URL> from_qurl(QUrl const& url)
     return URL::Parser::basic_parse(byte_view(bytes));
 }
 
-static bool valid_client_configuration(QString const& client_id, QString const& redirect, QUrl const& redirect_url)
+static bool valid_client_id(QString const& client_id)
 {
     static QRegularExpression const id_pattern(u"^[A-Za-z0-9._-]{1,128}$"_s);
+    return id_pattern.match(client_id).hasMatch();
+}
+
+static bool valid_redirect(QString const& redirect, QUrl const& redirect_url)
+{
     static QRegularExpression const redirect_pattern(u"^http://127\\.0\\.0\\.1:[1-9][0-9]{0,4}/[A-Za-z0-9_/-]+$"_s);
-    return id_pattern.match(client_id).hasMatch() && redirect_pattern.match(redirect).hasMatch()
+    return redirect_pattern.match(redirect).hasMatch()
         && redirect_url.isValid() && redirect_url.port() >= 1024 && redirect_url.port() <= 65535;
 }
 
@@ -78,16 +84,20 @@ public:
         if (!m_config.fixtureMode) {
             auto& settings = TidalRoute::settings();
             m_config.profileSettingsFile = settings.fileName();
-            auto client_id = settings.value(u"clientId"_s).toString();
-            auto redirect = settings.value(u"redirectUri"_s).toString();
+            auto client_id = settings.value(u"clientId"_s).toString().trimmed();
+            auto client_secret = settings.value(u"clientSecret"_s).toString();
+            auto redirect = settings.value(u"redirectUri"_s).toString().trimmed();
             QUrl redirect_url(redirect, QUrl::StrictMode);
-            if (valid_client_configuration(client_id, redirect, redirect_url)) {
-                m_config.clientId = move(client_id);
-                m_config.redirectUri = move(redirect_url);
-            } else {
-                m_config.clientId = QString::fromLatin1(gribble_client_id);
+            // BYO developer registration: only a stored, well-formed client id is
+            // used. Empty is a valid state (no credentials bundled). The secret is
+            // stored for token requests and never echoed back to the UI.
+            if (valid_client_id(client_id))
+                m_config.clientId = client_id;
+            m_config.clientSecret = client_secret;
+            if (valid_redirect(redirect, redirect_url))
+                m_config.redirectUri = redirect_url;
+            else
                 m_config.redirectUri = QUrl(QString::fromLatin1(default_redirect));
-            }
             m_visualization_enabled = settings.value(u"visualizationEnabled"_s, false).toBool();
         }
         m_provider.configure(m_config);
@@ -180,6 +190,9 @@ public:
         account.insert(u"visualizationEnabled"_s, m_visualization_enabled);
         account.insert(u"clientId"_s, m_config.clientId);
         account.insert(u"redirectUri"_s, m_config.redirectUri.toString());
+        // Never echo the secret back; only whether one is stored (for the
+        // write-only field's masked placeholder).
+        account.insert(u"hasClientSecret"_s, !m_config.clientSecret.isEmpty());
         return account;
     }
 
@@ -296,8 +309,10 @@ public:
                 return;
             }
             auto client_id = args.value(u"clientId"_s).toString().trimmed();
+            auto client_secret = args.value(u"clientSecret"_s).toString();
+            auto clear_secret = args.value(u"clearSecret"_s).toBool();
             auto redirect = args.value(u"redirectUri"_s).toString().trimmed();
-            if (!configure(client_id, redirect)) {
+            if (!configure(client_id, client_secret, redirect, clear_secret)) {
                 reject(u"settings"_s, u"Enter the public client ID and the registered 127.0.0.1 HTTP callback with a port and path."_s);
                 return;
             }
@@ -399,21 +414,37 @@ private:
         bool resolver { false };
     };
 
-    bool configure(QString const& client_id, QString const& redirect)
+    bool configure(QString const& client_id, QString const& client_secret, QString const& redirect, bool clear_secret)
     {
         if (m_config.fixtureMode)
             return true;
-        QUrl redirect_url(redirect, QUrl::StrictMode);
-        if (!valid_client_configuration(client_id, redirect, redirect_url))
+        // Empty id is a valid (cleared) state. Non-empty values must be
+        // well-formed. The secret is write-only: blank keeps the stored value,
+        // a value replaces it, and clear_secret removes it.
+        auto const id = client_id.trimmed();
+        if (!id.isEmpty() && !valid_client_id(id))
             return false;
+        auto const redirect_text = redirect.trimmed();
+        QUrl redirect_url(redirect_text, QUrl::StrictMode);
+        if (!redirect_text.isEmpty() && !valid_redirect(redirect_text, redirect_url))
+            return false;
+        if (redirect_text.isEmpty())
+            redirect_url = QUrl(QString::fromLatin1(default_redirect));
+        QString secret = m_config.clientSecret;
+        if (clear_secret)
+            secret = {};
+        else if (!client_secret.isEmpty())
+            secret = client_secret;
         auto& settings = TidalRoute::settings();
-        settings.setValue(u"clientId"_s, client_id);
-        settings.setValue(u"redirectUri"_s, redirect);
+        settings.setValue(u"clientId"_s, id);
+        settings.setValue(u"clientSecret"_s, secret);
+        settings.setValue(u"redirectUri"_s, redirect_url.toString());
         settings.sync();
         if (settings.status() != QSettings::NoError)
             return false;
         stop();
-        m_config.clientId = client_id;
+        m_config.clientId = id;
+        m_config.clientSecret = secret;
         m_config.redirectUri = redirect_url;
         m_provider.configure(m_config);
         m_provider.restoreRememberedAccount();

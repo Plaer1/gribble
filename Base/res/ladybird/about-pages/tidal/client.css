@@ -168,12 +168,19 @@ h2 { margin-bottom: 0; font-size: 1.08rem; }
 .queue { border-left: 1px solid var(--music-edge); }
 #account-status, #queue-summary { margin: .6rem 0 .85rem; }
 .connection-options { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem 1rem; }
-#advanced-connection { margin-top: .8rem; padding-top: .65rem; border-top: 1px solid var(--music-edge); }
-#advanced-connection summary { width: fit-content; cursor: pointer; color: var(--music-muted); font-weight: 620; }
-#advanced-connection summary:focus-visible { outline: 2px solid var(--music-focus); outline-offset: 3px; }
-#connection-form { display: flex; align-items: end; flex-wrap: wrap; gap: .7rem; margin-top: .65rem; }
-#connection-form label { display: grid; gap: .25rem; }
-#connection-form label:nth-child(2) { flex: 1; min-width: min(18rem, 100%); }
+.settings-block { margin-top: .9rem; padding-top: .8rem; border-top: 1px solid var(--music-edge); }
+.settings-block:first-of-type { margin-top: .35rem; padding-top: 0; border-top: 0; }
+.settings-block h3 { margin: 0 0 .55rem; font-size: .95rem; color: var(--music-text); }
+.settings-form label { display: grid; gap: .25rem; margin: .55rem 0; max-width: 30rem; }
+.settings-form input {
+    padding: .45rem .6rem; border: 1px solid var(--music-edge); border-radius: var(--panel-radius);
+    background: var(--music-bg); color: var(--music-text); font: inherit;
+}
+.settings-form input:focus-visible { outline: 2px solid var(--music-focus); outline-offset: 2px; }
+.secret-stored { display: flex; align-items: center; gap: .8rem; margin: .35rem 0 .15rem; color: var(--music-muted); font-size: .86rem; }
+.secret-stored button { color: var(--danger); }
+.settings-note { margin: .55rem 0 0; color: var(--music-muted); font-size: .82rem; line-height: 1.45; max-width: 42rem; }
+#connection-form { margin-top: .25rem; }
 .sign-in-panel {
     display: flex;
     align-items: center;

@@ -96,10 +96,8 @@ void paginate(RequestPlan& request, int limit, int offset)
 void add_browser_context(QUrlQuery& query)
 {
     query.addQueryItem(u"deviceType"_s, u"BROWSER"_s);
-    static QRegularExpression const valid_locale(u"^[a-z]{2,3}_[A-Z]{2}$"_s);
-    auto locale = QLocale::system().name();
-    if (valid_locale.match(locale).hasMatch())
-        query.addQueryItem(u"locale"_s, locale);
+    // SONE pins the locale to en_US on these routes (tidal_api.rs get_playlist_folders).
+    query.addQueryItem(u"locale"_s, u"en_US"_s);
 }
 
 bool valid_version(QByteArray const& etag)

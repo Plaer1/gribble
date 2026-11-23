@@ -426,20 +426,26 @@ function updateAccount(state, reloadView = true) {
     const available = Boolean(account.authenticated || account.fixture);
     const canSignIn = account.available === true && !available;
     const restoring = account.state === "restoring";
-    byId("advanced-connection").hidden = account.available !== true || account.fixture;
     byId("sign-in-panel").hidden = !canSignIn;
     byId("disconnect").hidden = !account.authenticated || account.fixture;
+    byId("settings-sign-in").hidden = available || account.available !== true || account.fixture;
     byId("sign-in-title").textContent = restoring ? "Restoring your TIDAL sign-in" : "Connect your TIDAL account";
     byId("sign-in").disabled = !canSignIn || restoring || Boolean(account.busy);
     const actionLabel = account.canRetryRestore === true ? "Retry saved sign-in" :
         account.state === "error" ? "Try sign-in again" : "Sign in with TIDAL";
     byId("sign-in").textContent = restoring ? "Restoring…" : account.busy ? "Signing in…" : actionLabel;
+    byId("settings-sign-in").textContent = restoring ? "Restoring…" : account.busy ? "Signing in…" : actionLabel;
+    byId("settings-sign-in").disabled = !canSignIn || restoring || Boolean(account.busy);
     byId("sign-in-panel").setAttribute("aria-busy", restoring || account.busy ? "true" : "false");
     byId("save-connection").disabled = account.available !== true || restoring || Boolean(account.busy);
     if (typeof state.clientId === "string" && document.activeElement !== byId("client-id"))
         byId("client-id").value = state.clientId;
     if (typeof state.redirectUri === "string" && document.activeElement !== byId("redirect-uri"))
         byId("redirect-uri").value = state.redirectUri;
+    // The secret is write-only: never prefill it. Only reflect stored state.
+    const secretStored = state.hasClientSecret === true;
+    byId("secret-stored-row").hidden = !secretStored;
+    byId("client-secret").placeholder = secretStored ? "Stored — leave blank to keep" : "Optional — not stored";
 
     const signInMessage = restoring ? "Checking your saved session…" : account.busy
         ? "Complete sign-in in the TIDAL tab."
@@ -478,32 +484,54 @@ function updateAccount(state, reloadView = true) {
 
 byId("connection-form").addEventListener("submit", async event => {
     event.preventDefault();
-    const args = { clientId: byId("client-id").value.trim(), redirectUri: byId("redirect-uri").value.trim() };
+    const args = {
+        clientId: byId("client-id").value.trim(),
+        clientSecret: byId("client-secret").value,
+        clearSecret: false,
+        redirectUri: byId("redirect-uri").value.trim(),
+    };
     try {
         updateAccount(await request("configure", args));
-        byId("advanced-connection").open = false;
+        byId("client-secret").value = "";
         setStatus("account-status", "App settings saved. Sign in when ready.");
-        byId("sign-in").focus();
+        (byId("settings-sign-in").hidden ? byId("sign-in") : byId("settings-sign-in")).focus();
     } catch (error) {
         setStatus("account-status", error.message, true);
     }
 });
-byId("sign-in").addEventListener("click", async () => {
+byId("clear-secret").addEventListener("click", async () => {
+    const args = {
+        clientId: byId("client-id").value.trim(),
+        clientSecret: "",
+        clearSecret: true,
+        redirectUri: byId("redirect-uri").value.trim(),
+    };
+    try {
+        updateAccount(await request("configure", args));
+        byId("client-secret").value = "";
+        setStatus("account-status", "Stored client secret removed.");
+    } catch (error) {
+        setStatus("account-status", error.message, true);
+    }
+});
+async function startSignIn(statusId, button) {
     const retryRestore = account.canRetryRestore === true;
-    byId("sign-in").disabled = true;
-    setStatus("sign-in-status", retryRestore ? "Checking your saved session…" : "Opening TIDAL sign-in…");
+    button.disabled = true;
+    setStatus(statusId, retryRestore ? "Checking your saved session…" : "Opening TIDAL sign-in…");
     try {
         updateAccount(await request(retryRestore ? "retryRestore" : "signIn"));
     } catch (error) {
-        setStatus("sign-in-status", error.message, true);
+        setStatus(statusId, error.message, true);
     } finally {
-        byId("sign-in").disabled = Boolean(account.busy || account.state === "restoring" || account.authenticated || account.available !== true);
+        button.disabled = Boolean(account.busy || account.state === "restoring" || account.authenticated || account.available !== true);
     }
-});
+}
+byId("sign-in").addEventListener("click", () => startSignIn("sign-in-status", byId("sign-in")));
+byId("settings-sign-in").addEventListener("click", () => startSignIn("account-status", byId("settings-sign-in")));
 byId("disconnect").addEventListener("click", async () => {
     try {
         updateAccount(await request("disconnect"));
-        byId("sign-in").focus();
+        byId("settings-sign-in").focus();
     } catch (error) {
         setStatus("account-status", error.message, true);
     }

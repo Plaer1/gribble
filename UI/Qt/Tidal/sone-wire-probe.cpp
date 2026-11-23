@@ -17,6 +17,7 @@
 #include <iostream>
 #include <UI/Qt/Tidal/TidalSoneCatalog.h>
 #include <UI/Qt/Tidal/TidalSoneLibrary.h>
+#include <UI/Qt/Tidal/TidalWire.h>
 
 using namespace Qt::StringLiterals;
 namespace Catalog = Ladybird::TidalSoneCatalog;
@@ -118,6 +119,69 @@ int main(int argc, char** argv)
     assert(!Catalog::decode(*home, json(R"({"unrelated":"metadata"})")).has_value());
     assert(!Catalog::plan(u"section"_s, json(R"({"section":"home","flavor":"focus"})"), catalog_account, Catalog::Stage::Legacy).has_value());
     assert(!Catalog::plan(u"section"_s, json(R"({"section":"home","cursor":"cursor"})"), catalog_account, Catalog::Stage::Legacy).has_value());
+
+    // ---- full request-shape parity (SONE tidal_api.rs) ----
+    // Folders: every SONE get_playlist_folders param present with the right value.
+    {
+        auto q = root->query;
+        assert(q.queryItemValue(u"locale"_s) == u"en_US");
+        for (auto const& key : { u"folderId"_s, u"offset"_s, u"limit"_s, u"order"_s, u"orderDirection"_s, u"countryCode"_s, u"locale"_s, u"deviceType"_s })
+            assert(q.hasQueryItem(key));
+    }
+    // Home v2: SONE fetch_v2_home_feed params (tidal_api.rs:4215).
+    {
+        auto q = home->query;
+        assert(q.queryItemValue(u"countryCode"_s) == u"US");
+        assert(q.queryItemValue(u"locale"_s) == u"en_US");
+        assert(q.queryItemValue(u"deviceType"_s) == u"BROWSER");
+        assert(q.queryItemValue(u"platform"_s) == u"WEB");
+        for (auto const& key : { u"countryCode"_s, u"locale"_s, u"deviceType"_s, u"platform"_s })
+            assert(q.hasQueryItem(key));
+    }
+    // Home v1 fallback: SONE fetch_page_endpoint params (tidal_api.rs:4283).
+    {
+        assert(legacy_home->path == u"/v1/pages/home");
+        auto q = legacy_home->query;
+        assert(q.queryItemValue(u"locale"_s) == u"en_US");
+        for (auto const& key : { u"countryCode"_s, u"locale"_s, u"deviceType"_s })
+            assert(q.hasQueryItem(key));
+    }
+    // Search v2: SONE search_v2 params, types include VIDEOS (tidal_api.rs:3988).
+    {
+        auto s = Catalog::plan(u"search"_s, json(R"({"query":"dark"})"), catalog_account);
+        assert(s.has_value() && s->path == u"/v2/search");
+        auto q = s->query;
+        assert(q.queryItemValue(u"query"_s) == u"dark");
+        assert(q.queryItemValue(u"types"_s) == u"ARTISTS,ALBUMS,TRACKS,PLAYLISTS,VIDEOS");
+        for (auto const& key : { u"query"_s, u"countryCode"_s, u"limit"_s, u"types"_s, u"includeContributors"_s, u"includeUserPlaylists"_s, u"includeDidYouMean"_s, u"supportsUserData"_s, u"locale"_s, u"deviceType"_s })
+            assert(q.hasQueryItem(key));
+    }
+    // Wire headers (SONE authenticated_get, tidal_api.rs:1552): Authorization Bearer
+    // + x-tidal-client-version on v2 only; no Accept on the catalog GET.
+    {
+        auto v2 = Ladybird::TidalWire::requestHeaders(true, true, "tok", {});
+        bool sawAuth = false, sawVersion = false, sawAccept = false;
+        for (auto const& [name, value] : v2) {
+            if (name == "Authorization") {
+                sawAuth = true;
+                assert(value == "Bearer tok");
+            } else if (name == "x-tidal-client-version") {
+                sawVersion = true;
+                assert(value == "2026.9.15");
+            } else if (name == "Accept") {
+                sawAccept = true;
+            }
+        }
+        assert(sawAuth && sawVersion && !sawAccept);
+        bool v1Version = false;
+        for (auto const& [name, value] : Ladybird::TidalWire::requestHeaders(false, true, "tok", {}))
+            if (name == "x-tidal-client-version")
+                v1Version = true;
+        assert(!v1Version);
+        assert(Ladybird::TidalWire::isV2Path("/v2/home/feed/static"));
+        assert(Ladybird::TidalWire::isV2Path("/v2/my-collection/playlists/folders"));
+        assert(!Ladybird::TidalWire::isV2Path("/v1/pages/home"));
+    }
 
     std::cout << "Native playlist folders and Home tests passed\n";
     return 0;

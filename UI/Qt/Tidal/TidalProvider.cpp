@@ -8,6 +8,7 @@
 #include "TidalPlayer.h"
 #include "TidalSoneCatalog.h"
 #include "TidalSoneLibrary.h"
+#include "TidalWire.h"
 #include <QByteArray>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -318,11 +319,17 @@ void TidalProvider::restoreRememberedAccount(bool retry)
 
 void TidalProvider::refreshAccessToken()
 {
-    requestTokens(form_encode({
+    // SONE refresh_token form (tidal_api.rs:1414): client_id, refresh_token,
+    // grant_type=refresh_token, scope, optional client_secret.
+    QList<QPair<QString, QString>> fields {
         { u"grant_type"_s, u"refresh_token"_s },
         { u"client_id"_s, m_config.clientId },
         { u"refresh_token"_s, QString::fromUtf8(m_refreshToken) },
-    }), true);
+        { u"scope"_s, QString::fromUtf8(TidalWire::kAuthScope) },
+    };
+    if (!m_config.clientSecret.isEmpty())
+        fields.append({ u"client_secret"_s, m_config.clientSecret });
+    requestTokens(form_encode(fields), true);
 }
 
 void TidalProvider::readGrantedScopes(QStringList const& scopes)
@@ -460,13 +467,20 @@ void TidalProvider::signIn()
                     setState(u"signedOut"_s, u"Sign-in was canceled or declined."_s);
                     return;
                 }
-                requestTokens(form_encode({
+                // SONE exchange_pkce_code form (tidal_api.rs:1700): code, client_id,
+                // grant_type=authorization_code, redirect_uri, scope, code_verifier,
+                // optional client_secret.
+                QList<QPair<QString, QString>> fields {
                     { u"grant_type"_s, u"authorization_code"_s },
                     { u"client_id"_s, m_config.clientId },
                     { u"redirect_uri"_s, m_config.redirectUri.toString(QUrl::FullyEncoded) },
                     { u"code"_s, codes.first() },
                     { u"code_verifier"_s, QString::fromLatin1(verifier) },
-                }), false);
+                    { u"scope"_s, QString::fromUtf8(TidalWire::kAuthScope) },
+                };
+                if (!m_config.clientSecret.isEmpty())
+                    fields.append({ u"client_secret"_s, m_config.clientSecret });
+                requestTokens(form_encode(fields), false);
             });
         }
     });
@@ -515,7 +529,9 @@ QNetworkReply* TidalProvider::sendApi(ApiHost host, QString const& path, QUrlQue
     QUrl url(open_api ? u"https://openapi.tidal.com"_s : u"https://api.tidal.com"_s);
     url.setPath(path);
     url.setQuery(QString::fromLatin1(form_encode(query.queryItems(QUrl::FullyDecoded))), QUrl::StrictMode);
-    auto accept = open_api ? "application/vnd.api+json" : "application/json";
+    // SONE sends no Accept on api.tidal.com catalog GETs (reqwest default); the
+    // openapi playback route keeps its JSON:API accept.
+    auto accept = open_api ? QByteArray("application/vnd.api+json") : QByteArray();
     return sendWire(url, method, body, true, accept, content_type, version, std::move(done));
 }
 
@@ -529,9 +545,10 @@ QNetworkReply* TidalProvider::sendWire(QUrl const& url, QByteArray const& method
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
     request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
     request.setTransferTimeout(network_timeout_ms);
-    request.setRawHeader("Accept", accept);
-    if (authenticated)
-        request.setRawHeader("Authorization", "Bearer " + m_accessToken);
+    // SONE wire headers: Authorization Bearer + x-tidal-client-version on /v2/.
+    auto const v2 = TidalWire::isV2Path(url.path(QUrl::FullyEncoded).toUtf8());
+    for (auto const& [name, value] : TidalWire::requestHeaders(v2, authenticated, m_accessToken, accept))
+        request.setRawHeader(name, value);
     if (!body.isEmpty() && !content_type.isEmpty())
         request.setHeader(QNetworkRequest::ContentTypeHeader, content_type);
     if (!version.isEmpty())
@@ -1045,35 +1062,68 @@ static QJsonObject list_result(QJsonArray items, QString const& cursor = {})
     return data;
 }
 
-static QJsonObject network_failure(int status, bool mutation)
+// A short, token-redacted view of an error body so the panel can name the bad
+// parameter instead of only "HTTP 400". Caps length; strips bearer tokens and
+// JWT-shaped strings.
+static QString redacted_excerpt(QByteArray const& bytes)
+{
+    if (bytes.isEmpty())
+        return {};
+    auto text = QString::fromUtf8(bytes.left(240)).trimmed();
+    static QRegularExpression const bearer(u"(?i)bearer\\s+[A-Za-z0-9._~+/-]+=*"_s);
+    text.replace(bearer, u"Bearer [redacted]"_s);
+    static QRegularExpression const jwt(u"[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}"_s);
+    text.replace(jwt, u"[redacted]"_s);
+    return text.left(240);
+}
+
+static QJsonObject network_failure(int status, bool mutation, QByteArray const& body = {})
 {
     if (mutation && (status == response_size_limit_status || status == 0 || status >= 500))
         return failure(u"mutationUnconfirmed"_s, u"The change could not be confirmed. Refresh the list before retrying."_s);
+    QJsonObject result;
     switch (status) {
     case response_size_limit_status:
     case 413:
-        return failure(u"responseTooLarge"_s, u"TIDAL returned more data than Gribble can safely load at once. Try again or open the item on TIDAL."_s);
+        result = failure(u"responseTooLarge"_s, u"TIDAL returned more data than Gribble can safely load at once. Try again or open the item on TIDAL."_s);
+        break;
     case 0:
-        return failure(u"network"_s, u"Gribble could not complete the connection to TIDAL. Check your connection and retry."_s);
+        result = failure(u"network"_s, u"Gribble could not complete the connection to TIDAL. Check your connection and retry."_s);
+        break;
     case 400:
     case 405:
     case 406:
     case 415:
     case 422:
-        return failure(u"invalidRequest"_s, u"TIDAL rejected the catalog request (HTTP "_s + QString::number(status) + u"). Try again or open the item on TIDAL."_s);
+        result = failure(u"invalidRequest"_s, u"TIDAL rejected the catalog request (HTTP "_s + QString::number(status) + u"). Try again or open the item on TIDAL."_s);
+        break;
     case 401:
-        return failure(u"authRequired"_s, u"TIDAL no longer accepts this session. Reconnect if the next request still fails."_s);
+        result = failure(u"authRequired"_s, u"TIDAL no longer accepts this session. Reconnect if the next request still fails."_s);
+        break;
     case 403:
-        return failure(u"denied"_s, u"TIDAL denied this operation for the current app or account."_s);
+        result = failure(u"denied"_s, u"TIDAL denied this operation for the current app or account."_s);
+        break;
     case 404:
-        return failure(u"unavailable"_s, u"This item is unavailable on TIDAL for this account."_s);
+        result = failure(u"unavailable"_s, u"This item is unavailable on TIDAL for this account."_s);
+        break;
     case 429:
-        return failure(u"rateLimited"_s, u"TIDAL asked Gribble to wait before retrying."_s);
+        result = failure(u"rateLimited"_s, u"TIDAL asked Gribble to wait before retrying."_s);
+        break;
     default:
         if (status >= 500 && status < 600)
-            return failure(u"serviceUnavailable"_s, u"TIDAL could not complete the request (HTTP "_s + QString::number(status) + u"). Try again in a moment."_s);
-        return failure(u"requestFailed"_s, u"TIDAL returned an unexpected response (HTTP "_s + QString::number(status) + u"). Try again."_s);
+            result = failure(u"serviceUnavailable"_s, u"TIDAL could not complete the request (HTTP "_s + QString::number(status) + u"). Try again in a moment."_s);
+        else
+            result = failure(u"requestFailed"_s, u"TIDAL returned an unexpected response (HTTP "_s + QString::number(status) + u"). Try again."_s);
+        break;
     }
+    auto excerpt = redacted_excerpt(body);
+    if (!excerpt.isEmpty()) {
+        auto error = result.value(u"error"_s).toObject();
+        error.insert(u"message"_s, error.value(u"message"_s).toString() + u" · "_s + excerpt);
+        error.insert(u"detail"_s, excerpt);
+        result.insert(u"error"_s, error);
+    }
+    return result;
 }
 void TidalProvider::issue(quint64 request_id)
 {
@@ -1301,7 +1351,7 @@ void TidalProvider::issue(quint64 request_id)
         if (status < 200 || status >= 300) {
             if (status == 401)
                 m_expiry = {};
-            finish(request_id, network_failure(status, mutation));
+            finish(request_id, network_failure(status, mutation, bytes));
             return;
         }
         auto response = QJsonDocument::fromJson(bytes).object();
@@ -1435,7 +1485,7 @@ void TidalProvider::requestCatalog(quint64 request_id, TidalSoneCatalog::Stage s
                     requestCatalog(request_id, TidalSoneCatalog::Stage::Legacy);
                     return;
                 }
-                finish(request_id, network_failure(status, false));
+                finish(request_id, network_failure(status, false, bytes));
                 return;
             }
             auto result = TidalSoneCatalog::decode(plan, QJsonDocument::fromJson(bytes).object());
@@ -1482,7 +1532,7 @@ void TidalProvider::requestLibrary(quint64 request_id, TidalSoneLibrary::Request
             if (status < 200 || status >= 300) {
                 if (status == 401)
                     m_expiry = {};
-                finish(request_id, network_failure(status, mutation));
+                finish(request_id, network_failure(status, mutation, bytes));
                 return;
             }
             auto result = TidalSoneLibrary::decode(plan, QJsonDocument::fromJson(bytes).object(), etag);
@@ -1539,7 +1589,7 @@ void TidalProvider::requestPlaylistMetadataWrite(quint64 request_id, bool create
             if (status < 200 || status >= 300) {
                 if (status == 401)
                     m_expiry = {};
-                finish(request_id, network_failure(status, true));
+                finish(request_id, network_failure(status, true, bytes));
                 return;
             }
             auto item = QJsonDocument::fromJson(bytes).object();

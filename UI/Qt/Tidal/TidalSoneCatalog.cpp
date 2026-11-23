@@ -92,10 +92,8 @@ static void add_page(QUrlQuery& query, int offset, int limit = page_size)
 static void add_browser_context(QUrlQuery& query)
 {
     query.addQueryItem(u"deviceType"_s, u"BROWSER"_s);
-    static QRegularExpression const valid_locale(u"^[a-z]{2,3}_[A-Z]{2}$"_s);
-    auto locale = QLocale::system().name();
-    if (valid_locale.match(locale).hasMatch())
-        query.addQueryItem(u"locale"_s, locale);
+    // SONE pins the locale to en_US on these routes (tidal_api.rs home/folders/search).
+    query.addQueryItem(u"locale"_s, u"en_US"_s);
 }
 
 std::optional<RequestPlan> plan(QString const& operation, QJsonObject const& args, AccountContext const& account, Stage stage)
@@ -116,7 +114,7 @@ std::optional<RequestPlan> plan(QString const& operation, QJsonObject const& arg
 
     if (operation == u"search") {
         auto search = args.value(u"query"_s).toString().trimmed();
-        auto types = kind.isEmpty() ? u"ARTISTS,ALBUMS,TRACKS,PLAYLISTS"_s : resource_type(kind).toUpper();
+        auto types = kind.isEmpty() ? u"ARTISTS,ALBUMS,TRACKS,PLAYLISTS,VIDEOS"_s : resource_type(kind).toUpper();
         auto offset = offset_of(cursor);
         if (search.isEmpty() || search.size() > 200 || !offset.has_value() || types.isEmpty() || stage == Stage::Items)
             return {};

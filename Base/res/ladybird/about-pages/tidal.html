@@ -39,18 +39,29 @@ SPDX-License-Identifier: BSD-2-Clause
                     <h2 id="settings-heading">TIDAL connection</h2>
                     <button id="close-settings" type="button">Done</button>
                 </div>
-                <p id="account-status" role="status">Checking the connection…</p>
-                <div class="connection-options">
-                    <button id="disconnect" type="button" hidden>Disconnect</button>
+                <div class="settings-block">
+                    <h3>Connection</h3>
+                    <p id="account-status" role="status">Checking the connection…</p>
+                    <div class="connection-options">
+                        <button id="settings-sign-in" type="button" class="primary">Sign in with TIDAL</button>
+                        <button id="disconnect" type="button" hidden>Sign out</button>
+                    </div>
+                    <p class="settings-note">Sign-in uses the OAuth PKCE flow. Gribble never sees your TIDAL password.</p>
                 </div>
-                <details id="advanced-connection" hidden>
-                    <summary>Advanced app settings</summary>
-                    <form id="connection-form">
-                        <label>Public client ID <input id="client-id" type="text" maxlength="128" autocomplete="off" spellcheck="false" required></label>
-                        <label>Registered redirect <input id="redirect-uri" type="url" maxlength="256" autocomplete="off" spellcheck="false" required></label>
+                <form id="connection-form" class="settings-block settings-form">
+                    <h3>App registration</h3>
+                    <label>Client ID <input id="client-id" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Your developer.tidal.com client ID"></label>
+                    <label>Client secret <input id="client-secret" type="password" maxlength="256" autocomplete="off" spellcheck="false" placeholder="Optional — not stored"></label>
+                    <div id="secret-stored-row" class="secret-stored" hidden>
+                        <span id="secret-stored-note">A secret is stored. Leave blank to keep it.</span>
+                        <button id="clear-secret" type="button">Clear secret</button>
+                    </div>
+                    <label>Registered redirect <input id="redirect-uri" type="url" maxlength="256" autocomplete="off" spellcheck="false"></label>
+                    <div class="connection-options">
                         <button id="save-connection" type="submit">Save app settings</button>
-                    </form>
-                </details>
+                    </div>
+                    <p class="settings-note">Use your own app registration from developer.tidal.com. Gribble bundles no third-party app credentials. The client secret is saved in Gribble’s profile settings on this device (plaintext) and sent only to TIDAL’s token endpoint.</p>
+                </form>
             </section>
             <main class="workspace" id="workspace">
                 <aside class="library-rail" aria-label="Music navigation">

@@ -37,6 +37,7 @@ class TidalProvider final : public QObject {
 public:
     struct Config {
         QString clientId;
+        QString clientSecret;
         QUrl redirectUri { QStringLiteral("http://127.0.0.1:18476/tidal/callback") };
         QStringList scopes { QStringLiteral("user.read") };
         QString profileSettingsFile;
