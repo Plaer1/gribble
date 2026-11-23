@@ -640,8 +640,9 @@ static ButtonType* create_toolbar_button(QWidget& parent, QAction& action)
 
 // The buttons in the toolbar sit close together, while the address field keeps a wider gap on either side.
 static constexpr int TOOLBAR_SPACING = 2;
-// ~2-3x the site-customizations button's length: the address bar gives up this
-// width so the trailing buttons have empty space beside them.
+// Shrinkable padding between the address field and the trailing buttons: 48px
+// when there is room (~2-3x the site-customizations button), shrinking to 0
+// under pressure instead of squeezing the buttons.
 static constexpr int FIELD_TRAILING_GAP_WIDTH = 48;
 // The separator after the collapsed sidebar's buttons keeps a little more room on either side.
 static constexpr int SIDEBAR_SLOT_SEPARATOR_MARGIN = 6;
@@ -1452,13 +1453,6 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
             m_tab->show_site_customizations_popover(m_site_customizations_button, section == SiteCustomizationsButton::Section::Styles);
     };
     leading_controls_layout->addWidget(m_site_customizations_button);
-    // Empty grab space beside the compact icon so the pill area is easy to
-    // click and drag (resolves to ~2-3x the button's length in the common
-    // case; yields to the feedback button when that shows).
-    auto* leading_grab_gap = new QWidget(m_location_leading_controls);
-    leading_grab_gap->setObjectName("LadybirdLocationLeadingGrabGap");
-    leading_grab_gap->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    leading_controls_layout->addWidget(leading_grab_gap);
     if (m_feedback_button) {
         m_feedback_button->setParent(m_location_leading_controls);
         m_feedback_button->set_size({ 28, 22 });
@@ -1690,14 +1684,9 @@ void WindowToolbar::lay_out_as_row()
     toolbar_layout->addWidget(m_navigation_buttons, 0, Qt::AlignVCenter);
     m_navigation_buttons->show();
     toolbar_layout->addWidget(&field_slot(), 1);
-    // Empty space between the address bar and the trailing buttons; the field
-    // gives up this width so grabbing/clicking has room.
-    if (!m_field_trailing_gap) {
-        m_field_trailing_gap = new QWidget(m_toolbar);
-        m_field_trailing_gap->setObjectName("LadybirdFieldTrailingGap");
-        m_field_trailing_gap->setFixedWidth(FIELD_TRAILING_GAP_WIDTH);
-    }
-    toolbar_layout->addWidget(m_field_trailing_gap, 0, Qt::AlignVCenter);
+    // Empty space between the address bar and the trailing buttons; shrinks to
+    // zero when the row is tight rather than squeezing the buttons.
+    toolbar_layout->addItem(new QSpacerItem(FIELD_TRAILING_GAP_WIDTH, 0, QSizePolicy::Maximum, QSizePolicy::Fixed));
     toolbar_layout->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
     if (!m_menu_drag_region) {
@@ -1736,12 +1725,7 @@ void WindowToolbar::lay_out_in_sidebar()
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
     field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
     field_row->addWidget(&field_slot(), 1);
-    if (!m_field_trailing_gap) {
-        m_field_trailing_gap = new QWidget(m_toolbar);
-        m_field_trailing_gap->setObjectName("LadybirdFieldTrailingGap");
-        m_field_trailing_gap->setFixedWidth(FIELD_TRAILING_GAP_WIDTH);
-    }
-    field_row->addWidget(m_field_trailing_gap, 0, Qt::AlignVCenter);
+    field_row->addItem(new QSpacerItem(FIELD_TRAILING_GAP_WIDTH, 0, QSizePolicy::Maximum, QSizePolicy::Fixed));
     field_row->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     if (!m_menu_drag_region) {
         m_menu_drag_region = new QWidget(m_toolbar);
@@ -2174,9 +2158,9 @@ void WindowToolbar::update_location_leading_controls()
 {
     if (!m_location_leading_controls)
         return;
-    // The compact site-customizations button plus its grab gap (~2-3x the
-    // button), plus the feedback button when it is shown.
-    auto width = 20 + 48 + (m_feedback_button && m_feedback_button_enabled ? 30 : 0);
+    // The compact site-customizations button plus the feedback button when it
+    // is shown.
+    auto width = 20 + (m_feedback_button && m_feedback_button_enabled ? 30 : 0);
     m_location_leading_controls->setFixedSize(width, 30);
     if (m_feedback_button)
         m_feedback_button->setVisible(m_feedback_button_enabled && m_location_edit);
