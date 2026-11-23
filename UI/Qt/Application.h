@@ -133,6 +133,8 @@ public:
     SessionLaunchPolicy launch_restore_policy() const;
 
     void open_new_tab();
+    // Opens or refocuses the in-app DevTools panel on the Inspector tab, bound to the given tab (or the active one).
+    void open_devtools_inspector(Optional<u64> target_view_id = {}) const;
     void open_new_window(WebView::IsPrivate);
     enum class ReopenClosedWindow {
         InNewWindow,

@@ -251,6 +251,11 @@ ApplicationActions::ApplicationActions(PageOptions const& options)
     }));
     m_inspect_menu->add_action(*m_view_source_action);
 
+    // Ctrl+Shift+I and F12 open the in-app DevTools panel on the Inspector tab (see set_action_shortcuts).
+    m_inspect_menu->add_action(Action::create("Element Inspector"sv, ActionID::OpenDevToolsInspector, [] {
+        Application::the().open_devtools_inspector();
+    }));
+
     m_toggle_devtools_action = Action::create("Enable DevTools"sv, ActionID::ToggleDevTools, [] {
         HubConnection::the().async_toggle_devtools_enabled();
     });

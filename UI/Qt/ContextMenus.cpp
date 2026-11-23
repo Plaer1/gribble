@@ -255,15 +255,26 @@ static void add_copy_link_to_highlight_action(Menu& menu, RemoteView& view, Cont
 }
 
 // The element is the one under the cursor when the context menu opened, so a page that changes while the menu is open
-// still has the element the user clicked on.
+// still has the element the user clicked on. 'Page' opens the panel at page level with no node preselected, bound to
+// the right-clicked tab.
 static void add_inspect_element_action(Menu& menu, u64 view_id, ContextMenuRequest const& request)
 {
-    if (!request.can_inspect_element)
-        return;
-    menu.add_separator();
-    menu.add_action(Action::create("Inspect Element"sv, ActionID::InspectElement, [view_id]() {
+    auto inspect_menu = Menu::create("Inspect"sv);
+
+    auto element_action = Action::create("Element"sv, ActionID::InspectElement, [view_id]() {
         HubConnection::the().async_view_inspect_context_menu_element(view_id);
+    });
+    // Without a DevTools listener on this view there is no panel to land the node in, so 'Element' is offered but
+    // disabled until one is listening; 'Page' can open the panel itself and stays available.
+    element_action->set_enabled(request.can_inspect_element);
+    inspect_menu->add_action(move(element_action));
+
+    inspect_menu->add_action(Action::create("Page"sv, ActionID::InspectPage, [view_id]() {
+        Application::the().open_devtools_inspector(view_id);
     }));
+
+    menu.add_separator();
+    menu.add_submenu(move(inspect_menu));
 }
 
 static NonnullRefPtr<Menu> create_page_context_menu(RemoteView& view, ContextMenuRequest const& request)

@@ -82,8 +82,10 @@ enum class ActionID {
     OpenTaskManager,
     OpenSettingsPage,
     ToggleDevTools,
+    OpenDevToolsInspector,
     ViewSource,
     InspectElement,
+    InspectPage,
 
     OpenInNewTab,
     OpenInNewWindow,

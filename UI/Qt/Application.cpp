@@ -3021,6 +3021,10 @@ static bool is_devtools_panel_tab(Tab const& tab)
 // off. The flag keeps the disable-driven close from toggling a second time.
 static bool s_devtools_enabled = false;
 
+// Set by open_devtools_inspector before DevTools is enabled, so the panel binds to the tab the user asked
+// for rather than whichever tab is active when the enable round-trip lands.
+static Optional<u64> s_pending_inspector_view_id;
+
 static void hook_panel_tab_for_auto_disable(Tab* panel_tab)
 {
     if (!panel_tab)
@@ -3057,8 +3061,15 @@ void Application::did_enable_devtools() const
     auto panel_url = URL::Parser::basic_parse("about:devtools"sv);
     if (!panel_url.has_value())
         return;
-    if (previous_tab && previous_tab->is_loaded()) {
-        if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}", previous_tab->view().view_id()))); with_target.has_value())
+    u64 target_view_id = 0;
+    if (s_pending_inspector_view_id.has_value()) {
+        target_view_id = *s_pending_inspector_view_id;
+        s_pending_inspector_view_id.clear();
+    } else if (previous_tab && previous_tab->is_loaded()) {
+        target_view_id = previous_tab->view().view_id();
+    }
+    if (target_view_id != 0) {
+        if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}", target_view_id))); with_target.has_value())
             panel_url = with_target.release_value();
     }
 
@@ -3084,6 +3095,54 @@ void Application::did_disable_devtools() const
     });
     for (auto index : panel_indexes.in_reverse())
         m_active_window->close_tab_without_keeping_it(index);
+}
+
+void Application::open_devtools_inspector(Optional<u64> target_view_id) const
+{
+    if (!m_active_window)
+        return;
+
+    u64 target = target_view_id.value_or(0);
+    if (target == 0) {
+        if (auto* tab = m_active_window->current_tab(); tab && tab->is_loaded())
+            target = tab->view().view_id();
+    }
+
+    if (!s_devtools_enabled) {
+        // Enable DevTools; did_enable_devtools opens the panel bound to the stashed target.
+        if (target != 0)
+            s_pending_inspector_view_id = target;
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_toggle_devtools_enabled();
+        return;
+    }
+
+    // Reuse the existing panel tab (never a second one): focus it and reload it to the Inspector landing
+    // state — the Inspector tool tab active, bound to the target tab, no node preselected.
+    auto panel_url = URL::Parser::basic_parse("about:devtools"sv);
+    if (!panel_url.has_value())
+        return;
+    if (target != 0) {
+        if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}", target))); with_target.has_value())
+            panel_url = with_target.release_value();
+    }
+
+    Tab* panel = nullptr;
+    m_active_window->for_each_tab([&](Tab& tab) {
+        if (!panel && is_devtools_panel_tab(tab))
+            panel = &tab;
+    });
+
+    if (panel) {
+        if (auto index = m_active_window->tab_index(panel); index >= 0)
+            m_active_window->activate_tab(index);
+        panel->navigate(*panel_url);
+        return;
+    }
+
+    // No panel tab even though DevTools is on (unexpected with auto-close): open one.
+    auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+    hook_panel_tab_for_auto_disable(panel_tab);
 }
 
 void Application::on_recently_closed_entries_changed() const

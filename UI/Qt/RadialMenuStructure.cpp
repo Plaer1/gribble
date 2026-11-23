@@ -137,6 +137,8 @@ RadialHome radial_home_for_native_action(ActionID id)
     case ActionID::EditBookmarkFolder:
     case ActionID::OpenAboutPage:
     case ActionID::InspectElement:
+    case ActionID::InspectPage:
+    case ActionID::OpenDevToolsInspector:
     case ActionID::OpenTaskManager:
     case ActionID::OpenSettingsPage:
     case ActionID::ToggleDevTools:

@@ -84,6 +84,8 @@ static char const* radial_icon_resource(ActionID id)
     case ActionID::ViewSource: return "page-view-source";
     case ActionID::ShowOriginal: return "page-show-original";
     case ActionID::InspectElement: return "page-zap-element";
+    case ActionID::InspectPage: return "toggle-devtools";
+    case ActionID::OpenDevToolsInspector: return "page-zap-element";
     case ActionID::OpenInNewTab: return "new-tab-link";
     case ActionID::OpenInNewWindow: return "open-hovered-link-in-new-window";
     case ActionID::OpenInNewPrivateWindow: return "open-hovered-link-in-private-window";
@@ -454,9 +456,11 @@ static void set_action_shortcuts(QAction& qaction, ActionID id)
 #endif
         break;
     case ActionID::ToggleDevTools:
+        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
+        break;
+    case ActionID::OpenDevToolsInspector:
         qaction.setShortcuts({
             QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I),
-            QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C),
             QKeySequence(Qt::Key_F12),
         });
         break;
