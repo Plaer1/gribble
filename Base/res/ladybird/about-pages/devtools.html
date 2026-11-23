@@ -3,49 +3,195 @@
     <head>
         <title>DevTools</title>
         <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
-        <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
-        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/devtools.css" />
     </head>
     <body class="devtools-body">
         <header class="devtools-toolbar">
             <span class="devtools-title">DevTools</span>
-            <label class="devtools-tab-label" for="tab-picker">Tab</label>
             <select id="tab-picker" title="Tab to inspect"></select>
-            <button id="refresh-dom" class="secondary-button">Refresh</button>
-            <button id="pick-node" class="secondary-button" title="Pick an element in the page">Pick element</button>
-            <button id="clear-console" class="secondary-button">Clear console</button>
+            <button id="refresh-dom" class="tool-button" title="Reload the DOM tree and page data">Refresh</button>
+            <button id="pick-node" class="tool-button" title="Pick an element in the page">Pick element</button>
             <span id="status" class="devtools-status"></span>
         </header>
 
-        <main class="devtools-main">
-            <section class="devtools-tree-pane">
-                <h2>DOM tree</h2>
-                <div id="dom-tree" class="dom-tree" role="tree"></div>
-            </section>
+        <nav class="tool-tabs" role="tablist">
+            <button class="tool-tab active" data-panel="inspector" role="tab">Inspector</button>
+            <button class="tool-tab" data-panel="console" role="tab">Console</button>
+            <button class="tool-tab" data-panel="sources" role="tab">Sources</button>
+            <button class="tool-tab" data-panel="application" role="tab">Application</button>
+            <button class="tool-tab" data-panel="styles" role="tab">Styles</button>
+        </nav>
 
-            <section class="devtools-side-pane">
-                <h2>Box model</h2>
-                <div id="box-model" class="box-model">
-                    <div class="box-model-empty">Select a node to see its layout.</div>
-                </div>
+        <!-- Inspector ------------------------------------------------------- -->
+        <section id="panel-inspector" class="tool-panel active">
+            <div class="inspector-main">
+                <section class="tree-pane">
+                    <h2 class="pane-title">DOM Tree</h2>
+                    <input id="tree-filter" class="pane-filter" type="search" placeholder="Filter nodes" />
+                    <div id="dom-tree" class="dom-tree" role="tree"></div>
+                </section>
+                <section class="side-pane">
+                    <nav class="side-tabs">
+                        <button class="side-tab active" data-side="styles">Styles</button>
+                        <button class="side-tab" data-side="computed">Computed</button>
+                        <button class="side-tab" data-side="layout">Layout</button>
+                    </nav>
 
-                <h2>Computed styles</h2>
-                <input id="style-filter" type="search" placeholder="Filter styles" />
-                <div id="computed-styles" class="computed-styles"></div>
+                    <div id="side-styles" class="side-panel active">
+                        <input id="rule-filter" class="pane-filter" type="search" placeholder="Filter styles" />
+                        <div id="style-rules" class="style-rules">
+                            <div class="empty-note">Select a node to see its applied style rules.</div>
+                        </div>
+                    </div>
 
-                <h2>Node</h2>
-                <div id="node-summary" class="node-summary">No node selected.</div>
-            </section>
-        </main>
+                    <div id="side-computed" class="side-panel">
+                        <input id="style-filter" class="pane-filter" type="search" placeholder="Filter computed styles" />
+                        <div id="computed-styles" class="computed-styles"></div>
+                    </div>
 
-        <section class="devtools-console">
-            <h2>Console</h2>
+                    <div id="side-layout" class="side-panel">
+                        <h2 class="pane-title">Box Model</h2>
+                        <div id="box-model" class="box-model">
+                            <div class="empty-note">Select a node to see its layout.</div>
+                        </div>
+                        <h2 class="pane-title">Box Model Properties</h2>
+                        <div id="box-properties" class="kv-table"></div>
+                    </div>
+                </section>
+            </div>
+        </section>
+
+        <!-- Console --------------------------------------------------------- -->
+        <section id="panel-console" class="tool-panel">
+            <div class="console-toolbar">
+                <button id="clear-console" class="tool-button" title="Clear console output">Clear</button>
+                <input id="console-filter" class="pane-filter grow" type="search" placeholder="Filter output" />
+                <label class="level-chip"><input type="checkbox" data-level="error" checked /> Errors</label>
+                <label class="level-chip"><input type="checkbox" data-level="warn" checked /> Warnings</label>
+                <label class="level-chip"><input type="checkbox" data-level="info" checked /> Info</label>
+                <label class="level-chip"><input type="checkbox" data-level="log" checked /> Logs</label>
+                <label class="level-chip"><input type="checkbox" data-level="debug" checked /> Debug</label>
+            </div>
+            <div class="console-warning">WARNING: This console can execute code in the inspected page. Do not enter or paste code you do not understand.</div>
             <div id="console-output" class="console-output"></div>
             <div class="console-input-row">
                 <span class="console-prompt">&gt;</span>
                 <input id="console-input" type="text" spellcheck="false"
                     placeholder="JavaScript expression; Enter evaluates it in the inspected tab" />
+            </div>
+        </section>
+
+        <!-- Sources --------------------------------------------------------- -->
+        <section id="panel-sources" class="tool-panel">
+            <div class="sources-toolbar">
+                <button id="debugger-pause" class="tool-button" title="Pause the page (interrupt)">Pause</button>
+                <button id="debugger-continue" class="tool-button" title="Continue">Continue</button>
+                <button id="debugger-step-over" class="tool-button" title="Step over">Step over</button>
+                <button id="debugger-step-into" class="tool-button" title="Step into">Step into</button>
+                <button id="debugger-step-out" class="tool-button" title="Step out">Step out</button>
+                <span id="debugger-state" class="devtools-status">Debugger not attached</span>
+            </div>
+            <div class="sources-main">
+                <section class="sources-tree-pane">
+                    <h2 class="pane-title">Page</h2>
+                    <input id="source-filter" class="pane-filter" type="search" placeholder="Filter sources" />
+                    <div id="sources-tree" class="sources-tree"></div>
+                </section>
+                <section class="editor-pane">
+                    <div id="editor-title" class="editor-title">Select a source to view it.</div>
+                    <div id="editor-body" class="editor-body">
+                        <div class="empty-note big">Workspace folder sync is not yet supported.<br />Pick a page source on the left to read it here.</div>
+                    </div>
+                </section>
+                <aside class="debugger-sidebar">
+                    <details class="debug-section" open>
+                        <summary>Threads</summary>
+                        <div id="threads-list" class="debug-list"><div class="empty-note">Main thread</div></div>
+                    </details>
+                    <details class="debug-section" open>
+                        <summary>Watch</summary>
+                        <div class="watch-add-row">
+                            <input id="watch-input" class="pane-filter grow" type="text" placeholder="Add watch expression" />
+                            <button id="watch-add" class="tool-button">Add</button>
+                        </div>
+                        <div id="watch-list" class="debug-list"></div>
+                    </details>
+                    <details class="debug-section" open>
+                        <summary>Breakpoints</summary>
+                        <label class="debug-check"><input type="checkbox" id="pause-uncaught" /> Pause on uncaught exceptions</label>
+                        <label class="debug-check"><input type="checkbox" id="pause-caught" /> Pause on caught exceptions</label>
+                        <div id="breakpoint-list" class="debug-list"></div>
+                    </details>
+                    <details class="debug-section" open>
+                        <summary>Scope</summary>
+                        <div id="scope-list" class="debug-list"><div class="empty-note">Not paused</div></div>
+                    </details>
+                    <details class="debug-section" open>
+                        <summary>Call Stack</summary>
+                        <div id="callstack-list" class="debug-list"><div class="empty-note">Not paused</div></div>
+                    </details>
+                    <details class="debug-section">
+                        <summary>XHR/fetch breakpoints</summary>
+                        <div class="empty-note">Not yet supported.</div>
+                    </details>
+                    <details class="debug-section">
+                        <summary>DOM breakpoints</summary>
+                        <div class="empty-note">Not yet supported.</div>
+                    </details>
+                    <details class="debug-section">
+                        <summary>Global listeners</summary>
+                        <div class="empty-note">Not yet supported.</div>
+                    </details>
+                    <details class="debug-section">
+                        <summary>Event listener breakpoints</summary>
+                        <div class="empty-note">Not yet supported.</div>
+                    </details>
+                    <details class="debug-section">
+                        <summary>CSP violation breakpoints</summary>
+                        <div class="empty-note">Not yet supported.</div>
+                    </details>
+                </aside>
+            </div>
+        </section>
+
+        <!-- Application ----------------------------------------------------- -->
+        <section id="panel-application" class="tool-panel">
+            <div class="application-main">
+                <aside class="application-sidebar">
+                    <button class="app-section-button active" data-app="manifest">Manifest</button>
+                    <button class="app-section-button" data-app="cookies">Cookies</button>
+                    <button class="app-section-button" data-app="local">Local Storage</button>
+                    <button class="app-section-button" data-app="session">Session Storage</button>
+                    <button class="app-section-button" data-app="indexeddb">IndexedDB</button>
+                </aside>
+                <section class="application-content">
+                    <div id="app-manifest" class="app-panel active"></div>
+                    <div id="app-cookies" class="app-panel"></div>
+                    <div id="app-local" class="app-panel"></div>
+                    <div id="app-session" class="app-panel"></div>
+                    <div id="app-indexeddb" class="app-panel"></div>
+                </section>
+            </div>
+        </section>
+
+        <!-- Style Editor ---------------------------------------------------- -->
+        <section id="panel-styles" class="tool-panel">
+            <div class="style-editor-main">
+                <aside class="sheet-list-pane">
+                    <h2 class="pane-title">Style Sheets</h2>
+                    <input id="sheet-filter" class="pane-filter" type="search" placeholder="Filter style sheets" />
+                    <div id="sheet-list" class="sheet-list"></div>
+                </aside>
+                <section class="sheet-source-pane">
+                    <div id="sheet-source-title" class="editor-title">Select a style sheet to view its source.</div>
+                    <div id="sheet-source-body" class="editor-body">
+                        <div class="empty-note big">Editing and saving style sheets is not yet supported.<br />This pane is read-only.</div>
+                    </div>
+                </section>
+                <aside class="at-rules-pane">
+                    <h2 class="pane-title">At-rules</h2>
+                    <div id="at-rules-list" class="debug-list"></div>
+                </aside>
             </div>
         </section>
 

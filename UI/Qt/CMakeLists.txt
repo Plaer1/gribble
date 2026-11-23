@@ -38,7 +38,6 @@ add_library(ladybird_impl STATIC
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
     DashboardMemoryDiagnostics.cpp
-    DevToolsBanner.cpp
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp
     FeedbackPopover.cpp

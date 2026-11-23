@@ -51,7 +51,6 @@ class Application;
 class LadybirdButton;
 class WebContentView;
 class BrowserWindow;
-class DevToolsBanner;
 class LocationEdit;
 class TabStripAddressEditor;
 class TabStripView;
@@ -272,9 +271,6 @@ public:
     double refresh_rate() const { return m_screen_observer->refresh_rate(); }
     Optional<u64> display_id() const { return m_screen_observer->display_id(); }
     bool screen_shows_high_dynamic_range() const { return m_screen_observer->screen_shows_high_dynamic_range(); }
-
-    void on_devtools_enabled();
-    void on_devtools_disabled();
 
     void set_window_rect(Optional<Web::DevicePixels> x, Optional<Web::DevicePixels> y, Optional<Web::DevicePixels> width, Optional<Web::DevicePixels> height);
 
@@ -533,7 +529,6 @@ private:
     HashMap<WebView::SessionTabId, Vector<WebView::SessionTabId>> m_background_tabs_from_related_tab;
     Vector<WebView::SessionTabId> m_recently_used_tab_ids;
     HashMap<WebView::SessionTabId, WebView::SessionTabId> m_opener_by_tab;
-    DevToolsBanner* m_devtools_banner { nullptr };
 
     QMenuBar* m_application_menu_bar { nullptr };
 

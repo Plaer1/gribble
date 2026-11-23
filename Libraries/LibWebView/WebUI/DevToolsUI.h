@@ -9,6 +9,7 @@
 #include <AK/JsonObject.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <AK/Vector.h>
 #include <LibDevTools/Actors/TabActor.h>
 #include <LibDevTools/Forward.h>
 #include <LibWebCommon/WebView/ConsoleOutput.h>
@@ -33,22 +34,55 @@ private:
     void load_dom_tree();
     void request_node_properties(u64 node_id);
     void serialize_console_output(ConsoleOutput const&, JsonObject& out);
+    void handle_internal_console_payload(String const& text);
 
     void initialize(JsonValue const&);
     void select_tab(JsonValue const&);
     void refresh_dom(JsonValue const&);
     void inspect_node(JsonValue const&);
+    void edit_attribute(JsonValue const&);
     void highlight_node(JsonValue const&);
     void clear_highlight(JsonValue const&);
     void evaluate(JsonValue const&);
     void start_node_picker(JsonValue const&);
     void stop_node_picker(JsonValue const&);
 
+    // Application/storage page.
+    void load_manifest(JsonValue const&);
+    void load_cookies(JsonValue const&);
+    void load_storage(JsonValue const&);
+    void load_indexed_db(JsonValue const&);
+
+    // Style editor page.
+    void load_style_sheets(JsonValue const&);
+    void load_style_sheet_source(JsonValue const&);
+
+    // Sources/debugger page.
+    void attach_debugger(JsonValue const&);
+    void detach_debugger(JsonValue const&);
+    void configure_debugger(JsonValue const&);
+    void load_sources(JsonValue const&);
+    void load_source(JsonValue const&);
+    void set_breakpoint(JsonValue const&);
+    void remove_breakpoint(JsonValue const&);
+    void resume_debugger(JsonValue const&);
+    void interrupt_debugger(JsonValue const&);
+    void evaluate_in_frame(JsonValue const&);
+    void retrieve_environments(JsonValue const&);
+    void expand_object(JsonValue const&);
+
+    // 'Inspect Element' in the page context menu lands in the open panel; listeners go on every
+    // inspectable tab so the item is offered wherever the user right-clicks.
+    void register_inspect_listeners();
+    void unregister_inspect_listeners();
+
     DevTools::DevToolsDelegate& delegate() const;
 
     Optional<DevTools::TabDescription> m_bound_tab;
+    Vector<u64> m_inspect_listener_tab_ids;
     u64 m_own_view_id { 0 };
     bool m_node_picker_active { false };
+    bool m_debugger_attached { false };
 };
 
 }

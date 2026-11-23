@@ -1189,47 +1189,6 @@ QColor report_review_placeholder_text(QPalette const& palette)
     return mix(chrome_text(palette), chrome_surface_recessed(palette), 0.45);
 }
 
-QString devtools_banner_style_sheet(QPalette const& palette)
-{
-    auto background = style_sheet_color(chrome_background(palette));
-    auto border = style_sheet_color(chrome_border(palette));
-    auto control_border = style_sheet_color(chrome_control_border(palette));
-    auto hover = style_sheet_color(chrome_surface_hover(palette));
-    auto pressed = style_sheet_color(chrome_surface_pressed(palette));
-    auto text = style_sheet_color(chrome_text(palette));
-
-    return browser_scaled_chrome_style_sheet(R"(
-QWidget#LadybirdDevToolsBanner {{
-    background: {0};
-    border-top: 1px solid {1};
-}}
-
-QWidget#LadybirdDevToolsBanner QLabel,
-QWidget#LadybirdDevToolsBanner QPushButton {{
-    background: transparent;
-    color: {5};
-}}
-
-QWidget#LadybirdDevToolsBanner QPushButton {{
-    border: 1px solid transparent;
-    border-radius: 7px;
-    min-height: 26px;
-    padding: 2px 9px;
-}}
-
-QWidget#LadybirdDevToolsBanner QPushButton:hover {{
-    background: {3};
-    border-color: {2};
-}}
-
-QWidget#LadybirdDevToolsBanner QPushButton:pressed {{
-    background: {4};
-    border-color: {2};
-}}
-)",
-        background, border, control_border, hover, pressed, text);
-}
-
 QString tab_widget_style_sheet(QPalette const& palette)
 {
     auto dark = is_dark(palette);

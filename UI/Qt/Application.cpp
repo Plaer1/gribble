@@ -3017,12 +3017,29 @@ static bool is_devtools_panel_tab(Tab const& tab)
     return tab.url().serialize().starts_with_bytes("about:devtools"sv);
 }
 
+// One lifecycle for DevTools: the toggle opens the panel tab, and closing the panel tab toggles DevTools
+// off. The flag keeps the disable-driven close from toggling a second time.
+static bool s_devtools_enabled = false;
+
+static void hook_panel_tab_for_auto_disable(Tab* panel_tab)
+{
+    if (!panel_tab)
+        return;
+    QObject::connect(panel_tab, &QObject::destroyed, [] {
+        if (!s_devtools_enabled)
+            return;
+        s_devtools_enabled = false;
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_toggle_devtools_enabled();
+    });
+}
+
 void Application::did_enable_devtools() const
 {
+    s_devtools_enabled = true;
     m_application_actions->devtools_enabled_changed(true);
     if (!m_active_window)
         return;
-    m_active_window->on_devtools_enabled();
 
     // An existing panel is reused rather than opening a second one.
     Tab* existing_panel = nullptr;
@@ -3030,8 +3047,10 @@ void Application::did_enable_devtools() const
         if (!existing_panel && is_devtools_panel_tab(tab))
             existing_panel = &tab;
     });
-    if (existing_panel)
+    if (existing_panel) {
+        hook_panel_tab_for_auto_disable(existing_panel);
         return;
+    }
 
     // The panel opens as a new tab tiled to the right of the tab it will inspect.
     auto* previous_tab = m_active_window->current_tab();
@@ -3044,16 +3063,18 @@ void Application::did_enable_devtools() const
     }
 
     auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    hook_panel_tab_for_auto_disable(panel_tab);
     if (panel_tab && previous_tab && panel_tab != previous_tab)
         m_active_window->tab_widget().add_tab_to_tile_group(*panel_tab, Qt::Horizontal, previous_tab);
 }
 
 void Application::did_disable_devtools() const
 {
+    // Cleared before closing the panel tab so the tab's destruction does not toggle DevTools back on.
+    s_devtools_enabled = false;
     m_application_actions->devtools_enabled_changed(false);
     if (!m_active_window)
         return;
-    m_active_window->on_devtools_disabled();
 
     // Toggling DevTools off closes the in-app panel tab(s).
     Vector<int> panel_indexes;

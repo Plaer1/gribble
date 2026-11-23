@@ -9,7 +9,12 @@
 #include <AK/JsonValue.h>
 #include <AK/String.h>
 #include <LibDevTools/DevToolsDelegate.h>
+#include <LibHTTP/Cookie/Cookie.h>
 #include <LibJS/ConsoleLogLevel.h>
+#include <LibWebCommon/CSS/StyleSheetIdentifier.h>
+#include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
+#include <LibWebCommon/StorageAPI/StorageEndpoint.h>
+#include <LibWebCommon/WebView/Attribute.h>
 #include <LibWebCommon/WebView/ConsoleOutput.h>
 #include <LibWebCommon/WebView/DOMNodeProperties.h>
 #include <LibWebCommon/WebView/Debugger.h>
@@ -20,6 +25,9 @@
 #include <LibWebView/WebUI/DevToolsUI.h>
 
 namespace WebView {
+
+// Console output carrying this prefix is panel plumbing (e.g. an in-page manifest fetch), not page output.
+static constexpr auto s_internal_console_prefix = "__gribble_devtools__"sv;
 
 static StringView console_level_name(JS::ConsoleLogLevel level)
 {
@@ -60,40 +68,145 @@ static StringView console_level_name(JS::ConsoleLogLevel level)
     return "log"sv;
 }
 
-static JsonValue serialize_debugger_value(WebView::DebuggerValue const& value)
+static JsonValue serialize_debugger_value(DebuggerValue const& value)
 {
     JsonObject object;
     switch (value.type) {
-    case WebView::DebuggerValueType::Undefined:
+    case DebuggerValueType::Undefined:
         object.set("type"sv, "undefined"sv);
         break;
-    case WebView::DebuggerValueType::Null:
+    case DebuggerValueType::Null:
         object.set("type"sv, "null"sv);
         break;
-    case WebView::DebuggerValueType::Boolean:
+    case DebuggerValueType::Boolean:
         object.set("type"sv, "boolean"sv);
         object.set("booleanValue"sv, value.boolean_value);
         break;
-    case WebView::DebuggerValueType::Number:
+    case DebuggerValueType::Number:
         object.set("type"sv, "number"sv);
         object.set("numberValue"sv, value.number_value);
         break;
-    case WebView::DebuggerValueType::String:
+    case DebuggerValueType::String:
         object.set("type"sv, "string"sv);
         break;
-    case WebView::DebuggerValueType::BigInt:
+    case DebuggerValueType::BigInt:
         object.set("type"sv, "bigint"sv);
         break;
-    case WebView::DebuggerValueType::Object:
+    case DebuggerValueType::Object:
         object.set("type"sv, "object"sv);
         object.set("objectClass"sv, value.object_class);
         object.set("objectId"sv, value.object_id);
         break;
-    case WebView::DebuggerValueType::Uninitialized:
+    case DebuggerValueType::Uninitialized:
         object.set("type"sv, "uninitialized"sv);
         break;
     }
     object.set("text"sv, value.text.to_utf8());
+    return object;
+}
+
+static StringView pause_reason_name(DebuggerPauseReason reason)
+{
+    switch (reason) {
+    case DebuggerPauseReason::Breakpoint:
+        return "breakpoint"sv;
+    case DebuggerPauseReason::BreakpointConditionThrown:
+        return "breakpoint-condition-thrown"sv;
+    case DebuggerPauseReason::DebuggerStatement:
+        return "debugger-statement"sv;
+    case DebuggerPauseReason::Entry:
+        return "entry"sv;
+    case DebuggerPauseReason::Exception:
+        return "exception"sv;
+    case DebuggerPauseReason::ResumeLimit:
+        return "resume-limit"sv;
+    }
+    return "breakpoint"sv;
+}
+
+static JsonValue serialize_script_description(Web::HTML::ScriptRegistryDescription const& description)
+{
+    JsonObject object;
+    object.set("documentId"sv, static_cast<u64>(description.id.document_id.value()));
+    object.set("scriptId"sv, description.id.script_id);
+    object.set("url"sv, description.url.has_value() ? description.url->serialize() : String {});
+    object.set("displayUrl"sv, description.display_url.to_utf8());
+    object.set("introductionType"sv, description.introduction_type.to_utf8());
+    object.set("contentType"sv, description.content_type.to_utf8());
+    object.set("isInlineSource"sv, description.is_inline_source);
+    object.set("sourceStartLine"sv, description.source_start_line);
+    object.set("sourceLength"sv, static_cast<u64>(description.source_length));
+    return object;
+}
+
+static JsonValue serialize_pause(DebuggerPause const& pause)
+{
+    JsonObject object;
+    object.set("reason"sv, pause_reason_name(pause.reason));
+    if (pause.reason_message.has_value())
+        object.set("reasonMessage"sv, pause.reason_message->to_utf8());
+    if (pause.exception.has_value())
+        object.set("exception"sv, serialize_debugger_value(*pause.exception));
+
+    JsonArray frames;
+    for (auto const& frame : pause.frames) {
+        JsonObject frame_object;
+        frame_object.set("id"sv, frame.id);
+        frame_object.set("displayName"sv, frame.display_name.to_utf8());
+        frame_object.set("documentId"sv, static_cast<u64>(frame.location.source.id.document_id.value()));
+        frame_object.set("scriptId"sv, frame.location.source.id.script_id);
+        frame_object.set("displayUrl"sv, frame.location.source.display_url.to_utf8());
+        frame_object.set("line"sv, frame.location.line);
+        frame_object.set("column"sv, frame.location.column);
+        frames.must_append(move(frame_object));
+    }
+    object.set("frames"sv, move(frames));
+    return object;
+}
+
+static JsonValue serialize_cookie(HTTP::Cookie::Cookie const& cookie)
+{
+    JsonObject object;
+    object.set("name"sv, cookie.name);
+    object.set("value"sv, cookie.value);
+    object.set("domain"sv, cookie.domain);
+    object.set("path"sv, cookie.path);
+    object.set("expires"sv, cookie.expiry_time_to_string());
+    object.set("lastAccessed"sv, cookie.last_access_time_to_string());
+    object.set("size"sv, static_cast<u64>(cookie.name.bytes().size() + cookie.value.bytes().size()));
+    object.set("httpOnly"sv, cookie.http_only);
+    object.set("secure"sv, cookie.secure);
+    object.set("sameSite"sv, HTTP::Cookie::same_site_to_string(cookie.same_site));
+    object.set("persistent"sv, cookie.persistent);
+    object.set("partitionKey"sv, cookie.partition_key.to_utf8());
+    return object;
+}
+
+static JsonValue serialize_style_sheet_identifier(Web::CSS::StyleSheetIdentifier const& identifier)
+{
+    JsonObject object;
+    switch (identifier.type) {
+    case Web::CSS::StyleSheetIdentifier::Type::StyleElement:
+        object.set("type"sv, "style-element"sv);
+        break;
+    case Web::CSS::StyleSheetIdentifier::Type::LinkElement:
+        object.set("type"sv, "link-element"sv);
+        break;
+    case Web::CSS::StyleSheetIdentifier::Type::ImportRule:
+        object.set("type"sv, "import-rule"sv);
+        break;
+    case Web::CSS::StyleSheetIdentifier::Type::UserAgent:
+        object.set("type"sv, "user-agent"sv);
+        break;
+    case Web::CSS::StyleSheetIdentifier::Type::UserStyle:
+        object.set("type"sv, "user-style"sv);
+        break;
+    }
+    if (identifier.dom_element_unique_id.has_value())
+        object.set("domElementUniqueId"sv, static_cast<u64>(identifier.dom_element_unique_id->value()));
+    if (identifier.url.has_value())
+        object.set("url"sv, identifier.url->to_utf8());
+    object.set("ruleCount"sv, static_cast<u64>(identifier.rule_count));
     return object;
 }
 
@@ -105,6 +218,7 @@ DevTools::DevToolsDelegate& DevToolsUI::delegate() const
 DevToolsUI::~DevToolsUI()
 {
     unbind_tab();
+    unregister_inspect_listeners();
 }
 
 void DevToolsUI::register_interfaces()
@@ -119,11 +233,33 @@ void DevToolsUI::register_interfaces()
     register_interface("selectTab"sv, [this](auto const& data) { select_tab(data); });
     register_interface("refreshDom"sv, [this](auto const&) { refresh_dom({}); });
     register_interface("inspectNode"sv, [this](auto const& data) { inspect_node(data); });
+    register_interface("editAttribute"sv, [this](auto const& data) { edit_attribute(data); });
     register_interface("highlightNode"sv, [this](auto const& data) { highlight_node(data); });
     register_interface("clearHighlight"sv, [this](auto const&) { clear_highlight({}); });
     register_interface("evaluate"sv, [this](auto const& data) { evaluate(data); });
     register_interface("startNodePicker"sv, [this](auto const&) { start_node_picker({}); });
     register_interface("stopNodePicker"sv, [this](auto const&) { stop_node_picker({}); });
+
+    register_interface("loadManifest"sv, [this](auto const&) { load_manifest({}); });
+    register_interface("loadCookies"sv, [this](auto const&) { load_cookies({}); });
+    register_interface("loadStorage"sv, [this](auto const& data) { load_storage(data); });
+    register_interface("loadIndexedDB"sv, [this](auto const&) { load_indexed_db({}); });
+
+    register_interface("loadStyleSheets"sv, [this](auto const&) { load_style_sheets({}); });
+    register_interface("loadStyleSheetSource"sv, [this](auto const& data) { load_style_sheet_source(data); });
+
+    register_interface("attachDebugger"sv, [this](auto const&) { attach_debugger({}); });
+    register_interface("detachDebugger"sv, [this](auto const&) { detach_debugger({}); });
+    register_interface("configureDebugger"sv, [this](auto const& data) { configure_debugger(data); });
+    register_interface("loadSources"sv, [this](auto const&) { load_sources({}); });
+    register_interface("loadSource"sv, [this](auto const& data) { load_source(data); });
+    register_interface("setBreakpoint"sv, [this](auto const& data) { set_breakpoint(data); });
+    register_interface("removeBreakpoint"sv, [this](auto const& data) { remove_breakpoint(data); });
+    register_interface("resumeDebugger"sv, [this](auto const& data) { resume_debugger(data); });
+    register_interface("interruptDebugger"sv, [this](auto const&) { interrupt_debugger({}); });
+    register_interface("evaluateInFrame"sv, [this](auto const& data) { evaluate_in_frame(data); });
+    register_interface("retrieveEnvironments"sv, [this](auto const& data) { retrieve_environments(data); });
+    register_interface("expandObject"sv, [this](auto const& data) { expand_object(data); });
 }
 
 void DevToolsUI::send_tabs()
@@ -140,10 +276,43 @@ void DevToolsUI::send_tabs()
         tabs.must_append(move(tab));
     }
 
+    // Keep 'Inspect Element' offered on every current tab while the panel is open.
+    register_inspect_listeners();
+
     JsonObject message;
     message.set("tabs"sv, move(tabs));
     message.set("boundTabId"sv, m_bound_tab.has_value() ? JsonValue { m_bound_tab->id } : JsonValue {});
     async_send_message("tabs"sv, move(message));
+}
+
+void DevToolsUI::register_inspect_listeners()
+{
+    for (auto const& description : delegate().tab_list()) {
+        if (description.id == m_own_view_id || description.url.starts_with_bytes("about:devtools"sv))
+            continue;
+        if (m_inspect_listener_tab_ids.contains_slow(description.id))
+            continue;
+        m_inspect_listener_tab_ids.append(description.id);
+
+        delegate().listen_for_inspect_element_requests(description, [weak_this = make_weak_ptr<DevToolsUI>(), tab_id = description.id](Web::UniqueNodeID node_id) {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            JsonObject message;
+            message.set("tabId"sv, tab_id);
+            message.set("nodeId"sv, static_cast<u64>(node_id.value()));
+            self->async_send_message("inspectElementNode"sv, move(message));
+        });
+    }
+}
+
+void DevToolsUI::unregister_inspect_listeners()
+{
+    if (!m_inspect_listener_tab_ids.is_empty()) {
+        for (auto tab_id : m_inspect_listener_tab_ids)
+            delegate().stop_listening_for_inspect_element_requests({ tab_id, {}, {} });
+        m_inspect_listener_tab_ids.clear();
+    }
 }
 
 void DevToolsUI::initialize(JsonValue const& data)
@@ -208,6 +377,19 @@ void DevToolsUI::bind_tab(DevTools::TabDescription const& description)
         auto* self = weak_this.ptr();
         if (!self)
             return;
+
+        // Internal plumbing messages (manifest fetch results) are routed away from the console view.
+        if (output.output.has<ConsoleLog>()) {
+            auto const& log = output.output.get<ConsoleLog>();
+            if (!log.arguments.is_empty() && log.arguments.first().is_string()) {
+                auto const& text = log.arguments.first().as_string();
+                if (text.starts_with_bytes(s_internal_console_prefix)) {
+                    self->handle_internal_console_payload(text);
+                    return;
+                }
+            }
+        }
+
         JsonObject message;
         self->serialize_console_output(output, message);
         self->async_send_message("consoleMessage"sv, move(message));
@@ -254,6 +436,12 @@ void DevToolsUI::unbind_tab()
         delegate().stop_node_picker(*m_bound_tab);
         m_node_picker_active = false;
     }
+    if (m_debugger_attached) {
+        delegate().detach_debugger(*m_bound_tab);
+        m_debugger_attached = false;
+    }
+    delegate().stop_listening_for_style_sheet_sources(*m_bound_tab);
+    delegate().stop_listening_for_sources(*m_bound_tab);
     delegate().clear_highlighted_dom_node(*m_bound_tab);
     delegate().clear_inspected_dom_node(*m_bound_tab);
     delegate().stop_listening_for_console_messages(*m_bound_tab);
@@ -295,6 +483,7 @@ void DevToolsUI::request_node_properties(u64 node_id)
     Web::UniqueNodeID unique_node_id { static_cast<i64>(node_id) };
     delegate().inspect_dom_node(*m_bound_tab, DOMNodeProperties::Type::Layout, unique_node_id, {});
     delegate().inspect_dom_node(*m_bound_tab, DOMNodeProperties::Type::ComputedStyle, unique_node_id, {});
+    delegate().inspect_dom_node(*m_bound_tab, DOMNodeProperties::Type::AppliedStyleRules, unique_node_id, {});
 }
 
 void DevToolsUI::inspect_node(JsonValue const& data)
@@ -305,6 +494,33 @@ void DevToolsUI::inspect_node(JsonValue const& data)
     if (!node_id.has_value())
         return;
     request_node_properties(*node_id);
+}
+
+void DevToolsUI::edit_attribute(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+    auto node_id = data.as_object().get_u64("nodeId"sv);
+    auto name = data.as_object().get_string("name"sv);
+    auto value = data.as_object().get_string("value"sv);
+    if (!node_id.has_value() || !name.has_value() || !value.has_value())
+        return;
+
+    WebView::Attribute attribute { Utf16FlyString::from_utf8(*name), Utf16String::from_utf8(*value) };
+    delegate().replace_dom_node_attribute(*m_bound_tab, Web::UniqueNodeID { static_cast<i64>(*node_id) }, attribute.name,
+        ReadonlySpan<WebView::Attribute> { &attribute, 1 }, [weak_this = make_weak_ptr<DevToolsUI>(), node_id = *node_id](ErrorOr<Web::UniqueNodeID> result) {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            JsonObject message;
+            message.set("ok"sv, !result.is_error());
+            if (result.is_error())
+                message.set("error"sv, result.error().string_literal());
+            message.set("nodeId"sv, node_id);
+            self->async_send_message("attributeEdited"sv, move(message));
+            if (!result.is_error())
+                self->load_dom_tree();
+        });
 }
 
 void DevToolsUI::highlight_node(JsonValue const& data)
@@ -333,7 +549,7 @@ void DevToolsUI::evaluate(JsonValue const& data)
     if (!request_id.has_value() || !script.has_value())
         return;
 
-    delegate().evaluate_javascript(*m_bound_tab, *script, [weak_this = make_weak_ptr<DevToolsUI>(), request_id = *request_id](ErrorOr<WebView::DebuggerValue> result) {
+    delegate().evaluate_javascript(*m_bound_tab, *script, [weak_this = make_weak_ptr<DevToolsUI>(), request_id = *request_id](ErrorOr<DebuggerValue> result) {
         auto* self = weak_this.ptr();
         if (!self)
             return;
@@ -429,6 +645,511 @@ void DevToolsUI::serialize_console_output(ConsoleOutput const& output, JsonObjec
         [&](ConsoleGroupEnd const&) {
             out.set("kind"sv, "groupEnd"sv);
             out.set("level"sv, "groupEnd"sv);
+        });
+}
+
+// -- Application / storage page --------------------------------------------------
+
+void DevToolsUI::handle_internal_console_payload(String const& text)
+{
+    // Payloads: "__gribble_devtools__manifest:" + JSON text.
+    auto payload = text.bytes_as_string_view().substring_view(s_internal_console_prefix.length());
+    if (payload.starts_with("manifest:"sv)) {
+        JsonObject message;
+        message.set("manifestJson"sv, MUST(String::from_utf8(payload.substring_view("manifest:"sv.length()))));
+        async_send_message("manifest"sv, move(message));
+    }
+}
+
+void DevToolsUI::load_manifest(JsonValue const&)
+{
+    if (!m_bound_tab.has_value())
+        return;
+
+    // The inspected page fetches its own manifest (same-origin) and reports the JSON text through the console
+    // channel, which is the only in-page-to-host path that can carry an async result today. The console listener
+    // routes the sentinel-prefixed payload here instead of the console view.
+    static constexpr auto script = "(() => {"
+                                   " const link = document.querySelector('link[rel=\"manifest\"]');"
+                                   " const send = (payload) => console.log('__gribble_devtools__manifest:' + payload);"
+                                   " if (!link || !link.href) { send(JSON.stringify(null)); return; }"
+                                   " fetch(link.href).then((response) => response.text())"
+                                   "  .then((text) => send(text))"
+                                   "  .catch((error) => send(JSON.stringify({ error: String(error) })));"
+                                   "})()"sv;
+
+    delegate().evaluate_javascript(*m_bound_tab, MUST(String::from_utf8(script)), [](auto) { });
+}
+
+void DevToolsUI::load_cookies(JsonValue const&)
+{
+    if (!m_bound_tab.has_value())
+        return;
+
+    JsonArray cookies;
+    for (auto const& cookie : delegate().cookies(*m_bound_tab))
+        cookies.must_append(serialize_cookie(cookie));
+
+    JsonObject message;
+    message.set("cookies"sv, move(cookies));
+    async_send_message("cookies"sv, move(message));
+}
+
+void DevToolsUI::load_storage(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+
+    auto endpoint_name = data.as_object().get_string("endpoint"sv);
+    if (!endpoint_name.has_value())
+        return;
+
+    Web::StorageAPI::StorageEndpointType endpoint;
+    if (*endpoint_name == "local"sv)
+        endpoint = Web::StorageAPI::StorageEndpointType::LocalStorage;
+    else if (*endpoint_name == "session"sv)
+        endpoint = Web::StorageAPI::StorageEndpointType::SessionStorage;
+    else
+        return;
+
+    delegate().inspect_storage(*m_bound_tab, endpoint,
+        [weak_this = make_weak_ptr<DevToolsUI>(), endpoint = *endpoint_name](ErrorOr<Vector<DevTools::DevToolsDelegate::StorageItem>> items) {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            JsonObject message;
+            message.set("endpoint"sv, endpoint);
+            if (items.is_error()) {
+                message.set("error"sv, items.error().string_literal());
+            } else {
+                JsonArray entries;
+                for (auto const& item : items.release_value()) {
+                    JsonObject entry;
+                    entry.set("name"sv, item.name);
+                    entry.set("value"sv, item.value);
+                    entries.must_append(move(entry));
+                }
+                message.set("items"sv, move(entries));
+            }
+            self->async_send_message("storageItems"sv, move(message));
+        });
+}
+
+void DevToolsUI::load_indexed_db(JsonValue const&)
+{
+    if (!m_bound_tab.has_value())
+        return;
+
+    delegate().inspect_indexed_database_storage(*m_bound_tab, [weak_this = make_weak_ptr<DevToolsUI>()](ErrorOr<JsonObject> hosts_or_error) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        JsonObject message;
+        if (hosts_or_error.is_error()) {
+            message.set("error"sv, hosts_or_error.error().string_literal());
+        } else {
+            message.set("hosts"sv, hosts_or_error.release_value());
+        }
+        self->async_send_message("indexedDB"sv, move(message));
+    });
+}
+
+// -- Style editor page -----------------------------------------------------------
+
+void DevToolsUI::load_style_sheets(JsonValue const&)
+{
+    if (!m_bound_tab.has_value())
+        return;
+
+    delegate().retrieve_style_sheets(*m_bound_tab, [weak_this = make_weak_ptr<DevToolsUI>()](ErrorOr<Vector<Web::CSS::StyleSheetIdentifier>> sheets) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        JsonObject message;
+        if (sheets.is_error()) {
+            message.set("error"sv, sheets.error().string_literal());
+        } else {
+            JsonArray list;
+            for (auto const& identifier : sheets.release_value())
+                list.must_append(serialize_style_sheet_identifier(identifier));
+            message.set("styleSheets"sv, move(list));
+        }
+        self->async_send_message("styleSheets"sv, move(message));
+    });
+}
+
+void DevToolsUI::load_style_sheet_source(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+
+    auto type_name = data.as_object().get_string("type"sv);
+    auto url = data.as_object().get_string("url"sv);
+    auto dom_element_unique_id = data.as_object().get_u64("domElementUniqueId"sv);
+    if (!type_name.has_value())
+        return;
+
+    Optional<Web::CSS::StyleSheetIdentifier::Type> type;
+    if (*type_name == "style-element"sv)
+        type = Web::CSS::StyleSheetIdentifier::Type::StyleElement;
+    else if (*type_name == "link-element"sv)
+        type = Web::CSS::StyleSheetIdentifier::Type::LinkElement;
+    else if (*type_name == "import-rule"sv)
+        type = Web::CSS::StyleSheetIdentifier::Type::ImportRule;
+    else if (*type_name == "user-agent"sv)
+        type = Web::CSS::StyleSheetIdentifier::Type::UserAgent;
+    else if (*type_name == "user-style"sv)
+        type = Web::CSS::StyleSheetIdentifier::Type::UserStyle;
+    if (!type.has_value())
+        return;
+
+    Web::CSS::StyleSheetIdentifier identifier { .type = *type };
+    if (url.has_value())
+        identifier.url = Utf16String::from_utf8(*url);
+    if (dom_element_unique_id.has_value())
+        identifier.dom_element_unique_id = Web::UniqueNodeID { static_cast<i64>(*dom_element_unique_id) };
+
+    // Sources arrive through the listener; it is set once and left in place while the panel is bound.
+    delegate().listen_for_style_sheet_sources(*m_bound_tab, [weak_this = make_weak_ptr<DevToolsUI>()](Web::CSS::StyleSheetIdentifier const& sheet, Utf16String const& source) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        JsonObject message;
+        message.set("identifier"sv, serialize_style_sheet_identifier(sheet));
+        message.set("source"sv, source.to_utf8());
+        self->async_send_message("styleSheetSource"sv, move(message));
+    });
+    delegate().retrieve_style_sheet_source(*m_bound_tab, identifier);
+}
+
+// -- Sources / debugger page -----------------------------------------------------
+
+void DevToolsUI::attach_debugger(JsonValue const&)
+{
+    if (!m_bound_tab.has_value() || m_debugger_attached)
+        return;
+    m_debugger_attached = true;
+
+    delegate().attach_debugger(*m_bound_tab,
+        [weak_this = make_weak_ptr<DevToolsUI>()](DebuggerPause pause) {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            self->async_send_message("debuggerPaused"sv, serialize_pause(pause));
+        },
+        [weak_this = make_weak_ptr<DevToolsUI>()]() {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            self->async_send_message("debuggerResumed"sv, JsonObject {});
+        });
+}
+
+void DevToolsUI::detach_debugger(JsonValue const&)
+{
+    if (!m_bound_tab.has_value() || !m_debugger_attached)
+        return;
+    m_debugger_attached = false;
+    delegate().detach_debugger(*m_bound_tab);
+}
+
+void DevToolsUI::configure_debugger(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+
+    DebuggerConfiguration configuration;
+    if (auto pause_on_exceptions = data.as_object().get_bool("pauseOnExceptions"sv); pause_on_exceptions.has_value())
+        configuration.pause_on_exceptions = *pause_on_exceptions;
+    if (auto ignore_caught = data.as_object().get_bool("ignoreCaughtExceptions"sv); ignore_caught.has_value())
+        configuration.ignore_caught_exceptions = *ignore_caught;
+    if (auto skip = data.as_object().get_bool("skipBreakpoints"sv); skip.has_value())
+        configuration.skip_breakpoints = *skip;
+
+    delegate().configure_debugger(*m_bound_tab, configuration);
+}
+
+void DevToolsUI::load_sources(JsonValue const&)
+{
+    if (!m_bound_tab.has_value())
+        return;
+
+    delegate().retrieve_sources(*m_bound_tab, [weak_this = make_weak_ptr<DevToolsUI>()](ErrorOr<Vector<Web::HTML::ScriptRegistryDescription>> sources) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        JsonObject message;
+        if (sources.is_error()) {
+            message.set("error"sv, sources.error().string_literal());
+        } else {
+            JsonArray list;
+            for (auto const& source : sources.release_value())
+                list.must_append(serialize_script_description(source));
+            message.set("sources"sv, move(list));
+        }
+        self->async_send_message("sources"sv, move(message));
+    });
+
+    // New scripts arriving later land here.
+    delegate().listen_for_sources(*m_bound_tab, [weak_this = make_weak_ptr<DevToolsUI>()](Web::HTML::ScriptRegistryDescription source) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        self->async_send_message("sourceAvailable"sv, serialize_script_description(source));
+    });
+}
+
+void DevToolsUI::load_source(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+    auto document_id = data.as_object().get_u64("documentId"sv);
+    auto script_id = data.as_object().get_u64("scriptId"sv);
+    if (!document_id.has_value() || !script_id.has_value())
+        return;
+
+    Web::HTML::ScriptRegistryIdentifier identifier { Web::UniqueNodeID { static_cast<i64>(*document_id) }, *script_id };
+    delegate().retrieve_source(*m_bound_tab, identifier, [weak_this = make_weak_ptr<DevToolsUI>(), document_id = *document_id, script_id = *script_id](ErrorOr<Web::HTML::ScriptRegistryContent> content) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        JsonObject message;
+        message.set("documentId"sv, document_id);
+        message.set("scriptId"sv, script_id);
+        if (content.is_error()) {
+            message.set("error"sv, content.error().string_literal());
+        } else {
+            auto value = content.release_value();
+            message.set("contentType"sv, value.content_type.to_utf8());
+            message.set("text"sv, value.text.to_utf8());
+        }
+        self->async_send_message("sourceContent"sv, move(message));
+    });
+}
+
+static Optional<Web::HTML::ScriptRegistryIdentifier> parse_source_id(JsonObject const& object)
+{
+    auto document_id = object.get_u64("documentId"sv);
+    auto script_id = object.get_u64("scriptId"sv);
+    if (!document_id.has_value() || !script_id.has_value())
+        return {};
+    return Web::HTML::ScriptRegistryIdentifier { Web::UniqueNodeID { static_cast<i64>(*document_id) }, *script_id };
+}
+
+void DevToolsUI::set_breakpoint(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+    auto source_id = parse_source_id(data.as_object());
+    auto line = data.as_object().get_u32("line"sv);
+    if (!source_id.has_value() || !line.has_value())
+        return;
+
+    DebuggerBreakpointLocation location { .source_id = source_id, .filename = {}, .line = *line, .column = {} };
+    if (auto column = data.as_object().get_u32("column"sv); column.has_value())
+        location.column = *column;
+
+    DebuggerBreakpointOptions options;
+    if (auto condition = data.as_object().get_string("condition"sv); condition.has_value() && !condition->is_empty())
+        options.condition = Utf16String::from_utf8(*condition);
+
+    delegate().set_debugger_breakpoint(*m_bound_tab, location, options,
+        [weak_this = make_weak_ptr<DevToolsUI>(), line = *line, document_id = source_id->document_id.value(), script_id = source_id->script_id](ErrorOr<void> result) {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            JsonObject message;
+            message.set("ok"sv, !result.is_error());
+            if (result.is_error())
+                message.set("error"sv, result.error().string_literal());
+            message.set("line"sv, line);
+            message.set("documentId"sv, static_cast<u64>(document_id));
+            message.set("scriptId"sv, script_id);
+            self->async_send_message("breakpointResult"sv, move(message));
+        });
+}
+
+void DevToolsUI::remove_breakpoint(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+    auto source_id = parse_source_id(data.as_object());
+    auto line = data.as_object().get_u32("line"sv);
+    if (!source_id.has_value() || !line.has_value())
+        return;
+
+    DebuggerBreakpointLocation location { .source_id = source_id, .filename = {}, .line = *line, .column = {} };
+    if (auto column = data.as_object().get_u32("column"sv); column.has_value())
+        location.column = *column;
+
+    delegate().remove_debugger_breakpoint(*m_bound_tab, location, [weak_this = make_weak_ptr<DevToolsUI>(), line = *line, document_id = source_id->document_id.value(), script_id = source_id->script_id](ErrorOr<void> result) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        JsonObject message;
+        message.set("ok"sv, !result.is_error());
+        if (result.is_error())
+            message.set("error"sv, result.error().string_literal());
+        message.set("line"sv, line);
+        message.set("documentId"sv, static_cast<u64>(document_id));
+        message.set("scriptId"sv, script_id);
+        self->async_send_message("breakpointRemoved"sv, move(message));
+    });
+}
+
+void DevToolsUI::resume_debugger(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !m_debugger_attached)
+        return;
+
+    DebuggerResumeMode mode = DebuggerResumeMode::Continue;
+    if (data.is_object()) {
+        if (auto name = data.as_object().get_string("mode"sv); name.has_value()) {
+            if (*name == "stepInto"sv)
+                mode = DebuggerResumeMode::StepInto;
+            else if (*name == "stepOut"sv)
+                mode = DebuggerResumeMode::StepOut;
+            else if (*name == "stepOver"sv)
+                mode = DebuggerResumeMode::StepOver;
+        }
+    }
+    delegate().resume_debugger(*m_bound_tab, mode);
+}
+
+void DevToolsUI::interrupt_debugger(JsonValue const&)
+{
+    if (m_bound_tab.has_value() && m_debugger_attached)
+        delegate().interrupt_debugger(*m_bound_tab);
+}
+
+void DevToolsUI::evaluate_in_frame(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+    auto request_id = data.as_object().get_u64("requestId"sv);
+    auto frame_id = data.as_object().get_u64("frameId"sv);
+    auto script = data.as_object().get_string("script"sv);
+    if (!request_id.has_value() || !frame_id.has_value() || !script.has_value())
+        return;
+
+    delegate().evaluate_javascript_in_debugger_frame(*m_bound_tab, *frame_id, *script,
+        [weak_this = make_weak_ptr<DevToolsUI>(), request_id = *request_id](ErrorOr<DebuggerEvaluationResult, String> result) {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            JsonObject message;
+            message.set("requestId"sv, request_id);
+            if (result.is_error()) {
+                message.set("ok"sv, false);
+                message.set("error"sv, result.error());
+            } else {
+                auto value = result.release_value();
+                message.set("ok"sv, true);
+                message.set("isThrow"sv, value.is_throw);
+                message.set("value"sv, serialize_debugger_value(value.value));
+            }
+            self->async_send_message("evalResult"sv, move(message));
+        });
+}
+
+void DevToolsUI::retrieve_environments(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+    auto frame_id = data.as_object().get_u64("frameId"sv);
+    if (!frame_id.has_value())
+        return;
+
+    delegate().retrieve_debugger_environments(*m_bound_tab, *frame_id, [weak_this = make_weak_ptr<DevToolsUI>(), frame_id = *frame_id](ErrorOr<Vector<DebuggerEnvironment>> environments) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+        JsonObject message;
+        message.set("frameId"sv, frame_id);
+        if (environments.is_error()) {
+            message.set("error"sv, environments.error().string_literal());
+        } else {
+            JsonArray list;
+            for (auto const& environment : environments.release_value()) {
+                JsonObject entry;
+                entry.set("id"sv, environment.id);
+                switch (environment.type) {
+                case DebuggerEnvironmentType::Block:
+                    entry.set("type"sv, "block"sv);
+                    break;
+                case DebuggerEnvironmentType::Function:
+                    entry.set("type"sv, "function"sv);
+                    break;
+                case DebuggerEnvironmentType::Object:
+                    entry.set("type"sv, "object"sv);
+                    break;
+                }
+                if (environment.parent_id.has_value())
+                    entry.set("parentId"sv, *environment.parent_id);
+                if (environment.function_name.has_value())
+                    entry.set("functionName"sv, environment.function_name->to_utf8());
+                if (environment.object.has_value())
+                    entry.set("object"sv, serialize_debugger_value(*environment.object));
+
+                JsonArray bindings;
+                for (auto const& binding : environment.bindings) {
+                    JsonObject binding_object;
+                    binding_object.set("name"sv, binding.name.to_utf8());
+                    binding_object.set("value"sv, serialize_debugger_value(binding.value));
+                    binding_object.set("writable"sv, binding.writable);
+                    bindings.must_append(move(binding_object));
+                }
+                entry.set("bindings"sv, move(bindings));
+                list.must_append(move(entry));
+            }
+            message.set("environments"sv, move(list));
+        }
+        self->async_send_message("environments"sv, move(message));
+    });
+}
+
+void DevToolsUI::expand_object(JsonValue const& data)
+{
+    if (!m_bound_tab.has_value() || !data.is_object())
+        return;
+    auto request_id = data.as_object().get_u64("requestId"sv);
+    auto object_id = data.as_object().get_u64("objectId"sv);
+    if (!request_id.has_value() || !object_id.has_value())
+        return;
+
+    auto scope = DebuggerObjectScope::Console;
+    if (auto scope_name = data.as_object().get_string("scope"sv); scope_name.has_value() && *scope_name == "pause"sv)
+        scope = DebuggerObjectScope::Pause;
+
+    delegate().retrieve_debugger_object_properties(*m_bound_tab, *object_id, scope,
+        [weak_this = make_weak_ptr<DevToolsUI>(), request_id = *request_id, object_id = *object_id](ErrorOr<DebuggerObjectProperties, String> result) {
+            auto* self = weak_this.ptr();
+            if (!self)
+                return;
+            JsonObject message;
+            message.set("requestId"sv, request_id);
+            message.set("objectId"sv, object_id);
+            if (result.is_error()) {
+                message.set("ok"sv, false);
+                message.set("error"sv, result.error());
+            } else {
+                auto properties = result.release_value();
+                message.set("ok"sv, true);
+                if (properties.prototype.has_value())
+                    message.set("prototype"sv, serialize_debugger_value(*properties.prototype));
+                JsonArray list;
+                for (auto const& property : properties.properties) {
+                    JsonObject entry;
+                    entry.set("name"sv, property.name.to_utf8());
+                    if (property.value.has_value())
+                        entry.set("value"sv, serialize_debugger_value(*property.value));
+                    entry.set("writable"sv, property.writable);
+                    entry.set("enumerable"sv, property.enumerable);
+                    list.must_append(move(entry));
+                }
+                message.set("properties"sv, move(list));
+            }
+            self->async_send_message("objectProperties"sv, move(message));
         });
 }
 
