@@ -15,6 +15,7 @@ const state = {
     consoleFilter: "",
     consoleLevels: new Set(["error", "warn", "info", "log", "debug", "assert", "trace", "groupEnd", "count", "countReset", "dir", "dirxml", "table", "timeEnd", "timeLog"]),
     sources: [],
+    resources: [],
     selectedSource: null,
     sourceFilter: "",
     breakpoints: new Map(), // key `${documentId}:${scriptId}:${line}` -> {documentId, scriptId, line}
@@ -479,6 +480,167 @@ function handleEvalResult(data) {
     }
 }
 
+// -- Syntax highlighting ----------------------------------------------------------
+
+const JS_KEYWORDS = new Set([
+    "const", "let", "var", "function", "return", "if", "else", "for", "while", "do", "switch", "case", "default",
+    "break", "continue", "new", "delete", "typeof", "instanceof", "in", "of", "class", "extends", "super", "import",
+    "export", "from", "as", "try", "catch", "finally", "throw", "await", "async", "yield", "void", "static", "get",
+    "set", "with", "debugger",
+]);
+const JS_LITERALS = new Set(["true", "false", "null", "undefined", "NaN", "Infinity", "this"]);
+
+// Produces [className, text] segments for one line. `state` carries block-comment status across lines so
+// long comments stay colored; strings are kept single-line (unterminated ones just end at the line break).
+function tokenizeLine(line, language, state) {
+    const segments = [];
+    let index = 0;
+    if (state.blockComment === undefined)
+        state.blockComment = false;
+    if (state.braceDepth === undefined)
+        state.braceDepth = 0;
+
+    const push = (className, text) => {
+        if (text.length > 0)
+            segments.push([className, text]);
+    };
+
+    while (index < line.length) {
+        if (state.blockComment) {
+            const end = line.indexOf("*/", index);
+            if (end === -1) {
+                push("tok-comment", line.slice(index));
+                index = line.length;
+            } else {
+                push("tok-comment", line.slice(index, end + 2));
+                index = end + 2;
+                state.blockComment = false;
+            }
+            continue;
+        }
+
+        const rest = line.slice(index);
+        let match;
+
+        if ((match = /^\/\*/.exec(rest))) {
+            state.blockComment = true;
+            push("tok-comment", "/*");
+            index += 2;
+            continue;
+        }
+        if ((match = /^\/\/.*/.exec(rest))) {
+            push("tok-comment", match[0]);
+            index += match[0].length;
+            continue;
+        }
+        if ((match = /^(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|`(?:[^`\\]|\\.)*`?)/.exec(rest))) {
+            push("tok-string", match[0]);
+            index += match[0].length;
+            continue;
+        }
+
+        if (language === "css") {
+            if ((match = /^#[0-9a-fA-F]{3,8}(?![\w-])/.exec(rest))) {
+                push("tok-number", match[0]);
+                index += match[0].length;
+                continue;
+            }
+            if ((match = /^@[a-zA-Z-]+/.exec(rest))) {
+                push("tok-atrule", match[0]);
+                index += match[0].length;
+                continue;
+            }
+            if ((match = /^-?(?:\d+\.?\d*|\.\d+)(?:[a-z%]+)?/i.exec(rest))) {
+                push("tok-number", match[0]);
+                index += match[0].length;
+                continue;
+            }
+            if ((match = /^--[\w-]+/.exec(rest))) {
+                push("tok-property", match[0]);
+                index += match[0].length;
+                continue;
+            }
+            if ((match = /^[.#]?[A-Za-z_-][\w-]*/.exec(rest))) {
+                const after = rest.slice(match[0].length).trimStart();
+                let className = "";
+                if (state.braceDepth > 0 && after.startsWith(":") && !after.startsWith("::"))
+                    className = "tok-property";
+                else if (state.braceDepth === 0)
+                    className = "tok-selector";
+                push(className, match[0]);
+                index += match[0].length;
+                continue;
+            }
+            if (/^[{}();:,]/.test(rest[0])) {
+                if (rest[0] === "{")
+                    state.braceDepth++;
+                else if (rest[0] === "}")
+                    state.braceDepth = Math.max(0, state.braceDepth - 1);
+                push("tok-punct", rest[0]);
+                index += 1;
+                continue;
+            }
+            push("", rest[0]);
+            index += 1;
+            continue;
+        }
+
+        if ((match = /^-?\d[\w.]*/.exec(rest))) {
+            push("tok-number", match[0]);
+            index += match[0].length;
+            continue;
+        }
+        if ((match = /^[A-Za-z_$][\w$]*/.exec(rest))) {
+            const word = match[0];
+            const after = rest.slice(word.length).trimStart();
+            if (language === "json") {
+                push(after.startsWith(":") ? "tok-key" : "tok-string", word);
+            } else if (JS_KEYWORDS.has(word)) {
+                push("tok-keyword", word);
+            } else if (JS_LITERALS.has(word)) {
+                push("tok-literal", word);
+            } else if (after.startsWith("(")) {
+                push("tok-fn", word);
+            } else if (/^[A-Z]/.test(word)) {
+                push("tok-type", word);
+            } else {
+                push("", word);
+            }
+            index += word.length;
+            continue;
+        }
+
+        if (/^[{}()[\];,.:?=+\-*/%<>!&|^~]/.test(rest[0])) {
+            push("tok-punct", rest[0]);
+            index += 1;
+            continue;
+        }
+
+        push("", rest[0]);
+        index += 1;
+    }
+
+    return segments;
+}
+
+function appendHighlightedLine(lineElement, line, language, state) {
+    for (const [className, segment] of tokenizeLine(line, language, state)) {
+        if (className)
+            lineElement.append(Object.assign(document.createElement("span"), { className, textContent: segment }));
+        else
+            lineElement.append(document.createTextNode(segment));
+    }
+}
+
+function language_for_source(contentType) {
+    const type = (contentType || "").toLowerCase();
+    if (type.includes("json"))
+        return "json";
+    if (type.includes("css"))
+        return "css";
+    return "javascript";
+}
+
 // -- Sources / debugger ---------------------------------------------------------
 
 function sourceLabel(source) {
@@ -490,6 +652,8 @@ function sourceLabel(source) {
 function loadSourcesPanel() {
     if (state.sources.length === 0)
         send("loadSources");
+    if (state.resources.length === 0)
+        send("loadResourceList");
     if (!state.debuggerAttached) {
         send("attachDebugger");
         state.debuggerAttached = true;
@@ -497,37 +661,112 @@ function loadSourcesPanel() {
     }
 }
 
+// Resources are grouped by type (Scripts / Stylesheets / Images / ...): the question the tree answers is
+// "what kinds of things did this page load". The initiator type from Resource Timing decides the bucket,
+// with a URL-extension fallback for ambiguous entries such as <link> rows.
+function resourceBucket(type, url) {
+    const t = (type || "").toLowerCase();
+    if (t === "script")
+        return "Scripts";
+    if (t === "img" || t === "image")
+        return "Images";
+    if (t === "css")
+        return "Stylesheets";
+    if (t === "font")
+        return "Fonts";
+    if (t === "xmlhttprequest" || t === "fetch" || t === "beacon")
+        return "XHR / Fetch";
+    if (t === "audio" || t === "video" || t === "media" || t === "track")
+        return "Media";
+    if (t === "iframe" || t === "frame" || t === "object")
+        return "Frames";
+
+    const path = (url || "").split(/[?#]/)[0].toLowerCase();
+    if (/\.(?:js|mjs|cjs)$/.test(path))
+        return "Scripts";
+    if (/\.(?:png|jpe?g|gif|webp|avif|svg|ico|bmp)$/.test(path))
+        return "Images";
+    if (/\.css$/.test(path))
+        return "Stylesheets";
+    if (/\.(?:woff2?|ttf|otf|eot)$/.test(path))
+        return "Fonts";
+    if (/\.(?:mp4|webm|mp3|ogg|wav|m4a|aac|flac)$/.test(path))
+        return "Media";
+    return "Other";
+}
+
 function renderSources() {
     const container = $("sources-tree");
     container.replaceChildren();
     const filter = state.sourceFilter.trim().toLowerCase();
 
-    const groups = new Map();
+    const buckets = new Map();
+    const pushRow = (bucket, row) => {
+        if (filter && !row.label.toLowerCase().includes(filter))
+            return;
+        if (!buckets.has(bucket))
+            buckets.set(bucket, []);
+        buckets.get(bucket).push(row);
+    };
+
+    const registryUrls = new Set();
     for (const source of state.sources) {
-        const label = sourceLabel(source);
-        if (filter && !label.toLowerCase().includes(filter))
+        if (source.url)
+            registryUrls.add(source.url);
+        pushRow("Scripts", { label: sourceLabel(source), source, viewable: true });
+    }
+    for (const resource of state.resources) {
+        const bucket = resourceBucket(resource.type, resource.url);
+        // A script already listed from the script registry keeps its viewable entry instead of a duplicate URL row.
+        if (bucket === "Scripts" && registryUrls.has(resource.url))
             continue;
-        const key = source.isInlineSource ? "\u2014 inline \u2014" : (source.url ? new URL(source.url).host || "(inline)" : "\u2014 inline \u2014");
-        if (!groups.has(key))
-            groups.set(key, []);
-        groups.get(key).push(source);
+        pushRow(bucket, { label: resource.url, resource, viewable: false });
     }
 
-    for (const [group, sources] of groups) {
-        container.append(Object.assign(document.createElement("div"), { className: "source-row source-group", textContent: group }));
-        for (const source of sources) {
-            const row = document.createElement("div");
-            row.className = "source-row";
-            row.textContent = sourceLabel(source);
-            row.title = source.url || "inline script";
-            if (state.selectedSource && state.selectedSource.documentId === source.documentId && state.selectedSource.scriptId === source.scriptId)
-                row.classList.add("selected");
-            row.addEventListener("click", () => selectSource(source));
-            container.append(row);
+    const order = ["Scripts", "Stylesheets", "Images", "Fonts", "XHR / Fetch", "Media", "Frames", "Other"];
+    for (const bucket of order) {
+        const rows = buckets.get(bucket);
+        if (!rows || rows.length === 0)
+            continue;
+        container.append(Object.assign(document.createElement("div"), {
+            className: "source-row source-group",
+            textContent: `${bucket} (${rows.length})`,
+        }));
+        for (const row of rows) {
+            const element = document.createElement("div");
+            element.className = "source-row" + (row.viewable ? "" : " resource-row");
+            element.textContent = row.label;
+            if (row.resource) {
+                element.title = `${row.resource.type || "other"} \u00b7 ${row.resource.size || 0} bytes`;
+                element.addEventListener("click", () => showResourceDetail(row.resource));
+            } else {
+                element.title = row.source.url || "inline script";
+                if (state.selectedSource && state.selectedSource.documentId === row.source.documentId
+                    && state.selectedSource.scriptId === row.source.scriptId)
+                    element.classList.add("selected");
+                element.addEventListener("click", () => selectSource(row.source));
+            }
+            container.append(element);
         }
     }
     if (container.childElementCount === 0)
-        container.append(emptyNote("No page scripts reported yet."));
+        container.append(emptyNote(state.resources.length === 0 && state.sources.length === 0
+            ? "No scripts or resource timing entries reported yet."
+            : "Nothing matches the filter."));
+}
+
+function showResourceDetail(resource) {
+    for (const element of $("sources-tree").querySelectorAll(".source-row.selected"))
+        element.classList.remove("selected");
+    $("editor-title").textContent = resource.url;
+    const body = $("editor-body");
+    body.replaceChildren();
+    const note = emptyNote(
+        `URL: ${resource.url}\nType: ${resource.type || "other"}\nTransfer size: ${resource.size || 0} bytes\n\n`
+        + "Source content for this resource kind is not exposed by the engine; the Resource Timing entry "
+        + "records the URL only. Scripts are viewable from their entries above.");
+    note.style.whiteSpace = "pre-wrap";
+    body.append(note);
 }
 
 function selectSource(source) {
@@ -547,6 +786,7 @@ function renderSourceContent(data) {
     }
     const text = data.text ?? "";
     const lines = text.split("\n");
+    const highlightState = { blockComment: false };
     const source = state.selectedSource;
     let currentLine = -1;
     if (state.paused && source && state.paused.frames.length > 0) {
@@ -570,7 +810,13 @@ function renderSourceContent(data) {
         gutter.textContent = state.breakpoints.has(bpKey) ? `\u25cf ${lineNumber}` : `${lineNumber}`;
         gutter.addEventListener("click", () => toggleBreakpoint(data.documentId, data.scriptId, lineNumber));
 
-        row.append(gutter, Object.assign(document.createElement("span"), { className: "line-text", textContent: line || " " }));
+        const text = document.createElement("span");
+        text.className = "line-text";
+        appendHighlightedLine(text, line, language_for_source(data.contentType), highlightState);
+        if (line.length === 0)
+            text.append(document.createTextNode(" "));
+
+        row.append(gutter, text);
         body.append(row);
     });
 }
@@ -969,11 +1215,17 @@ function renderSheetSource(data) {
     }
     const text = data.source ?? "";
     const lines = text.split("\n");
+    const highlightState = { blockComment: false };
     for (const [index, line] of lines.entries()) {
         const row = document.createElement("div");
         row.className = "source-line";
         row.append(Object.assign(document.createElement("span"), { className: "line-gutter", textContent: String(index + 1) }));
-        row.append(Object.assign(document.createElement("span"), { className: "line-text", textContent: line || " " }));
+        const lineText = document.createElement("span");
+        lineText.className = "line-text";
+        appendHighlightedLine(lineText, line, "css", highlightState);
+        if (line.length === 0)
+            lineText.append(document.createTextNode(" "));
+        row.append(lineText);
         body.append(row);
     }
 
@@ -1112,6 +1364,16 @@ function handleMessage(name, data) {
         state.sources.push(data);
         renderSources();
         break;
+    case "resourceList":
+        if (data.error) {
+            state.resources = [];
+            renderSources();
+            setStatus(data.error, true);
+        } else {
+            state.resources = data.resources ?? [];
+            renderSources();
+        }
+        break;
     case "sourceContent":
         renderSourceContent(data);
         break;
@@ -1158,6 +1420,7 @@ $("refresh-dom").addEventListener("click", () => {
     state.storageLoaded.clear();
     state.indexedDbLoaded = false;
     state.sources = [];
+    state.resources = [];
     state.styleSheets = [];
     setStatus("Refreshing\u2026");
 });
@@ -1267,6 +1530,58 @@ for (const button of document.querySelectorAll(".app-section-button")) {
             other.classList.toggle("active", other === button);
         for (const panel of document.querySelectorAll(".app-panel"))
             panel.classList.toggle("active", panel.id === `app-${button.dataset.app}`);
+    });
+}
+
+// -- Resizable inspector split ----------------------------------------------------
+// The divider position is persisted in the page's own localStorage (session-independent).
+
+const INSPECTOR_WIDTH_KEY = "gribble-devtools-inspector-side-width";
+
+function loadInspectorWidth() {
+    try {
+        const saved = Number(localStorage.getItem(INSPECTOR_WIDTH_KEY));
+        if (Number.isFinite(saved) && saved > 0)
+            document.documentElement.style.setProperty("--inspector-side-width", `${saved}px`);
+    } catch {
+        // Storage may be unavailable (e.g. a private window); the default width stands.
+    }
+}
+
+function saveInspectorWidth(width) {
+    try {
+        localStorage.setItem(INSPECTOR_WIDTH_KEY, String(width));
+    } catch {
+    }
+}
+
+loadInspectorWidth();
+
+{
+    const divider = $("inspector-divider");
+    let dragging = false;
+
+    divider.addEventListener("mousedown", event => {
+        dragging = true;
+        divider.classList.add("dragging");
+        event.preventDefault();
+    });
+
+    window.addEventListener("mousemove", event => {
+        if (!dragging)
+            return;
+        const main = divider.parentElement.getBoundingClientRect();
+        const width = Math.round(Math.max(230, Math.min(main.right - event.clientX, main.width * 0.65)));
+        document.documentElement.style.setProperty("--inspector-side-width", `${width}px`);
+    });
+
+    window.addEventListener("mouseup", () => {
+        if (!dragging)
+            return;
+        dragging = false;
+        divider.classList.remove("dragging");
+        const raw = getComputedStyle(document.documentElement).getPropertyValue("--inspector-side-width");
+        saveInspectorWidth(Math.round(parseFloat(raw) || 340));
     });
 }
 

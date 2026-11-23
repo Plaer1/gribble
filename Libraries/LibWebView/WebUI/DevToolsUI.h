@@ -62,6 +62,7 @@ private:
     void detach_debugger(JsonValue const&);
     void configure_debugger(JsonValue const&);
     void load_sources(JsonValue const&);
+    void load_resource_list(JsonValue const&);
     void load_source(JsonValue const&);
     void set_breakpoint(JsonValue const&);
     void remove_breakpoint(JsonValue const&);

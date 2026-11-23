@@ -252,6 +252,7 @@ void DevToolsUI::register_interfaces()
     register_interface("detachDebugger"sv, [this](auto const&) { detach_debugger({}); });
     register_interface("configureDebugger"sv, [this](auto const& data) { configure_debugger(data); });
     register_interface("loadSources"sv, [this](auto const&) { load_sources({}); });
+    register_interface("loadResourceList"sv, [this](auto const&) { load_resource_list({}); });
     register_interface("loadSource"sv, [this](auto const& data) { load_source(data); });
     register_interface("setBreakpoint"sv, [this](auto const& data) { set_breakpoint(data); });
     register_interface("removeBreakpoint"sv, [this](auto const& data) { remove_breakpoint(data); });
@@ -896,6 +897,58 @@ void DevToolsUI::load_sources(JsonValue const&)
         if (!self)
             return;
         self->async_send_message("sourceAvailable"sv, serialize_script_description(source));
+    });
+}
+
+void DevToolsUI::load_resource_list(JsonValue const&)
+{
+    if (!m_bound_tab.has_value())
+        return;
+
+    // The Resource Timing buffer is the honest retrospective list of everything the page was served (it is
+    // filled by the fetch engine as requests complete, including those from before the panel attached).
+    static constexpr auto script = "(() => {"
+                                   " try {"
+                                   "  const entries = performance.getEntriesByType('resource') || [];"
+                                   "  return JSON.stringify(entries.map((entry) => ({"
+                                   "   url: String(entry.name),"
+                                   "   type: String(entry.initiatorType || 'other'),"
+                                   "   size: Number(entry.transferSize || 0),"
+                                   "  })));"
+                                   " } catch (error) { return JSON.stringify({ error: String(error) }); }"
+                                   "})()"sv;
+
+    delegate().evaluate_javascript(*m_bound_tab, MUST(String::from_utf8(script)), [weak_this = make_weak_ptr<DevToolsUI>()](ErrorOr<DebuggerValue> result) {
+        auto* self = weak_this.ptr();
+        if (!self)
+            return;
+
+        JsonObject message;
+        if (result.is_error()) {
+            message.set("error"sv, result.error().string_literal());
+            self->async_send_message("resourceList"sv, move(message));
+            return;
+        }
+
+        auto value = result.release_value();
+        auto text = value.text.to_utf8();
+        auto parsed = JsonValue::from_string(text);
+        if (!parsed.is_error() && parsed.value().is_array()) {
+            message.set("resources"sv, parsed.release_value());
+            self->async_send_message("resourceList"sv, move(message));
+            return;
+        }
+
+        // The probe returns {"error": ...} when the page cannot report entries; anything else is a plain failure.
+        if (!parsed.is_error() && parsed.value().is_object()) {
+            if (auto error = parsed.value().as_object().get_string("error"sv); error.has_value())
+                message.set("error"sv, error.release_value());
+            else
+                message.set("error"sv, "The page reported no resource timing entries."sv);
+        } else {
+            message.set("error"sv, "The page reported no resource timing entries."sv);
+        }
+        self->async_send_message("resourceList"sv, move(message));
     });
 }
 

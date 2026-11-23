@@ -27,13 +27,10 @@
 
 html,
 body {
-    background-color: var(--tool-bg) !important;
+    /* The body stays transparent so the injected decorative background canvas can show faintly through the
+       DOM-tree pane (see .tree-pane); every other pane paints an opaque tool surface on top of it. */
+    background-color: transparent !important;
     background-image: none !important;
-}
-
-/* The browser injects a decorative background canvas into pages; the tool chrome must cover it. */
-#ladybird-browser-background-host {
-    display: none !important;
 }
 
 .devtools-body {
@@ -44,7 +41,7 @@ body {
     padding: 0;
     max-width: none;
     overflow: hidden;
-    background-color: var(--tool-bg);
+    background-color: transparent;
     color: var(--tool-text);
     font-family: var(--mono);
     font-size: 11.5px;
@@ -144,6 +141,7 @@ body {
     flex: 1;
     min-height: 0;
     flex-direction: column;
+    background-color: var(--tool-bg);
 }
 
 .tool-panel.active {
@@ -194,20 +192,36 @@ body {
     min-height: 0;
 }
 
+/* The DOM-tree pane is the one surface where the decorative page background is allowed to ghost through,
+   at one tenth strength: mostly opaque for legibility, alive like the rest of the browser. */
 .tree-pane {
     display: flex;
     flex-direction: column;
-    flex: 1 1 56%;
-    min-width: 0;
-    border-right: 1px solid var(--tool-border);
-    background-color: var(--tool-bg);
+    flex: 1 1 0;
+    min-width: 140px;
+    background-color: rgba(27, 27, 27, 0.9);
+    overflow: hidden;
+}
+
+.inspector-divider {
+    flex: 0 0 5px;
+    cursor: col-resize;
+    background-color: var(--tool-border);
+    border-left: 1px solid rgba(255, 255, 255, 0.04);
+    border-right: 1px solid rgba(0, 0, 0, 0.35);
+}
+
+.inspector-divider:hover,
+.inspector-divider.dragging {
+    background-color: var(--tool-accent);
 }
 
 .side-pane {
     display: flex;
     flex-direction: column;
-    flex: 1 1 44%;
-    min-width: 280px;
+    flex: 0 0 var(--inspector-side-width, 340px);
+    min-width: 230px;
+    max-width: 65%;
     background-color: var(--tool-bg-alt);
     overflow: hidden;
 }
@@ -991,4 +1005,65 @@ body {
 
 .at-rule-entry:hover {
     background-color: rgba(79, 193, 255, 0.10);
+}
+
+/* Code tokens (Sources and Style Editor viewers) -------------------------------- */
+
+.tok-comment {
+    color: #6a9955;
+    font-style: italic;
+}
+
+.tok-string {
+    color: var(--tool-string);
+}
+
+.tok-number {
+    color: var(--tool-number);
+}
+
+.tok-keyword {
+    color: var(--tool-keyword);
+}
+
+.tok-literal {
+    color: #569cd6;
+}
+
+.tok-fn {
+    color: #dcdcaa;
+}
+
+.tok-type {
+    color: #4ec9b0;
+}
+
+.tok-key {
+    color: #9cdcfe;
+}
+
+.tok-selector {
+    color: #d7ba7d;
+}
+
+.tok-property {
+    color: #9cdcfe;
+}
+
+.tok-atrule {
+    color: var(--tool-keyword);
+}
+
+.tok-punct {
+    color: #b8b8b8;
+}
+
+.source-line .line-text .tok-comment,
+.sheet-source-pane .line-text .tok-comment {
+    opacity: 0.95;
+}
+
+/* Resource rows (URLs whose content the engine does not expose) are readable but quiet. */
+.resource-row {
+    color: var(--tool-text-dim);
 }
