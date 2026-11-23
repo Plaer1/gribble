@@ -4412,6 +4412,62 @@ impl Object {
         self.indexed_array_like_size.set(new_size);
     }
 
+    /// Moves the elements of packed or holey indexed storage up by `values.len()` slots and writes `values` into the
+    /// gap at the front, growing the storage, the way Array.prototype.unshift does. Splice's contract applies: the
+    /// caller must have established that the growth and the moves have no observable effects, storage growth never
+    /// collects, and `values` must come from outside this object's storage and hold no holes.
+    pub fn indexed_unshift_values(&self, values: &[Value]) {
+        assert!(matches!(
+            self.indexed_storage_kind(),
+            IndexedStorageKind::None | IndexedStorageKind::Packed | IndexedStorageKind::Holey
+        ));
+        assert!(
+            self.indexed_storage_kind() != IndexedStorageKind::Packed
+                || self.indexed_packed_element_count() == self.indexed_array_like_size()
+        );
+        assert!(values.len() <= (u32::MAX - self.indexed_array_like_size()) as usize);
+        debug_assert!(values.iter().all(|value| !value.is_empty()));
+
+        if values.is_empty() {
+            return;
+        }
+
+        let old_size = self.indexed_array_like_size();
+        let values_size = values.len() as u32;
+        let new_size = old_size + values_size;
+
+        if self.indexed_storage_kind() == IndexedStorageKind::None {
+            // Nothing is stored to move: only the values become elements, and the size stays larger when the array was
+            // a list of implicit holes.
+            self.ensure_indexed_elements(values_size);
+            let elements = self.indexed_elements.get();
+            for (index, value) in values.iter().enumerate() {
+                // SAFETY: Growing above made room for values_size elements.
+                unsafe { elements.add(index).write(*value) };
+            }
+            self.indexed_storage_kind
+                .set(if old_size == 0 { IndexedStorageKind::Packed } else { IndexedStorageKind::Holey });
+            self.indexed_array_like_size.set(new_size);
+            return;
+        }
+
+        // NB: Growing above fills the storage past the old capacity with holes, which is where the implicit holes of
+        //     holey storage larger than its buffer move from.
+        self.ensure_indexed_elements(new_size);
+
+        let elements = self.indexed_elements.get();
+        // SAFETY: Both ranges lie within the first new_size elements of the buffer, which growing above made room
+        // for, and they may overlap. The values come from outside the buffer and are written after the move.
+        unsafe {
+            core::ptr::copy(elements, elements.add(values_size as usize), old_size as usize);
+            for (index, value) in values.iter().enumerate() {
+                elements.add(index).write(*value);
+            }
+        }
+
+        self.indexed_array_like_size.set(new_size);
+    }
+
     /// indexed_append(source.indexed_packed_elements_span()): appends the elements of an object whose indexed storage
     /// is packed, reading each from that storage as it is written.
     pub fn indexed_append_packed_elements_of(&self, source: &Object) {

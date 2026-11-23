@@ -5160,8 +5160,8 @@ void TabWidget::update_tile_drop_hint(QRect target_rect, Qt::Orientation orienta
         return;
     }
     m_tile_drop_hint->setText(orientation == Qt::Horizontal
-            ? QStringLiteral("Drop tab to add a side-by-side pane")
-            : QStringLiteral("Drop tab to add a stacked pane"));
+            ? QStringLiteral("Drop tab to tile to the right")
+            : QStringLiteral("Drop tab to tile to the bottom"));
     auto hint_width = min(360, max(target_rect.width() - 24, 1));
     auto hint_height = min(56, max(target_rect.height() - 24, 1));
     QRect hint_rect { 0, 0, hint_width, hint_height };

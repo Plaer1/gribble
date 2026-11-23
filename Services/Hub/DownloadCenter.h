@@ -71,6 +71,8 @@ private:
         Vector<String> recent_masks;
         u32 next_batch { 1 };
         u32 current_batch { 0 };
+        // Toolbar downloads-popover height in pixels; 0 means "fit up to four rows".
+        u32 toolbar_popover_height { 0 };
     };
 
     struct Job {

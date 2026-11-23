@@ -363,6 +363,12 @@ public:
     virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
     NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
 
+    // Routes a user-initiated single-file download through the download manager pipeline when one is
+    // available. An empty user_chosen_destination means "the downloads folder"; a set one is the exact
+    // path the user picked in the save dialog. Returns false when the caller must use the direct
+    // transport (no manager, non-HTTP(S) URL, or the manager refused the item).
+    virtual bool enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination);
+
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const;
     virtual void display_error_dialog(StringView error_message) const;
 
@@ -426,7 +432,6 @@ public:
     void apply_view_options(Badge<ViewImplementation>, ViewImplementation&, WebContentPage&);
 
     ErrorOr<void> toggle_devtools_enabled();
-    ErrorOr<void> launch_devtools_client();
     void refresh_tab_list();
 
     Optional<Core::TimeZoneWatcher&> time_zone_watcher();
@@ -678,7 +683,6 @@ private:
     virtual void stop_listening_for_inspect_element_requests(DevTools::TabDescription const&) const override;
     virtual void did_connect_devtools_client(DevTools::TabDescription const&) const override;
     virtual void did_disconnect_devtools_client(DevTools::TabDescription const&) const override;
-    virtual void did_close_devtools_connection() override;
 
     static Application* s_the;
 
@@ -870,7 +874,6 @@ private:
 #endif
 
     OwnPtr<DevTools::DevToolsServer> m_devtools;
-    OwnPtr<DevTools::FirefoxClient> m_devtools_client;
 
     mutable HashMap<u64, u64> m_navigation_listener_ids;
 };

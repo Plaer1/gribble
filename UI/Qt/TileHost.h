@@ -59,6 +59,7 @@ public:
 
 protected:
     virtual bool eventFilter(QObject*, QEvent*) override;
+    virtual void keyPressEvent(QKeyEvent*) override;
 
 private:
     struct Pane {
@@ -79,6 +80,13 @@ private:
         Optional<u32> first_child {};
         Optional<u32> second_child {};
     };
+    // A leaf in visual order (in-order walk of the split tree), with the axis its pane is split along.
+    struct LeafSlot {
+        u32 node_index { 0 };
+        size_t pane_index { 0 };
+        Qt::Orientation parent_axis { Qt::Horizontal };
+        QRect rect;
+    };
 
     Optional<size_t> index_of(Tab const&) const;
     Optional<size_t> depth_of_pane(size_t pane_index) const;
@@ -88,6 +96,14 @@ private:
     void update_pane(Pane&);
     void update_focus_decoration();
 
+    Vector<LeafSlot> ordered_leaves() const;
+    void begin_pane_drag(size_t pane_index, QWidget& handle, QPoint press_global);
+    void update_pane_drag(QPoint global_position);
+    void finish_pane_drag(bool commit);
+    void clear_pane_drag_state();
+    void set_drop_decoration(Optional<size_t> hover_pane, Optional<QRect> const& gap_rect);
+    void apply_reorder(Vector<size_t> const& new_pane_order, Vector<LeafSlot> const& leaves);
+
     QVBoxLayout* m_root_layout { nullptr };
     QPointer<QWidget> m_root_widget;
     Vector<QPointer<QSplitter>> m_splitters;
@@ -96,6 +112,15 @@ private:
     Optional<u32> m_root_node;
     QPointer<Tab> m_focused_tab;
     bool m_title_bars_visible { true };
+
+    Optional<size_t> m_drag_pane_index;
+    QPointer<QWidget> m_drag_handle;
+    QPoint m_drag_press_global;
+    bool m_drag_active { false };
+    Optional<size_t> m_drop_hover_pane;
+    Optional<size_t> m_drop_gap;
+    bool m_drop_swap { false };
+    QPointer<QWidget> m_drop_indicator;
 };
 
 }

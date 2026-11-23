@@ -416,6 +416,11 @@ public:
         m_window.m_background_since.set(id, MonotonicTime::now() - AK::Duration::from_seconds(3 * 60));
     }
 
+    void age_user_activity()
+    {
+        m_window.m_hibernation_last_activity = MonotonicTime::now() - AK::Duration::from_seconds(3 * 60);
+    }
+
     void run_scheduler() { m_window.run_automatic_hibernation(); }
 
     void begin_viewport_scroll_capture(WebView::SessionTabId id, u64 capture_epoch)
@@ -1911,6 +1916,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       harness.age_background_tab(b);
                       harness.age_background_tab(form);
                       harness.age_background_tab(unload);
+                      harness.age_user_activity();
                       auto hosts_before_scheduler = harness.registry().host_count();
                       harness.run_scheduler();
                       harness.expect(harness.model().tab(b)->lifecycle == WebView::TabLifecycle::Live, "the scheduler did not hibernate a tab with incomplete capture evidence"sv);

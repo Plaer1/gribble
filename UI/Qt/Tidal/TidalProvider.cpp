@@ -6,6 +6,8 @@
 
 #include "TidalProvider.h"
 #include "TidalPlayer.h"
+#include "TidalSoneCatalog.h"
+#include "TidalSoneLibrary.h"
 #include <QByteArray>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -1099,6 +1101,41 @@ void TidalProvider::issue(quint64 request_id)
         return;
     }
 
+    // Catalog and library reads speak the SONE wire shapes through the Sone
+    // planners. Playback keeps its existing OpenAPI manifest path below.
+    bool const catalog_op = operation == u"section" || operation == u"search" || operation == u"detail"
+        || operation == u"items" || operation == u"artwork";
+    bool const library_op = TidalSoneLibrary::handles(operation);
+    bool const write_op = operation == u"playlistCreate" || operation == u"playlistRename";
+    if (catalog_op || library_op || write_op) {
+        // The account's numeric id and market come from the native session.
+        // Requests that address /v1/users/{id} need the id; the rest only need
+        // the market, but waiting keeps the catalog consistent for the account.
+        bool const needs_id = write_op
+            || (library_op && operation != u"playlistFolders" && operation != u"playlistItems")
+            || (operation == u"section" && args.value(u"section"_s).toString() == u"feed");
+        if (!ensureAccount(request_id, needs_id))
+            return;
+    }
+    if (catalog_op) {
+        requestCatalog(request_id, TidalSoneCatalog::Stage::Primary);
+        return;
+    }
+    if (write_op) {
+        requestPlaylistMetadataWrite(request_id, operation == u"playlistCreate");
+        return;
+    }
+    if (library_op) {
+        auto account = TidalSoneLibrary::AccountContext { m_accountId, accountMarket(), m_ownedPlaylists.contains(id) };
+        auto plan = TidalSoneLibrary::plan(operation, args, account);
+        if (!plan) {
+            invalid();
+            return;
+        }
+        requestLibrary(request_id, *plan);
+        return;
+    }
+
     QString path;
     QByteArray method = "GET";
     QUrlQuery query;
@@ -1363,6 +1400,162 @@ void TidalProvider::issue(quint64 request_id)
     });
     m_pending[request_id].reply = reply;
 }
+
+QString TidalProvider::accountMarket() const
+{
+    return m_accountCountry.isEmpty() ? u"US"_s : m_accountCountry;
+}
+
+void TidalProvider::requestCatalog(quint64 request_id, TidalSoneCatalog::Stage stage)
+{
+    auto pending = m_pending.value(request_id);
+    auto const& operation = pending.operation;
+    auto const& args = pending.args;
+    TidalSoneCatalog::AccountContext const account { m_accountId, accountMarket() };
+    auto plan = TidalSoneCatalog::plan(operation, args, account, stage);
+    if (!plan) {
+        finish(request_id, failure(u"invalid"_s, u"Invalid TIDAL request."_s));
+        return;
+    }
+    auto const host = plan->host == TidalSoneCatalog::Host::OpenApiV2 ? ApiHost::OpenApiV2
+        : plan->host == TidalSoneCatalog::Host::ApiV2          ? ApiHost::LegacyV2
+                                                               : ApiHost::LegacyV1;
+    auto const generation = m_generation;
+    auto const serial = pending.serial;
+    auto const section = plan->section;
+    auto const try_legacy = section == u"home" && stage == TidalSoneCatalog::Stage::Primary;
+    auto* reply = sendApi(host, plan->path, plan->query, "GET", {}, {}, {},
+        [this, request_id, generation, serial, plan = std::move(*plan), stage, section, try_legacy](int status, QByteArray bytes, QByteArray) {
+            if (generation != m_generation || m_pending.value(request_id).serial != serial)
+                return;
+            if (status < 200 || status >= 300) {
+                if (status == 401)
+                    m_expiry = {};
+                if (try_legacy && (status == 0 || status == 404 || status >= 500)) {
+                    requestCatalog(request_id, TidalSoneCatalog::Stage::Legacy);
+                    return;
+                }
+                finish(request_id, network_failure(status, false));
+                return;
+            }
+            auto result = TidalSoneCatalog::decode(plan, QJsonDocument::fromJson(bytes).object());
+            if (result) {
+                if (try_legacy && result->value(u"rawEmpty"_s).toBool()) {
+                    requestCatalog(request_id, TidalSoneCatalog::Stage::Legacy);
+                    return;
+                }
+                finish(request_id, success(std::move(*result)));
+                return;
+            }
+            if (try_legacy) {
+                requestCatalog(request_id, TidalSoneCatalog::Stage::Legacy);
+                return;
+            }
+            finish(request_id, failure(u"invalidResponse"_s, u"TIDAL returned an invalid catalog response."_s));
+        });
+    if (auto it = m_pending.find(request_id); it != m_pending.end() && it->serial == serial)
+        it->reply = reply;
+}
+
+void TidalProvider::requestLibrary(quint64 request_id, TidalSoneLibrary::RequestPlan plan)
+{
+    bool const mutation = plan.method != "GET";
+    if (mutation && !plan.mutationKey.isEmpty()) {
+        for (auto const& other : std::as_const(m_pending)) {
+            if (other.mutationKey == plan.mutationKey) {
+                finish(request_id, failure(u"busy"_s, u"A change to this TIDAL item is already in progress."_s));
+                return;
+            }
+        }
+        m_pending[request_id].mutationKey = plan.mutationKey;
+    }
+    auto const host = plan.host == TidalSoneLibrary::Host::OpenApiV2 ? ApiHost::OpenApiV2
+        : plan.host == TidalSoneLibrary::Host::ApiV2                ? ApiHost::LegacyV2
+                                                                    : ApiHost::LegacyV1;
+    auto const generation = m_generation;
+    auto const serial = m_pending.value(request_id).serial;
+    auto const content_type = plan.body.isEmpty() ? QByteArrayLiteral("application/json") : QByteArrayLiteral("application/x-www-form-urlencoded");
+    auto* reply = sendApi(host, plan.path, plan.query, plan.method, plan.body, plan.ifNoneMatch, content_type,
+        [this, request_id, generation, serial, plan, mutation](int status, QByteArray bytes, QByteArray etag) {
+            if (generation != m_generation || m_pending.value(request_id).serial != serial)
+                return;
+            if (status < 200 || status >= 300) {
+                if (status == 401)
+                    m_expiry = {};
+                finish(request_id, network_failure(status, mutation));
+                return;
+            }
+            auto result = TidalSoneLibrary::decode(plan, QJsonDocument::fromJson(bytes).object(), etag);
+            if (!result.errorCode.isEmpty()) {
+                finish(request_id, failure(result.errorCode, result.errorMessage));
+                return;
+            }
+            if (result.next) {
+                requestLibrary(request_id, std::move(*result.next));
+                return;
+            }
+            if (plan.operation == u"ownedPlaylists" || plan.operation == u"library") {
+                for (auto const& value : result.data.value(u"items"_s).toArray()) {
+                    auto const item = value.toObject();
+                    if (item.value(u"owned"_s).toBool())
+                        m_ownedPlaylists.insert(item.value(u"id"_s).toString());
+                }
+            }
+            finish(request_id, success(std::move(result.data)));
+        });
+    if (auto it = m_pending.find(request_id); it != m_pending.end() && it->serial == serial)
+        it->reply = reply;
+}
+
+void TidalProvider::requestPlaylistMetadataWrite(quint64 request_id, bool create)
+{
+    auto pending = m_pending.value(request_id);
+    auto const& args = pending.args;
+    auto const id = args.value(u"id"_s).toString();
+    auto const title = args.value(u"title"_s).toString().trimmed();
+    if (title.isEmpty() || title.size() > 250 || (!create && !valid_id(id)) || (create && m_accountId.isEmpty())) {
+        finish(request_id, failure(u"invalid"_s, u"Invalid TIDAL request."_s));
+        return;
+    }
+    auto const mutation_key = create ? u"playlistCreate"_s : id;
+    for (auto const& other : std::as_const(m_pending)) {
+        if (other.mutationKey == mutation_key) {
+            finish(request_id, failure(u"busy"_s, u"A change to this TIDAL item is already in progress."_s));
+            return;
+        }
+    }
+    m_pending[request_id].mutationKey = mutation_key;
+    auto const generation = m_generation;
+    auto const serial = pending.serial;
+    auto const path = create ? u"/v1/users/"_s + m_accountId + u"/playlists"_s : u"/v1/playlists/"_s + id;
+    auto const method = create ? QByteArrayLiteral("POST") : QByteArrayLiteral("PUT");
+    QUrlQuery query;
+    query.addQueryItem(u"countryCode"_s, accountMarket());
+    auto const body = QByteArrayLiteral("title=") + QUrl::toPercentEncoding(title);
+    auto* reply = sendApi(ApiHost::LegacyV1, path, query, method, body, {}, QByteArrayLiteral("application/x-www-form-urlencoded"),
+        [this, request_id, generation, serial, create, id](int status, QByteArray bytes, QByteArray) {
+            if (generation != m_generation || m_pending.value(request_id).serial != serial)
+                return;
+            if (status < 200 || status >= 300) {
+                if (status == 401)
+                    m_expiry = {};
+                finish(request_id, network_failure(status, true));
+                return;
+            }
+            auto item = QJsonDocument::fromJson(bytes).object();
+            if (create) {
+                auto const new_id = item.value(u"uuid"_s).toString();
+                if (!new_id.isEmpty())
+                    m_ownedPlaylists.insert(new_id);
+            } else if (!id.isEmpty()) {
+                m_ownedPlaylists.insert(id);
+            }
+            finish(request_id, success({ { u"item"_s, item } }));
+        });
+    if (auto it = m_pending.find(request_id); it != m_pending.end() && it->serial == serial)
+        it->reply = reply;
+}
+
 static QJsonObject fixture_item(QString const& id, QString const& kind, QString const& title, QString const& subtitle = {})
 {
     return {

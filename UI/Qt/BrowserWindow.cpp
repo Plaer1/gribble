@@ -919,9 +919,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     main_layout->addWidget(m_tabs_container, 1);
 
     m_devtools_banner = new DevToolsBanner(main_widget);
-    connect(m_devtools_banner, &DevToolsBanner::launch_client_requested, this, [] {
-        HubConnection::the().async_launch_devtools_client();
-    });
     connect(m_devtools_banner, &DevToolsBanner::disable_requested, this, [] {
         HubConnection::the().async_toggle_devtools_enabled();
     });
@@ -4177,9 +4174,9 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
     reload->setEnabled(initially_loaded);
     auto* mute = menu.addAction("Mute / Unmute Tab");
     mute->setEnabled(initially_loaded);
-    auto* split_side_by_side = menu.addAction("Add Side-by-Side Pane");
-    auto* split_above_below = menu.addAction("Add Pane Above or Below");
-    auto* remove_from_split = menu.addAction("Remove from Split");
+    auto* split_side_by_side = menu.addAction("Tile to the Right");
+    auto* split_above_below = menu.addAction("Tile to the Bottom");
+    auto* remove_from_split = menu.addAction("Untile Tab");
     auto* tile_tab = tab_host_for_id(tab_id);
     bool can_split_tab = m_tabs_container->can_add_tab_to_tile_group(tab_id);
     split_side_by_side->setEnabled(can_split_tab);
@@ -4223,6 +4220,11 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         });
     }
     auto* copy = menu.addAction("Copy Link");
+    QAction* copy_all_addresses = nullptr;
+    if (!selected_tab_ids.is_empty()) {
+        copy_all_addresses = menu.addAction("Copy All Addresses");
+        copy_all_addresses->setObjectName("CopyAllAddressesAction");
+    }
     auto* add_to_stack = menu.addMenu("Add to Existing Stack");
     add_to_stack->setObjectName("AddToExistingStackSubmenu");
     add_to_stack->setEnabled(!pinned && !window_stacks.is_empty());
@@ -4360,6 +4362,22 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         auto const* current_record = model.tab(tab_id);
         if (current_record)
             QGuiApplication::clipboard()->setText(qstring_from_ak_string(current_record->url.serialize()));
+    } else if (copy_all_addresses && selected == copy_all_addresses) {
+        StringBuilder addresses;
+        for (auto selected_id : selected_tab_ids) {
+            auto const* selected_record = model.tab(selected_id);
+            if (!selected_record || selected_record->window_id != m_logical_window_id)
+                continue;
+            if (!addresses.is_empty())
+                addresses.append('\n');
+            addresses.append(selected_record->url.serialize());
+        }
+        if (addresses.is_empty()) {
+            statusBar()->showMessage("None of the contexted tabs are in this window anymore", 5000);
+            return;
+        }
+        QGuiApplication::clipboard()->setText(qstring_from_ak_string(MUST(addresses.to_string())));
+        statusBar()->showMessage("Copied addresses to the clipboard", 5000);
     } else if ((selected == search_stacks || search_stacks_requested) && current_tab_is_present()) {
         QInputDialog search_dialog(this);
         search_dialog.setWindowTitle("Search Stacks");
@@ -5521,6 +5539,8 @@ void BrowserWindow::set_current_tab(Tab* tab)
         return;
     if (tab == m_current_tab)
         return;
+
+    note_hibernation_user_activity();
 
     // A restored tab loads only once it's selected.
     if (tab && !tab->is_loaded() && !begin_tab_host_materialization(tab->logical_tab_id())) {
@@ -7433,6 +7453,8 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
     auto* widget = as_if<QWidget>(object);
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);
+    if (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress || event->type() == QEvent::KeyPress)
+        note_hibernation_user_activity();
     if (m_tab_cycler_active) {
         if (event->type() == QEvent::ShortcutOverride) {
             auto* key_event = static_cast<QKeyEvent*>(event);
@@ -8341,6 +8363,13 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
             hibernate_stack->setObjectName("HibernateStackAction");
             hibernate_stack->setEnabled(!siblings.is_empty());
             QObject::connect(hibernate_stack, &QAction::triggered, this, [run_batch, siblings = AK::move(siblings)] { run_batch(siblings); });
+
+            auto others = live_tab_ids_in({});
+            others.remove_all_matching([&](auto other) { return siblings.contains_slow(other); });
+            auto* hibernate_outside = hibernate_menu->addAction(qformatted("Hibernate Tabs Outside This Stack ({} awake)", others.size()));
+            hibernate_outside->setObjectName("HibernateOtherTabsAction");
+            hibernate_outside->setEnabled(!others.is_empty());
+            QObject::connect(hibernate_outside, &QAction::triggered, this, [run_batch, others = AK::move(others)] { run_batch(others); });
         }
 
         hibernate_menu->addSeparator();
@@ -8489,6 +8518,12 @@ void BrowserWindow::add_hibernate_submenu(QMenu& menu, Optional<WebView::Session
         hibernate_background_tabs->setEnabled(!background_tab_ids.is_empty());
         QObject::connect(hibernate_background_tabs, &QAction::triggered, this, [run_batch, ids = AK::move(background_tab_ids)] { run_batch(ids); });
     }
+}
+
+void BrowserWindow::note_hibernation_user_activity()
+{
+    // One timestamp store per event is the whole buffer; the auto-hibernate tick does the evaluating.
+    m_hibernation_last_activity = MonotonicTime::now();
 }
 
 void BrowserWindow::note_tab_entered_background(WebView::SessionTabId id)
@@ -8866,7 +8901,7 @@ void BrowserWindow::finish_hibernation_batch()
     auto result = AK::move(m_pending_hibernation_batch->result);
     auto request = m_pending_hibernation_batch->request;
     m_pending_hibernation_batch = {};
-    report_hibernation_batch(result, request);
+    report_hibernation_batch(result);
     if (request == HibernationRequest::Automatic && m_automatic_hibernation_backlog) {
         m_automatic_hibernation_backlog = false;
         QTimer::singleShot(1000, this, [this] { run_automatic_hibernation(); });
@@ -8881,35 +8916,13 @@ void BrowserWindow::hibernate_background_tabs()
     hibernate_tabs(ids, HibernationRequest::Manual);
 }
 
-void BrowserWindow::report_hibernation_batch(HibernationBatchResult const& result, HibernationRequest request)
+void BrowserWindow::report_hibernation_batch(HibernationBatchResult const& result)
 {
     auto status = qformatted("Hibernated {}; already asleep {}; need attention {}", result.hibernated, result.already_asleep, result.issues.size());
     bool recovery_pending = any_of(result.issues, [](auto const& issue) { return issue.requires_persistent_status; });
     statusBar()->showMessage(status, recovery_pending ? 0 : 15000);
-
-    // Manual batches can show the per-tab explanation without clipping it into the single-line status bar.
-    // Automatic background policy never interrupts the user with a dialog.
-    if (request != HibernationRequest::Manual || result.issues.is_empty())
-        return;
-
-    StringBuilder details;
-    auto visible_count = min(result.issues.size(), 20);
-    for (size_t index = 0; index < visible_count; ++index) {
-        auto const& issue = result.issues[index];
-        if (index > 0)
-            details.append('\n');
-        auto title = ak_string_from_qstring(issue.title);
-        details.appendff("{}: {}", title.bytes_as_string_view(), issue.details.bytes_as_string_view());
-    }
-    if (result.issues.size() > visible_count)
-        details.appendff("\n... and {} more tabs.", result.issues.size() - visible_count);
-
-    auto* dialog = new QMessageBox(QMessageBox::Icon::Information, "Hibernation results", status, QMessageBox::StandardButton::Ok, this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setTextFormat(Qt::PlainText);
-    dialog->setDetailedText(qstring_from_ak_string(MUST(details.to_string())));
-    dialog->setModal(false);
-    dialog->show();
+    // No results dialog: batch runs only ever hibernate background tabs, and the per-tab
+    // explanations interrupted that work. The sticky status line keeps recovery cases visible.
 }
 
 void BrowserWindow::tab_settings_changed()
@@ -8991,8 +9004,10 @@ void BrowserWindow::apply_stack_presentation_setting()
 
 void BrowserWindow::update_automatic_hibernation_timer()
 {
-    if (!m_automatic_hibernation_timer)
-        return;
+    if (!m_automatic_hibernation_timer) {
+        m_automatic_hibernation_timer = new QTimer(this);
+        QObject::connect(m_automatic_hibernation_timer, &QTimer::timeout, this, &BrowserWindow::run_automatic_hibernation);
+    }
     auto const& settings = Application::settings().tab_settings();
     if (!settings.automatic_hibernation_enabled || m_is_private == WebView::IsPrivate::Yes || !m_stack_protection_metadata_available) {
         m_automatic_hibernation_timer->stop();
@@ -9013,6 +9028,11 @@ void BrowserWindow::run_automatic_hibernation()
 
     auto timeout = AK::Duration::from_seconds(static_cast<i64>(settings.automatic_hibernation_timeout_minutes) * 60);
     auto now = MonotonicTime::now();
+
+    // Tab focus, pointer movement and keyboard input reset the timer; the activity signal is
+    // buffered as one timestamp per event and only evaluated on this tick.
+    if (now - m_hibernation_last_activity < timeout)
+        return;
 
     // Only materialized tabs are visited, so thousands of dormant records cost nothing here.
     struct Candidate {

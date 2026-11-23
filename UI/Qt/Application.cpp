@@ -3012,18 +3012,57 @@ void Application::report_active_view() const
     hub->async_active_view_changed(tab && tab->is_loaded() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
 }
 
+static bool is_devtools_panel_tab(Tab const& tab)
+{
+    return tab.url().serialize().starts_with_bytes("about:devtools"sv);
+}
+
 void Application::did_enable_devtools() const
 {
     m_application_actions->devtools_enabled_changed(true);
-    if (m_active_window)
-        m_active_window->on_devtools_enabled();
+    if (!m_active_window)
+        return;
+    m_active_window->on_devtools_enabled();
+
+    // An existing panel is reused rather than opening a second one.
+    Tab* existing_panel = nullptr;
+    m_active_window->for_each_tab([&](Tab& tab) {
+        if (!existing_panel && is_devtools_panel_tab(tab))
+            existing_panel = &tab;
+    });
+    if (existing_panel)
+        return;
+
+    // The panel opens as a new tab tiled to the right of the tab it will inspect.
+    auto* previous_tab = m_active_window->current_tab();
+    auto panel_url = URL::Parser::basic_parse("about:devtools"sv);
+    if (!panel_url.has_value())
+        return;
+    if (previous_tab && previous_tab->is_loaded()) {
+        if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}", previous_tab->view().view_id()))); with_target.has_value())
+            panel_url = with_target.release_value();
+    }
+
+    auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    if (panel_tab && previous_tab && panel_tab != previous_tab)
+        m_active_window->tab_widget().add_tab_to_tile_group(*panel_tab, Qt::Horizontal, previous_tab);
 }
 
 void Application::did_disable_devtools() const
 {
     m_application_actions->devtools_enabled_changed(false);
-    if (m_active_window)
-        m_active_window->on_devtools_disabled();
+    if (!m_active_window)
+        return;
+    m_active_window->on_devtools_disabled();
+
+    // Toggling DevTools off closes the in-app panel tab(s).
+    Vector<int> panel_indexes;
+    m_active_window->for_each_tab([&](Tab& tab) {
+        if (is_devtools_panel_tab(tab))
+            panel_indexes.append(m_active_window->tab_widget().index_of(&tab));
+    });
+    for (auto index : panel_indexes.in_reverse())
+        m_active_window->close_tab_without_keeping_it(index);
 }
 
 void Application::on_recently_closed_entries_changed() const

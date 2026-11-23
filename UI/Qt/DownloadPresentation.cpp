@@ -12,7 +12,8 @@
 
 namespace Ladybird {
 
-static constexpr auto max_visible_downloads_in_popover = 5uz;
+// The popover is drag-resizable; this bound keeps row rebuilds limited while letting a taller popover fill.
+static constexpr auto max_visible_downloads_in_popover = 12uz;
 
 static String download_count_text(u64 count, StringView singular, StringView plural)
 {

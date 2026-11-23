@@ -15,6 +15,7 @@ namespace Ladybird::TidalSoneLibrary {
 
 enum class Host { ApiV1, ApiV2, OpenApiV2 };
 enum class Stage {
+    ListFolders,
     ListOwned,
     ListFavorites,
     ListPlaylist,

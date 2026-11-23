@@ -548,6 +548,8 @@ static std::optional<QJsonObject> decode_page(RequestPlan const& request, QJsonO
         append_section(sections, document, section_key + u"0"_s, include_links);
 
     QJsonObject result { { u"source"_s, u"tidal"_s }, { u"sections"_s, sections } };
+    if (request.section == u"home")
+        result.insert(u"homeVersion"_s, request.host == Host::ApiV2 ? u"v2"_s : u"v1"_s);
     if (request.host == Host::ApiV2 && request.section == u"home") {
         QJsonArray provider_tabs;
         QSet<QString> seen_tabs;
@@ -567,6 +569,12 @@ static std::optional<QJsonObject> decode_page(RequestPlan const& request, QJsonO
         auto cursor = document.value(u"page"_s).toObject().value(u"cursor"_s).toString();
         if (!cursor.isEmpty() && safe_cursor(cursor) && cursor != request.query.queryItemValue(u"cursor"_s, QUrl::FullyDecoded))
             result.insert(u"nextCursor"_s, cursor);
+    }
+    if (request.section == u"home") {
+        bool const has_raw_content = (raw_rows.isArray() && !raw_rows.toArray().isEmpty())
+            || (raw_items.isArray() && !raw_items.toArray().isEmpty())
+            || (raw_tabs.isArray() && !raw_tabs.toArray().isEmpty());
+        result.insert(u"rawEmpty"_s, !has_raw_content && !result.contains(u"nextCursor"_s));
     }
     return result;
 }

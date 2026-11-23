@@ -529,6 +529,8 @@ ErrorOr<void> DownloadCenter::load_persistent_state()
         m_normal_preferences.show_tooltips = preferences->get_bool("showTooltips"sv).value_or(true);
         m_normal_preferences.remove_missing_on_start = preferences->get_bool("removeMissingOnStart"sv).value_or(false);
         m_normal_preferences.open_manager_on_queue = preferences->get_bool("openManagerOnQueue"sv).value_or(true);
+        if (auto height = preferences->get_integer<u32>("toolbarPopoverHeight"sv); height.has_value() && *height <= 1200)
+            m_normal_preferences.toolbar_popover_height = *height;
         if (auto layout = preferences->get_object("tableLayout"sv); layout.has_value()) {
             if (auto normalized = normalize_table_layout(*layout); normalized.has_value())
                 m_normal_preferences.table_layout = normalized.release_value();
@@ -685,6 +687,7 @@ ErrorOr<void> DownloadCenter::persist_normal_state() const
     preferences.set("showTooltips"sv, m_normal_preferences.show_tooltips);
     preferences.set("removeMissingOnStart"sv, m_normal_preferences.remove_missing_on_start);
     preferences.set("openManagerOnQueue"sv, m_normal_preferences.open_manager_on_queue);
+    preferences.set("toolbarPopoverHeight"sv, m_normal_preferences.toolbar_popover_height);
     preferences.set("tableLayout"sv, m_normal_preferences.table_layout.is_empty() ? default_table_layout() : m_normal_preferences.table_layout);
     preferences.set("scope"sv, m_normal_preferences.scope);
     preferences.set("includeLinks"sv, m_normal_preferences.include_links);
@@ -799,6 +802,7 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
     preferences.set("showTooltips"sv, prefs.show_tooltips);
     preferences.set("removeMissingOnStart"sv, prefs.remove_missing_on_start);
     preferences.set("openManagerOnQueue"sv, prefs.open_manager_on_queue);
+    preferences.set("toolbarPopoverHeight"sv, prefs.toolbar_popover_height);
     preferences.set("tableLayout"sv, prefs.table_layout.is_empty() ? default_table_layout() : prefs.table_layout);
     preferences.set("scope"sv, prefs.scope);
     preferences.set("includeLinks"sv, prefs.include_links);
@@ -1423,6 +1427,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         preferences.set("showTooltips"sv, prefs.show_tooltips);
         preferences.set("removeMissingOnStart"sv, prefs.remove_missing_on_start);
         preferences.set("openManagerOnQueue"sv, prefs.open_manager_on_queue);
+    preferences.set("toolbarPopoverHeight"sv, prefs.toolbar_popover_height);
         preferences.set("tableLayout"sv, prefs.table_layout.is_empty() ? default_table_layout() : prefs.table_layout);
         preferences.set("scope"sv, prefs.scope);
         preferences.set("includeLinks"sv, prefs.include_links);
@@ -1541,6 +1546,15 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             if (!normalized.has_value())
                 return error_result("The Download Center column layout is invalid.");
             candidate.table_layout = normalized.release_value();
+        }
+        auto toolbar_popover_height = values->get_integer<u32>("toolbarPopoverHeight"sv);
+        if (values->has("toolbarPopoverHeight"sv) && !toolbar_popover_height.has_value())
+            return error_result("The toolbar popover height must be an unsigned integer.");
+        if (toolbar_popover_height.has_value()) {
+            // 0 restores the default fit; otherwise the value is a pixel height.
+            if (*toolbar_popover_height != 0 && (*toolbar_popover_height < 150 || *toolbar_popover_height > 1200))
+                return error_result("The toolbar popover height must be 0 or between 150 and 1200 pixels.");
+            candidate.toolbar_popover_height = *toolbar_popover_height;
         }
         if (completion_notifications.has_value()) candidate.completion_notifications = *completion_notifications;
         if (sound_notifications.has_value()) candidate.sound_notifications = *sound_notifications;

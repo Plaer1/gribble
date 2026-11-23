@@ -1,0 +1,333 @@
+/* about:devtools — the in-app DevTools panel. */
+
+.devtools-body {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    margin: 0;
+    padding: 0;
+    max-width: none;
+    overflow: hidden;
+}
+
+.devtools-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-color);
+    background-color: var(--card-background-color);
+}
+
+.devtools-toolbar .devtools-title {
+    font-weight: 600;
+    margin-right: 4px;
+}
+
+.devtools-toolbar .devtools-tab-label {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.devtools-toolbar select {
+    max-width: 320px;
+}
+
+.devtools-status {
+    flex: 1;
+    color: var(--muted);
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.devtools-status.error {
+    color: #b3261e;
+}
+
+.devtools-main {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+}
+
+.devtools-tree-pane {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 55%;
+    min-width: 0;
+    border-right: 1px solid var(--border-color);
+    overflow: hidden;
+}
+
+.devtools-side-pane {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 45%;
+    min-width: 260px;
+    overflow-y: auto;
+    padding-bottom: 12px;
+}
+
+.devtools-tree-pane h2,
+.devtools-side-pane h2,
+.devtools-console h2 {
+    flex: none;
+    margin: 10px 12px 6px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+}
+
+.dom-tree {
+    flex: 1;
+    overflow: auto;
+    padding: 4px 8px 16px;
+    font-family: monospace;
+    font-size: 12px;
+    line-height: 1.55;
+}
+
+.dom-node-row {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    white-space: nowrap;
+    cursor: default;
+    border-radius: 4px;
+    padding: 0 4px;
+}
+
+.dom-node-row:hover {
+    background-color: rgba(66, 133, 244, 0.12);
+}
+
+.dom-node-row.selected {
+    background-color: rgba(66, 133, 244, 0.25);
+}
+
+.dom-node-row.dimmed {
+    opacity: 0.45;
+}
+
+.dom-toggle {
+    flex: none;
+    width: 12px;
+    color: var(--muted);
+    user-select: none;
+}
+
+.dom-tag {
+    color: #0b57d0;
+}
+
+.dom-attr-name {
+    color: #146c2e;
+}
+
+.dom-attr-value {
+    color: #a1420b;
+}
+
+.dom-text {
+    color: var(--text);
+}
+
+.dom-comment {
+    color: var(--muted);
+    font-style: italic;
+}
+
+.dom-node-label {
+    color: var(--muted);
+    font-style: italic;
+}
+
+.dom-children {
+    padding-left: 14px;
+}
+
+.box-model {
+    margin: 0 12px;
+    padding: 12px;
+    border: 1px dashed var(--border-color);
+    border-radius: var(--card-radius);
+    font-family: monospace;
+    font-size: 11px;
+    text-align: center;
+}
+
+.box-model-empty {
+    color: var(--muted);
+    font-family: inherit;
+}
+
+.box-layer {
+    padding: 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+}
+
+.box-layer + .box-layer {
+    margin-top: 4px;
+}
+
+.box-layer-margin {
+    background-color: rgba(255, 193, 7, 0.18);
+}
+
+.box-layer-border {
+    background-color: rgba(255, 152, 0, 0.18);
+}
+
+.box-layer-padding {
+    background-color: rgba(76, 175, 80, 0.18);
+}
+
+.box-layer-content {
+    background-color: rgba(66, 133, 244, 0.22);
+}
+
+.box-layer .box-caption {
+    display: block;
+    color: var(--muted);
+    margin-bottom: 2px;
+}
+
+.box-content-size {
+    font-weight: 600;
+}
+
+.computed-styles {
+    flex: 1;
+    min-height: 120px;
+    overflow-y: auto;
+    margin: 0 12px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--card-radius);
+    padding: 6px 8px;
+    font-family: monospace;
+    font-size: 11px;
+}
+
+.style-row {
+    display: flex;
+    gap: 8px;
+    padding: 1px 2px;
+    border-radius: 3px;
+}
+
+.style-row:hover {
+    background-color: rgba(66, 133, 244, 0.1);
+}
+
+.style-name {
+    flex: none;
+    min-width: 130px;
+    color: #0b57d0;
+}
+
+.style-value {
+    color: var(--text);
+    word-break: break-all;
+}
+
+#style-filter {
+    margin: 0 12px 6px;
+}
+
+.node-summary {
+    margin: 0 12px;
+    padding: 8px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--card-radius);
+    font-family: monospace;
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+.devtools-console {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    height: 220px;
+    border-top: 1px solid var(--border-color);
+    background-color: var(--card-background-color);
+}
+
+.console-output {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 12px;
+    font-family: monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+}
+
+.console-row {
+    white-space: pre-wrap;
+    word-break: break-word;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.12);
+    padding: 1px 0;
+}
+
+.console-row.warn {
+    color: #8a6d00;
+}
+
+.console-row.error,
+.console-row.assert {
+    color: #b3261e;
+}
+
+.console-row.info,
+.console-row.dir,
+.console-row.table {
+    color: #0b57d0;
+}
+
+.console-row.debug {
+    color: var(--muted);
+}
+
+.console-row.eval-command {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.console-row.eval-result {
+    color: #146c2e;
+}
+
+.console-row.eval-error {
+    color: #b3261e;
+}
+
+.console-location {
+    color: var(--muted);
+    margin-left: 8px;
+}
+
+.console-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border-color);
+}
+
+.console-prompt {
+    color: var(--muted);
+    font-family: monospace;
+}
+
+#console-input {
+    flex: 1;
+    font-family: monospace;
+}

@@ -477,15 +477,27 @@ impl Array {
         array.ordinary_define_own_property(vm, property_key, property_descriptor, precomputed_get_own_property)
     }
 
-    // NON-STANDARD: Fast path to quickly check if an indexed property exists in array without holes
+    // NON-STANDARD: Fast path to quickly check if an indexed property exists in array indexed storage nothing
+    // intercepts, so the prototype chain decides only holes.
     fn internal_has_property(object: &Object, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<bool> {
         let array = as_array(object);
         if property_key.is_number()
             && !array.is_proxy_target()
-            && array.indexed_storage_kind() == IndexedStorageKind::Packed
-            && property_key.as_number() < array.indexed_array_like_size()
+            && !array.may_interfere_with_indexed_property_access()
+            && matches!(
+                array.indexed_storage_kind(),
+                IndexedStorageKind::None | IndexedStorageKind::Packed | IndexedStorageKind::Holey
+            )
         {
-            return Ok(true);
+            // An own element is present whatever the prototype chain holds.
+            if array.has_stored_indexed_element(property_key.as_number()) {
+                return Ok(true);
+            }
+            // Only a prototype chain with indexed properties of its own can make a hole or an index past the storage
+            // present.
+            if array.default_prototype_chain_intact() {
+                return Ok(false);
+            }
         }
         array.ordinary_has_property(vm, property_key)
     }

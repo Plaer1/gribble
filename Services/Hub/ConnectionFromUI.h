@@ -91,7 +91,6 @@ private:
     virtual void set_shows_caret_hit_test_debug_overlay(bool shows) override;
     virtual void dump_cookies() override;
     virtual void crash_compositor_process() override;
-    virtual void launch_devtools_client() override;
     virtual void reset_private_browsing_session() override;
     virtual void notify_compositor_gpu_presentation_unavailable() override;
     virtual void ui_info_changed(Hub::UIInfo info) override;

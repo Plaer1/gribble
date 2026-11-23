@@ -31,6 +31,7 @@
 #include <UI/Qt/Motion.h>
 #include <UI/Qt/PerformanceMonitorWidget.h>
 #include <UI/Qt/Popover.h>
+#include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/SiteCustomizationsButton.h>
 #include <UI/Qt/SuggestionProvider.h>
@@ -800,7 +801,9 @@ static constexpr int toolbar_right_margin(bool has_custom_window_controls)
     return has_custom_window_controls ? 0 : TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
 }
 static constexpr int DOWNLOADS_POPOVER_WIDTH = 380;
-static constexpr int DOWNLOADS_POPOVER_MAX_HEIGHT = 360;
+// Drag-resize bounds for the downloads popover; the Hub's toolbarPopoverHeight preference shares them.
+static constexpr int DOWNLOADS_POPOVER_MIN_HEIGHT = 150;
+static constexpr int DOWNLOADS_POPOVER_MAX_HEIGHT = 1200;
 class ElidedLabel final : public QLabel {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -1027,6 +1030,76 @@ private:
     QToolButton* m_show_in_folder_button { nullptr };
 };
 
+// Drag the bottom grip to resize the downloads popover; the released height is remembered.
+class DownloadPopoverResizeHandle final : public QFrame {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit DownloadPopoverResizeHandle(QWidget* parent)
+        : QFrame(parent)
+    {
+        setCursor(Qt::SizeVerCursor);
+        setFixedHeight(10);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setAttribute(Qt::WA_OpaquePaintEvent, false);
+    }
+
+    Function<void()> on_drag_started;
+    Function<void(int)> on_dragged;
+    Function<void()> on_drag_finished;
+
+protected:
+    virtual void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event->button() != Qt::LeftButton)
+            return;
+        m_dragging = true;
+        m_drag_start_y = event->globalPosition().toPoint().y();
+        m_drag_dy = 0;
+        if (on_drag_started)
+            on_drag_started();
+        event->accept();
+    }
+
+    virtual void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (!m_dragging)
+            return;
+        auto dy = event->globalPosition().toPoint().y() - m_drag_start_y;
+        if (dy == m_drag_dy)
+            return;
+        m_drag_dy = dy;
+        if (on_dragged)
+            on_dragged(dy);
+        event->accept();
+    }
+
+    virtual void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (!m_dragging)
+            return;
+        m_dragging = false;
+        if (on_drag_finished)
+            on_drag_finished();
+        event->accept();
+    }
+
+    virtual void paintEvent(QPaintEvent* event) override
+    {
+        QFrame::paintEvent(event);
+        QPainter painter(this);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(palette().color(QPalette::Mid));
+        auto grip_width = 32;
+        painter.drawRoundedRect(QRect((width() - grip_width) / 2, (height() - 2) / 2, grip_width, 2), 1, 1);
+    }
+
+private:
+    bool m_dragging { false };
+    int m_drag_start_y { 0 };
+    int m_drag_dy { 0 };
+};
+
 class DownloadsPopover final : public Popover {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -1093,12 +1166,43 @@ public:
                 on_open_all_downloads();
         });
         layout->addWidget(show_all_button);
+
+        m_resize_handle = new DownloadPopoverResizeHandle(this);
+        layout->addWidget(m_resize_handle);
+        m_resize_handle->on_drag_started = [this] {
+            m_drag_base_height = preferred_height();
+        };
+        m_resize_handle->on_dragged = [this](int dy) {
+            auto base = m_drag_base_height.value_or(preferred_height());
+            m_drag_height = clamp(base + dy, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+            if (on_height_changed)
+                on_height_changed();
+        };
+        m_resize_handle->on_drag_finished = [this] {
+            if (m_drag_height.has_value()) {
+                m_user_height = m_drag_height.release_value();
+                m_drag_base_height = {};
+                if (on_height_committed)
+                    on_height_committed(*m_user_height);
+            }
+        };
     }
 
     void update_chrome_style(QPalette const& palette)
     {
         setPalette(palette);
         setStyleSheet(ChromeStyle::downloads_popover_style_sheet(palette));
+    }
+
+    void set_user_height(int height) { m_user_height = height; }
+
+    int preferred_height()
+    {
+        if (m_drag_height.has_value())
+            return clamp(*m_drag_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+        if (m_user_height.has_value())
+            return clamp(*m_user_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+        return fit_default_height();
     }
 
     bool set_downloads(ReadonlySpan<WebView::FileDownloader::Download> downloads)
@@ -1137,8 +1241,23 @@ public:
     Function<void(u64)> on_show_in_folder;
     Function<void()> on_clear_finished;
     Function<void()> on_open_all_downloads;
+    Function<void()> on_height_changed;
+    Function<void(int)> on_height_committed;
 
 private:
+    // Default height fits up to four download rows and shrinks to fit when there are fewer.
+    int fit_default_height()
+    {
+        auto content_height = card().sizeHint().height();
+        if (m_download_rows.is_empty())
+            return clamp(content_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+        auto rows_height = m_rows_widget->sizeHint().height();
+        auto chrome_height = content_height - rows_height;
+        auto per_row_height = rows_height / static_cast<int>(m_download_rows.size());
+        auto rows_to_show = static_cast<int>(min(m_download_rows.size(), 4uz));
+        return clamp(chrome_height + per_row_height * rows_to_show, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+    }
+
     bool rows_match(Vector<WebView::FileDownloader::Download const*> const& downloads) const
     {
         if (m_download_rows.size() != downloads.size())
@@ -1195,6 +1314,10 @@ private:
     QWidget* m_rows_widget { nullptr };
     QVBoxLayout* m_rows_layout { nullptr };
     Vector<DownloadRow*> m_download_rows;
+    DownloadPopoverResizeHandle* m_resize_handle { nullptr };
+    Optional<int> m_user_height;
+    Optional<int> m_drag_base_height;
+    Optional<int> m_drag_height;
 };
 
 WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
@@ -2646,6 +2769,34 @@ void WindowToolbar::show_downloads_popover()
                 m_downloads_popover->close();
             m_open_downloads_page_action->trigger();
         };
+        m_downloads_popover->on_height_changed = [this] {
+            position_downloads_popover();
+        };
+        m_downloads_popover->on_height_committed = [this](int height) {
+            // The height lives in the Download Center's own state, not the global settings schema.
+            auto view_ids = browser_window().loaded_download_view_ids();
+            if (view_ids.is_empty())
+                return;
+            JsonObject request;
+            request.set("operation"sv, "preferences"sv);
+            request.set("viewId"sv, view_ids.first());
+            JsonObject preferences;
+            preferences.set("toolbarPopoverHeight"sv, static_cast<u32>(height));
+            request.set("preferences"sv, AK::move(preferences));
+            (void)RemoteDownloadCenter::the().request(request);
+        };
+        if (auto view_ids = browser_window().loaded_download_view_ids(); !view_ids.is_empty()) {
+            JsonObject request;
+            request.set("operation"sv, "getPreferences"sv);
+            request.set("viewId"sv, view_ids.first());
+            auto result = RemoteDownloadCenter::the().request(request);
+            if (result.is_object()) {
+                if (auto preferences = result.as_object().get_object("preferences"sv); preferences.has_value()) {
+                    if (auto height = preferences->get_integer<u32>("toolbarPopoverHeight"sv); height.has_value() && *height > 0)
+                        m_downloads_popover->set_user_height(static_cast<int>(*height));
+                }
+            }
+        }
     }
 
     m_downloads_popover->update_chrome_style(palette());
@@ -2665,8 +2816,7 @@ void WindowToolbar::position_downloads_popover()
     auto& card = m_downloads_popover->card();
     auto size = card.sizeHint();
     size.setWidth(DOWNLOADS_POPOVER_WIDTH);
-    if (size.height() > DOWNLOADS_POPOVER_MAX_HEIGHT)
-        size.setHeight(DOWNLOADS_POPOVER_MAX_HEIGHT);
+    size.setHeight(m_downloads_popover->preferred_height());
     card.setFixedSize(size);
     m_downloads_popover->adjustSize();
 

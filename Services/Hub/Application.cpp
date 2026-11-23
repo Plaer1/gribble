@@ -13,7 +13,13 @@
 #include <Hub/Proxies.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/EventLoop.h>
+#include <LibFileSystem/FileSystem.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <Hub/DownloadCenter.h>
+#include <LibCore/StandardPaths.h>
 #include <LibIPC/Decoder.h>
+#include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebView/Identity/Service.h>
 #include <LibWebView/Customization/Manager.h>
 #include <LibWebView/Customization/Runtime.h>
@@ -712,6 +718,53 @@ void Application::did_get_download_path(u64 request_id, Optional<ByteString> pat
         (*promise)->resolve(path.release_value());
     else
         (*promise)->reject(Error::from_errno(ECANCELED));
+}
+
+bool Application::enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination)
+{
+    // The Download Center queue accepts credential-free HTTP(S) items only.
+    if (url.scheme() != "http"sv && url.scheme() != "https"sv)
+        return false;
+    if (!url.host().has_value() || !url.username().is_empty() || !url.password().is_empty())
+        return false;
+
+    auto* view = find_view(source_view_id);
+    if (!view)
+        return false;
+
+    ByteString directory;
+    ByteString relative_path;
+    if (user_chosen_destination.has_value()) {
+        directory = user_chosen_destination->dirname();
+        relative_path = user_chosen_destination->basename();
+    } else {
+        directory = Core::StandardPaths::downloads_directory();
+        relative_path = Web::sanitize_suggested_download_filename(suggested_filename);
+    }
+    if (directory.is_empty() || relative_path.is_empty())
+        return false;
+
+    JsonObject item;
+    item.set("url"sv, url.serialize());
+    item.set("relativePath"sv, MUST(String::from_utf8(relative_path.view())));
+    JsonArray items;
+    items.must_append(move(item));
+
+    JsonObject request;
+    request.set("operation"sv, "enqueue"_string);
+    request.set("directory"sv, MUST(String::from_utf8(directory.view())));
+    request.set("items"sv, move(items));
+    // The easy path keeps vanilla naming behavior (unique names on collision); the save dialog's own
+    // replacement choice wins for a user-picked path it already confirmed.
+    if (user_chosen_destination.has_value() && FileSystem::exists(user_chosen_destination->string())) {
+        request.set("conflict"sv, "overwrite"_string);
+        request.set("confirmOverwrite"sv, true);
+    } else {
+        request.set("conflict"sv, "uniquify"_string);
+    }
+
+    auto result = DownloadCenter::the().request(request, *view);
+    return result.is_object() && result.as_object().get_bool("ok"sv).value_or(false);
 }
 
 void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const

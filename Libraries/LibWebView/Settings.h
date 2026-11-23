@@ -314,7 +314,8 @@ enum class NewTabPageMode : u8 {
 };
 
 struct StartupSettings {
-    StartupMode mode { StartupMode::StartPage };
+    // Full session restore is the default so every tab returns on restart; an explicit saved choice still wins.
+    StartupMode mode { StartupMode::LastSession };
     URL::URL homepage_url;
     URL::URL start_page_url;
     Vector<URL::URL> startup_urls;
@@ -477,7 +478,7 @@ struct WEBVIEW_API SettingsData {
     WindowSettings m_window_settings;
 
     URL::URL m_new_tab_page_url;
-    bool m_restore_previous_session { false };
+    bool m_restore_previous_session { true };
     StartupSettings m_startup_settings;
     JsonObject m_startup_extension_fields;
     Vector<String> m_languages;

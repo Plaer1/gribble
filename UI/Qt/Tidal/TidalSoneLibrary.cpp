@@ -7,8 +7,11 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonArray>
+#include <QLocale>
 #include <QRegularExpression>
+#include <QSet>
 #include <UI/Qt/Tidal/TidalSoneLibrary.h>
+#include <cmath>
 
 namespace Ladybird::TidalSoneLibrary {
 
@@ -88,6 +91,15 @@ void paginate(RequestPlan& request, int limit, int offset)
 {
     request.query.addQueryItem(u"limit"_s, QString::number(limit));
     request.query.addQueryItem(u"offset"_s, QString::number(offset));
+}
+
+void add_browser_context(QUrlQuery& query)
+{
+    query.addQueryItem(u"deviceType"_s, u"BROWSER"_s);
+    static QRegularExpression const valid_locale(u"^[a-z]{2,3}_[A-Z]{2}$"_s);
+    auto locale = QLocale::system().name();
+    if (valid_locale.match(locale).hasMatch())
+        query.addQueryItem(u"locale"_s, locale);
 }
 
 bool valid_version(QByteArray const& etag)
@@ -248,6 +260,72 @@ std::optional<QJsonObject> decode_page(RequestPlan const& request, QJsonObject c
     return result;
 }
 
+std::optional<QJsonObject> decode_folders(RequestPlan const& request, QJsonObject const& response)
+{
+    auto source_value = response.value(u"items"_s);
+    if (!source_value.isArray())
+        return {};
+    auto cursor_value = response.value(u"cursor"_s);
+    // A cursor must be a string or null. Anything else is an unpageable reply.
+    if (!cursor_value.isUndefined() && !cursor_value.isNull() && !cursor_value.isString())
+        return {};
+    auto cursor = cursor_value.toString();
+    if (cursor.size() > 512)
+        return {};
+
+    QJsonArray items;
+    QSet<QString> seen;
+    auto source = source_value.toArray();
+    auto const scanned = qMin<qsizetype>(source.size(), 128);
+    for (qsizetype index = 0; index < scanned; ++index) {
+        auto wrapper = source.at(index).toObject();
+        auto const type = wrapper.value(u"itemType"_s).toString();
+        auto const trn = wrapper.value(u"trn"_s).toString();
+        if (type == u"FOLDER") {
+            if (!trn.startsWith(u"trn:folder:"_s))
+                continue;
+            auto id = trn.sliced(11);
+            if (!valid_id(id, false) || id == request.id || seen.contains(u"folder/"_s + id))
+                continue;
+            seen.insert(u"folder/"_s + id);
+            QJsonObject row {
+                { u"id"_s, id },
+                { u"kind"_s, u"folder"_s },
+                { u"title"_s, limited_text(wrapper.value(u"name"_s)) },
+                { u"itemCount"_s, wrapper.value(u"data"_s).toObject().value(u"totalNumberOfItems"_s).toInt(0) },
+            };
+            if (row.value(u"title"_s).toString().isEmpty())
+                continue;
+            items.append(row);
+        } else if (type == u"PLAYLIST") {
+            auto data = wrapper.value(u"data"_s).toObject();
+            auto row = item_row(data, u"playlist"_s);
+            if (row.isEmpty())
+                continue;
+            auto id = row.value(u"id"_s).toString();
+            if (seen.contains(u"playlist/"_s + id))
+                continue;
+            seen.insert(u"playlist/"_s + id);
+            auto date = wrapper.value(u"addedAt"_s).toString();
+            if (date.size() <= 48)
+                row.insert(u"addedAt"_s, date);
+            auto creator = numeric_id(data.value(u"creator"_s).toObject().value(u"id"_s));
+            bool owned = !creator.isEmpty() && creator == request.account.userId;
+            row.insert(u"owned"_s, owned);
+            row.insert(u"canEdit"_s, owned && request.account.editablePlaylist);
+            items.append(row);
+        }
+    }
+
+    QJsonObject result { { u"items"_s, items } };
+    auto const request_cursor = request.query.queryItemValue(u"cursor"_s, QUrl::FullyDecoded);
+    if (!items.isEmpty() && !cursor.isEmpty() && cursor != request_cursor) {
+        result.insert(u"nextCursor"_s, cursor);
+        result.insert(u"nextOffset"_s, request.offset + static_cast<int>(scanned));
+    }
+    return result;
+}
+
 Result failure(QString code, QString message)
 {
     return { {}, {}, std::move(code), std::move(message) };
@@ -291,14 +369,23 @@ RequestPlan write_plan(RequestPlan request)
 
 bool handles(QString const& operation)
 {
-    return operation == u"ownedPlaylists" || operation == u"library" || operation == u"favorite" || operation == u"playlistItems"
-        || operation == u"playlistDelete" || operation == u"playlistAdd" || operation == u"playlistRemove";
+    return operation == u"playlistFolders" || operation == u"ownedPlaylists" || operation == u"library" || operation == u"favorite"
+        || operation == u"playlistItems" || operation == u"playlistDelete" || operation == u"playlistAdd" || operation == u"playlistRemove";
+}
+
+// Folder listing and public playlist reads are addressed by resource key and do
+// not need the signed-in user's numeric account id.
+static bool needs_account_id(QString const& operation)
+{
+    return operation != u"playlistFolders" && operation != u"playlistItems";
 }
 
 std::optional<RequestPlan> plan(QString const& operation, QJsonObject const& args, AccountContext const& account)
 {
     static QRegularExpression const market_pattern(u"\\A[A-Z]{2}\\z"_s);
-    if (!handles(operation) || !valid_id(account.userId, true) || !market_pattern.match(account.countryCode).hasMatch())
+    if (!handles(operation) || !market_pattern.match(account.countryCode).hasMatch())
+        return {};
+    if (needs_account_id(operation) && !valid_id(account.userId, true))
         return {};
 
     RequestPlan request;
@@ -306,6 +393,50 @@ std::optional<RequestPlan> plan(QString const& operation, QJsonObject const& arg
     request.operation = operation;
     request.id = args.value(u"id"_s).toString();
     request.kind = args.value(u"kind"_s).toString();
+
+    if (operation == u"playlistFolders") {
+        auto folder_id = args.value(u"folderId"_s).toString();
+        if (!valid_id(folder_id, false))
+            return {};
+        auto cursor_value = args.value(u"cursor"_s);
+        auto offset_value = args.value(u"offset"_s);
+        if (!cursor_value.isUndefined() && !cursor_value.isString())
+            return {};
+        auto cursor = cursor_value.toString();
+        // Offset and cursor travel together as a paging continuation. Neither
+        // is accepted alone, and a cursor must stay short and control-free.
+        if (cursor_value.isUndefined() != offset_value.isUndefined())
+            return {};
+        int offset = 0;
+        if (!offset_value.isUndefined()) {
+            if (!offset_value.isDouble())
+                return {};
+            auto raw = offset_value.toDouble();
+            if (raw < 0 || raw > maximum_offset || std::floor(raw) != raw)
+                return {};
+            offset = static_cast<int>(raw);
+            if (cursor.size() > 512)
+                return {};
+            for (auto character : cursor) {
+                if (character.isSpace() || character.category() == QChar::Other_Control)
+                    return {};
+            }
+        }
+        request.id = folder_id;
+        request.offset = offset;
+        request.host = Host::ApiV2;
+        set_endpoint(request, u"/v2/my-collection/playlists/folders"_s, Stage::ListFolders);
+        request.query.addQueryItem(u"folderId"_s, folder_id);
+        request.query.addQueryItem(u"limit"_s, QString::number(request.limit));
+        request.query.addQueryItem(u"offset"_s, QString::number(offset));
+        request.query.addQueryItem(u"order"_s, u"DATE_UPDATED"_s);
+        request.query.addQueryItem(u"orderDirection"_s, u"DESC"_s);
+        add_browser_context(request.query);
+        if (!cursor.isEmpty())
+            request.query.addQueryItem(u"cursor"_s, cursor);
+        return request;
+    }
+
     auto cursor = args.value(u"cursor"_s).toString();
     if (!cursor.isEmpty()) {
         auto offset = cursor.startsWith(u"v1-") ? parse_offset(cursor.sliced(3)) : std::nullopt;
@@ -380,6 +511,12 @@ Result decode(RequestPlan const& current, QJsonObject const& document, QByteArra
 {
     auto request = current;
     switch (request.stage) {
+    case Stage::ListFolders: {
+        auto page = decode_folders(request, document);
+        if (!page)
+            return malformed();
+        return { {}, std::move(*page), {}, {} };
+    }
     case Stage::ListOwned:
     case Stage::ListFavorites:
     case Stage::ListPlaylist: {

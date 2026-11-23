@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <title>DevTools</title>
+        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/devtools.css" />
+    </head>
+    <body class="devtools-body">
+        <header class="devtools-toolbar">
+            <span class="devtools-title">DevTools</span>
+            <label class="devtools-tab-label" for="tab-picker">Tab</label>
+            <select id="tab-picker" title="Tab to inspect"></select>
+            <button id="refresh-dom" class="secondary-button">Refresh</button>
+            <button id="pick-node" class="secondary-button" title="Pick an element in the page">Pick element</button>
+            <button id="clear-console" class="secondary-button">Clear console</button>
+            <span id="status" class="devtools-status"></span>
+        </header>
+
+        <main class="devtools-main">
+            <section class="devtools-tree-pane">
+                <h2>DOM tree</h2>
+                <div id="dom-tree" class="dom-tree" role="tree"></div>
+            </section>
+
+            <section class="devtools-side-pane">
+                <h2>Box model</h2>
+                <div id="box-model" class="box-model">
+                    <div class="box-model-empty">Select a node to see its layout.</div>
+                </div>
+
+                <h2>Computed styles</h2>
+                <input id="style-filter" type="search" placeholder="Filter styles" />
+                <div id="computed-styles" class="computed-styles"></div>
+
+                <h2>Node</h2>
+                <div id="node-summary" class="node-summary">No node selected.</div>
+            </section>
+        </main>
+
+        <section class="devtools-console">
+            <h2>Console</h2>
+            <div id="console-output" class="console-output"></div>
+            <div class="console-input-row">
+                <span class="console-prompt">&gt;</span>
+                <input id="console-input" type="text" spellcheck="false"
+                    placeholder="JavaScript expression; Enter evaluates it in the inspected tab" />
+            </div>
+        </section>
+
+        <script src="resource://ladybird/about-pages/devtools.js" type="module"></script>
+    </body>
+</html>

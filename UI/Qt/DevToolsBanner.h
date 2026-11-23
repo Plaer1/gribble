@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026-present, the Ladybird developers.
+ * Copyright (c) 2025, Tim Flynn <trflynn89@ladybird.org>
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
@@ -26,7 +26,6 @@ public:
     void set_port(u16 port);
 
 signals:
-    void launch_client_requested();
     void disable_requested();
 
 private:

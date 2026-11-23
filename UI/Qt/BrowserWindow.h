@@ -400,7 +400,7 @@ private:
     void continue_hibernation_batch();
     void finish_hibernation_batch();
     void finish_hibernation_ui_state(WebView::SessionTabId, u64 operation_epoch, TabReleaseOutcome, String message);
-    void report_hibernation_batch(HibernationBatchResult const&, HibernationRequest);
+    void report_hibernation_batch(HibernationBatchResult const&);
     void update_automatic_hibernation_timer();
     void materialize_next_background_restore_batch();
     void schedule_background_restore_batch();
@@ -410,6 +410,8 @@ private:
     void schedule_background_restore_slot_poll();
     void run_automatic_hibernation();
     void note_tab_entered_background(WebView::SessionTabId);
+    // Buffered user-activity record for the auto-hibernate timer; evaluated on the hibernation tick.
+    void note_hibernation_user_activity();
     Vector<WebView::SessionTabId> live_tab_ids_in(Optional<WebView::StackId>) const;
     void add_hibernate_submenu(QMenu&, Optional<WebView::SessionTabId>, Optional<WebView::StackId>);
     void add_stack_presentation_submenu(QMenu&);
@@ -589,6 +591,7 @@ private:
     bool m_background_restore_batch_callback_pending { false };
     bool m_background_restore_poll_pending { false };
     HashMap<WebView::SessionTabId, MonotonicTime> m_background_since;
+    MonotonicTime m_hibernation_last_activity { MonotonicTime::now() };
 
     Optional<WebView::SessionTabId> m_hibernation_operation_tab_id;
     bool m_hibernation_operation_pending { false };

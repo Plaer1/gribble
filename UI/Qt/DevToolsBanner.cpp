@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026-present, the Ladybird developers.
+ * Copyright (c) 2025, Tim Flynn <trflynn89@ladybird.org>
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
@@ -31,10 +31,6 @@ DevToolsBanner::DevToolsBanner(QWidget* parent)
     layout->addWidget(m_label);
     layout->addStretch();
 
-    auto* launch_client_button = new QPushButton("Open client", this);
-    connect(launch_client_button, &QPushButton::clicked, this, &DevToolsBanner::launch_client_requested);
-    layout->addWidget(launch_client_button);
-
     auto* disable_button = new QPushButton("Disable", this);
     connect(disable_button, &QPushButton::clicked, this, &DevToolsBanner::disable_requested);
     layout->addWidget(disable_button);
@@ -42,7 +38,7 @@ DevToolsBanner::DevToolsBanner(QWidget* parent)
 
 void DevToolsBanner::set_port(u16 port)
 {
-    m_label->setText(qformatted("DevTools is enabled on port {}", port));
+    m_label->setText(qformatted("DevTools is enabled. The in-app panel is in the tiled DevTools tab; remote clients may connect on port {}", port));
 }
 
 bool DevToolsBanner::event(QEvent* event)

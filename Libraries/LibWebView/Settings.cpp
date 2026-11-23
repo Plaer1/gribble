@@ -1221,7 +1221,8 @@ void Settings::load_from_json(JsonValue const& json_value)
             m_new_tab_page_url = parsed_new_tab_page_url.release_value();
     }
 
-    auto legacy_restore_previous_session = json.get_bool(RESTORE_PREVIOUS_SESSION_KEY).value_or(false);
+    // A missing key follows the full-restore default; an explicit stored false still disables restore.
+    auto legacy_restore_previous_session = json.get_bool(RESTORE_PREVIOUS_SESSION_KEY).value_or(true);
     m_restore_previous_session = legacy_restore_previous_session;
 
     if (auto startup = json.get(STARTUP_SETTINGS_KEY); startup.has_value()) {

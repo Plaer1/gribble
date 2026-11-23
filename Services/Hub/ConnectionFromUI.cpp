@@ -910,12 +910,6 @@ void ConnectionFromUI::crash_compositor_process()
     Application::the().crash_compositor_process();
 }
 
-void ConnectionFromUI::launch_devtools_client()
-{
-    if (auto result = Application::the().launch_devtools_client(); result.is_error())
-        dbgln("Unable to launch DevTools client: {}", result.error());
-}
-
 void ConnectionFromUI::reset_private_browsing_session()
 {
     DownloadCenter::the().discard_private_queue();

@@ -1688,6 +1688,18 @@ impl ArrayPrototype {
                 return vm.throw_completion(ErrorKind::TypeError, ErrorType::ArrayMaxSize, &[]);
             }
 
+            // OPTIMIZATION: Fast path for arrays whose indexed storage nothing intercepts and whose moves and additions
+            //               nothing observes: shift the elements up and write the arguments into the gap in one go.
+            if let Some(array) = this_object.downcast::<Array>()
+                && u64::from(array.indexed_array_like_size()) == length
+                && can_use_unshift_fast_path(&array)
+                && new_length <= u64::from(u32::MAX)
+            {
+                let items: Vec<Value> = (0..arg_count).map(|index| vm.argument(index as usize)).collect();
+                array.indexed_unshift_values(&items);
+                return Ok(number(new_length));
+            }
+
             for k in (1..=length).rev() {
                 let from = k - 1;
                 let to = k + arg_count - 1;
@@ -1915,6 +1927,24 @@ fn can_use_holey_shift_fast_path(array: &Array) -> bool {
         && array.default_prototype_chain_intact()
         && array.extensible()
         && array.length_is_writable()
+}
+
+fn can_use_unshift_fast_path(array: &Array) -> bool {
+    // Unshift moves every element up with Set and writes its arguments with Set, so the same hazards as shift's apply,
+    // and its Sets also create own properties above the old length: a poisoned prototype can hold setters there and a
+    // non-extensible array rejects the additions. Simple storage holds only data properties with the default
+    // attributes, so the moves run no accessors and cannot fail, and a writable length keeps the final length set from
+    // throwing. Packed storage must be materialized below its size, since the packed kind has no holes.
+    !array.is_proxy_target()
+        && !array.may_interfere_with_indexed_property_access()
+        && array.default_prototype_chain_intact()
+        && array.extensible()
+        && array.length_is_writable()
+        && match array.indexed_storage_kind() {
+            IndexedStorageKind::Packed => array.indexed_packed_element_count() == array.indexed_array_like_size(),
+            IndexedStorageKind::Holey | IndexedStorageKind::None => true,
+            IndexedStorageKind::Dictionary => false,
+        }
 }
 
 fn fast_array_species_result(object: Gc<Object>) -> Option<Gc<Array>> {

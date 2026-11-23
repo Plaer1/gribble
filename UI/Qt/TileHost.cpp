@@ -5,9 +5,12 @@
  */
 #include <AK/HashMap.h>
 #include <AK/StdLibExtras.h>
+#include <QApplication>
 #include <QEvent>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QSplitter>
 #include <QStyle>
 #include <QToolButton>
@@ -21,7 +24,10 @@ TileHost::TileHost(TabWidget&, QWidget* parent)
     : QWidget(parent)
 {
     setObjectName("LadybirdTileHost");
-    setStyleSheet(QStringLiteral("QWidget#LadybirdTilePane { border: 1px solid palette(mid); } QWidget#LadybirdTilePane[focused=\"true\"] { border: 2px solid palette(highlight); }"));
+    setStyleSheet(QStringLiteral(
+        "QWidget#LadybirdTilePane { border: 1px solid palette(mid); }"
+        "QWidget#LadybirdTilePane[focused=\"true\"] { border: 2px solid palette(highlight); }"
+        "QWidget#LadybirdTilePane[dropping=\"true\"] { border: 2px dashed palette(highlight); }"));
     update_chrome_palette(Theme::chrome_palette(*this));
     m_root_layout = new QVBoxLayout(this);
     m_root_layout->setContentsMargins(0, 0, 0, 0);
@@ -663,6 +669,30 @@ void TileHost::update_focus_decoration()
 
 bool TileHost::eventFilter(QObject* watched, QEvent* event)
 {
+    if (event->type() == QEvent::MouseButtonPress) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        if (mouse_event->button() == Qt::LeftButton) {
+            for (size_t i = 0; i < m_panes.size(); ++i) {
+                if (m_panes[i].title_bar && m_panes[i].title_bar == watched) {
+                    begin_pane_drag(i, *m_panes[i].title_bar, mouse_event->globalPosition().toPoint());
+                    break;
+                }
+            }
+        }
+    } else if (event->type() == QEvent::MouseMove && m_drag_pane_index.has_value() && watched == m_drag_handle.data()) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        update_pane_drag(mouse_event->globalPosition().toPoint());
+        return m_drag_active;
+    } else if (event->type() == QEvent::MouseButtonRelease && m_drag_pane_index.has_value() && watched == m_drag_handle.data()) {
+        auto* mouse_event = static_cast<QMouseEvent*>(event);
+        if (mouse_event->button() == Qt::LeftButton) {
+            update_pane_drag(mouse_event->globalPosition().toPoint());
+            bool was_dragging = m_drag_active;
+            finish_pane_drag(true);
+            return was_dragging;
+        }
+    }
+
     if (event->type() == QEvent::FocusIn || event->type() == QEvent::MouseButtonPress) {
         for (auto const& pane : m_panes) {
             if (pane.container == watched || pane.title == watched || pane.view == watched) {
@@ -673,6 +703,211 @@ bool TileHost::eventFilter(QObject* watched, QEvent* event)
         }
     }
     return QWidget::eventFilter(watched, event);
+}
+
+void TileHost::keyPressEvent(QKeyEvent* event)
+{
+    if (event->key() == Qt::Key_Escape && m_drag_pane_index.has_value()) {
+        finish_pane_drag(false);
+        return;
+    }
+    QWidget::keyPressEvent(event);
+}
+
+Vector<TileHost::LeafSlot> TileHost::ordered_leaves() const
+{
+    Vector<LeafSlot> leaves;
+    if (!m_root_node.has_value())
+        return leaves;
+    auto walk = [&](auto&& self, u32 node_index, Optional<Qt::Orientation> parent_axis) -> void {
+        if (node_index >= m_nodes.size())
+            return;
+        auto const& node = m_nodes[node_index];
+        if (node.pane_index.has_value()) {
+            auto pane_index = node.pane_index.value();
+            if (pane_index >= m_panes.size())
+                return;
+            QRect rect;
+            if (m_panes[pane_index].container)
+                rect = { m_panes[pane_index].container->mapTo(const_cast<TileHost*>(this), QPoint()), m_panes[pane_index].container->size() };
+            leaves.append({ node_index, pane_index, parent_axis.value_or(Qt::Horizontal), rect });
+            return;
+        }
+        auto axis = node.axis.value_or(WebView::TabModelStackSnapshotTileAxis::Horizontal);
+        auto orientation = axis == WebView::TabModelStackSnapshotTileAxis::Vertical ? Qt::Vertical : Qt::Horizontal;
+        if (node.first_child.has_value())
+            self(self, node.first_child.value(), orientation);
+        if (node.second_child.has_value())
+            self(self, node.second_child.value(), orientation);
+    };
+    walk(walk, m_root_node.value(), {});
+    return leaves;
+}
+
+void TileHost::begin_pane_drag(size_t pane_index, QWidget& handle, QPoint press_global)
+{
+    if (m_drag_pane_index.has_value() || m_panes.size() < 2 || pane_index >= m_panes.size())
+        return;
+    m_drag_pane_index = pane_index;
+    m_drag_handle = &handle;
+    m_drag_press_global = press_global;
+    m_drag_active = false;
+    // The grab keeps every move and the release on the handle regardless of the pointer's path.
+    handle.grabMouse();
+}
+
+void TileHost::update_pane_drag(QPoint global_position)
+{
+    if (!m_drag_pane_index.has_value())
+        return;
+    if (!m_drag_active) {
+        if ((global_position - m_drag_press_global).manhattanLength() < QApplication::startDragDistance())
+            return;
+        m_drag_active = true;
+        grabKeyboard();
+    }
+    auto host_position = mapFromGlobal(global_position);
+    auto leaves = ordered_leaves();
+    Optional<size_t> hover_pane;
+    Optional<size_t> hover_leaf;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        if (!leaves[i].rect.contains(host_position))
+            continue;
+        hover_leaf = i;
+        hover_pane = leaves[i].pane_index;
+        break;
+    }
+    if (!hover_leaf.has_value()) {
+        m_drop_gap.clear();
+        m_drop_swap = false;
+        set_drop_decoration({}, {});
+        return;
+    }
+    auto const& rect = leaves[hover_leaf.value()].rect;
+    qreal relative = 0.5;
+    if (leaves[hover_leaf.value()].parent_axis == Qt::Horizontal && rect.width() > 0)
+        relative = static_cast<qreal>(host_position.x() - rect.left()) / rect.width();
+    else if (rect.height() > 0)
+        relative = static_cast<qreal>(host_position.y() - rect.top()) / rect.height();
+
+    Optional<QRect> gap_rect;
+    if (relative < 0.3) {
+        m_drop_gap = hover_leaf.value();
+        m_drop_swap = false;
+        gap_rect = leaves[hover_leaf.value()].parent_axis == Qt::Horizontal
+            ? QRect(rect.left() - 2, rect.top(), 4, rect.height())
+            : QRect(rect.left(), rect.top() - 2, rect.width(), 4);
+    } else if (relative > 0.7) {
+        m_drop_gap = hover_leaf.value() + 1;
+        m_drop_swap = false;
+        gap_rect = leaves[hover_leaf.value()].parent_axis == Qt::Horizontal
+            ? QRect(rect.right() - 2, rect.top(), 4, rect.height())
+            : QRect(rect.left(), rect.bottom() - 2, rect.width(), 4);
+    } else {
+        m_drop_gap.clear();
+        m_drop_swap = true;
+    }
+    set_drop_decoration(hover_pane, gap_rect);
+}
+
+void TileHost::finish_pane_drag(bool commit)
+{
+    if (m_drag_pane_index.has_value() && commit && m_drag_active) {
+        auto leaves = ordered_leaves();
+        Optional<size_t> dragged_leaf;
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            if (leaves[i].pane_index == m_drag_pane_index.value()) {
+                dragged_leaf = i;
+                break;
+            }
+        }
+        if (dragged_leaf.has_value()) {
+            Vector<size_t> order;
+            order.ensure_capacity(leaves.size());
+            for (auto const& leaf : leaves)
+                order.append(leaf.pane_index);
+            auto from = dragged_leaf.value();
+            if (m_drop_swap && m_drop_hover_pane.has_value()) {
+                auto target = order.find_first_index(m_drop_hover_pane.value());
+                if (target.has_value() && target.value() != from)
+                    AK::swap(order[from], order[target.value()]);
+                apply_reorder(order, leaves);
+            } else if (m_drop_gap.has_value()) {
+                auto gap = m_drop_gap.value();
+                if (gap != from && gap != from + 1) {
+                    auto moved = order.take(from);
+                    order.insert(gap > from ? gap - 1 : gap, AK::move(moved));
+                }
+                apply_reorder(order, leaves);
+            }
+        }
+    }
+    clear_pane_drag_state();
+}
+
+void TileHost::clear_pane_drag_state()
+{
+    set_drop_decoration({}, {});
+    if (m_drag_active)
+        releaseKeyboard();
+    if (m_drag_handle)
+        m_drag_handle->releaseMouse();
+    m_drag_pane_index.clear();
+    m_drag_handle.clear();
+    m_drag_active = false;
+    m_drop_hover_pane.clear();
+    m_drop_gap.clear();
+    m_drop_swap = false;
+}
+
+void TileHost::set_drop_decoration(Optional<size_t> hover_pane, Optional<QRect> const& gap_rect)
+{
+    m_drop_hover_pane = hover_pane;
+    for (size_t i = 0; i < m_panes.size(); ++i) {
+        if (!m_panes[i].container)
+            continue;
+        bool dropping = hover_pane.has_value() && hover_pane.value() == i;
+        if (m_panes[i].container->property("dropping").toBool() != dropping) {
+            m_panes[i].container->setProperty("dropping", dropping);
+            m_panes[i].container->style()->unpolish(m_panes[i].container);
+            m_panes[i].container->style()->polish(m_panes[i].container);
+            m_panes[i].container->update();
+        }
+    }
+    if (!gap_rect.has_value()) {
+        if (m_drop_indicator)
+            m_drop_indicator->hide();
+        return;
+    }
+    if (!m_drop_indicator) {
+        m_drop_indicator = new QWidget(this);
+        m_drop_indicator->setObjectName("LadybirdTileDropIndicator");
+        m_drop_indicator->setStyleSheet(QStringLiteral("background: palette(highlight);"));
+        m_drop_indicator->setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+    m_drop_indicator->setGeometry(gap_rect.value());
+    m_drop_indicator->show();
+    m_drop_indicator->raise();
+}
+
+void TileHost::apply_reorder(Vector<size_t> const& new_pane_order, Vector<LeafSlot> const& leaves)
+{
+    if (new_pane_order.size() != leaves.size())
+        return;
+    bool changed = false;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        auto& node = m_nodes[leaves[i].node_index];
+        if (node.pane_index != new_pane_order[i]) {
+            node.pane_index = new_pane_order[i];
+            changed = true;
+        }
+    }
+    if (!changed)
+        return;
+    rebuild_widgets();
+    update_focus_decoration();
+    if (on_layout_changed)
+        on_layout_changed();
 }
 
 }

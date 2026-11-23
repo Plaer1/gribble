@@ -228,6 +228,9 @@ set(ABOUT_PAGES
     browser-background.js
     background-controls.js
     crashes.html
+    devtools.html
+    devtools.js
+    devtools.css
     downloads.html
     history.html
     identity.html

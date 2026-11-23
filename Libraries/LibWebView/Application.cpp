@@ -31,7 +31,6 @@
 #include <LibDatabase/Database.h>
 #include <LibCrypto/Hash/SHA2.h>
 #include <LibDevTools/DevToolsServer.h>
-#include <LibDevTools/FirefoxClient.h>
 #include <LibDevTools/StorageHelpers.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/SystemTheme.h>
@@ -4110,36 +4109,6 @@ ErrorOr<void> Application::launch_devtools_server()
     return {};
 }
 
-ErrorOr<void> Application::launch_devtools_client()
-{
-    if (!m_devtools || !m_browser_options.devtools_port.has_value())
-        return Error::from_string_literal("DevTools is not currently enabled");
-
-    if (m_devtools->has_active_connection())
-        return Error::from_string_literal("A DevTools client is already connected");
-
-    auto view = active_web_view();
-    if (!view.has_value())
-        return Error::from_string_literal("No active tab is available for DevTools");
-
-    if (!m_devtools_client) {
-        m_devtools_client = DevTools::FirefoxClient::create();
-#if defined(AK_OS_LINUX)
-        auto weak_client = m_devtools_client->make_weak_ptr();
-        m_devtools_client->on_process_spawned = [weak_client](pid_t pid) {
-            auto registration = Application::process_manager().register_auxiliary_child(pid, [weak_client, pid](Optional<int>) {
-                if (auto* client = weak_client.ptr())
-                    client->notify_process_exited(pid);
-            });
-            if (registration.is_error())
-                warnln("Could not register DevTools client process for exit observation: {}", registration.error());
-        };
-#endif
-    }
-
-    return m_devtools_client->ensure_running(*m_browser_options.devtools_port, view->view_id());
-}
-
 static NonnullRefPtr<Core::Timer> load_page_for_screenshot_and_exit(Core::EventLoop& event_loop, HeadlessWebView& view, URL::URL const& url, u32 screenshot_timeout)
 {
     outln("Taking screenshot after {} seconds", screenshot_timeout);
@@ -4402,6 +4371,12 @@ NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(
 NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const&) const
 {
     return Core::Promise<ByteString>::rejected(Error::from_errno(ECANCELED));
+}
+
+bool Application::enqueue_managed_download(u64, URL::URL const&, ByteString const&, Optional<LexicalPath> const&)
+{
+    // Without a download manager host, the caller keeps the direct transport.
+    return false;
 }
 
 void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const
@@ -5451,7 +5426,6 @@ void Application::stop_watching_geolocation_position(Core::GeolocationProvider::
 ErrorOr<void> Application::toggle_devtools_enabled()
 {
     if (m_devtools) {
-        m_devtools_client.clear();
         m_devtools.clear();
         on_devtools_disabled();
     } else {
@@ -6437,11 +6411,6 @@ void Application::did_disconnect_devtools_client(DevTools::TabDescription const&
         return;
 
     view->did_disconnect_devtools_client();
-}
-
-void Application::did_close_devtools_connection()
-{
-    m_devtools_client.clear();
 }
 
 }

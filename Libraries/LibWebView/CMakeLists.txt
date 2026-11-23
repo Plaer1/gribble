@@ -135,6 +135,7 @@ set(SOURCES
     WebDriverBrowserConnection.cpp
     WebUI.cpp
     WebUI/CustomizationUI.cpp
+    WebUI/DevToolsUI.cpp
     WebUI/IdentityUI.cpp
     WebUI/SettingsUI.cpp
     WebUI/ApplicationWebUI.cpp
