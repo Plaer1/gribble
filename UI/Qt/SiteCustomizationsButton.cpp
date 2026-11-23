@@ -142,7 +142,7 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
         painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2);
         painter.setPen(ink);
         auto badge_font = painter.font();
-        badge_font.setPixelSize(8);
+        badge_font.setPixelSize(7);
         badge_font.setBold(true);
         painter.setFont(badge_font);
         painter.drawText(rect, Qt::AlignCenter, text);
@@ -156,11 +156,13 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     };
     auto script_text = badge(m_executed_scripts);
     auto style_text = badge(m_active_styles);
-    auto badge_width = [](QString const& text) { return text.size() > 1 ? 17.0 : 13.0; };
+    // Compact corner badges overlapping the glyph corners (like notification
+    // dots); sized to the compact button rather than the old 38px one.
+    auto badge_width = [](QString const& text) { return text.size() > 1 ? 13.0 : 10.0; };
     if (m_site_supported && !script_text.isEmpty())
-        draw_badge(QRectF(2.5, 2.5, badge_width(script_text), 11), script_text, script_badge, script_active ? QColor(Qt::white) : colors.icon);
+        draw_badge(QRectF(1, 2, badge_width(script_text), 9), script_text, script_badge, script_active ? QColor(Qt::white) : colors.icon);
     if (m_site_supported && !style_text.isEmpty())
-        draw_badge(QRectF(width() - badge_width(style_text) - 2.5, height() - 13.5, badge_width(style_text), 11), style_text, style_badge, style_active ? QColor(Qt::white) : colors.icon);
+        draw_badge(QRectF(width() - badge_width(style_text) - 1, height() - 11, badge_width(style_text), 9), style_text, style_badge, style_active ? QColor(Qt::white) : colors.icon);
 
     if (hasFocus()) {
         QStyleOptionFocusRect focus;
