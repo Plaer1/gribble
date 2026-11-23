@@ -39,7 +39,6 @@
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/CloseFade.h>
-#include <UI/Qt/DevToolsBanner.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/LadybirdButton.h>
@@ -488,8 +487,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     // NB: The toolbar is made before the rest of the window, so it learns of the session's downloads once it is all here.
     toolbar().update_downloads_button();
 
-    auto const& browser_options = Application::browser_options();
-
     // A restored window keeps the session row the store re-adopted for it.
     if (restored_session_window_id.has_value())
         m_session_window_id = m_logical_window_id = *restored_session_window_id;
@@ -744,8 +741,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                         return true;
                     }
                 }
-                bool declined_by_user = false;
-                if (!m_tabs_container->add_tab_to_tile_group(*source_tab, target->orientation, target_tab, &declined_by_user) && !declined_by_user)
+                if (!m_tabs_container->add_tab_to_tile_group(*source_tab, target->orientation, target_tab))
                     statusBar()->showMessage("That pane could not be split at its current size", 6000);
                 return true;
         });
@@ -920,13 +916,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     main_layout->setSpacing(0);
     main_layout->addWidget(m_tabs_container, 1);
 
-    m_devtools_banner = new DevToolsBanner(main_widget);
-    connect(m_devtools_banner, &DevToolsBanner::disable_requested, this, [] {
-        HubConnection::the().async_toggle_devtools_enabled();
-    });
-    m_devtools_banner->hide();
-    main_layout->addWidget(m_devtools_banner);
-
     setCentralWidget(main_widget);
     setContextMenuPolicy(Qt::PreventContextMenu);
 
@@ -934,9 +923,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     // it, the window would give the focus to its first focusable widget once it is activated, rather than to the page.
     if (m_current_tab)
         focus_widget_for_tab(*m_current_tab).setFocus();
-
-    if (browser_options.devtools_port.has_value())
-        on_devtools_enabled();
 }
 
 BrowserWindow::~BrowserWindow()
@@ -1875,17 +1861,6 @@ void BrowserWindow::update_tabs_display()
 void BrowserWindow::rebuild_bookmarks_menu()
 {
     m_tabs_container->bookmarks_bar().rebuild();
-}
-
-void BrowserWindow::on_devtools_enabled()
-{
-    m_devtools_banner->set_port(Application::browser_options().devtools_port.value_or(0));
-    m_devtools_banner->show();
-}
-
-void BrowserWindow::on_devtools_disabled()
-{
-    m_devtools_banner->hide();
 }
 
 Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab activate_tab, TabLocation location)
@@ -4307,8 +4282,7 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
             statusBar()->showMessage("This tab could not be safely loaded for split view", 5000);
         } else {
             auto orientation = selected == split_side_by_side ? Qt::Horizontal : Qt::Vertical;
-            bool declined_by_user = false;
-            if (!m_tabs_container->add_tab_to_tile_group(*current, orientation, nullptr, &declined_by_user) && !declined_by_user)
+            if (!m_tabs_container->add_tab_to_tile_group(*current, orientation))
                 statusBar()->showMessage("This tab or its target pane could not be safely loaded for split view", 5000);
         }
     } else if (selected == remove_from_split && current_tab_is_present()) {
