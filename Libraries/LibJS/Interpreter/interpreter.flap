@@ -4539,7 +4539,45 @@ handler In(
     dst: out Operand,
     lhs: Operand,
     rhs: Operand
-) @cold = call_slow_path(in);
+) {
+    let slow = || @cold {
+        call_slow_path(in);
+    };
+
+    # An index that simple indexed storage lacks is absent unless a prototype chain with indexed properties of its
+    # own can make it present, which a runtime call checks.
+    let try_absent_indexed = || @cold {
+        guard call_interp(asm_try_in_indexed_array) == 0 else slow;
+        dispatch_next;
+    };
+
+    let key = load(lhs);
+    guard extract_tag(key) == INT32_TAG else slow;
+    guard let Value<Object>(object) = load(rhs) else slow;
+    let index = u32(unbox_i32(key));
+    let flags = object.flags;
+    branch_bits_set(flags, OBJECT_FLAG_MAY_INTERFERE, slow);
+    match object.indexed_storage_kind {
+        INDEXED_STORAGE_KIND_PACKED => @hot {
+            guard index < object.indexed_array_like_size else try_absent_indexed;
+            store(dst, Value<True>);
+            dispatch_next;
+        },
+
+        INDEXED_STORAGE_KIND_HOLEY => {
+            guard index < object.indexed_array_like_size else try_absent_indexed;
+            let indexed_elements = object.indexed_elements;
+            guard indexed_elements != 0 else try_absent_indexed;
+            guard index < indexed_elements.capacity else try_absent_indexed;
+            let value = indexed_elements[index];
+            guard value is not Value<Empty> else try_absent_indexed;
+            store(dst, Value<True>);
+            dispatch_next;
+        },
+
+        _ => slow,
+    }
+}
 
 handler IsCallable(
     dst: out Operand,

@@ -131,6 +131,21 @@ describe("accessors", () => {
     });
 });
 
+test("constructor and @@species are not consulted", () => {
+    // Unshift mutates in place and returns a number, so unlike slice and splice it has no species step.
+    let reads = 0;
+    const a = [1];
+    a.constructor = {
+        get [Symbol.species]() {
+            ++reads;
+            return Array;
+        },
+    };
+    expect(a.unshift(0)).toBe(2);
+    expect(a).toEqual([0, 1]);
+    expect(reads).toBe(0);
+});
+
 test("throws if the array length is not writable", () => {
     const a = [1, 2];
     Object.defineProperty(a, "length", { writable: false });

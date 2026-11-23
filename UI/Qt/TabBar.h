@@ -240,7 +240,6 @@ private:
     void update_after_tab_layout_change();
     void finish_deferred_tab_insert_batch();
     TabMicrophoneIndicator* microphone_indicator(int index) const;
-    int horizontal_tab_min_width(int index) const;
     int horizontal_tab_share() const;
 
     friend class TabWidget;

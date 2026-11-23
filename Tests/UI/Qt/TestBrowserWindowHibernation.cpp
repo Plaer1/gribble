@@ -14,7 +14,6 @@
 #include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
-#include <LibWebView/HibernationCoordinator.h>
 #include <LibWebView/Identity/Profile.h>
 #include <LibWebView/Identity/Service.h>
 #include <LibWebView/Settings.h>

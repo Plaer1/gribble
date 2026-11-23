@@ -878,6 +878,10 @@ impl RuntimeFunctions for Runtime {
         property_access::try_put_by_id_cache(vm, instruction, values)
     }
 
+    fn try_in_indexed_array(_vm: &Vm, _pc: u32, _instruction: &op::In, values: &mut op::InValues) -> bool {
+        property_access::try_in_indexed_array(values)
+    }
+
     fn try_put_by_value_holey_array(
         vm: &Vm,
         _pc: u32,

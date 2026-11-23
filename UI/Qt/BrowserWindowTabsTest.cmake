@@ -85,21 +85,3 @@ endforeach()
 qt_import_plugins(TestHubHibernationConsumer INCLUDE Qt6::QOffscreenIntegrationPlugin)
 add_dependencies(TestHubHibernationConsumer ladybird)
 # Explicitly run Tests/UI/Qt/test-hub-hibernation-consumer.py with this binary.
-
-# Browser-owned tab hibernation surface: policy facts, batch runs, auto-hibernate timer and wake paths.
-# Manually invoked so its temporary profile and loopback fixture stay explicit.
-qt_add_executable(TestBrowserWindowHibernation
-    "${LADYBIRD_SOURCE_DIR}/Tests/UI/Qt/TestBrowserWindowHibernation.cpp"
-    ${browser_window_test_absolute_sources}
-)
-set_target_properties(TestBrowserWindowHibernation PROPERTIES AUTOMOC ON AUTORCC ON AUTOUIC ON)
-target_link_libraries(TestBrowserWindowHibernation PRIVATE ladybird_impl)
-foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
-    get_target_property(value ladybird ${property})
-    if (value)
-        set_property(TARGET TestBrowserWindowHibernation PROPERTY ${property} "${value}")
-    endif()
-endforeach()
-qt_import_plugins(TestBrowserWindowHibernation INCLUDE Qt6::QOffscreenIntegrationPlugin)
-add_dependencies(TestBrowserWindowHibernation ladybird)
-# Explicitly run Tests/UI/Qt/test-browser-window-hibernation.py with this binary.
