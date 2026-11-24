@@ -74,12 +74,15 @@ set(SOURCES
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
     LingeringIndicator.cpp
+    LocalFileRoot.cpp
+    MediaSessionCoordinator.cpp
     NavigationLoader.cpp
     Omnibox.cpp
     OmniboxEngagement.cpp
     NotificationAttribution.cpp
     NotificationFreedesktopArguments.cpp
     NotificationManager.cpp
+    NowPlayingInfo.cpp
     PageBackingStores.cpp
     PageTranslation.cpp
     PictureInPictureManager.cpp
@@ -90,6 +93,7 @@ set(SOURCES
     ProcessManager.cpp
     ProcessSnapshot.cpp
     HibernationProcessHandle.cpp
+    TabDiscarder.cpp
     TabIndicators.cpp
     TabPerformanceStats.cpp
     TabActivitySnapshot.cpp
@@ -122,6 +126,7 @@ set(SOURCES
     TestTranslator.cpp
     Translator.cpp
     URL.cpp
+    UpdateCheck.cpp
     UserAgent.cpp
     Utilities.cpp
     VideoDecoderServerControlClient.cpp
@@ -134,6 +139,7 @@ set(SOURCES
     WebDriverBiDiNetwork.cpp
     WebDriverBrowserConnection.cpp
     WebUI.cpp
+    WebUI/AboutUI.cpp
     WebUI/CustomizationUI.cpp
     WebUI/DevToolsUI.cpp
     WebUI/IdentityUI.cpp
@@ -148,12 +154,13 @@ set(SOURCES
 if (APPLE)
     list(APPEND SOURCES
         CrashReportPOSIX.cpp
+        MediaSessionPlatformBackendMacOS.mm
         NotificationBackendMacOS.mm
         ProcessReaper.cpp
         QuarantineMacOS.mm
         StringConversionsMacOS.mm
     )
-    set_source_files_properties(NotificationBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_source_files_properties(MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
     list(APPEND SOURCES AudioDaemonSocket.cpp CrashReportPOSIX.cpp)
 endif()
@@ -216,8 +223,12 @@ add_custom_target(generate_build_information DEPENDS ${build_information_stamp})
 
 ladybird_lib(LibWebView webview EXPLICIT_SYMBOL_EXPORT)
 add_dependencies(LibWebView generate_build_information)
+if (LADYBIRD_ENABLE_UPDATE_CHECK)
+    target_compile_definitions(LibWebView PUBLIC LADYBIRD_HAS_UPDATE_CHECK)
+endif()
+
 target_link_libraries(LibWebView PUBLIC LibCompositing LibPlatformFeatures LibSandbox LibWebCommon LibRegex)
-target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibUserCSSCompilerClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading SDL3::SDL3)
+target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibUserCSSCompilerClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading)
 
 if (LINUX)
     # The connect broker asks the audio library where the daemon is before connecting a helper to it.
@@ -229,7 +240,7 @@ if (LINUX)
 endif()
 
 if (APPLE)
-    target_link_libraries(LibWebView PRIVATE "-framework CoreServices" "-framework Foundation" "-framework UserNotifications")
+    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreServices" "-framework Foundation" "-framework MediaPlayer" "-framework UserNotifications")
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")

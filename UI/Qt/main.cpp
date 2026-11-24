@@ -24,6 +24,8 @@
 #include <UI/Qt/WebContentView.h>
 
 #include <QCoreApplication>
+#include <QFile>
+#include <QFileInfo>
 #include <QStyleHints>
 #include <QtGlobal>
 
@@ -46,6 +48,14 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 #endif
 
+#ifdef LADYBIRD_QT_PLUGINS_PATH
+    // Qt ignores the path when it is absent, so the build tree still uses vcpkg's plugins.
+    if (auto executable_path = Core::System::current_executable_path(); !executable_path.is_error()) {
+        auto executable_dir = QFileInfo(QFile::decodeName(executable_path.value().characters())).absolutePath();
+        QCoreApplication::addLibraryPath(executable_dir + QStringLiteral("/" LADYBIRD_QT_PLUGINS_PATH));
+    }
+#endif
+
     // The web content view is presented in a native child window. Without this attribute, a widget
     // gaining a native window would force every other widget in the browser window to become native
     // as well.
@@ -65,7 +75,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Ladybird::install_qt_geolocation_provider();
 #endif
 
-    auto app = TRY(Ladybird::Application::create(arguments));
+    OwnPtr<Ladybird::Application> app = TRY(Ladybird::Application::create(arguments));
     if (auto exit_status = app->exit_status_if_done(); exit_status.has_value())
         return *exit_status;
 
@@ -185,5 +195,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (auto* hub = Ladybird::HubConnection::the_if_connected())
         hub->async_ui_did_start();
 
-    return app->execute();
+    auto exit_status = TRY(app->execute());
+    auto restart = app->take_restart_command();
+    app = nullptr;
+    if (restart.has_value())
+        TRY(restart->run());
+    return exit_status;
 }

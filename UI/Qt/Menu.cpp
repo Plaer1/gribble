@@ -10,15 +10,20 @@
 #include <LibWebView/HistoryStore.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 
 #include <QAction>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QMenu>
 #include <QPointer>
+#include <QPushButton>
 #include <QTimer>
 #include <QToolButton>
 #include <QWidget>
@@ -526,7 +531,7 @@ static Action::Observer& initialize_native_control(Action& action, QAction& qact
         break;
     case ActionID::BookmarkItem:
         if (auto icon = action.png_icon(); icon.has_value())
-            qaction.setIcon(favicon_with_rounded_corners(icon_from_png(icon->bytes(), MENU_ICON_SIZE), MENU_ICON_SIZE));
+            qaction.setIcon(favicon_from_png(icon->bytes(), MENU_ICON_SIZE));
         else
             qaction.setIcon(create_chrome_icon(ChromeIcon::Globe, palette));
         break;
@@ -657,7 +662,7 @@ static QAction* create_session_history_traversal_menu_action(QMenu& menu, Remote
     auto* action = new QAction(qstring_from_ak_string(item.title), &menu);
     action->setToolTip(qstring_from_ak_string(item.url));
     if (item.favicon_png.has_value())
-        action->setIcon(icon_from_png(item.favicon_png->bytes(), MENU_ICON_SIZE));
+        action->setIcon(favicon_from_png(item.favicon_png->bytes(), MENU_ICON_SIZE));
     else
         action->setIcon(create_chrome_icon(ChromeIcon::Globe, menu.palette()));
     action->setData(item.step);
@@ -759,7 +764,7 @@ static QAction* create_recent_history_menu_action(QMenu& menu, WebContentView& v
     auto* action = new QAction(qstring_from_ak_string(title), &menu);
     action->setToolTip(qstring_from_ak_string(entry.url));
     if (entry.favicon_png.has_value())
-        action->setIcon(icon_from_png(entry.favicon_png->bytes(), MENU_ICON_SIZE));
+        action->setIcon(favicon_from_png(entry.favicon_png->bytes(), MENU_ICON_SIZE));
     else
         action->setIcon(create_chrome_icon(ChromeIcon::Globe, menu.palette()));
 
@@ -811,6 +816,53 @@ QAction* create_application_action(QWidget& parent, Action& action, IncludeActio
     auto* qaction = new QAction(&parent);
     initialize_native_control(action, *qaction, parent.palette(), include_action_icon);
     return qaction;
+}
+
+// The menu's zoom row: its label like an item's, and the page's zoom level between buttons to zoom out and in.
+MenuZoomRow::MenuZoomRow(QMenu& menu, QAction& zoom_out, QAction& reset_zoom, QAction& zoom_in, QAction& zoom_level)
+    : QWidgetAction(&menu)
+{
+    auto* row = new QWidget(&menu);
+    row->setObjectName("LadybirdMenuZoomRow");
+    auto* layout = new QHBoxLayout(row);
+    layout->setContentsMargins(10, 3, 10, 3);
+    layout->setSpacing(2);
+    layout->addWidget(new QLabel("Zoom", row), 1);
+
+    auto add_button = [&](char const* object_name, QString const& tooltip, QAction& action) {
+        auto* button = new QPushButton(row);
+        button->setObjectName(object_name);
+        button->setToolTip(tooltip);
+        button->setAccessibleName(tooltip);
+        button->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(button, &QPushButton::clicked, &action, &QAction::trigger);
+        layout->addWidget(button);
+        return button;
+    };
+    m_zoom_out = add_button("LadybirdMenuZoomButton", "Zoom Out", zoom_out);
+    auto* level = add_button("LadybirdMenuZoomLevel", "Reset Zoom", reset_zoom);
+    // NB: The level is drawn in figures of one width, so it doesn't shift as it changes.
+    auto level_font = level->font();
+    level_font.setFeature(QFont::Tag("tnum"), 1);
+    level->setFont(level_font);
+    m_zoom_in = add_button("LadybirdMenuZoomButton", "Zoom In", zoom_in);
+
+    auto update_level = [&zoom_level, level] {
+        // The address bar hides its zoom action at the default level and keeps its last text.
+        level->setText(zoom_level.isVisible() && !zoom_level.text().isEmpty() ? zoom_level.text() : QStringLiteral("100%"));
+    };
+    QObject::connect(&zoom_level, &QAction::changed, level, update_level);
+    update_level();
+
+    setDefaultWidget(row);
+    update_style();
+}
+
+void MenuZoomRow::update_style()
+{
+    defaultWidget()->setStyleSheet(ChromeStyle::menu_zoom_row_style_sheet());
+    m_zoom_out->setIcon(create_chrome_icon(ChromeIcon::ZoomOut, Theme::panel().body));
+    m_zoom_in->setIcon(create_chrome_icon(ChromeIcon::NewTab, Theme::panel().body));
 }
 
 ActionBinding::ActionBinding(QWidget& parent, IncludeActionIcon include_action_icon)

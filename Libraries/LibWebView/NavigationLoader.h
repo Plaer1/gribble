@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
+#include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
@@ -23,7 +25,9 @@
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/LocalFileRoot.h>
 #include <LibWebView/RequestServerManager.h>
+#include <time.h>
 
 namespace WebView {
 
@@ -35,7 +39,7 @@ class WEBVIEW_API NavigationLoader final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static NonnullRefPtr<NavigationLoader> create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation = {});
+    static NonnullRefPtr<NavigationLoader> create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation = {}, LocalFileAccess local_file_access = {});
 
     ~NavigationLoader();
 
@@ -79,17 +83,57 @@ public:
     // The host's client that RequestServer was told may adopt the response body.
     Optional<int> response_body_adopter_client_id() const { return m_response_body_adopter_client_id; }
     Web::HTML::NavigationPopulationRequest const& request() const { return m_request; }
+    Optional<LocalFileRoot> const& local_file_root() const { return m_local_file_root; }
     Web::HTML::NavigationPopulationResult const& result() const;
     Web::HTML::NavigationPopulationResult take_result();
     void reclaim_response_body_after_failed_handoff();
+
+    // The response that WebDriver BiDi provides for this navigation's intercepted request, which the process running the
+    // request reports with the body that WebDriver gave it. The first command to provide one keeps it, until that
+    // command fails.
+    struct ResponseProvidedByWebDriver {
+        URL::URL url;
+        ByteBuffer body;
+        u64 command_id { 0 };
+    };
+    bool set_response_provided_by_webdriver(ResponseProvidedByWebDriver response)
+    {
+        if (m_response_provided_by_webdriver.has_value())
+            return false;
+        m_response_provided_by_webdriver = move(response);
+        return true;
+    }
+    void withdraw_response_provided_by_webdriver(u64 command_id)
+    {
+        if (m_response_provided_by_webdriver.has_value() && m_response_provided_by_webdriver->command_id == command_id)
+            m_response_provided_by_webdriver.clear();
+    }
 
     static bool response_body_belongs_to_another_process(Web::HTML::NavigationPopulationResult const&, WebContentClient const&);
     static void discard(BrowsingSession const& source_session, WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult&);
 
 private:
-    NavigationLoader(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation);
+    NavigationLoader(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation, LocalFileAccess local_file_access)
+        : m_source_session(source_session.make_weak_ptr())
+        , m_request(move(request))
+        , m_browser_owned_navigation(move(browser_owned_navigation))
+        , m_requested_url(m_request.history_entry.url)
+        , m_local_file_access(move(local_file_access))
+    {
+    }
+
+    struct LocalFile {
+        ByteBuffer contents;
+        time_t modified_time { 0 };
+        ByteString canonical_path;
+    };
+    void read_local_file_for_response();
+    Optional<LocalFileRoot> root_of_local_file(ByteString const& canonical_path) const;
+    void did_read_local_file_for_response(ErrorOr<LocalFile>);
 
     void determine_the_origin_of_the_response();
+    bool reported_urls_match_the_response_url(URL::URL const&) const;
+    bool reports_an_http_response_of_its_own() const;
     void did_acquire(bool succeeded);
     void set_response_body_callbacks(Requests::Request&);
     void did_designate_response_body_adopter();
@@ -100,6 +144,10 @@ private:
     RefPtr<BrowserOwnedNavigation> m_browser_owned_navigation;
     WeakPtr<CanonicalDocument> m_associated_document;
     bool m_response_is_browser_owned { false };
+    // The URL the request was made for, before the process that fetched the response reported where it ended up.
+    URL::URL m_requested_url;
+    LocalFileAccess m_local_file_access;
+    Optional<LocalFileRoot> m_local_file_root;
     Optional<Web::HTML::NavigationPopulationResult> m_result;
     RefPtr<Requests::Request> m_response_body_request;
     RefPtr<HTTP::HeaderList> m_response_header_list;
@@ -110,6 +158,7 @@ private:
     bool m_response_body_was_handed_off { false };
     WeakPtr<WebContentClient> m_response_body_host;
     Optional<int> m_response_body_adopter_client_id;
+    Optional<ResponseProvidedByWebDriver> m_response_provided_by_webdriver;
     Function<void(bool)> m_completion_steps;
     Function<void()> m_steps_after_adopter_designation;
 };

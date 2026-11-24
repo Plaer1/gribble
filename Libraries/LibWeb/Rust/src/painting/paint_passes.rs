@@ -78,11 +78,13 @@ pub(crate) struct RenderingPreparation {
 /// resource, a visual context tree built anew, or a compositor animation of a box the round built again.
 pub(crate) struct VisualContextsNeedHost(pub(crate) &'static str);
 
-/// The visual context tree a clock tick's frame takes to the compositor, with the scroll offsets of its nodes where its
-/// structure is not the one the compositor has.
+/// The visual context tree a clock tick's frame takes to the compositor, and the scroll offsets of its nodes where the
+/// tick updated it, which the frame was recorded with.
 pub(crate) struct ClockTickVisualContexts {
     pub(crate) tree: Arc<VisualContextTree>,
-    pub(crate) restructured_scroll_offsets: Option<Vec<FloatPoint>>,
+    pub(crate) scroll_offsets: Option<Vec<FloatPoint>>,
+    /// Whether the tree's structure is not the one the compositor has.
+    pub(crate) restructured: bool,
 }
 
 /// Brings the paint state of `arena` up to date with what a clock tick's round laid out, for the tick's frame, as the
@@ -133,7 +135,8 @@ pub(crate) fn prepare_for_clock_tick(
             state.published_compositor_animations = tree.visual_animations().to_vec();
             return Ok(Some(ClockTickVisualContexts {
                 tree: state.tree.clone().expect("the tree is there"),
-                restructured_scroll_offsets: None,
+                scroll_offsets: None,
+                restructured: false,
             }));
         }
         (inputs, tree.shared_visual_animations())
@@ -156,11 +159,16 @@ pub(crate) fn prepare_for_clock_tick(
         if let Some(inputs) = state.last_compositor_scroll_inputs {
             refresh_compositor_scroll_table(arena, state, inputs);
         }
+        // NB: The update rebuilds the scroll state with every offset at zero, whether or not it changed the tree's
+        //     structure, and the frame places its window around the viewport by those offsets: They're refreshed from
+        //     layout here, so a pane scrolled down keeps what it shows in the window. The host takes the same offsets.
+        let scroll_offsets = scroll_state_snapshot(&arena.paintable_rows(), state, inputs.device_pixels_per_css_pixel);
         let tree = state.tree.as_mut().expect("an incremental update keeps the tree");
         if !outcome.structural_epoch_changed {
             return Ok(Some(ClockTickVisualContexts {
                 tree: tree.clone(),
-                restructured_scroll_offsets: None,
+                scroll_offsets: Some(scroll_offsets),
+                restructured: false,
             }));
         }
         // The update dropped the animations, which name nodes of the old structure: each goes on driving the nodes of its
@@ -176,12 +184,10 @@ pub(crate) fn prepare_for_clock_tick(
             )?;
             Arc::make_mut(tree).set_visual_animations(animations);
         }
-        let tree = tree.clone();
-        // The host refreshes its own copy of the scroll state still.
-        let scroll_offsets = scroll_state_snapshot(&arena.paintable_rows(), state, inputs.device_pixels_per_css_pixel);
         Ok(Some(ClockTickVisualContexts {
-            tree,
-            restructured_scroll_offsets: Some(scroll_offsets),
+            tree: tree.clone(),
+            scroll_offsets: Some(scroll_offsets),
+            restructured: true,
         }))
     })
 }
@@ -519,12 +525,16 @@ fn sync_svg_paint_resources(
             SvgPaintResourceRequest::Filter { slot, kind, urls } => {
                 let mut published = PublishedSvgFilter::default();
                 for url in &urls {
-                    let mut primitives = Vec::new();
+                    let mut candidate = PublishedSvgFilter::default();
                     let found =
-                        callbacks.resolve_svg_filter(main_thread, read, slot, url.pointer().cast(), &mut primitives);
-                    published = PublishedSvgFilter {
-                        failed: !found,
-                        primitives: if found { primitives } else { Vec::new() },
+                        callbacks.resolve_svg_filter(main_thread, read, slot, url.pointer().cast(), &mut candidate);
+                    published = if found {
+                        candidate
+                    } else {
+                        PublishedSvgFilter {
+                            failed: true,
+                            ..Default::default()
+                        }
                     };
                     if published.failed {
                         break;
@@ -594,12 +604,33 @@ pub(crate) fn refresh_scroll_state(
                 device_viewport_size,
             },
         );
-        if !state.needs_to_refresh_scroll_state {
-            return (None, outcome);
-        }
-        let snapshot = scroll_state_snapshot(&arena.paintable_rows(), state, device_pixels_per_css_pixel);
-        state.needs_to_refresh_scroll_state = false;
-        (Some(snapshot), outcome)
+        let snapshot = state.needs_to_refresh_scroll_state.then(|| {
+            let snapshot = scroll_state_snapshot(&arena.paintable_rows(), state, device_pixels_per_css_pixel);
+            state.needs_to_refresh_scroll_state = false;
+            snapshot
+        });
+        // The published recording holds a window of the document, which no longer covers what the viewport shows with
+        // the scrollers and the transforms where they are now: the next recording places it again.
+        let window_no_longer_covers = arena
+            .paint_state()
+            .window_of_published_recording
+            .as_ref()
+            .zip(state.tree.as_deref())
+            .is_some_and(|((window, tree_of_recording), tree)| {
+                !crate::painting::record::window::still_covers(
+                    window,
+                    tree_of_recording,
+                    tree,
+                    device_viewport_size,
+                    device_pixels_per_css_pixel,
+                    state.scroll_state.own_offsets(),
+                )
+            });
+        let outcome = CompositorScrollRefreshOutcome {
+            requires_display_list_recording: outcome.requires_display_list_recording || window_no_longer_covers,
+            ..outcome
+        };
+        (snapshot, outcome)
     })
 }
 
@@ -656,7 +687,7 @@ pub(crate) fn update_accumulated_visual_contexts(
     if viewport_overflow_changed {
         // The wheel targets of every hit-test item end at the viewport where it scrolls, which no box capture of the
         // last recording knows: none of its scroll metadata stands.
-        arena.push_scroll_metadata_damage_everywhere();
+        arena.note_everything_paints_anew();
     }
     if state.last_tree_inputs.is_some_and(|last| {
         last.device_pixels_per_css_pixel != inputs.device_pixels_per_css_pixel || viewport_overflow_changed
@@ -753,8 +784,7 @@ fn fresh_visual_context_tree_build(
             unreachable!("a fresh tree walk has a tree and a viewport record")
         }
     };
-    // Everything records again; pushing that first keeps the per-row pushes below free.
-    arena.push_all_paint_damage();
+    arena.note_everything_paints_anew();
     super::ffi::apply_walk_assignments(arena, &mut outcome);
     arena.rebuild_all_stacking_context_entries_from_records(viewport);
     arena.take_line_roots_needing_fragment_ownership();
@@ -853,7 +883,7 @@ pub(crate) fn publish_resolved_svg_paint_resources(
     arena: &mut LayoutNodeArena,
     resolved: Vec<ResolvedSvgPaintResource>,
 ) -> bool {
-    use crate::painting::record::damage::PaintDamage;
+    use crate::painting::record::change_ticks::RowPaintChange;
     let mut any_changed = false;
     for resolved in resolved {
         match resolved {
@@ -864,7 +894,7 @@ pub(crate) fn publish_resolved_svg_paint_resources(
                         .publish_paint_server(slot, kind, published)
                 {
                     any_changed = true;
-                    arena.push_paint_damage(slot, PaintDamage::SVG | PaintDamage::SCOPE_PREAMBLE);
+                    arena.note_paint_change(slot, RowPaintChange::DRAWING);
                 }
             }
             ResolvedSvgPaintResource::Filter { slot, kind, published } => {
@@ -877,7 +907,7 @@ pub(crate) fn publish_resolved_svg_paint_resources(
                         slot,
                         crate::painting::visual_context::dirty::VisualContextBoxDirtyKind::StyleValueChange,
                     );
-                    arena.push_paint_damage(slot, PaintDamage::SVG | PaintDamage::SCOPE_PREAMBLE);
+                    arena.note_paint_change(slot, RowPaintChange::DRAWING);
                 }
             }
         }

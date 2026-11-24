@@ -92,11 +92,16 @@ public:
     ~Request();
 
     u64 id() const { return m_request_id; }
+    // The transport epoch of the client that created the request, kept once the client is gone.
+    u64 transport_epoch() const { return m_transport_epoch; }
     int request_server_client_id() const;
     Optional<URL::URL> const& server_response_request_url() const { return m_server_response_request_url; }
     Optional<u32> const& server_response_status_code() const { return m_server_response_status_code; }
     int fd() const { return m_fd; }
     ByteString const& http_version() const { return m_http_version; }
+    // The URL that RequestServer requested, which is the response's URL, as RequestServer follows no redirects. It is
+    // known once the response's headers have been received.
+    Optional<URL::URL> const& response_url() const { return m_response_url; }
     bool stop();
     void set_body_delivery_paused(bool);
     void resume_body_delivery();
@@ -138,7 +143,6 @@ public:
     void did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version);
     void did_transfer(Badge<RequestClient>);
 
-    RefPtr<Core::Notifier>& write_notifier(Badge<RequestClient>) { return m_write_notifier; }
     void set_request_fd(Badge<RequestClient>, int fd);
     void set_request_body_file(Badge<RequestClient>, int fd, u64 offset, u64 size);
     void set_request_cached_body_file(Badge<RequestClient>, int fd, u64 offset, u64 size);
@@ -156,11 +160,11 @@ private:
 
     WeakPtr<RequestClient> m_client;
     u64 m_request_id { 0 };
+    u64 m_transport_epoch { 0 };
     Optional<RequestTransferLeaseKey> m_transfer_lease;
     // Filled by the RequestClient headers event for this request ID; this is not navigation authorization.
     Optional<URL::URL> m_server_response_request_url;
     Optional<u32> m_server_response_status_code;
-    RefPtr<Core::Notifier> m_write_notifier;
     int m_fd { -1 };
     bool m_fd_is_owned_by_read_stream { false };
 
@@ -217,6 +221,7 @@ private:
     bool m_body_delivery_paused { false };
     bool m_finished { false };
     ByteString m_http_version;
+    Optional<URL::URL> m_response_url;
 };
 
 }

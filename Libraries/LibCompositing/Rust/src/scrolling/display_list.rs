@@ -4,26 +4,27 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Everything about a list that travels alongside its tape when it is sent to the Compositor.
+//! Everything about a list that travels alongside its chunks when it is sent to the Compositor.
 
 use super::ContextRef;
 use crate::display_list::builder::read_command;
 use crate::display_list::commands::{DisplayListCommandType, PaintCaret};
 use crate::display_list::storage::DisplayListStorage;
-use crate::display_list::summary::{for_each_compositor_metadata, for_each_indexed_record};
-use libgfx_rust::{Color, IntRect};
+use crate::display_list::summary::LiveContent;
+use crate::display_list::window::RecordedWindow;
+use libgfx_rust::Color;
 use std::sync::Arc;
 
 pub use crate::ipc_types::Compositing_AsyncScrollingMetadata as AsyncScrollingMetadata;
 
 pub struct DisplayList {
-    // One strong reference to the Rust storage, which owns the tape.
     pub(crate) storage: Arc<DisplayListStorage>,
     id: u64,
     compatible_visual_context_tree_structural_epoch: u64,
     async_scrolling_metadata: Option<AsyncScrollingMetadata>,
     surface_clear_color: Option<Color>,
     root_group_color: Color,
+    window: Option<RecordedWindow>,
 }
 
 impl DisplayList {
@@ -42,7 +43,17 @@ impl DisplayList {
             async_scrolling_metadata,
             surface_clear_color,
             root_group_color,
+            window: None,
         }
+    }
+
+    /// The list, which holds what shows in `window` rather than the whole document where it has one.
+    pub fn with_window(self, window: Option<RecordedWindow>) -> Self {
+        Self { window, ..self }
+    }
+
+    pub fn window(&self) -> Option<&RecordedWindow> {
+        self.window.as_ref()
     }
 
     pub fn storage(&self) -> &Arc<DisplayListStorage> {
@@ -73,19 +84,19 @@ impl DisplayList {
 
     // Visits the compositor metadata commands with the context of their run and their payload, in tape order.
     pub fn for_each_compositor_metadata(&self, visit: impl FnMut(ContextRef, DisplayListCommandType, &[u8])) {
-        for_each_compositor_metadata(self.storage.bytes(), self.storage.command_runs(), visit);
+        self.storage.for_each_compositor_metadata(visit);
     }
 
-    // Visits the carets the list draws outside of any group, with the context of their run and their bounding rect.
-    pub fn for_each_caret(&self, mut visit: impl FnMut(ContextRef, IntRect, &PaintCaret)) {
-        for_each_indexed_record(
-            self.storage.bytes(),
-            self.storage.command_runs(),
-            &self.storage.summary().carets,
-            |context, header, payload| {
-                let command = read_command::<PaintCaret>(payload);
-                visit(context, header.bounding_rect, &command);
-            },
-        );
+    // Visits the carets the list draws outside of any group.
+    pub fn for_each_caret(&self, mut visit: impl FnMut(&PaintCaret)) {
+        for live_content_record in &self.storage.summary().live_content_records {
+            if live_content_record.content != LiveContent::Caret {
+                continue;
+            }
+            let (header, payload) = self.storage.record_at(live_content_record.record.position);
+            if header.command_type == DisplayListCommandType::PaintCaret {
+                visit(&read_command::<PaintCaret>(payload));
+            }
+        }
     }
 }

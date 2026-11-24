@@ -9,6 +9,7 @@
 #pragma once
 
 #include <AK/Error.h>
+#include <AK/Array.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
@@ -20,6 +21,7 @@
 #include <LibWebView/Settings.h>
 #include <LibWebView/TabModelSnapshot.h>
 #include <UI/Qt/BookmarksBar.h>
+#include <UI/Qt/NotificationBar.h>
 #include <UI/Qt/PlainText.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/TabStackStrip.h>
@@ -45,6 +47,7 @@ class QDropEvent;
 class QEvent;
 class QIcon;
 class QLabel;
+class QMenu;
 class QMouseEvent;
 class QPaintEvent;
 class QResizeEvent;
@@ -60,7 +63,6 @@ namespace Ladybird {
 class AllTabsPopover;
 class ChromeHeaderButton;
 class LadybirdButton;
-class SandboxOffBar;
 
 class TabMicrophoneIndicator;
 class TabPreviewPopup;
@@ -106,6 +108,7 @@ public:
     void set_vertical_tabs_position(WebView::VerticalTabsPosition);
     void set_horizontal_tabs_at_bottom(bool);
     void refresh_tab_layout();
+    void did_replace_tab(Tab const& old_tab, Tab& new_tab);
     // After a tab is closed with a click, the tabs keep their width until the pointer leaves the tab bar, so the next
     // close button lands under the pointer.
     void lock_tab_widths();
@@ -180,12 +183,12 @@ private:
     bool is_growing_horizontal_tab(int index, QRect const& tab_rect) const;
     QRectF horizontal_tab_contents_rect(int index, QRect const& tab_rect) const;
     QRect tab_drag_card_rect(int index) const;
+    qreal tab_drag_card_radius() const;
     QPixmap render_tab_drag_pixmap(int index) const;
     void toggle_window_maximized();
     bool start_window_move();
     void start_tab_drag(int index);
     QPoint tab_drag_hot_spot() const;
-    void pointer_left();
     void start_strip_drag(int index);
     void update_strip_drag(QPoint position);
     void end_strip_drag();
@@ -195,11 +198,6 @@ private:
     void update_layout_animation();
     QRect animated_tab_rect(int index, QRect const& target) const;
     HorizontalTabEndRoom horizontal_tab_end_room(int index) const;
-    void schedule_tab_preview(int index);
-    void show_tab_preview();
-    void hide_tab_preview();
-    void stop_following_previewed_tab_frames();
-    QPoint tab_preview_position_for(int index, QSize const& popup_size) const;
 
     // Where the pinned tabs sit in vertical tabs: a grid of tiles when expanded, one icon column when collapsed, and a
     // separator below. Its height is 0 when there's no pinned tab.
@@ -287,6 +285,8 @@ private:
     QRect closing_tab_rect() const;
     HashMap<Tab const*, QRect> m_layout_animation_start_rects;
     HashMap<Tab const*, HorizontalTabEndRoom> m_layout_animation_start_end_rooms;
+    // The tabs that open, and grow in from nothing, while the tabs move.
+    HashTable<Tab const*> m_opening_tabs;
     HashMap<Tab const*, QRect> m_settled_tab_rects;
     HashMap<Tab const*, HorizontalTabEndRoom> m_settled_tab_end_rooms;
     int m_settled_tab_count { 0 };
@@ -374,7 +374,6 @@ public:
 
     // Whether a tab dragged to a position, in the given widget, lands in the tab strip rather than leaving it.
     bool tab_drop_area_contains(QWidget const&, QPoint position) const;
-    QWidget* tab_bar_row() const { return m_tab_bar_row; }
 
     void begin_close_tab_chrome_transition();
     void finish_close_tab_chrome_transition();
@@ -384,6 +383,8 @@ public:
     void insert_tab(int index, Tab* widget, QString const& label);
     void remove_tab(int index);
     Tab* take_tab(int index);
+    // Another tab stands in for the one at the index, which keeps its place in the tab bar rather than closing.
+    Tab* replace_tab(int index, Tab* widget);
 
     int count() const { return m_tab_bar->count(); }
 
@@ -433,8 +434,18 @@ public:
     void set_tab_icon(int index, QIcon const& icon);
 
     void set_tab_bar_visible(bool visible);
+
+    enum class NotificationBarSlot : u8 {
+        SandboxOff,
+        CpuPainting,
+    };
+    void show_notification_bar(NotificationBarSlot, QString const& message, Vector<NotificationBar::Button> = {}, Function<void()> on_close = {});
+    void hide_notification_bar(NotificationBarSlot);
+    void update_cpu_painting_bar();
+
     void set_new_tab_action(QAction* action);
     void set_window_controls_visible(bool);
+    void window_control_buttons_changed();
     void update_window_button_icons();
     void set_vertical_tabs_enabled(bool);
     void set_horizontal_tabs_at_bottom(bool);
@@ -497,6 +508,7 @@ private:
     void rebuild_layout();
     void rebuild_layout_for_horizontal_tabs();
     bool sidebar_toggle_stays_in_corner() const;
+    bool bookmarks_are_in_sidebar() const;
     void place_all_tabs_and_sidebar_toggle();
     void update_all_tabs_button_host();
     void place_sidebar_toggle_in_corner();
@@ -562,6 +574,10 @@ private:
     QLabel* m_tile_drop_hint { nullptr };
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
+    ChromeHeaderButton* m_bookmarks_menu_button { nullptr };
+    QMenu* m_bookmarks_menu { nullptr };
+    // Holds the Ladybird and all-tabs buttons together wherever they sit (upstream's container; the merge dropped its decl).
+    QWidget* m_ladybird_buttons { nullptr };
     AllTabsPopover* m_all_tabs_popover { nullptr };
     bool m_all_tabs_entries_update_is_pending { false };
     bool m_deferred_tab_insert_batch_is_active { false };
@@ -576,7 +592,9 @@ private:
     WindowControlsReveal* m_window_controls_reveal { nullptr };
     WindowToolbar* m_toolbar { nullptr };
     BookmarksBarContainer* m_bookmarks_bar { nullptr };
-    SandboxOffBar* m_sandbox_off_bar { nullptr };
+    QWidget* m_notification_bar_column { nullptr };
+    QBoxLayout* m_notification_bar_column_layout { nullptr };
+    Array<NotificationBar*, 2> m_notification_bars {};
     QWidget* m_page_column { nullptr };
     QWidget* m_toolbar_placeholder { nullptr };
     QMenuBar* m_embedded_menu_bar { nullptr };
@@ -598,6 +616,7 @@ private:
     QBoxLayout* m_vertical_tab_bar_column_layout { nullptr };
     QBoxLayout* m_vertical_tabs_content_layout { nullptr };
     QSpacerItem* m_vertical_tabs_header_spacer { nullptr };
+    QSpacerItem* m_vertical_tabs_footer_spacer { nullptr };
     bool m_tab_bar_visible { true };
     int m_tab_count_for_strip_visibility { -1 };
     bool m_window_controls_visible { true };
@@ -658,10 +677,16 @@ public:
         RailBadge,
     };
 
+    // How the button shows: by fading in, or at once and fully opaque, cutting short a fade in progress.
+    enum class Reveal : u8 {
+        Fade,
+        AtOnce,
+    };
+
     TabBarButton(QIcon const& icon, Role, QWidget* parent = nullptr);
     void set_placement(Placement);
     // Shows the button by fading it in, or fades it out and hides it.
-    void set_revealed(bool);
+    void set_revealed(bool, Reveal = Reveal::Fade);
     // A close button is dimmed, but on the hovered and the selected tabs.
     void set_tab_emphasized(bool);
 

@@ -1,3 +1,5 @@
+# Pass the values below to CPack as they are, rather than unescaping them once more.
+set(CPACK_VERBATIM_VARIABLES ON)
 set(CPACK_GENERATOR "TGZ")
 if (WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     list(APPEND CPACK_GENERATOR NSIS)
@@ -30,11 +32,13 @@ set(CPACK_PACKAGE_DESCRIPTION
     "Gribble is a browser fork based on the Ladybird web engine.")
 set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_CURRENT_LIST_DIR}/cpack_project_config.cmake")
 set(CPACK_LADYBIRD_PACKAGE_INSTALL_PREFIX "${LADYBIRD_PACKAGE_INSTALL_PREFIX}")
+set(CPACK_LADYBIRD_RESOURCE_DIRECTORY "${CMAKE_INSTALL_DATADIR}/Lagom")
 
 # The Linux packages are the browser itself and its debug symbols, named like the debug packages of Debian and Fedora.
 set(CPACK_DEB_COMPONENT_INSTALL ON)
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_COMPRESSION_TYPE xz)
+set(CPACK_DEBIAN_COMPRESSION_LEVEL 9)
 set(CPACK_DEBIAN_PACKAGE_SECTION web)
 set(CPACK_DEBIAN_BROWSER_PACKAGE_NAME ladybird)
 set(CPACK_DEBIAN_BROWSER_DESCRIPTION "${CPACK_PACKAGE_DESCRIPTION}")
@@ -63,6 +67,21 @@ set(CPACK_RPM_DEBUGSYMBOLS_PACKAGE_DESCRIPTION "Debug symbols for Gribble, which
 # rpmbuild compresses on a single thread by default, which takes many minutes for packages of our size.
 set(CPACK_RPM_SPEC_INSTALL_POST "/bin/true")
 set(CPACK_RPM_SPEC_MORE_DEFINE "%define _build_id_links none\n%define _binary_payload w9T0.xzdio")
+
+# The package carries the shared libraries from vcpkg for itself alone, so it must not offer them to the system, nor
+# ask the system for them.
+include(install_vcpkg_libraries)
+if (LINUX AND LADYBIRD_INSTALLS_VCPKG_LIBRARIES)
+    ladybird_vcpkg_library_directory(vcpkg_library_dir)
+    file(GLOB vcpkg_shared_library_links RELATIVE "${vcpkg_library_dir}" "${vcpkg_library_dir}/*.so")
+    list(TRANSFORM vcpkg_shared_library_links REPLACE "\\.so$" "")
+    list(TRANSFORM vcpkg_shared_library_links REPLACE "([][+.*()^$?|\\\\])" "\\\\\\\\\\1")
+    list(JOIN vcpkg_shared_library_links "|" vcpkg_shared_library_names)
+    if (vcpkg_shared_library_names)
+        string(APPEND CPACK_RPM_SPEC_MORE_DEFINE "\n%global __provides_exclude ^(${vcpkg_shared_library_names})\\\\.so")
+        string(APPEND CPACK_RPM_SPEC_MORE_DEFINE "\n%global __requires_exclude ^(${vcpkg_shared_library_names})\\\\.so")
+    endif()
+endif()
 set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION /opt /usr/lib/debug /usr/lib/debug/.build-id /usr/share/applications
     /usr/share/dbus-1 /usr/share/dbus-1/services /usr/share/icons /usr/share/icons/hicolor
     /usr/share/icons/hicolor/scalable /usr/share/icons/hicolor/scalable/apps /usr/share/metainfo)

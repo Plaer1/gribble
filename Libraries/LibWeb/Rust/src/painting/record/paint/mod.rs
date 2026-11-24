@@ -95,25 +95,26 @@ pub(crate) fn paint_phase_mask<O: Observer>(
 
 pub(crate) fn paint<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId, phase: PaintPhase) {
     let style = recorder.source.node_style_if_live(paintable);
-    let opts_out_of_color_transform = style.is_some_and(|style| style.color_scheme_only());
-    if opts_out_of_color_transform {
+    recorder
+        .recorder
+        .begin_record_origin(paintable, crate::painting::record::trace::paint_phase_name(phase));
+    if style.is_some_and(|style| style.color_scheme_only()) {
         // `color-scheme: only` is inherited. Suspend the central resolver for this node and its descendants; move and
         // restore it around every phase so recording cannot leak the exception to siblings.
         let force_dark = recorder.recorder.suspend_force_dark();
-        paint_with_current_theme(recorder, paintable, phase);
+        paint_box_phase(recorder, paintable, phase);
         recorder.recorder.restore_force_dark(force_dark);
-        return;
-    }
-    if style.is_some_and(|style| style.native_appearance_ignore_image_analysis()) {
+    } else if style.is_some_and(|style| style.native_appearance_ignore_image_analysis()) {
         let previous = recorder.recorder.set_suppress_image_analysis(true);
-        paint_with_current_theme(recorder, paintable, phase);
+        paint_box_phase(recorder, paintable, phase);
         recorder.recorder.set_suppress_image_analysis(previous);
-        return;
+    } else {
+        paint_box_phase(recorder, paintable, phase);
     }
-    paint_with_current_theme(recorder, paintable, phase);
+    recorder.recorder.end_record_origin();
 }
 
-fn paint_with_current_theme<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId, phase: PaintPhase) {
+fn paint_box_phase<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId, phase: PaintPhase) {
     let Some(kind) = recorder.source.node_kind_if_live(paintable) else {
         return;
     };
@@ -133,13 +134,7 @@ fn paint_with_current_theme<O: Observer>(recorder: &mut PaintRecorder<'_, O>, pa
             }
             if math_paint_data.is_some_and(|data| data.replaces_text) {
                 // NB: The glyph of a stretched or large operator is painted instead of its text.
-            } else if recorder
-                .source
-                .committed_side_data(paintable)
-                .inline_content
-                .as_ref()
-                .is_none_or(|content| content.items.is_empty())
-            {
+            } else if !crate::painting::paint_order_plan::text_fragments_are_producers(recorder.source, paintable) {
                 text::paint_fragments_foreground(recorder, paintable);
             }
             // visibility: hidden on this block does not hide descendants that set visibility:
@@ -213,7 +208,12 @@ fn paint_with_current_theme<O: Observer>(recorder: &mut PaintRecorder<'_, O>, pa
             svg::paint_path(recorder, paintable, phase);
         }
         NodeKind::SVGImageBox => svg::paint_image_element(recorder, paintable, phase),
-        NodeKind::Unset | NodeKind::BreakNode | NodeKind::GeneratedTextNode | NodeKind::Node | NodeKind::TextNode => {}
+        NodeKind::Unset
+        | NodeKind::BreakNode
+        | NodeKind::WordBreakOpportunityNode
+        | NodeKind::GeneratedTextNode
+        | NodeKind::Node
+        | NodeKind::TextNode => {}
         NodeKind::Viewport
         | NodeKind::BlockContainer
         | NodeKind::LegendBox

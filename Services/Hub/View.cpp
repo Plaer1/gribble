@@ -111,6 +111,7 @@ View::View(InitialState initial_state)
     , m_tab_restore_disposition(initial_state.tab_restore_disposition)
     , m_restore_failure_message(move(initial_state.restore_failure_message))
     , m_initial_session_storage(move(initial_state.initial_session_storage))
+    , m_is_tab(initial_state.is_tab)
 {
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
     m_maximum_frames_per_second = initial_state.maximum_frames_per_second;
@@ -118,6 +119,7 @@ View::View(InitialState initial_state)
     if (m_logical_tab_identity.has_value())
         set_session_tab_id(m_logical_tab_identity->tab_id);
     m_screen_shows_high_dynamic_range = initial_state.screen_shows_high_dynamic_range;
+    set_scales_frames_to_fit(initial_state.scales_frames_to_fit);
     m_backing_stores = make<BackingStoresInUI>(*this);
     forward_callbacks_to_ui(initial_state.is_tab);
 
@@ -351,6 +353,13 @@ void View::did_get_permission_answer(u64 answer_id, Web::Permissions::PromptOutc
         (*on_answer)(outcome);
 }
 
+// NB: The UI may keep the tab, such as when the user sees it after all. It then stays as it is.
+void View::did_request_discard()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_view_discard(view_id());
+}
+
 void View::forward_callbacks_to_ui(bool is_tab)
 {
     on_site_customizations_activity_changed = [this](u64 revision, URL::URL const& url, u32 scripts, u32 styles, bool complete) {
@@ -456,9 +465,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
 
     on_finish_handling_key_event = [this](Web::KeyEvent const& event) {
         // NB: Input that the Hub came up with itself, such as WebDriver's, is nothing the UI knows about.
-        if (!event.browser_data)
-            return;
-        auto input_id = ConnectionFromUI::input_id_of(*event.browser_data);
+        auto input_id = ConnectionFromUI::input_id_of(event.browser_data.ptr());
         if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the()) {
@@ -468,9 +475,8 @@ void View::forward_callbacks_to_ui(bool is_tab)
     };
 
     on_finish_handling_mouse_event = [this](Web::MouseEvent const& event, Web::EventResult result) {
-        if (!event.browser_data)
-            return;
-        auto input_id = ConnectionFromUI::input_id_of(*event.browser_data);
+        // NB: Input that the Hub came up with itself, such as WebDriver's, is nothing the UI knows about.
+        auto input_id = ConnectionFromUI::input_id_of(event.browser_data.ptr());
         if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the()) {
@@ -481,9 +487,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
 
     on_finish_handling_drag_event = [this](Web::DragEvent const& event) {
         // NB: Input that the Hub came up with itself, such as WebDriver's, is nothing the UI knows about.
-        if (!event.browser_data)
-            return;
-        auto input_id = ConnectionFromUI::input_id_of(*event.browser_data);
+        auto input_id = ConnectionFromUI::input_id_of(event.browser_data.ptr());
         if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the()) {
@@ -836,6 +840,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
             ui->async_view_performance_stats(view_id(), arguments...);
         }
     };
+
+    on_compositor_layers_change = [this](auto const&... arguments) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_compositor_layers_change(view_id(), arguments...);
+    };
 }
 
 ViewState View::current_state() const
@@ -887,6 +896,7 @@ ViewState View::current_state() const
     state.crash_report_name = crash_report_name();
     state.crash_report_website = crash_report_website();
     state.crash_overlay_failed_url = crash_overlay_failed_url();
+    state.crash_overlay_is_for_memory_limit = crash_overlay_is_for_memory_limit();
     state.host_for_settings = current_host_for_settings();
     state.can_report_website_issue = can_report_website_issue();
     state.can_undo = can_undo();

@@ -75,7 +75,6 @@ QColor chrome_surface_pressed(QPalette const&);
 QColor chrome_control_border(QPalette const&);
 QColor chrome_active_tab_surface(QPalette const&);
 QColor chrome_border(QPalette const&);
-QColor location_edit_border(QPalette const&);
 QColor chrome_separator(QPalette const&);
 QColor chrome_window_outline(QPalette const&);
 QColor chrome_accent();
@@ -108,6 +107,8 @@ QString javascript_dialog_style_sheet(QPalette const&);
 QString bookmark_dialog_style_sheet(QPalette const&);
 QString report_review_style_sheet(QPalette const&);
 QColor report_review_placeholder_text(QPalette const&);
+QString devtools_banner_style_sheet(QPalette const&);
+QString notification_bar_style_sheet(QPalette const&);
 QString tab_widget_style_sheet(QPalette const&);
 QString autocomplete_popup_style_sheet(QPalette const&);
 QString downloads_popover_style_sheet(QPalette const&);
@@ -124,7 +125,7 @@ QString primary_button_style_sheet();
 
 // Installs the application style, which keeps the platform's look but follows the design's timing.
 void install_application_style();
-QString restore_session_card_style_sheet();
+QString page_card_style_sheet();
 QString screenshot_selection_style_sheet(QPalette const&);
 QString screenshot_viewer_style_sheet();
 

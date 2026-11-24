@@ -37,13 +37,14 @@
 #include <UI/Qt/Motion.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/Popover.h>
-#include <UI/Qt/RestoreSessionCard.h>
 #include <UI/Qt/SiteCustomizationsPopover.h>
 #include <UI/Qt/SiteSettingsPopover.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 
+#include <QAction>
 #include <QApplication>
 #include <QCalendarWidget>
 #include <QClipboard>
@@ -271,7 +272,6 @@ static QIcon calendar_month_chevron_icon(QWidget const& widget, ChevronDirection
     return QIcon(pixmap);
 }
 
-static constexpr int TAB_FAVICON_SIZE = 16;
 static constexpr int PRIVATE_SESSION_POPOVER_WIDTH = 320;
 
 // The page's zoom, with buttons to change it and a way back to the default.
@@ -279,16 +279,16 @@ class ZoomPopover final : public Popover {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit ZoomPopover(QWidget* parent)
+    ZoomPopover(QWidget* parent, QAction& zoom_level)
         : Popover(parent)
     {
         setAccessibleName("Page zoom");
         card().setObjectName("LadybirdZoomPopover");
-        card().setFixedWidth(232);
+        card().setFixedWidth(148);
 
         auto* layout = new QVBoxLayout(&card());
-        layout->setContentsMargins(14, 14, 14, 14);
-        layout->setSpacing(10);
+        layout->setContentsMargins(10, 10, 10, 8);
+        layout->setSpacing(4);
 
         auto* controls = new QHBoxLayout;
         controls->setSpacing(6);
@@ -297,20 +297,26 @@ public:
             button->setObjectName("LadybirdZoomButton");
             button->setIcon(create_chrome_icon(icon, Theme::panel().body));
             button->setIconSize({ 16, 16 });
-            button->setFixedSize(30, 28);
+            button->setFixedSize(26, 24);
             button->setAccessibleName(name);
             button->setToolTip(name);
             QObject::connect(button, &QPushButton::clicked, this, [this, callback] {
                 callback(*this);
-                update_level();
             });
             return button;
         };
         controls->addWidget(make_button(ChromeIcon::ZoomOut, "Zoom out", [](ZoomPopover& popover) { if (popover.on_zoom_out) popover.on_zoom_out(); }));
-        m_level = new QLabel(&card());
-        m_level->setObjectName("LadybirdZoomLevel");
-        m_level->setAlignment(Qt::AlignCenter);
-        controls->addWidget(m_level, 1);
+
+        auto* level = new QLabel(&card());
+        level->setObjectName("LadybirdZoomLevel");
+        level->setAlignment(Qt::AlignCenter);
+        controls->addWidget(level, 1);
+        auto update_level = [&zoom_level, level]() {
+            level->setText(zoom_level.isVisible() && !zoom_level.text().isEmpty() ? zoom_level.text() : QStringLiteral("100%"));
+        };
+        QObject::connect(&zoom_level, &QAction::changed, level, update_level);
+        update_level();
+
         controls->addWidget(make_button(ChromeIcon::NewTab, "Zoom in", [](ZoomPopover& popover) { if (popover.on_zoom_in) popover.on_zoom_in(); }));
         layout->addLayout(controls);
 
@@ -322,26 +328,15 @@ public:
         QObject::connect(reset, &QPushButton::clicked, this, [this] {
             if (on_reset)
                 on_reset();
-            update_level();
         });
         footer->addWidget(reset);
         footer->addStretch(1);
         layout->addLayout(footer);
     }
 
-    void update_level()
-    {
-        if (current_level)
-            m_level->setText(qformatted("{}%", round_to<int>(current_level() * 100)));
-    }
-
     Function<void()> on_zoom_in;
     Function<void()> on_zoom_out;
     Function<void()> on_reset;
-    Function<double()> current_level;
-
-private:
-    QLabel* m_level { nullptr };
 };
 
 Tab::Tab(BrowserWindow* window, Optional<u64> hub_view_id, Optional<SessionTabId> session_tab_id)
@@ -359,7 +354,7 @@ Tab::Tab(BrowserWindow* window, DeferredTab deferred_tab)
     , WebView::SettingsObserver(Application::settings())
     , m_window(window)
     , m_title(deferred_tab.title)
-    , m_favicon(favicon_with_rounded_corners(deferred_tab.favicon, TAB_FAVICON_SIZE))
+    , m_favicon(deferred_tab.favicon)
     , m_session_tab_id(deferred_tab.session_tab_id)
     , m_deferred_tab(AK::move(deferred_tab))
 {
@@ -544,7 +539,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
     QObject::disconnect(bookmark_action, &QAction::triggered, nullptr, nullptr);
     QObject::connect(bookmark_action, &QAction::triggered, this, [this] { show_bookmark_popover(); });
     m_location_edit->set_trailing_action(bookmark_action);
-    m_location_edit->set_zoom_action(create_application_action(*m_location_edit, view().reset_zoom_action(), IncludeActionIcon::No));
+
+    auto* zoom_level = create_application_action(*m_location_edit, view().reset_zoom_action(), IncludeActionIcon::No);
+    m_location_edit->set_zoom_action(zoom_level);
+
     // The translate button shows the page's translation menu, rather than translating the page at once.
     m_translate_action = create_application_action(*m_location_edit, view().translate_action());
     m_location_edit->set_translate_action(m_translate_action);
@@ -553,6 +551,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_performance_stats = stats;
         emit performance_stats_changed();
     };
+    view().on_compositor_layers_change = [this](Compositing::CompositorLayersDescription const& layers) {
+        m_compositor_layers = layers;
+    };
 
     recreate_location_edit_icons();
     update_chrome_style();
@@ -560,8 +561,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_location_edit->on_site_settings_requested = [this] {
         show_site_settings_popover();
     };
-    m_location_edit->on_zoom_requested = [this] {
-        show_zoom_popover();
+    m_location_edit->on_zoom_requested = [this, zoom_level] {
+        show_zoom_popover(*zoom_level);
     };
     m_location_edit->on_translate_requested = [this] {
         show_translation_menu();
@@ -571,11 +572,23 @@ void Tab::initialize(Optional<u64> hub_view_id)
         update_tab_icon();
     });
 
+    // NB: A tab that was discarded keeps its view until the event loop deletes it, and messages from the view that were
+    //     on their way still arrive, but the tab is no longer one of the window's tabs.
     view().on_activate_tab = [this] {
-        m_window->activate_tab(tab_index());
+        if (auto index = tab_index(); index >= 0)
+            m_window->activate_tab(index);
     };
+
+    view().on_discard = [this] {
+        m_window->discard_tab(*this);
+    };
+    view().set_pinned(m_is_pinned);
+    view().set_current_tab_of_window(m_window->current_tab() == this);
+
     view().on_close = [this] {
         auto index = tab_index();
+        if (index < 0)
+            return;
         if (m_tab_to_activate_on_close) {
             if (auto index_to_activate = m_window->tab_index(m_tab_to_activate_on_close); index_to_activate >= 0)
                 m_window->activate_tab(index_to_activate);
@@ -1274,8 +1287,8 @@ void Tab::create_tab_context_menu()
             m_window->pin_tab(*this);
     });
 
-    auto* new_tab_to_the_right_action = new QAction("New Tab to the &Right", this);
-    QObject::connect(new_tab_to_the_right_action, &QAction::triggered, this, [this]() {
+    auto* new_tab_action = new QAction(this);
+    QObject::connect(new_tab_action, &QAction::triggered, this, [this]() {
         (void)m_window->try_new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
     });
 
@@ -1304,8 +1317,8 @@ void Tab::create_tab_context_menu()
         request_close();
     });
 
-    auto* close_tabs_to_right_action = new QAction("Close Tabs to the R&ight", this);
-    QObject::connect(close_tabs_to_right_action, &QAction::triggered, this, [this]() {
+    auto* close_following_tabs_action = new QAction(this);
+    QObject::connect(close_following_tabs_action, &QAction::triggered, this, [this]() {
         Vector<WebView::SessionTabId> targets;
         for (auto i = tab_index() + 1; i < m_window->tab_count(); ++i) {
             if (auto id = m_window->tab_id_at_index(i); id.has_value())
@@ -1327,7 +1340,7 @@ void Tab::create_tab_context_menu()
     });
 
     m_context_menu = new QMenu("Context menu", this);
-    m_context_menu->addAction(new_tab_to_the_right_action);
+    m_context_menu->addAction(new_tab_action);
     m_context_menu->addSeparator();
     m_context_menu->addAction(create_application_action(*this, application.reload_action(), IncludeActionIcon::No));
     m_context_menu->addAction(duplicate_tab_action);
@@ -1340,12 +1353,16 @@ void Tab::create_tab_context_menu()
     auto* close_menu = m_context_menu->addMenu("&Close");
     close_menu->addAction(close_tab_action);
     close_menu->addAction(close_other_tabs_action);
-    close_menu->addAction(close_tabs_to_right_action);
+    close_menu->addAction(close_following_tabs_action);
     m_context_menu->addSeparator();
     m_context_menu->addAction(Application::the().reopen_recently_closed_tab_action());
 
-    QObject::connect(m_context_menu, &QMenu::aboutToShow, this, [this, mute_tab_action, move_to_new_window_action]() {
-        // NB: A tab that hasn't loaded has no page to mute yet.
+    QObject::connect(m_context_menu, &QMenu::aboutToShow, this, [this, new_tab_action, close_following_tabs_action, mute_tab_action, move_to_new_window_action]() {
+        auto is_horizontal = m_window->tab_widget().tab_bar()->tab_layout() == TabLayout::Horizontal;
+        new_tab_action->setText(is_horizontal ? "New Tab to the &Right" : "New Tab &Below");
+        close_following_tabs_action->setText(is_horizontal ? "Close Tabs to the R&ight" : "Close Tabs B&elow");
+
+        // A tab that hasn't loaded has no page to mute yet.
         mute_tab_action->setEnabled(is_loaded());
         mute_tab_action->setText(is_loaded() && view().page_mute_state() == Web::HTML::MuteState::Muted ? "Un&mute Tab" : "&Mute Tab");
         move_to_new_window_action->setEnabled(m_window->tab_count() > 1);
@@ -1359,6 +1376,8 @@ Tab::~Tab()
         m_view->cancel_radial_menu();
     if (m_gesture_input_filter)
         m_gesture_input_filter->cancel();
+    if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
+        WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
     delete m_location_edit;
 }
 
@@ -1399,15 +1418,19 @@ void Tab::ensure_loaded()
 
     // Until initialize() has built the view, url() reads the deferred tab's URL, so the deferred tab stays until then.
     auto deferred_url = m_deferred_tab->url;
+    auto history = AK::move(m_deferred_tab->history);
+    auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
     initialize({});
     m_deferred_tab.clear();
+
+    if (discarded_tab_state_id.has_value())
+        view().restore_state_of_discarded_tab(*discarded_tab_state_id);
 
     if (m_session_tab_id.has_value() && view().session_tab_id() != m_session_tab_id)
         view().set_session_tab_id(*m_session_tab_id);
     emit loaded();
 
-    Optional<WebView::SessionHistorySnapshot> history;
-    if (m_session_tab_id.has_value())
+    if (!history.has_value() && m_session_tab_id.has_value())
         history = m_window->session().load_tab_history(*m_session_tab_id);
     restore_native_session_history(AK::move(history), deferred_url);
 }
@@ -1514,6 +1537,8 @@ void Tab::set_pinned(bool pinned)
 {
     m_is_pinned = pinned;
     m_pin_tab_action->setText(pinned ? "Un&pin Tab" : "&Pin Tab");
+    if (is_loaded())
+        view().set_pinned(pinned);
 }
 
 void Tab::navigate(URL::URL const& url)
@@ -1601,6 +1626,12 @@ void Tab::enter_report_review(Tab* tab_to_activate_on_close, Optional<QString> t
     };
     listener.on_load_finish = [this](URL::URL const&) { m_has_loaded_report_review_page = true; };
     m_report_review_navigation_listener = view().add_navigation_listener(AK::move(listener));
+}
+
+void Tab::did_replace_tab(Tab const& old_tab, Tab& new_tab)
+{
+    if (m_tab_to_activate_on_close == &old_tab)
+        m_tab_to_activate_on_close = &new_tab;
 }
 
 // Navigating away ends the local report review.
@@ -1962,8 +1993,7 @@ bool Tab::eventFilter(QObject* watched, QEvent* event)
     if (watched == m_view && (event->type() == QEvent::Resize || event->type() == QEvent::Move)) {
         if (m_find_in_page->isVisible())
             m_find_in_page->reposition();
-        if (m_restore_session_card)
-            m_restore_session_card->reposition();
+        m_window->reposition_page_cards();
     }
     if (watched == m_location_edit && event->type() == QEvent::DynamicPropertyChange && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "autocompleteOpen")
         m_view->set_suggestions_over_page(m_location_edit->property("autocompleteOpen").toBool());
@@ -1998,29 +2028,29 @@ void Tab::recreate_location_edit_icons()
 
 void Tab::show_translation_menu()
 {
-    if (!m_translation_menu)
+    if (!m_translation_menu) {
         m_translation_menu = create_application_menu(*this, view().translation_menu());
+        m_location_edit->follow_translation_menu(*m_translation_menu);
+    }
     auto& button = m_location_edit->translate_button();
     m_translation_menu->popup(button.mapToGlobal(QPoint { 0, button.height() }));
 }
 
-void Tab::show_zoom_popover()
+void Tab::show_zoom_popover(QAction& zoom_level)
 {
     if (!m_zoom_popover) {
-        auto* popover = new ZoomPopover(this);
+        auto* popover = new ZoomPopover(this, zoom_level);
         popover->on_zoom_in = [this] { view().zoom_in(); };
         popover->on_zoom_out = [this] { view().zoom_out(); };
         popover->on_reset = [this] {
             view().reset_zoom();
             m_zoom_popover->close();
         };
-        popover->current_level = [this] { return view().zoom_level(); };
         m_zoom_popover = popover;
     }
 
-    auto& popover = static_cast<ZoomPopover&>(*m_zoom_popover);
+    auto& popover = *m_zoom_popover;
     popover.setStyleSheet(ChromeStyle::zoom_popover_style_sheet(Theme::chrome_palette(*this)));
-    popover.update_level();
     popover.adjustSize();
     // The panel hangs from the address field, lined up with its right edge.
     move_popover_below(popover, *m_location_edit);
@@ -2051,6 +2081,7 @@ void Tab::show_bookmark_popover()
         m_bookmark_popover->on_remove = [this](Function<void()> const& remove) {
             m_location_edit->animate_trailing_action_change(LocationEdit::TrailingActionMotion::Fade, remove);
         };
+        m_location_edit->follow_bookmark_popover(*m_bookmark_popover);
     }
     m_bookmark_popover->update_chrome_style(palette());
     m_bookmark_popover->set_bookmark(bookmark->id, just_added);
@@ -2343,16 +2374,6 @@ void Tab::position_private_session_popover()
     m_private_session_popover->adjustSize();
 
     move_popover_below(*m_private_session_popover, m_window->ladybird_button(), PopoverAlignment::Leading, m_window->ladybird_button().tile_rect());
-}
-
-void Tab::show_restore_session_card(size_t tab_count, Function<void()> on_restore)
-{
-    if (m_restore_session_card)
-        m_restore_session_card->deleteLater();
-    m_restore_session_card = new RestoreSessionCard(*this, *m_view, tab_count);
-    m_view->add_floating_surface(*m_restore_session_card);
-    m_restore_session_card->on_restore = AK::move(on_restore);
-    m_restore_session_card->show();
 }
 
 void Tab::show_find_in_page()

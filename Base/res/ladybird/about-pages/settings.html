@@ -42,16 +42,25 @@
 
             .input-reset-button {
                 position: absolute;
-                right: 12px;
+                right: 6px;
                 top: 50%;
 
                 transform: translateY(-50%);
 
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                width: 20px;
+                height: 20px;
+
+                color: inherit;
                 background: none;
                 border: none;
-                padding: 0 4px;
+                border-radius: 5px;
+                padding: 0;
 
                 font-size: 18px;
+                line-height: 1;
                 opacity: 0.4;
 
                 cursor: pointer;
@@ -101,6 +110,7 @@
             }
 
             .input-reset-button:hover {
+                background-color: var(--control);
                 opacity: 0.8;
             }
 
@@ -126,13 +136,19 @@
                 gap: 12px;
             }
 
+            #tab-appearance:has(#vertical-tabs-position > option[value="right"]:checked)
+                input[value="vertical"]
+                + .vertical-preview {
+                flex-direction: row-reverse;
+            }
+
             .inline-container > label {
                 max-width: 60ch;
                 margin-bottom: 0;
             }
 
-            .inline-container:has(> input[type="checkbox"]:disabled) > label {
-                opacity: 0.5;
+            .card-group.control-row {
+                --row-fill-inset: 4px -10px;
             }
 
             .button-container {
@@ -145,6 +161,8 @@
             }
 
             .input-field-container {
+                --row-fill-inset: -6px -10px;
+
                 display: flex;
                 align-items: center;
                 justify-content: flex-start;
@@ -677,6 +695,10 @@
                 outline: none;
             }
 
+            textarea:where(:not(:disabled, :focus)):hover {
+                background-color: var(--control-hover);
+            }
+
             input[type="number"].error,
             input[type="text"].error,
             input[type="url"].error {
@@ -765,25 +787,42 @@
                 font-weight: 600;
             }
 
+            /* An icon button, filled under the pointer like the toolbar's buttons. */
             dialog .dialog-button {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                min-width: 28px;
+                height: 28px;
+
+                color: inherit;
                 background: none;
                 border: none;
+                border-radius: 6px;
                 outline: none;
 
                 padding: 0;
 
                 font-size: 22px;
+                line-height: 1;
                 opacity: 0.8;
 
                 cursor: pointer;
             }
 
-            dialog .dialog-button:hover {
+            /* NB: The close button's glyph keeps its place at the header's edge, with the fill reaching past it. */
+            dialog .dialog-header .dialog-button {
+                margin-right: -7px;
+            }
+
+            dialog .dialog-button:not(:disabled):hover {
+                background-color: var(--control);
                 opacity: 1;
             }
 
             dialog .dialog-button:disabled {
                 opacity: 0.3;
+                cursor: default;
             }
 
             dialog .dialog-list {
@@ -804,10 +843,6 @@
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
-            }
-
-            dialog .dialog-list-item:hover {
-                background-color: var(--control);
             }
 
             dialog .dialog-list-item-placeholder {
@@ -899,6 +934,10 @@
                 border-top: 1px solid var(--separator-soft);
             }
 
+            .crash-mode:not(:has(input:checked)):hover {
+                background: var(--control);
+            }
+
             .crash-mode:has(input:checked) {
                 background: var(--choice-fill);
             }
@@ -976,6 +1015,11 @@
             }
 
             .expandable-list summary {
+                width: fit-content;
+                margin-left: -6px;
+                padding: 2px 6px;
+                border-radius: 5px;
+
                 cursor: pointer;
                 margin-bottom: 20px;
             }
@@ -1015,6 +1059,7 @@
             }
 
             .search-field {
+                cursor: text;
                 display: flex;
                 align-items: center;
                 gap: 8px;
@@ -1024,6 +1069,10 @@
                 padding: 0 10px;
                 border-radius: var(--browser-ui-control-radius, 7px);
                 background-color: var(--control);
+            }
+
+            .search-field:not(:focus-within):hover {
+                background-color: var(--control-hover);
             }
 
             .search-field:focus-within {
@@ -1041,7 +1090,8 @@
             }
 
             .search-field input,
-            .search-field input:focus {
+            .search-field input:focus,
+            .search-field input:hover {
                 flex: 1;
                 min-width: 0;
                 height: auto;
@@ -1084,13 +1134,14 @@
                 opacity: 1;
             }
 
+            /* The chosen section's fill is deeper than the faint hover fill, so a hovered section never looks chosen. */
             .tab-button:hover {
-                background-color: var(--control);
+                background-color: var(--hover-faint);
                 opacity: 1;
             }
 
             .tab-button.active {
-                background-color: var(--control);
+                background-color: var(--control-pressed);
             }
 
             /* The focus ring appears only for keyboard focus, never after a click. */
@@ -1359,8 +1410,13 @@
                 cursor: pointer;
             }
 
-            button.link-button:hover {
-                text-decoration: underline;
+            button.link-button:not(:disabled):hover {
+                background-color: var(--control);
+            }
+
+            button.link-button:disabled {
+                opacity: 0.5;
+                cursor: default;
             }
 
             .engine-choice {
@@ -1371,6 +1427,10 @@
                 position: absolute;
                 opacity: 0;
                 pointer-events: none;
+            }
+
+            .engine-choice:not(:has(input:checked)):hover {
+                background: var(--control);
             }
 
             .engine-choice:has(input:checked) {
@@ -1406,6 +1466,10 @@
 
             .engine-choice:has(input:checked) .engine-check {
                 visibility: visible;
+            }
+
+            .filter-list-row {
+                --row-fill-radius: 0;
             }
 
             .filter-list-row input[type="checkbox"] {
@@ -1861,7 +1925,9 @@
                             <label for="default-zoom-level">Default page zoom</label>
                             <div class="setting-controls">
                                 <select id="default-zoom-level"></select>
-                                <button id="zoom-settings" class="secondary-button" hidden>Overrides…</button>
+                                <button id="zoom-settings" class="secondary-button row-action" hidden>
+                                    Overrides…
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -2357,7 +2423,7 @@
                             </label>
                             <input id="enable-autoscroll" type="checkbox" switch />
                         </div>
-                        <div class="card-group inline-container" id="enable-primary-paste-group">
+                        <div class="card-group inline-container control-row" id="enable-primary-paste-group">
                             <label for="enable-primary-paste">
                                 Paste with the middle mouse button
                                 <p class="description">
@@ -2370,28 +2436,67 @@
                 </div>
             </div>
 
-            <div class="tab-panel" id="tab-privacy" data-title="Privacy and security">
+            <div class="tab-panel" id="tab-memory" data-title="Memory">
+                <h3 class="card-title">Tabs</h3>
                 <div class="card">
                     <div class="card-body">
-                        <div class="card-group">
-                            <div class="inline-container">
-                                <label for="global-privacy-control-toggle">
-                                    Global Privacy Control
-                                    <p class="description">Tell websites not to sell or share your data.</p>
-                                </label>
-                                <input id="global-privacy-control-toggle" type="checkbox" switch />
-                            </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="discard-hidden-tabs-after">
+                                Unload tabs you haven’t looked at
+                                <p class="description">
+                                    Free the memory of tabs in the background. A tab reloads when you return to it. Tabs
+                                    that play sound, download, or have unsaved changes stay loaded.
+                                </p>
+                            </label>
+                            <select id="discard-hidden-tabs-after">
+                                <option value="0">Never</option>
+                                <option value="30">After 30 minutes</option>
+                                <option value="60">After 1 hour</option>
+                                <option value="120">After 2 hours</option>
+                                <option value="240">After 4 hours</option>
+                                <option value="480">After 8 hours</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="tab-processes">
+                                Let tabs share a process
+                                <p class="description">
+                                    Tabs that share a process use less memory, but if one of them crashes, the others
+                                    crash with it. Tabs of the same subdomain are on mail.example.com, and tabs of the
+                                    same site are anywhere on example.com.
+                                </p>
+                            </label>
+                            <select id="tab-processes">
+                                <option value="perTab">Never</option>
+                                <option value="perOrigin">Same subdomain</option>
+                                <option value="perSite">Same site</option>
+                            </select>
                         </div>
                     </div>
                 </div>
+            </div>
 
+            <div class="tab-panel" id="tab-privacy" data-title="Privacy and security">
                 <h3 class="card-title">Browsing data</h3>
                 <div class="card">
                     <div class="card-body">
                         <p id="browsing-data-total-size" class="card-group"></p>
-                        <div class="card-group inline-container">
-                            <span>Clear browsing data</span>
+                        <div class="card-group inline-container control-row">
+                            <label for="browsing-data-settings">Clear browsing data</label>
                             <button id="browsing-data-settings" class="secondary-button">Clear…</button>
+                        </div>
+                    </div>
+                </div>
+
+                <h3 class="card-title">Websites</h3>
+                <div class="card">
+                    <div class="card-body">
+                        <div class="card-group inline-container control-row">
+                            <label for="global-privacy-control-toggle">
+                                Global Privacy Control
+                                <p class="description">Tell websites not to sell or share your data.</p>
+                            </label>
+                            <input id="global-privacy-control-toggle" type="checkbox" switch />
                         </div>
                     </div>
                 </div>
@@ -2404,14 +2509,14 @@
                 </p>
 
                 <div class="card card-body">
-                    <div class="card-group inline-container">
+                    <div class="card-group inline-container control-row">
                         <label for="allow-services-network-access">
                             Allow automatic service connections
                             <p class="description">Let individually enabled services connect in the background.</p>
                         </label>
                         <input id="allow-services-network-access" type="checkbox" switch />
                     </div>
-                    <div class="card-group inline-container">
+                    <div class="card-group inline-container control-row">
                         <label for="filter-list-updates">
                             Filter list updates
                             <p class="description">
@@ -2419,6 +2524,15 @@
                             </p>
                         </label>
                         <input id="filter-list-updates" type="checkbox" switch />
+                    </div>
+                    <div class="card-group inline-container control-row">
+                        <label for="update-checks">
+                            Update checks
+                            <p id="update-checks-description" class="description">
+                                Periodically check whether a newer version of Ladybird is available.
+                            </p>
+                        </label>
+                        <input id="update-checks" type="checkbox" switch />
                     </div>
                 </div>
                 <p id="services-paused-note" class="description hidden" role="status">
@@ -2429,7 +2543,7 @@
             <div class="tab-panel" id="tab-permissions" data-title="Permissions">
                 <div class="card">
                     <div class="card-body">
-                        <div class="card-group inline-container">
+                        <div class="card-group inline-container control-row">
                             <label for="autoplay-policy">
                                 Autoplay
                                 <p class="description">Sites can play audio and video on their own.</p>
@@ -2443,37 +2557,43 @@
                                     <option value="block-audio">Block audio</option>
                                     <option value="block-audio-and-video">Block audio and video</option>
                                 </select>
-                                <button id="autoplay-settings" class="secondary-button">Exceptions…</button>
+                                <button id="autoplay-settings" class="secondary-button row-action">Exceptions…</button>
                             </div>
                         </div>
-                        <div class="card-group inline-container">
+                        <div class="card-group inline-container control-row">
                             <label for="geolocation-policy">
                                 Location
                                 <p class="description">Sites can ask to know your location.</p>
                             </label>
                             <div class="setting-controls">
                                 <input id="geolocation-policy" type="checkbox" switch />
-                                <button id="geolocation-settings" class="secondary-button">Exceptions…</button>
+                                <button id="geolocation-settings" class="secondary-button row-action">
+                                    Exceptions…
+                                </button>
                             </div>
                         </div>
-                        <div class="card-group inline-container">
+                        <div class="card-group inline-container control-row">
                             <label for="microphone-policy">
                                 Microphone
                                 <p class="description">Sites can ask to use your microphone.</p>
                             </label>
                             <div class="setting-controls">
                                 <input id="microphone-policy" type="checkbox" switch />
-                                <button id="microphone-settings" class="secondary-button">Exceptions…</button>
+                                <button id="microphone-settings" class="secondary-button row-action">
+                                    Exceptions…
+                                </button>
                             </div>
                         </div>
-                        <div class="card-group inline-container">
+                        <div class="card-group inline-container control-row">
                             <label for="notifications-policy">
                                 Notifications
                                 <p class="description">Sites can ask to send you notifications.</p>
                             </label>
                             <div class="setting-controls">
                                 <input id="notifications-policy" type="checkbox" switch />
-                                <button id="notifications-settings" class="secondary-button">Exceptions…</button>
+                                <button id="notifications-settings" class="secondary-button row-action">
+                                    Exceptions…
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -2481,7 +2601,7 @@
             </div>
             <div class="tab-panel" id="tab-blocking" data-title="Content blocking">
                 <div class="card card-body">
-                    <div class="card-group inline-container">
+                    <div class="card-group inline-container control-row">
                         <label for="enable-content-blocking">Block ads, trackers and more</label>
                         <input id="enable-content-blocking" type="checkbox" switch />
                     </div>
@@ -2730,31 +2850,31 @@
                             </select>
                         </div>
                         <div id="custom-dns-settings" class="hidden">
-                            <div class="card-group inline-container">
+                            <div class="card-group inline-container control-row">
                                 <label for="dns-type">Type</label>
                                 <select id="dns-type">
                                     <option value="udp">UDP</option>
                                     <option value="tls">TLS</option>
                                 </select>
                             </div>
-                            <div class="card-group inline-container">
+                            <div class="card-group inline-container control-row">
                                 <label for="dnssec-toggle">Validate DNSSEC locally</label>
                                 <input id="dnssec-toggle" type="checkbox" switch />
                             </div>
-                            <div class="card-group inline-container">
+                            <div class="card-group inline-container control-row">
                                 <label for="dns-server">DNS server (IP or hostname)</label>
-                                <input id="dns-server" type="text" />
+                                <input id="dns-server" type="text" spellcheck="false" />
                             </div>
-                            <div class="card-group inline-container">
+                            <div class="card-group inline-container control-row">
                                 <label for="dns-port">Port</label>
-                                <input id="dns-port" type="text" placeholder="53" />
+                                <input id="dns-port" type="text" placeholder="53" spellcheck="false" />
                             </div>
                         </div>
                     </div>
                 </div>
 
                 <h3 class="card-title">Developer</h3>
-                <div class="search-container">
+                <label class="search-container">
                     <svg
                         class="search-icon"
                         xmlns="http://www.w3.org/2000/svg"
@@ -2771,8 +2891,9 @@
                         type="search"
                         class="search-input"
                         placeholder="Filter configuration keys"
+                        spellcheck="false"
                     />
-                </div>
+                </label>
                 <div class="card">
                     <div class="card-body">
                         <div class="card-group" id="config-list"></div>
@@ -2807,7 +2928,7 @@
                 <label>Site exceptions</label>
                 <div id="site-settings-list" class="dialog-list"></div>
                 <div class="dialog-controls">
-                    <input id="site-settings-input" type="text" placeholder="https://example.com" />
+                    <input id="site-settings-input" type="text" placeholder="https://example.com" spellcheck="false" />
                     <select id="site-settings-decision" aria-label="Site policy"></select>
                     <button id="site-settings-add" class="primary-button">Add&nbsp;site</button>
                 </div>
@@ -2837,8 +2958,8 @@
                 <button id="browsing-data-settings-close" class="close-button dialog-button">&times;</button>
             </div>
             <div class="dialog-body" style="height: auto">
-                <div class="input-field-container">
-                    <p>Remove&nbsp;browsing&nbsp;data&nbsp;from:</p>
+                <div class="input-field-container control-row">
+                    <label for="clear-browsing-data-time-range">Remove&nbsp;browsing&nbsp;data&nbsp;from:</label>
                     <select id="clear-browsing-data-time-range">
                         <option value="lastHour">Last hour</option>
                         <option value="last4Hours">Last 4 hours</option>
@@ -2846,28 +2967,28 @@
                         <option value="all" selected>All time</option>
                     </select>
                 </div>
-                <div class="input-field-container">
+                <div class="input-field-container control-row">
                     <input id="clear-browsing-data-cached-files" type="checkbox" value="" checked />
                     <label for="clear-browsing-data-cached-files">
                         Cached files<span id="clear-browsing-data-cached-files-size"></span>
                         <p class="description">Remove items that help pages load faster</p>
                     </label>
                 </div>
-                <div class="input-field-container">
+                <div class="input-field-container control-row">
                     <input id="clear-browsing-data-history" type="checkbox" value="" checked />
                     <label for="clear-browsing-data-history">
                         Browsing history
                         <p class="description">Remove visited pages from history and address bar suggestions</p>
                     </label>
                 </div>
-                <div class="input-field-container">
+                <div class="input-field-container control-row">
                     <input id="clear-browsing-data-download-history" type="checkbox" value="" checked />
                     <label for="clear-browsing-data-download-history">
                         Download history
                         <p class="description">Remove records of downloaded files, but keep the files themselves</p>
                     </label>
                 </div>
-                <div class="input-field-container">
+                <div class="input-field-container control-row">
                     <input id="clear-browsing-data-site-data" type="checkbox" value="" checked />
                     <label for="clear-browsing-data-site-data">
                         Cookies and site data<span id="clear-browsing-data-site-data-size"></span>
@@ -3064,6 +3185,63 @@
                         dialog.close();
                     }
                 });
+            });
+
+            // A label names a field to type a new value into, so clicking it selects the field's text, and typing
+            // replaces it.
+            const TEXT_FIELD_SELECTOR = 'input:is([type="text"], [type="url"], [type="number"], [type="search"])';
+
+            document.addEventListener("click", event => {
+                const field = event.target.closest?.("label[for]")?.control;
+                if (!field || field.disabled || !field.matches(TEXT_FIELD_SELECTOR)) {
+                    return;
+                }
+
+                event.preventDefault();
+                field.focus();
+                field.select();
+            });
+
+            // Enter commits a field's new value and leaves the field, and Escape restores the value the field had when it
+            // took focus and leaves it. A search field holds no setting to restore, so Escape clears it, and leaves it once
+            // it is empty. A field in a dialog keeps the dialog's keys instead, and a textarea keeps Enter for new lines
+            // and keeps its text on Escape, as its changes are saved with a button of their own.
+            const valueAtFocus = new WeakMap();
+
+            document.addEventListener("focusin", event => {
+                if (event.target.matches?.(TEXT_FIELD_SELECTOR)) {
+                    valueAtFocus.set(event.target, event.target.value);
+                }
+            });
+
+            document.addEventListener("keydown", event => {
+                if ((event.key !== "Enter" && event.key !== "Escape") || event.defaultPrevented) {
+                    return;
+                }
+
+                const field = event.target;
+                if (field.closest?.("dialog")) {
+                    return;
+                }
+
+                if (field.matches?.(TEXT_FIELD_SELECTOR)) {
+                    const isSearch = field.type === "search";
+                    const restoredValue = isSearch ? "" : valueAtFocus.get(field);
+                    if (event.key === "Escape" && restoredValue !== undefined && field.value !== restoredValue) {
+                        field.value = restoredValue;
+                        // NB: Filters and the like follow the field as it is edited, so they learn of the new value.
+                        field.dispatchEvent(new Event("input", { bubbles: true }));
+                        if (isSearch) {
+                            event.preventDefault();
+                            return;
+                        }
+                    }
+                } else if (!(event.key === "Escape" && field.matches?.("textarea"))) {
+                    return;
+                }
+
+                event.preventDefault();
+                field.blur();
             });
 
             document.addEventListener("WebUILoaded", () => {

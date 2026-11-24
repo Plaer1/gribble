@@ -108,6 +108,13 @@ pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDispla
     if flags & NodeFlag::IsReplacedElement as u32 == 0 {
         return display;
     }
+    used_display_of_replaced_element(display)
+}
+
+/// The display a replaced element's box uses for `display`, its computed display.
+pub(crate) fn used_display_of_replaced_element(display: FfiDisplay) -> FfiDisplay {
+    use crate::css::css_enums::{display_inside, display_outside};
+    let flow = |outside| FfiDisplay::outside_and_inside(outside, display_inside::FLOW, false);
     // https://drafts.csswg.org/css-display-3/#outer-role
     // Note: Outer display types do affect replaced elements.
     if display.is_table_inside() {
@@ -191,6 +198,7 @@ pub(crate) fn node_kind_for_element_box_kind(
         ElementBoxKind::NoBox => return None,
         ElementBoxKind::FromDisplay => return node_kind_for_display(display),
         ElementBoxKind::Break => NodeKind::BreakNode,
+        ElementBoxKind::WordBreakOpportunity => NodeKind::WordBreakOpportunityNode,
         ElementBoxKind::FieldSet => NodeKind::FieldSetBox,
         ElementBoxKind::Legend => NodeKind::LegendBox,
         ElementBoxKind::Audio => NodeKind::AudioBox,
@@ -648,12 +656,16 @@ pub(crate) fn detach_remaining_rows_for_removal(
         {
             arena.set_needs_full_layout_tree_update(true);
         }
+        if arena.has_bound_pseudo_element_rows(node) {
+            arena.note_boxes_removed_ahead_of_layout();
+        }
         clear_synthetic_pseudo_element_boxes(host_calls, arena, node);
     }
     let row = arena.bound_row(node);
     if row.is_invalid() {
         return;
     }
+    arena.note_boxes_removed_ahead_of_layout();
     arena.pin_style_record_for_detachment(row);
     crate::painting::ffi::paintable_cleared_from_node_leaving_ancestors(host_calls, arena, row);
     let top_layer_placement = topmost_layout_node_of_top_layer_placement(arena, row);
@@ -1087,7 +1099,7 @@ pub struct FfiCodePointCategoryFacts {
 }
 
 unsafe extern "C" {
-    safe fn ladybird_layout_code_point_category_facts(code_point: u32) -> FfiCodePointCategoryFacts;
+    pub(crate) safe fn ladybird_layout_code_point_category_facts(code_point: u32) -> FfiCodePointCategoryFacts;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1911,6 +1923,10 @@ impl crate::layout::tree_plan::table_fixup::TableFixupTree for TreeBuilderHost<'
 
     fn is_out_of_flow(&self, node: LayoutNode) -> bool {
         node_is_out_of_flow(self, node)
+    }
+
+    fn is_absolutely_positioned(&self, node: LayoutNode) -> bool {
+        self.style(node).is_some_and(|style| style.is_absolutely_positioned())
     }
 
     fn is_inline_outside(&self, node: LayoutNode) -> bool {

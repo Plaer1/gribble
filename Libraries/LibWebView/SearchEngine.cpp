@@ -203,9 +203,12 @@ ErrorOr<Web::HTML::PreparedNavigationDescriptor> prepare_image_search_navigation
 
 Optional<URL::URL> SearchEngine::suggestions_url_for_query(StringView query) const
 {
-    if (!suggestions.has_value())
+    // The flat upstream field and the fork's format-aware model both feed this; the catalog and Settings fill the
+    // latter, while tests and simple callers fill the former.
+    auto url_template = suggestions_url.has_value() ? suggestions_url : (suggestions.has_value() ? Optional<String> { suggestions->query_url } : Optional<String> {});
+    if (!url_template.has_value())
         return {};
-    return URL::Parser::basic_parse(MUST(suggestions->query_url.replace("%s"sv, URL::percent_encode(query, URL::PercentEncodeSet::Component), ReplaceMode::All)));
+    return URL::Parser::basic_parse(MUST(url_template->replace("%s"sv, URL::percent_encode(query, URL::PercentEncodeSet::Component), ReplaceMode::All)));
 }
 
 }

@@ -96,15 +96,11 @@ struct PatternPaintStyle;
 namespace Web::Animations {
 
 class Animatable;
-class Animation;
-class AnimationEffect;
-class AnimationPlaybackEvent;
-class AnimationTimeline;
-class DocumentTimeline;
-class KeyframeEffect;
+class AnimationRef;
+class EffectRef;
+class KeyframeSetView;
 class NamedTimelines;
-class ScrollTimeline;
-class ViewTimeline;
+class TimelineView;
 
 }
 
@@ -223,7 +219,6 @@ namespace Web::ContentSecurityPolicy {
 
 class Policy;
 class PolicyList;
-class SecurityPolicyViolationEvent;
 class Violation;
 
 }
@@ -279,7 +274,6 @@ class ContainerQuery;
 class ContentStyleValue;
 class CounterDefinitionsStyleValue;
 class CounterStyleStyleValue;
-class CSSAnimation;
 class CSSDescriptors;
 class CSSFontFaceRule;
 class CSSFontFeatureValuesRule;
@@ -287,9 +281,7 @@ class CSSFunctionRule;
 class CSSGroupingRule;
 class CSSImportRule;
 class CSSKeyframesRule;
-class CSSKeywordValue;
 class CSSNestedDeclarations;
-class CSSNumericValue;
 class CSSPositionTryDescriptors;
 class CSSRule;
 class CSSRuleList;
@@ -298,8 +290,6 @@ class CSSStyleProperties;
 class CSSStyleRule;
 class CSSStyleSheet;
 class StyleSheetState;
-class CSSStyleValue;
-class CSSUnitValue;
 class CursorStyleValue;
 class CustomIdentStyleValue;
 class DimensionStyleValue;
@@ -435,8 +425,6 @@ struct CustomPropertyRegistration;
 struct LogicalAliasMappingContext;
 struct RequiredInvalidationAfterStyleChange;
 
-// https://drafts.css-houdini.org/css-typed-om-1/#typedefdef-cssnumberish
-using CSSNumberish = Variant<double, GC::Ref<CSSNumericValue>>;
 using PaintOrderList = Array<PaintOrder, 3>;
 using StyleValueVector = Vector<ValueComparingNonnullRefPtr<StyleValue const>>;
 
@@ -473,7 +461,6 @@ class CaretPosition;
 class CharacterData;
 class Comment;
 class CommitMessages;
-class CustomEvent;
 class Document;
 class DocumentFragment;
 class DocumentLoadEventDelayer;
@@ -586,6 +573,7 @@ class WholeBodyTransport;
 
 namespace Web::Fetch::Engine::Event {
 
+struct EndOfBody;
 struct NetworkActivity;
 
 }
@@ -629,9 +617,6 @@ namespace Web::Gamepad {
 
 class NavigatorGamepadPartial;
 class Gamepad;
-class GamepadButton;
-class GamepadEvent;
-class GamepadHapticActuator;
 
 }
 
@@ -670,7 +655,6 @@ class Canvas2DContextBase;
 class CanvasHost;
 class CanvasRenderingContext2D;
 class CheckUnloadingCanceledState;
-class RemoteCanvas2DTransport;
 class ClassicScript;
 class CloseEvent;
 class CloseWatcher;
@@ -679,8 +663,6 @@ class CustomElementDefinition;
 class CustomElementRegistry;
 class CustomStateSet;
 class DataTransfer;
-class DataTransferItem;
-class DataTransferItemList;
 class DecodedImageData;
 class DedicatedWorkerThreadLink;
 class DocumentState;
@@ -693,7 +675,6 @@ class ElementInternals;
 class ErrorEvent;
 class EventHandler;
 class EventLoop;
-class EventSource;
 class External;
 class FormAssociatedElement;
 class FormAssociatedTextControlElement;
@@ -791,7 +772,6 @@ class LocalTraversableNavigable;
 class Location;
 class MediaError;
 class MediaStreamPlayback;
-class MessageEvent;
 class MessagePort;
 class MimeType;
 class MimeTypeArray;
@@ -953,9 +933,16 @@ class MediaCapabilities;
 
 }
 
+namespace Web::MediaSession {
+
+class ChapterInformation;
+class MediaMetadata;
+class MediaSession;
+
+}
+
 namespace Web::MediaSourceExtensions {
 
-class BufferedChangeEvent;
 class ManagedMediaSource;
 class ManagedSourceBuffer;
 class MediaSource;
@@ -1016,7 +1003,6 @@ class Permissions;
 namespace Web::PictureInPicture {
 
 class PictureInPictureController;
-class PictureInPictureEvent;
 class PictureInPictureWindow;
 
 }
@@ -1097,7 +1083,6 @@ class StorageManager;
 namespace Web::SVG {
 
 class Path;
-class SMILAnimation;
 class SMILTimeContainer;
 class SVGAnimatedEnumeration;
 class SVGAnimatedInteger;
@@ -1225,7 +1210,6 @@ class PeriodicWave;
 
 namespace Web::WebGL {
 
-class RemoteWebGLTransport;
 class WebGL2RenderingContext;
 class WebGLRenderingContext;
 class WebGLRenderingContextBase;
@@ -1271,7 +1255,6 @@ class WebSocket;
 namespace Web::WebVTT {
 
 class VTTCue;
-class VTTRegion;
 
 }
 

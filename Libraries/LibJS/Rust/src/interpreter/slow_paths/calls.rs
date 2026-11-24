@@ -375,6 +375,7 @@ pub fn call(
         );
     }
     if let Some(builtin) = value_as_native_javascript_backed_function(values.callee)
+        && vm.is_in_current_realm(builtin.as_function_object_gc())
         && let Some(executable) = builtin.inline_call_executable(vm)
     {
         record_callback(vm, vm.running_execution_context_ref(), pc, builtin, arguments);
@@ -607,6 +608,7 @@ pub fn call_construct(
     if let Some(function) = value_as_ecmascript_function_object(callee)
         && (function.can_inline_call() || function.is_class_constructor())
         && callee.is_constructor()
+        && vm.is_in_current_realm(function.as_function_object_gc())
         && function.constructor_kind() == ConstructorKind::Base
         && !function.has_class_data()
         // NB: Taken before anything allocates: a collection could flush the code of the function otherwise, which this
@@ -763,6 +765,7 @@ fn super_call_with_arguments(
     if let Some(function) = value_as_ecmascript_function_object(super_constructor)
         && function.kind() == FunctionKind::Normal
         && super_constructor.is_constructor()
+        && vm.is_in_current_realm(function.as_function_object_gc())
         && match function.constructor_kind() {
             ConstructorKind::Base => !function.has_class_data(),
             // NB: The frame of such a derived constructor returns its this value for undefined (see
@@ -1008,7 +1011,7 @@ pub fn try_inline_call(vm: &Vm, pc: u32, instruction: &op::Call, values: &op::Ca
         return false;
     };
 
-    if !callee_function.can_inline_call() {
+    if !callee_function.can_inline_call() || !vm.is_in_current_realm(callee_function.as_function_object_gc()) {
         return false;
     }
 
@@ -1253,7 +1256,7 @@ fn new_function_object(vm: &Vm, shared_function_data_index: u32, home_object: Op
             realm,
             shared_data,
             vm.lexical_environment(),
-            running_execution_context(vm).private_environment.get(),
+            running_execution_context(vm).private_environment(),
             home_object.as_object(),
             prototype,
         )
@@ -1263,7 +1266,7 @@ fn new_function_object(vm: &Vm, shared_function_data_index: u32, home_object: Op
             realm,
             shared_data,
             vm.lexical_environment(),
-            running_execution_context(vm).private_environment.get(),
+            running_execution_context(vm).private_environment(),
             prototype,
         )
     };
@@ -1281,6 +1284,9 @@ pub fn handle_raw_native_exception(vm: &Vm, exception: Value) -> SlowPathControl
     // dispatch. Match VM::handle_exception()'s inline-frame semantics by
     // probing the caller with a PC inside the Call instruction.
     let caller_pc = callee_frame.caller_return_pc.get();
+    // NB: The native function ran in its own realm, which may be another one than its caller's. Its frame keeps the
+    //     realm that was current when it was entered.
+    vm.head.current_realm.set(callee_frame.realm_without_function.get());
     vm.unwind_inline_frame_for_exception();
     handle_asm_exception(vm, caller_pc - 1, exception)
 }

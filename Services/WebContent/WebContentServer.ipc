@@ -5,6 +5,7 @@
 #include <LibIPC/File.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/Bindings/MediaSession.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/Bindings/NavigationType.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
@@ -81,6 +82,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     [NotRouted] prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce, Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) =|
 
     set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation) =|
+    release_memory() =|
     [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) =|
     [NotRouted] create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) =|
     create_embedded_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state) =|
@@ -230,6 +232,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     set_listen_for_dom_mutations(Web::PageId page_id, bool listen_for_dom_mutations) =|
     set_has_devtools_client(Web::PageId page_id, bool has_devtools_client) =|
+    save_session_history_entry_states(Web::PageId page_id) =|
     start_sending_console_output(Web::PageId page_id, bool messages, bool errors) =|
     get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     get_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
@@ -248,6 +251,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id) =|
 
     request_internal_page_info(Web::PageId page_id, WebView::PageInfoType type) =|
+    describe_owners_of_visual_context_nodes(Web::PageId page_id, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices) =|
 
     collect_download_candidates(Web::PageId page_id, u64 request_id, bool selection_only, bool text_links) =|
     get_selected_text(Web::PageId page_id, u64 request_id) =|
@@ -373,4 +377,6 @@ endpoint WebContentServer routed by Web::PageId page_id
     picture_in_picture_window_did_resize(Web::PageId page_id, Gfx::IntSize window_size) =|
     picture_in_picture_window_did_close(Web::PageId page_id, bool pause_video) =|
     set_picture_in_picture_window_controls_in_use(Web::PageId page_id, bool in_use) =|
+
+    media_session_action(Web::PageId page_id, Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) =|
 }

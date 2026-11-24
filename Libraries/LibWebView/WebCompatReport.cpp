@@ -171,7 +171,7 @@ Optional<URL::URL> WebCompatReport::new_website_issue_url(StringView description
     return parsed.release_value();
 }
 
-URL::URL new_bug_report_url(DisableSandbox disable_sandbox)
+URL::URL new_bug_report_url(BugReportDetails const& details)
 {
     StringBuilder url;
     url.appendff("https://github.com/{}/issues/new?template=bug_report.yml", ForkMetadata::issue_repository);
@@ -187,10 +187,13 @@ URL::URL new_bug_report_url(DisableSandbox disable_sandbox)
     append_field("commit"sv, LADYBIRD_COMMIT);
     append_field("browser-version"sv, browser_version);
     append_field("upstream-base"sv, ForkMetadata::upstream_base);
-    auto build_flags = ByteString::formatted("Gribble {}, {}, upstream {}", browser_version, build_configuration, ForkMetadata::upstream_base);
-    if (disable_sandbox == DisableSandbox::Yes)
-        build_flags = ByteString::formatted("{}, sandbox: off", build_flags);
-    append_field("build-flags"sv, build_flags);
+    StringBuilder build_flags;
+    build_flags.appendff("Gribble {}, {}, upstream {}", browser_version, build_configuration, ForkMetadata::upstream_base);
+    if (details.disable_sandbox == DisableSandbox::Yes)
+        build_flags.append(", sandbox: off"sv);
+    if (!details.gpu_painting_enabled)
+        build_flags.append(", GPU painting: off"sv);
+    append_field("build-flags"sv, build_flags.string_view());
 
     return URL::Parser::basic_parse(url.string_view()).release_value();
 }

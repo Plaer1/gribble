@@ -40,7 +40,11 @@ fn run_layout_round_job(host: &DocumentHost, read: &BegunRead, job: LayoutRoundJ
         let mut answer = job.run(state.arena_handle_mut());
         answer.prepare_committed_layout_for_rendering(state.arena_mut());
         // The host reads what each box owed an image is from rows published with the answer.
-        let rows = (!answer.owed_images.is_empty()).then(|| state.arena_mut().publish_row_snapshot(false));
+        let rows = (!answer.owed_images.is_empty()).then(|| {
+            state
+                .arena_mut()
+                .publish_row_snapshot(crate::layout::row_reads::MeasuredOverflow::None)
+        });
         (answer, rows)
     });
     if let Some(rows) = rows {
@@ -123,6 +127,8 @@ pub struct FfiLayoutUpdateDocumentFacts {
     pub top_layer_work_pending: bool,
     pub should_collect_devtools_layout_data: bool,
     pub document_in_quirks_mode: bool,
+    pub document_in_limited_quirks_mode: bool,
+    pub suppresses_viewport_scrolling: bool,
     pub viewport_inline_size_raw: i32,
     pub viewport_block_size_raw: i32,
     /// The document's style node, which a layout tree build walks from.
@@ -737,11 +743,13 @@ impl LayoutRoundJob {
         let mut answer = self.run_with(state, &work);
         answer.work = work.resolve(state.arena_mut());
         answer.owed_images = OwedImage::take_from(state.arena_mut());
+        state.arena_mut().note_layout_round_ended();
         answer
     }
 
     fn run_with(mut self, state: &mut ArenaHandle, work: &OwedHostWork) -> LayoutRoundAnswer {
         let facts = self.facts;
+        state.arena_mut().suppresses_viewport_scrolling = facts.suppresses_viewport_scrolling;
         if self.build.is_none()
             && state.arena().layout_tree_update_marks_need_build()
             && let Some(document) = state.arena().document_style_node()
@@ -761,6 +769,7 @@ impl LayoutRoundJob {
             viewport_inline_size: crate::layout::CssPixels::from_raw(facts.viewport_inline_size_raw),
             viewport_block_size: crate::layout::CssPixels::from_raw(facts.viewport_block_size_raw),
             document_in_quirks_mode: facts.document_in_quirks_mode,
+            document_in_limited_quirks_mode: facts.document_in_limited_quirks_mode,
         };
         // The round cannot call the host, which hears of the boxes nodes gain and lose once it is over.
         state.arena_mut().queue_box_presence();
@@ -1277,6 +1286,8 @@ mod tests {
             top_layer_work_pending: false,
             should_collect_devtools_layout_data: false,
             document_in_quirks_mode: false,
+            document_in_limited_quirks_mode: false,
+            suppresses_viewport_scrolling: false,
             viewport_inline_size_raw: 0,
             viewport_block_size_raw: 0,
             document_style_node: 0,

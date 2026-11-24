@@ -483,10 +483,13 @@ QWidget#LadybirdSidebarFooter QToolButton {{
     padding: 0;
 }}
 
-/* NB: The all-tabs button keeps its own size in the toolbar and the sidebar's footer, and the navigation buttons theirs,
-       which is smaller in the sidebar. */
+/*
+ * The all-tabs and bookmarks buttons keep their own size in the sidebar's footer, as does all-tabs in the toolbar.
+ * The navigation buttons keep theirs, which is smaller in the sidebar.
+ */
 QWidget#LadybirdNavigationToolbar QToolButton#LadybirdAllTabsButton,
 QWidget#LadybirdSidebarFooter QToolButton#LadybirdAllTabsButton,
+QWidget#LadybirdSidebarFooter QToolButton#LadybirdSidebarBookmarksButton,
 QWidget#LadybirdNavigationButtons QToolButton {{
     min-width: 0;
     min-height: 0;
@@ -647,12 +650,6 @@ QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton[pressedOutside="t
         background, hover, pressed, control_border, text, disabled_text, close_hover, close_text);
 }
 
-// Hovering a frameless control only lifts it with this soft fill; its ring appears once it is pressed.
-QColor location_edit_border(QPalette const& palette)
-{
-    return Theme::chrome(palette).divider;
-}
-
 QString location_edit_style_sheet(QPalette const& palette)
 {
     auto const& chrome = Theme::chrome(palette);
@@ -789,7 +786,8 @@ QToolButton#LadybirdInUseChip:pressed {{
     background: {14};
 }}
 
-QToolButton#LadybirdLocationAction {{
+QToolButton#LadybirdLocationAction,
+QToolButton#LadybirdLocationTranslate {{
     background: transparent;
     border: 0;
     margin: 0;
@@ -1189,6 +1187,82 @@ QColor report_review_placeholder_text(QPalette const& palette)
     return mix(chrome_text(palette), chrome_surface_recessed(palette), 0.45);
 }
 
+QString devtools_banner_style_sheet(QPalette const& palette)
+{
+    auto background = style_sheet_color(chrome_background(palette));
+    auto border = style_sheet_color(chrome_border(palette));
+    auto control_border = style_sheet_color(chrome_control_border(palette));
+    auto hover = style_sheet_color(chrome_surface_hover(palette));
+    auto pressed = style_sheet_color(chrome_surface_pressed(palette));
+    auto text = style_sheet_color(chrome_text(palette));
+
+    return qformatted(R"(
+QWidget#LadybirdDevToolsBanner {{
+    background: {0};
+    border-top: 1px solid {1};
+}}
+
+QWidget#LadybirdDevToolsBanner QLabel,
+QWidget#LadybirdDevToolsBanner QPushButton {{
+    background: transparent;
+    color: {5};
+}}
+
+QWidget#LadybirdDevToolsBanner QPushButton {{
+    border: 1px solid transparent;
+    border-radius: 7px;
+    min-height: 26px;
+    padding: 2px 9px;
+}}
+
+QWidget#LadybirdDevToolsBanner QPushButton:hover {{
+    background: {3};
+    border-color: {2};
+}}
+
+QWidget#LadybirdDevToolsBanner QPushButton:pressed {{
+    background: {4};
+    border-color: {2};
+}}
+)",
+        background, border, control_border, hover, pressed, text);
+}
+
+QString notification_bar_style_sheet(QPalette const& palette)
+{
+    auto const& chrome = Theme::chrome(palette);
+
+    return qformatted(R"(
+QWidget#LadybirdNotificationBar QLabel {{
+    color: {0};
+}}
+
+QWidget#LadybirdNotificationBar QPushButton {{
+    color: {0};
+    background: transparent;
+    border: 0;
+    border-radius: 5px;
+    padding: 4px 6px;
+    font-weight: 500;
+}}
+
+QWidget#LadybirdNotificationBar QPushButton:hover {{
+    text-decoration: underline;
+}}
+
+QWidget#LadybirdNotificationBar QToolButton {{
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+}}
+
+QWidget#LadybirdNotificationBar QToolButton:hover {{
+    background: {1};
+}}
+)",
+        style_sheet_color(chrome.text), style_sheet_color(chrome.hover));
+}
+
 QString tab_widget_style_sheet(QPalette const& palette)
 {
     auto dark = is_dark(palette);
@@ -1236,6 +1310,7 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"][active="true"] {{
 }}
 
 QToolButton#LadybirdAllTabsButton,
+QToolButton#LadybirdSidebarBookmarksButton,
 QToolButton#LadybirdVerticalTabsToggleButton {{
     background: transparent;
     border: 0;
@@ -1793,9 +1868,7 @@ QFrame#LadybirdSiteSettingsPopover QLabel {{
 }}
 
 QLabel#LadybirdSiteSettingsFavicon {{
-    background: #ffffff;
-    border: 1px solid #d0d0d6;
-    border-radius: 6px;
+    border: 0;
 }}
 
 QLabel#LadybirdSiteSettingsHost {{
@@ -2095,6 +2168,8 @@ QFrame#LadybirdPopoverSeparator {{
 QString zoom_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
+    auto button_background = over(panel.control, panel.surface);
+
     return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdZoomPopover {{
     color: {0};
@@ -2115,8 +2190,12 @@ QPushButton#LadybirdZoomButton {{
     border-radius: 7px;
 }}
 
-QPushButton#LadybirdZoomButton:pressed {{
+QPushButton#LadybirdZoomButton:hover {{
     background: {4};
+}}
+
+QPushButton#LadybirdZoomButton:pressed {{
+    background: {5};
 }}
 
 QPushButton#LadybirdPopoverLink {{
@@ -2134,7 +2213,8 @@ QPushButton#LadybirdPopoverLink:hover {{
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)),
-        style_sheet_color(panel.control), style_sheet_color(panel.pressed));
+        style_sheet_color(button_background), style_sheet_color(over(panel.pressed, panel.surface)),
+        style_sheet_color(over(panel.pressed, button_background)));
 }
 
 // Tooltips appear after half a second of hover. Once one has shown, the ones next to it appear at once for 1.5 s.
@@ -2377,33 +2457,33 @@ QPushButton:pressed {{
         style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)));
 }
 
-QString restore_session_card_style_sheet()
+QString page_card_style_sheet()
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return browser_scaled_chrome_style_sheet(R"(
-QFrame#LadybirdRestoreSessionCard {{
+    return qformatted(R"(
+QFrame#LadybirdPageCard {{
     color: {0};
     background: {1};
     border: 0;
     border-radius: 12px;
 }}
 
-QFrame#LadybirdRestoreSessionCard QLabel {{
+QFrame#LadybirdPageCard QLabel {{
     background: transparent;
     font-size: 13px;
 }}
 
-QLabel#LadybirdRestoreSessionTitle {{
+QLabel#LadybirdPageCardTitle {{
     color: {0};
     font-weight: 600;
 }}
 
-QLabel#LadybirdRestoreSessionQuestion {{
+QLabel#LadybirdPageCardText {{
     color: {2};
 }}
 
-QFrame#LadybirdRestoreSessionCard QPushButton {{
+QFrame#LadybirdPageCard QPushButton {{
     border: 0;
     border-radius: 7px;
     min-height: 28px;
@@ -2411,26 +2491,26 @@ QFrame#LadybirdRestoreSessionCard QPushButton {{
     font-size: 13px;
 }}
 
-QPushButton#LadybirdRestoreSessionNotNow {{
+QPushButton#LadybirdPageCardSecondaryButton {{
     color: {0};
     background: {3};
 }}
 
-QPushButton#LadybirdRestoreSessionNotNow:pressed {{
+QPushButton#LadybirdPageCardSecondaryButton:pressed {{
     background: {4};
 }}
 
-QPushButton#LadybirdRestoreSessionRestore {{
+QPushButton#LadybirdPageCardPrimaryButton {{
     color: #ffffff;
     background: {5};
     font-weight: 500;
 }}
 
-QPushButton#LadybirdRestoreSessionRestore:hover {{
+QPushButton#LadybirdPageCardPrimaryButton:hover {{
     background: {6};
 }}
 
-QPushButton#LadybirdRestoreSessionRestore:pressed {{
+QPushButton#LadybirdPageCardPrimaryButton:pressed {{
     background: {7};
 }}
 )",

@@ -11,8 +11,10 @@
 //! it, so frames reach the compositor in the order their jobs were handed out, and code that runs anywhere else cannot
 //! present a frame: it has no [`Presenting`] to present with.
 
+use crate::painting::display_list::chunks::{Chunk, ChunkId};
 use crate::painting::display_list::commands::CompositorContextId;
-use crate::painting::display_list::storage::DisplayListStorage;
+use crate::painting::display_list::storage::{PackedChunkSize, packed_size_of_chunks, write_packed_chunks};
+use crate::painting::presentation::SentDisplayListChunks;
 use crate::render_state::SampledFrame;
 use crate::stage_thread::{InFlight, Relay, Riding, StageThread};
 use libcompositing_rust::ipc_types::{
@@ -110,20 +112,23 @@ impl CompositorPoster {
         }
     }
 
-    /// The display list `storage` holds, with `properties` and `async_scrolling_metadata`, as a message carries it, or none
-    /// where its tape cannot be placed in shared memory.
+    /// The display list that names `chunks_in_paint_order` and carries `new_chunks`, the ones the compositor does not
+    /// keep, with `properties` and `async_scrolling_metadata`, as a message carries it, or none where the chunks cannot
+    /// be placed in shared memory.
     pub(crate) fn share_display_list(
         &self,
-        storage: &DisplayListStorage,
+        chunks_in_paint_order: Vec<ChunkId>,
+        new_chunks: &[&Chunk],
         properties: Compositing_DisplayListProperties,
         async_scrolling_metadata: Option<Compositing_AsyncScrollingMetadata>,
     ) -> Option<SharedDisplayList> {
-        let packed_tape =
-            self.shared_buffer_with(storage.packed_size(), |destination| storage.write_packed(destination))?;
+        let packed_chunks = self.shared_buffer_with(packed_size_of_chunks(new_chunks), |destination| {
+            write_packed_chunks(new_chunks, destination);
+        })?;
         Some(SharedDisplayList {
-            packed_tape,
-            tape_size: storage.bytes().len() as u64,
-            run_count: storage.command_runs().len() as u64,
+            chunks_in_paint_order,
+            packed_chunks,
+            packed_chunk_sizes: new_chunks.iter().map(|chunk| PackedChunkSize::of(chunk)).collect(),
             properties,
             async_scrolling_metadata,
         })
@@ -216,10 +221,24 @@ unsafe impl Sync for StageCell {}
 struct PaintStage {
     /// The poster of the connection to the compositor, while it can be reached.
     poster: Option<CompositorPoster>,
+    /// What the compositor at the other end of the poster keeps of the display lists sent for each context, which a
+    /// new connection starts without.
+    sent_display_list_chunks: std::collections::HashMap<CompositorContextId, SentDisplayListChunks>,
+    /// A clock tick that runs as a context is destroyed can still hand the Paint thread a frame of it after it was
+    /// forgotten. No context takes the id of a destroyed one, so its frames are dropped.
+    destroyed_context_ids: std::collections::HashSet<CompositorContextId>,
 }
 
+impl PaintStage {
+    fn present_through(&mut self, poster: Option<CompositorPoster>) {
+        self.poster = poster;
+        self.sent_display_list_chunks.clear();
+    }
+}
+
+static PAINT_THREAD: OnceLock<PaintThread> = OnceLock::new();
+
 fn the_paint_thread() -> &'static PaintThread {
-    static PAINT_THREAD: OnceLock<PaintThread> = OnceLock::new();
     PAINT_THREAD.get_or_init(|| PaintThread {
         thread: StageThread::spawn(
             "Paint",
@@ -258,10 +277,26 @@ impl Presenting<'_> {
         self.stage.poster.as_ref()
     }
 
+    /// The poster frames are presented through, with what the compositor keeps of the display lists sent for each
+    /// context, or none while the compositor cannot be reached.
+    pub(crate) fn poster_and_sent_display_list_chunks(
+        &mut self,
+    ) -> Option<(
+        &CompositorPoster,
+        &mut std::collections::HashMap<CompositorContextId, SentDisplayListChunks>,
+    )> {
+        let stage = &mut *self.stage;
+        Some((stage.poster.as_ref()?, &mut stage.sent_display_list_chunks))
+    }
+
+    pub(crate) fn context_was_destroyed(&self, context_id: CompositorContextId) -> bool {
+        self.stage.destroyed_context_ids.contains(&context_id)
+    }
+
     /// Drops the poster of a compositor that can no longer be reached: the connection learns of that on its own thread,
     /// and hands over the poster of the next one.
     pub(crate) fn lose_compositor(&mut self) {
-        self.stage.poster = None;
+        self.stage.present_through(None);
     }
 }
 
@@ -314,7 +349,25 @@ pub unsafe extern "C" fn paint_stage_adopt_compositor_poster(poster: FfiThreadSa
     let incoming = IncomingPoster(unsafe { CompositorPoster::adopt(poster) });
     paint_thread().post(move || {
         let IncomingPoster(poster) = incoming;
-        Presenting::lend(|presenting| presenting.stage.poster = Some(poster));
+        Presenting::lend(|presenting| presenting.stage.present_through(Some(poster)));
+    });
+}
+
+/// Forgets what the compositor kept of the display lists sent for the context `context_id` names, after the frames
+/// handed to the Paint thread before, and drops the frames of the context handed to it after. Only the compositor host
+/// calls this, as it destroys the context, which declares it. The compositor never gives a destroyed context's id to
+/// another context.
+#[unsafe(no_mangle)]
+pub extern "C" fn paint_stage_forget_destroyed_compositor_context(context_id: u64) {
+    let Some(paint_thread) = PAINT_THREAD.get() else {
+        return;
+    };
+    paint_thread.thread.post(move || {
+        Presenting::lend(|presenting| {
+            let context_id = CompositorContextId(context_id);
+            presenting.stage.sent_display_list_chunks.remove(&context_id);
+            presenting.stage.destroyed_context_ids.insert(context_id);
+        });
     });
 }
 

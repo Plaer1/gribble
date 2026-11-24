@@ -87,13 +87,14 @@ enum class RootNodeComposed {
     X(HTMLCanvasElementWidthOrHeightChange)           \
     X(HTMLImageElementReactToChangesInTheEnvironment) \
     X(HTMLImageElementUpdateTheImageData)             \
-    X(HTMLObjectElementContentDocumentResized)        \
+    X(EmbeddedDocumentResized)                        \
     X(HTMLVideoElementNaturalDimensionsChanged)       \
     X(HTMLVideoElementSetVideoTrack)                  \
     X(ImplicitAnchorChange)                           \
     X(KeyframeEffect)                                 \
     X(LayoutTreeUpdate)                               \
     X(MathMLAttributeChange)                          \
+    X(FrameScrollingAttributeChange)                  \
     X(NavigableSetViewportSize)                       \
     X(SVGImageElementFetchTheDocument)                \
     X(SVGResourceElementAttributeChange)              \
@@ -115,6 +116,7 @@ enum class SetNeedsLayoutReason {
     X(HTMLImageElementUpdateTheImageData)                 \
     X(HTMLInputElementSrcAttribute)                       \
     X(HTMLInputElementTypeAttribute)                      \
+    X(HTMLEmbedElementRepresentationChanged)              \
     X(HTMLObjectElementUpdateLayoutAndChildObjects)       \
     X(KeyframeEffect)                                     \
     X(LanguageChangeUnderCasingTextTransform)             \
@@ -447,6 +449,8 @@ public:
         Type type {};
         GC::Ref<Node> node;
         AffectsElements affects_elements { AffectsElements::No };
+        // For a removal, the sibling that was before the removed node, if any.
+        GC::Ptr<Node> old_previous_sibling {};
     };
     // FIXME: It would be good if we could always provide this metadata for use in optimizations.
     virtual void children_changed(ChildrenChangedMetadata const&) { }

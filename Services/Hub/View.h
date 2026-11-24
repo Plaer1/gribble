@@ -34,6 +34,7 @@ public:
         WebView::TabRestoreDisposition tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
         String restore_failure_message;
         Optional<NonnullOwnPtr<WebView::StorageJar>> initial_session_storage;
+        bool scales_frames_to_fit { false };
     };
 
     explicit View(InitialState);
@@ -67,7 +68,6 @@ public:
     void set_viewport(Web::DevicePixelSize, double device_pixel_ratio);
     void set_system_theme(Core::AnonymousBuffer);
     void set_screen_rects(ScreenRects);
-    bool scales_frames_to_fit() const { return m_scales_frames_to_fit; }
     void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
     void did_install_backing_stores_in_ui();
 
@@ -82,6 +82,8 @@ private:
     virtual Optional<ScreenRects> screen_rects() const override { return m_screen_rects; }
     virtual void update_zoom() override;
     virtual void did_change_state() override { push_state_to_ui(); }
+    virtual bool supports_discarding() const override { return m_is_tab; }
+    virtual void did_request_discard() override;
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const override { return widget_position; }
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const override { return content_position; }
@@ -119,6 +121,7 @@ private:
     String m_hibernation_status_message;
     bool m_candidate_wake_retry_ready { false };
     u64 m_native_node_capture_generation { 0 };
+    bool m_is_tab { true };
     ByteBuffer m_last_state_pushed_to_ui;
     bool m_wants_frame_notifications { false };
     bool m_ui_hosts_remote_layer { false };

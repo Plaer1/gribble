@@ -124,12 +124,103 @@ pub(crate) struct GridPayload {
     pub(crate) used_tracks: Option<std::sync::Arc<grid_formatting_context::OwnedUsedGridTracks>>,
 }
 
+/// A part of the glyph outlines of a text content element's own text, which paints after one of the element's children.
+#[derive(Clone, PartialEq)]
+pub(crate) struct SvgTextSegment {
+    /// The child element the part follows, or the invalid slot for the part that comes before every child element.
+    pub(crate) after_child: crate::layout::node_data::NodeSlotId,
+    pub(crate) path: libgfx_rust::path::Path,
+    /// The glyphs of the part that a color font draws. They have no outlines for the path to hold, so they paint as
+    /// glyphs.
+    pub(crate) color_glyph_runs: Vec<SvgColorGlyphRun>,
+}
+
+/// A run of glyphs of a color font in SVG text, in user units.
+#[derive(Clone, PartialEq)]
+pub(crate) struct SvgColorGlyphRun {
+    pub(crate) font: libgfx_rust::font::FontHandle,
+    /// The glyphs, each positioned by the top of the font's ascent.
+    pub(crate) glyphs: Vec<SvgColorGlyph>,
+    /// The cells the glyphs occupy.
+    pub(crate) bounds: libgfx_rust::FloatRect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SvgColorGlyph {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) glyph_id: u32,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct SvgPayload {
     pub(crate) facts: CommittedSvgFacts,
     pub(crate) geometry: svg_formatting_context::SvgGeometry,
-    pub(crate) path: Option<std::sync::Arc<libgfx_rust::path::Path>>,
+    pub(crate) path: Option<std::sync::Arc<CommittedSvgPath>>,
+    /// The path of a text content element, in the parts that paint apart: Text that follows a child element paints
+    /// after that child. None where all of the element's text comes before its child elements.
+    pub(crate) text_segments: Option<std::sync::Arc<Vec<SvgTextSegment>>>,
     pub(crate) text_character_cells: Option<std::sync::Arc<Vec<svg_formatting_context::FfiSvgTextCharacterCell>>>,
+    /// The cells of the characters of a <text> or <tspan>'s own text nodes, without those of the elements inside it,
+    /// which it's hit-tested by.
+    pub(crate) text_own_character_cells: Option<std::sync::Arc<Vec<svg_formatting_context::FfiSvgTextCharacterCell>>>,
+}
+
+pub(crate) struct CommittedSvgPath {
+    pub(crate) path: libgfx_rust::path::Path,
+    latest_stroke_outline: std::sync::Mutex<Option<StrokeOutline>>,
+}
+
+struct StrokeOutline {
+    style_it_was_built_for: libgfx_rust::path::StrokeStyle,
+    outline: libgfx_rust::path::Path,
+}
+
+impl CommittedSvgPath {
+    pub(crate) fn new(path: libgfx_rust::path::Path) -> Self {
+        Self {
+            path,
+            latest_stroke_outline: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn stroke_with_style_contains(&self, style: &libgfx_rust::path::StrokeStyle, x: f32, y: f32) -> bool {
+        let mut latest_stroke_outline = self
+            .latest_stroke_outline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stroke_outline = match latest_stroke_outline.take() {
+            Some(stroke_outline) if stroke_outline.style_it_was_built_for == *style => stroke_outline,
+            _ => StrokeOutline {
+                style_it_was_built_for: style.clone(),
+                outline: self.path.stroke_to_fill(style),
+            },
+        };
+        latest_stroke_outline
+            .insert(stroke_outline)
+            .outline
+            .contains(x, y, libgfx_rust::WindingRule::Nonzero)
+    }
+}
+
+impl std::ops::Deref for CommittedSvgPath {
+    type Target = libgfx_rust::path::Path;
+
+    fn deref(&self) -> &libgfx_rust::path::Path {
+        &self.path
+    }
+}
+
+impl PartialEq for CommittedSvgPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl std::fmt::Debug for CommittedSvgPath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.path.fmt(formatter)
+    }
 }
 
 /// Compares payloads as painting needs: the layout data painting reads through its allocation as the same allocations,
@@ -150,7 +241,12 @@ impl PartialEq for FcPayload {
                 left.facts == right.facts
                     && left.geometry == right.geometry
                     && same_allocation(left.path.as_ref(), right.path.as_ref())
+                    && same_allocation(left.text_segments.as_ref(), right.text_segments.as_ref())
                     && same_allocation(left.text_character_cells.as_ref(), right.text_character_cells.as_ref())
+                    && same_allocation(
+                        left.text_own_character_cells.as_ref(),
+                        right.text_own_character_cells.as_ref(),
+                    )
             }
             _ => false,
         }
@@ -172,7 +268,9 @@ impl FcPayload {
                 left.facts == right.facts
                     && left.geometry == right.geometry
                     && left.path == right.path
+                    && left.text_segments == right.text_segments
                     && left.text_character_cells == right.text_character_cells
+                    && left.text_own_character_cells == right.text_own_character_cells
             }
             _ => false,
         }
@@ -185,7 +283,9 @@ impl FcPayload {
                 svg.facts == CommittedSvgFacts::default()
                     && svg.geometry == Default::default()
                     && svg.path.is_none()
+                    && svg.text_segments.is_none()
                     && svg.text_character_cells.is_none()
+                    && svg.text_own_character_cells.is_none()
             }
             Self::Table(_) | Self::Flex(_) | Self::Multicol(_) | Self::Math(_) => false,
         }
@@ -288,6 +388,11 @@ pub(crate) struct ParentShowFacts {
     /// for a box hidden after a clamp point, and the area before the block-end content edge of a line-clamp container
     /// for a float inside it.
     pub(crate) clip_decided_by_parent: Option<CssPixelRect>,
+    /// For a block-level box in the flow of a block container: the margin that flow leaves past the block end of the
+    /// box, which is its block-end margin, collapsed with the margins of its contents that collapse through its block
+    /// end. For a box that margins collapse through, which sits past the margins before it, that is how much its
+    /// block-end margin adds to them. The scrollable overflow of a scroll container ends its in-flow content there.
+    pub(crate) block_end_margin_collapsed_in_flow: Option<CssPixels>,
 }
 
 impl ParentShowFacts {

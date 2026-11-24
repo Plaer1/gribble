@@ -28,27 +28,28 @@
 
 use super::owner::DocumentId;
 use super::{DocumentHost, RenderState};
-use crate::css::css_pixels::CssPixelRect;
+use crate::animations::snapshot::ScrollProgress;
+use crate::animations::timeline::ScrollTimelineSnapshot;
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::css::ffi_support::OwnedArc;
-use crate::css::style::animations::{AnimationTimelineSamples, ScrollProgress};
+use crate::css::style::animations::AnimationTimelineSamples;
 use crate::css::style::engine_sample::{DependentRestyle, NeedsHost, TickShownRecords};
 use crate::css::style::tree::StyleNodeID;
 use crate::css::transition::HoverTransitions;
 use crate::layout::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BEFORE, GENERATED_FOR_MARKER, NodeSlotId};
 use crate::layout::tree_update_marks::{FfiLayoutTreeUpdateMark, layout_tree_update_reuse_reason};
-use crate::layout::used_values::FfiCssPixelRect;
+use crate::layout::used_values::{FfiCssPixelPoint, FfiCssPixelRect};
 use crate::layout::{ClockRound, ClockRoundDeclined, HostStyle, LayoutNodeArena};
 use crate::paint_stage::Presenting;
 use crate::painting::paint_passes::{ClockTickVisualContexts, VisualContextsNeedHost, prepare_for_clock_tick};
-use crate::painting::paintable_geometry::{
-    absolute_border_box_rect, absolute_padding_box_rect, committed_content_size, scrollable_overflow_rect,
-};
+use crate::painting::paintable_geometry::absolute_border_box_rect;
 use crate::painting::presentation::Presentation;
-use crate::painting::record::damage::PaintDamage;
+use crate::painting::published_frame::{HeldFrame, PublishedFrame};
+use crate::painting::record::change_ticks::RowPaintChange;
 use crate::painting::record::inputs::UnframedRecordingInputs;
 use crate::painting::record::publish::{published_vector_image_records, renders_vector_images, take_in_recording};
 use crate::painting::record::recorder_state::RecorderState;
-use crate::painting::record::{PublishedHitTestItems, RecordingInputs, RecordingOutput};
+use crate::painting::record::{RecordingInputs, RecordingOutput};
 use crate::painting::recording_slot::{
     FrameInputs, FrozenFrame, RecordingAnswer, RecordingJob, freeze_recording_frame, present,
     present_with_vector_images, record_frame, wait_while_recording_is_held_for_testing,
@@ -78,7 +79,7 @@ pub(crate) struct ClockPlan {
     /// past it shows their ends, and after it only a scroll moves anything.
     last_end: f64,
     /// The scroll timelines a tick samples where the compositor has scrolled their scrollers to.
-    scroll_timelines: Vec<FfiPlannedScrollTimeline>,
+    scroll_timelines: Vec<ScrollTimelineSnapshot>,
     round: ClockRound,
     /// What a tick hovers the element under the pointer with, where the lane follows the pointer.
     hover: Option<hover::HoverPlan>,
@@ -87,139 +88,18 @@ pub(crate) struct ClockPlan {
     pub(super) animation_changes: u64,
 }
 
-/// A scroll timeline whose animations the ticks of a lane sample, as a rendering update sealed it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct FfiPlannedScrollTimeline {
-    /// The identity the host gave the timeline.
-    pub timeline: u64,
-    /// The unique node id of the element whose scroll node the timeline follows, or of the document for its viewport,
-    /// and whether along the vertical axis.
-    pub scroller: i64,
-    /// The style node of the element whose box scrolls, or 0 for the viewport.
-    pub scroller_element: u32,
-    pub vertical: bool,
-    /// The scroll offset the host laid out, in CSS pixels.
-    pub scroll_offset: f64,
-    /// The scroll offset at 100% progress, in CSS pixels, in the layout the host sealed the plan from, and in the
-    /// layout of the last frame a tick presented from then on.
-    pub max_scroll_offset: f64,
-    pub view: FfiPlannedViewTimeline,
-}
-
-/// What decides the progress of a view progress timeline, along its axis, in CSS pixels, in the layout the host sealed
-/// the plan from, and where a tick's layout moved them in the layout of the last frame a tick presented from then on.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FfiPlannedViewTimeline {
-    /// The style node of the timeline's subject, or 0 for a scroll progress timeline, which has none of this.
-    pub subject: u32,
-    pub scrollport_size: f64,
-    /// The insets of the view progress visibility range, at the start and at the end of the scrollport.
-    pub inset_start: f64,
-    pub inset_end: f64,
-    /// How much of those insets is a percentage of the scrollport's size. Scroll padding counts as none, whose pixels
-    /// hold until the host's next plan.
-    pub inset_start_percentage: f64,
-    pub inset_end_percentage: f64,
-    /// Where the subject's border box starts, from the start of the scrollport, and its size.
-    pub subject_offset: f64,
-    pub subject_size: f64,
-}
-
-impl FfiPlannedViewTimeline {
-    /// The scroll offsets at the start and at the end of the cover range.
-    fn cover_range(&self) -> (f64, f64) {
-        // https://drafts.csswg.org/scroll-animations-1/#valdef-animation-timeline-range-cover
-        // 0% progress represents the latest position at which the start border edge of the element's principal box
-        // coincides with the end edge of its view progress visibility range.
-        // 100% progress represents the earliest position at which the end border edge of the element's principal box
-        // coincides with the start edge of its view progress visibility range.
-        (
-            self.subject_offset - (self.scrollport_size - self.inset_end),
-            self.subject_offset + self.subject_size - self.inset_start,
-        )
-    }
-
-    /// https://drafts.csswg.org/scroll-animations-1/#view-timeline-progress
-    /// The progress, in percent, at the scroll offset `position`.
-    /// NB: The 0% and 100% positions never coincide: the host plans no such timeline, and `follow_layout` leaves one
-    ///     where they would.
-    fn progress_at(&self, position: f64) -> f64 {
-        let (cover_start, cover_end) = self.cover_range();
-        (position - cover_start) / (cover_end - cover_start) * 100.0
-    }
-}
-
-impl FfiPlannedScrollTimeline {
-    /// Where `scroll_offsets` scrolled the timeline's scroller to, or where the host laid it out without one for it, up
-    /// to the end of the scroll range: a tick's layout may have shrunk it before the compositor hears of that.
-    /// NB: A scroller that overflows towards its start, as with `direction: rtl`, scrolls to negative offsets.
-    fn position_in(&self, scroll_offsets: &[FfiScrollOffset]) -> f64 {
-        let position = scroll_offsets
-            .iter()
-            .find(|offset| offset.scroller == self.scroller)
-            .map_or(
-                self.scroll_offset,
-                |offset| {
-                    if self.vertical { offset.y } else { offset.x }
-                },
-            );
-        position.min(self.max_scroll_offset)
-    }
-
-    /// The progress, in percent, of the timeline at the scroll offset `position`.
-    fn progress_at(&self, position: f64) -> f64 {
-        if self.view.subject == 0 {
-            return position / self.max_scroll_offset * 100.0;
-        }
-        self.view.progress_at(position)
-    }
-
-    /// Has the timeline follow the layout `arena` holds, as a host's layout decides its next rendering update's
-    /// samples.
-    /// What makes the timeline inactive there leaves it where it was: the host decides that.
-    fn follow_layout(&mut self, arena: &LayoutNodeArena) {
-        let rows = arena.paintable_rows();
-        let scroller = StyleNodeID::from_raw(self.scroller_element)
-            .map_or_else(|| arena.layout_root(), |element| arena.bound_row(element));
-        let Some(overflow) = scrollable_overflow_rect(&rows, scroller) else {
-            return;
-        };
-        let content = committed_content_size(&rows, scroller);
-        let max_scroll_offset = match self.vertical {
-            true => overflow.height.to_double() - content.height.to_double(),
-            false => overflow.width.to_double() - content.width.to_double(),
-        };
-        if max_scroll_offset <= 0.0 {
-            return;
-        }
-        self.max_scroll_offset = max_scroll_offset;
-        let Some(subject) = StyleNodeID::from_raw(self.view.subject) else {
-            return;
-        };
-        let subject = arena.bound_row(subject);
-        if !rows.paintable_row_is_populated(subject) {
-            return;
-        }
-        let along = |rect: CssPixelRect| match self.vertical {
-            true => (rect.y.to_double(), rect.height.to_double()),
-            false => (rect.x.to_double(), rect.width.to_double()),
-        };
-        let mut view = self.view;
-        let (scrollport_start, scrollport_size) = along(absolute_padding_box_rect(&rows, scroller));
-        let (subject_start, subject_size) = along(absolute_border_box_rect(&rows, subject));
-        let resized_by = scrollport_size - view.scrollport_size;
-        view.scrollport_size = scrollport_size;
-        view.inset_start += view.inset_start_percentage / 100.0 * resized_by;
-        view.inset_end += view.inset_end_percentage / 100.0 * resized_by;
-        view.subject_offset = subject_start - scrollport_start;
-        view.subject_size = subject_size;
-        let (cover_start, cover_end) = view.cover_range();
-        if cover_start != cover_end {
-            self.view = view;
-        }
-    }
+/// Where `scroll_offsets` scrolled the scroller of `timeline` to, or where the host laid it out without one for it, up to
+/// the end of the scroll range: a tick's layout may have shrunk it before the compositor hears of that.
+/// NB: A scroller that overflows towards its start, as with `direction: rtl`, scrolls to negative offsets.
+fn position_in(timeline: &ScrollTimelineSnapshot, scroll_offsets: &[FfiScrollOffset]) -> f64 {
+    let scroller = &timeline.scroller;
+    let position = scroll_offsets
+        .iter()
+        .find(|offset| offset.scroller == scroller.scroll_node.node_id)
+        .map_or(scroller.scroll_offset, |offset| {
+            if scroller.vertical { offset.y } else { offset.x }
+        });
+    position.min(scroller.max_scroll_offset)
 }
 
 /// Where the compositor had scrolled the scroll node of an element, or of a document's viewport, by its unique node id,
@@ -237,7 +117,7 @@ impl ClockPlan {
         elements: Vec<StyleNodeID>,
         time_origin: f64,
         last_end: f64,
-        mut scroll_timelines: Vec<FfiPlannedScrollTimeline>,
+        mut scroll_timelines: Vec<ScrollTimelineSnapshot>,
         round: ClockRound,
         hover: Option<hover::HoverPlan>,
     ) -> Self {
@@ -258,7 +138,7 @@ impl ClockPlan {
     fn scroll_positions(&self, scroll_offsets: &[FfiScrollOffset]) -> SmallVec<[f64; 2]> {
         self.scroll_timelines
             .iter()
-            .map(|timeline| timeline.position_in(scroll_offsets))
+            .map(|timeline| position_in(timeline, scroll_offsets))
             .collect()
     }
 
@@ -324,6 +204,8 @@ pub(crate) struct Lane {
     shown: TickShownRecords,
     /// The border boxes of the plan's elements, and of those the hover restyled, in the last frame a tick presented.
     presented_border_boxes: Vec<(StyleNodeID, CssPixelRect)>,
+    /// The scroll positions in CSS pixels the last frame a tick presented was recorded with. For a test.
+    presented_scroll_offsets: Vec<(StyleNodeID, CssPixelPoint)>,
     /// The color each box the ticks showed samples in showed in that frame, as `0xAARRGGBB`. For a test.
     presented_colors: Vec<(StyleNodeID, u8, u32)>,
     /// How many compositor animations of the frame drive each box of `presented_border_boxes`, and the opacity its
@@ -356,8 +238,6 @@ pub(crate) struct Lane {
     /// Whether a move of the hover had boxes show the styles the host installed in them again in place of samples, which
     /// the tick shows again.
     samples_restored: bool,
-    /// The list a drag selection finds its caret positions in, for the frame whose items it holds.
-    selection_hit_test_list: Option<crate::painting::hit_test::HitTestList>,
     /// What a drag selection owes the rows of the fork of `::selection` styles, once a tick asked.
     selection_styles: Option<crate::css::style::drag_selection::SelectionStyles>,
     /// Where the highlight the fork holds ends, if a tick moved it.
@@ -453,9 +333,11 @@ pub(crate) struct ClockRecorder {
     pub(super) recorder: RecorderState,
     pub(super) presentation: Presentation,
     pub(super) presented: TickPresented,
-    /// The hit-test items of the frame a tick presented last. The recorder's stay those of the lane's frame, which every
-    /// tick's frame copies clean output from.
-    pub(super) presented_hit_test_items: Option<Arc<PublishedHitTestItems>>,
+    /// The structural epoch of the visual context tree of the frame on screen: the frame a tick presented last, or else
+    /// the lane's own. None once the lane left a frame to the host.
+    pub(super) structural_epoch_on_screen: Option<u64>,
+    /// The lane's frame, which it records again where the compositor scrolled to, until a tick presents another.
+    pub(super) held_frame: Option<HeldFrame>,
 }
 
 /// What the recording of a tick's frame presented.
@@ -465,7 +347,6 @@ pub(crate) enum TickPresented {
     /// The frame, which the fork takes in as its last recording.
     Frame {
         output: Arc<RecordingOutput>,
-        hit_test_list_changed: bool,
         publishes: bool,
     },
     /// Nothing: the frame renders an SVG image the recording published last did not draw, which only the host renders,
@@ -631,11 +512,14 @@ impl CommittedFrame {
         let frame = match content {
             CommittedContent::Recording { frame_inputs, inputs } => {
                 let viewport = frame_inputs.viewport;
-                let Some(frozen) = freeze_recording_frame(state.arena_mut(), frame_inputs) else {
+                let Some(mut frozen) = freeze_recording_frame(state.arena_mut(), frame_inputs) else {
                     relay.land(RecordingAnswer::nothing_recorded(recorder, Some(presentation)));
                     return;
                 };
                 let inputs = inputs.for_frame(frozen.tree_inputs, frozen.root_background_source);
+                if !inputs.records_whole_document && !inputs.records_without_visual_contexts {
+                    frozen.held = held_for_lane(state, &frozen.frame, viewport);
+                }
                 SampledFrame::new(
                     &turn,
                     CommittedSample::Recorded(RecordedFrame {
@@ -670,6 +554,21 @@ impl CommittedFrame {
     }
 }
 
+/// The frame the lane of a committed frame keeps, to record it again where the compositor scrolled to while the host is
+/// busy, or none where a lease on the style records its rows name would not keep all it reads.
+fn held_for_lane(state: &mut RenderState, frame: &PublishedFrame, viewport: NodeSlotId) -> Option<HeldFrame> {
+    if frame.paint_state().visual_context_tree.is_none()
+        || state.engine_ref().has_animation_overlay_records()
+        || state.arena_mut().names_uninstalled_style_records()
+    {
+        return None;
+    }
+    let style_records = state
+        .engine_mut()
+        .lease_hover_frame_style_records(frame.paint_nodes().clone());
+    Some(frame.held(viewport, style_records))
+}
+
 /// What the lane of a document's presented frame does, as the host reads it.
 #[repr(u8)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -696,6 +595,9 @@ pub struct ClockTicks {
     latest: AtomicI64,
     /// Where the compositor had scrolled to at the latest tick handed, until the tick that runs next takes it.
     scroll_offsets: Mutex<Option<Vec<FfiScrollOffset>>>,
+    /// Where the compositor scrolled to past what the display list it shows holds, until the lane records its frame
+    /// there.
+    scrolled_past_display_list: Mutex<Option<Vec<FfiScrollOffset>>>,
     /// Whether a tick is queued.
     queued: AtomicBool,
     /// What the lanes do, as the render owner published it last.
@@ -719,6 +621,7 @@ pub struct ClockTicks {
 #[derive(Default)]
 struct PresentedBoxes {
     border_boxes: Vec<(StyleNodeID, CssPixelRect)>,
+    scroll_offsets: Vec<(StyleNodeID, CssPixelPoint)>,
     colors: Vec<(StyleNodeID, u8, u32)>,
     compositor_animations: Vec<(StyleNodeID, u32, f32)>,
 }
@@ -757,6 +660,7 @@ impl ClockTicks {
             document,
             latest: AtomicI64::new(i64::MIN),
             scroll_offsets: Mutex::default(),
+            scrolled_past_display_list: Mutex::default(),
             queued: AtomicBool::new(false),
             published: Mutex::default(),
             animations_held: AtomicBool::new(true),
@@ -802,6 +706,49 @@ impl ClockTicks {
         let ticks = Arc::clone(self);
         super::post_to_render_side(move || lane::tick(&ticks));
         true
+    }
+
+    /// Hands the lane where the compositor scrolled to past what the display list it shows holds, for the lane to record
+    /// its frame there beside a task. Beside an idle event loop the host's rendering update records it.
+    pub(super) fn display_list_coverage_runs_out(self: &Arc<Self>, scroll_offsets: Vec<FfiScrollOffset>) {
+        if self.animations_held.load(Ordering::Relaxed) {
+            return;
+        }
+        let already_asked = self
+            .scrolled_past_display_list
+            .lock()
+            .expect("scrolled past display list")
+            .replace(scroll_offsets)
+            .is_some();
+        if already_asked {
+            return;
+        }
+        let ticks = Arc::clone(self);
+        super::post_to_render_side(move || lane::record_where_scrolled(&ticks));
+    }
+
+    /// Where the compositor scrolled to past what the display list it shows holds, by the identity of each scroll
+    /// container's node, if it said so since this was asked last.
+    pub(super) fn take_scrolled_past_display_list(&self) -> Option<Vec<(i64, CssPixelPoint)>> {
+        let scroll_offsets = self
+            .scrolled_past_display_list
+            .lock()
+            .expect("scrolled past display list")
+            .take()?;
+        Some(
+            scroll_offsets
+                .iter()
+                .map(|offset| {
+                    (
+                        offset.scroller,
+                        CssPixelPoint::new(
+                            CssPixels::nearest_value_for(offset.x),
+                            CssPixels::nearest_value_for(offset.y),
+                        ),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// Hands the lane where the pointer went, which the next tick hovers, and answers what the lane wants next.
@@ -923,6 +870,15 @@ impl ClockTicks {
             .border_boxes
             .iter()
             .find_map(|&(presented, rect)| (presented == element).then_some(rect))
+    }
+
+    /// The scroll position of `element` the last frame a tick presented was recorded with, in CSS pixels.
+    pub(super) fn presented_scroll_offset(&self, element: StyleNodeID) -> Option<CssPixelPoint> {
+        let presented = self.presented_boxes.lock().expect("presented boxes");
+        presented
+            .scroll_offsets
+            .iter()
+            .find_map(|&(presented, offset)| (presented == element).then_some(offset))
     }
 
     /// The properties compositor animations drove on the box of `element` in the last frame a tick presented, one bit
@@ -1054,7 +1010,7 @@ impl Lane {
                 if let Some(host_style) = arena.install_sample(row, restyled, crate::layout::SampleKind::Animation)? {
                     self.ticked.push((row, host_style));
                 }
-                arena.push_paint_damage_for_repaint(row, PaintDamage::ALL_PRODUCERS);
+                arena.note_paint_change_for_repaint(row, RowPaintChange::EVERYTHING_IT_PAINTS);
             }
         }
         self.mark_all_for_tree_build(state, rebuilt)
@@ -1228,7 +1184,7 @@ fn restore_samples_for_build(
     let mut held = held.into_iter();
     for (row, host_style) in ticked.extract_if(.., |_| held.next().expect("each ticked row was asked once")) {
         arena.restore_host_style(row, host_style, crate::layout::StyleRelayout::ByLayoutAffectingGroups);
-        arena.push_paint_damage_for_repaint(row, PaintDamage::ALL_PRODUCERS);
+        arena.note_paint_change_for_repaint(row, RowPaintChange::EVERYTHING_IT_PAINTS);
     }
     Ok(())
 }
@@ -1291,6 +1247,7 @@ impl Lane {
             restyles_built_again: Vec::new(),
             shown: TickShownRecords::default(),
             presented_border_boxes: Vec::new(),
+            presented_scroll_offsets: Vec::new(),
             presented_colors: Vec::new(),
             presented_compositor_animations: Vec::new(),
             scroll_offsets: Vec::new(),
@@ -1304,7 +1261,6 @@ impl Lane {
             hovered: hover::LaneHover::default(),
             unshown_move: None,
             samples_restored: false,
-            selection_hit_test_list: None,
             selection_styles: None,
             selection_focus_shown: None,
         }
@@ -1363,9 +1319,6 @@ impl Lane {
         self.shown_at = f64::NEG_INFINITY;
         self.selection_focus_shown = None;
         self.selection_styles = None;
-        if plan.hover.as_ref().is_none_or(|hover| hover.selection_drag().is_none()) {
-            self.selection_hit_test_list = None;
-        }
         self.replan_host_effects(&plan.elements);
         self.plan = plan;
     }
@@ -1379,6 +1332,25 @@ impl Lane {
         } else {
             FfiClockLaneState::Ticking
         }
+    }
+
+    /// Has the Paint thread record the lane's held frame where `scrolled` says the compositor scrolled to, and present
+    /// it, while no tick presented a frame of the lane.
+    pub(super) fn record_where_scrolled(&mut self, scrolled: Vec<(i64, CssPixelPoint)>) {
+        if self.presented_a_tick {
+            return;
+        }
+        let clock_recorder = self.recording.0.take(WaitsForTickRecording(()));
+        if clock_recorder.held_frame.is_none() {
+            self.recording = TickRecording(Riding::landed(clock_recorder));
+            return;
+        }
+        let turn = SamplingTurn(());
+        let scrolled = SampledFrame::new(&turn, scrolled);
+        self.recording = TickRecording(crate::paint_stage::ride_presenting(
+            scrolled,
+            move |scrolled, presenting| clock_recorder.record_where_scrolled(scrolled, presenting),
+        ));
     }
 
     /// Samples the plan's animations at the timestamp of `frame_time_nanoseconds` and where the compositor has scrolled
@@ -1634,7 +1606,7 @@ impl Lane {
                     Ok(host_style) => self.ticked.extend(host_style.map(|host_style| (row, host_style))),
                     Err(_) => shown = Err(Park("a rebuilt box takes no restyle")),
                 }
-                arena.push_paint_damage_for_repaint(row, PaintDamage::ALL_PRODUCERS);
+                arena.note_paint_change_for_repaint(row, RowPaintChange::EVERYTHING_IT_PAINTS);
             }
             arena.with_style_engine(|engine| engine.unpin_layout_style_record(record));
         }
@@ -1708,6 +1680,17 @@ impl Lane {
                         .then(|| (element, absolute_border_box_rect(&rows, row)))
                 }),
         );
+        self.presented_scroll_offsets.clear();
+        let scroll_state = &arena.paint_state().visual_context.scroll_state;
+        self.presented_scroll_offsets
+            .extend(scroll_state.states().iter().enumerate().filter_map(|(slot, scroll)| {
+                if scroll.is_sticky {
+                    return None;
+                }
+                let element = arena.dom_node_style_node(scroll.paintable)?;
+                let offset = scroll_state.own_offset(slot);
+                Some((element, CssPixelPoint::new(-offset.x, -offset.y)))
+            }));
         self.presented_compositor_animations.clear();
         if let Some(tree) = arena.paint_state().visual_context.tree.as_deref() {
             self.presented_compositor_animations
@@ -1777,28 +1760,35 @@ fn freeze_tick_frame(
     clock_recorder: &mut ClockRecorder,
 ) -> Result<(FrozenFrame, RecordingInputs, Option<ClockTickVisualContexts>), Park> {
     let ClockRecorder {
-        recorder, presented, ..
+        recorder,
+        presentation,
+        presented,
+        ..
     } = clock_recorder;
     match std::mem::replace(presented, TickPresented::Nothing) {
         TickPresented::Nothing => {}
-        TickPresented::Frame {
-            output,
-            hit_test_list_changed,
-            publishes,
-        } => {
-            take_in_recording(arena, output, hit_test_list_changed, publishes);
-        }
+        TickPresented::Frame { output, publishes } => take_in_recording(arena, output, publishes),
         TickPresented::LeftToHost => return Err(Park("the host presents the frame")),
     }
     let viewport = arena.layout_root();
     if arena.paint_state().trace_recordings {
         return Err(Park("a trace reads the recording"));
     }
+    // NB: A lane that goes on from the state past a rendering update that presented no frame forks the tree as the host
+    //     left it. The host may have given that tree another structure without presenting it, as a hit test or a
+    //     rendering update that paints nothing does, and the tick's update of the tree only tells the structures of the
+    //     fork apart, not that of the fork and the tree the lane's frames are sealed to go with.
+    if presentation.visual_context_tree_structural_epoch()
+        != Some(arena.paint_state().visual_context.structural_epoch())
+    {
+        return Err(Park("visual contexts the frame does not show"));
+    }
     let visual_contexts = prepare_for_clock_tick(arena, viewport)?;
-    // A tick's frame copies from the lane's own, and its damage stays: the whole document would record again on every tick.
-    if arena.paint_damage_covers_everything()
-        || arena.scroll_metadata_damaged_everywhere()
-        || recorder.published_recording.is_none()
+    // A tick's frame reuses from the lane's own, where the whole document would record again on every tick.
+    if recorder
+        .published_recording
+        .as_ref()
+        .is_none_or(|published| arena.everything_paints_anew_since(published.recorded_as_of))
     {
         return Err(Park("the whole document records again"));
     }
@@ -1814,10 +1804,6 @@ fn freeze_tick_frame(
             .published_recording
             .as_ref()
             .map(|recording| recording.root_background_canvas_rect),
-        hit_test_item_capacity_hint: recorder
-            .published_hit_test_items
-            .as_ref()
-            .map_or(0, |published| published.items.len()),
     };
     let Some(frozen) = freeze_recording_frame(arena, frame_inputs) else {
         recorder.published_inputs = Some(inputs);
@@ -1831,8 +1817,9 @@ impl ClockRecorder {
     /// Paint thread. Only the host renders an SVG image: the frame draws those the recording published last drew, as the
     /// host rendered them for it, and leaves the frame to the host where it draws another.
     fn record(mut self, frame: SampledFrame<RecordedFrame>, presenting: &mut Presenting) -> Self {
-        debug_assert!(self.recorder.paint_order_tree.is_reader());
-        if !self.recorder.paint_order_tree.reads_current_tree() {
+        debug_assert!(self.recorder.published_recording_count.is_of_a_fork());
+        self.held_frame = None;
+        if !self.recorder.published_recording_count.is_current() {
             self.leave_frame_to_host();
             return self;
         }
@@ -1866,19 +1853,59 @@ impl ClockRecorder {
             ),
             None => present(&mut self.presentation, pending, &self.recorder, presenting),
         };
-        self.presented_hit_test_items = Some(output.published_hit_test_items());
+        self.structural_epoch_on_screen = Some(output.recorded_structural_epoch);
         self.presented = TickPresented::Frame {
-            output: output.output,
-            hit_test_list_changed: true,
+            output,
             publishes: false,
         };
         self
     }
 
-    /// Leaves the frame to the host, which a lane that presents no other frame finds no more items to hit test.
+    /// Records the lane's held frame again with its scroll containers where `scrolled` says the compositor scrolled them
+    /// to, by the identity of their nodes, and presents it, on the Paint thread. The recording places its window there
+    /// and copies what the lane's last recording holds of it. Nothing is presented where the host published since, or
+    /// where the frame draws an SVG image the host did not render for the lane's last recording.
+    fn record_where_scrolled(
+        mut self,
+        scrolled: SampledFrame<Vec<(i64, CssPixelPoint)>>,
+        presenting: &mut Presenting,
+    ) -> Self {
+        if !self.recorder.published_recording_count.is_current() {
+            return self;
+        }
+        let (Some(held), Some(inputs)) = (self.held_frame.as_ref(), self.recorder.published_inputs.clone()) else {
+            return self;
+        };
+        let SampledFrame(scrolled) = scrolled;
+        let viewport = held.viewport();
+        let frame = held.frame_where_scrolled(&scrolled);
+        let (pending, _) = record_frame(frame, &mut self.recorder, viewport, false, inputs);
+        let output = if renders_vector_images(&pending) {
+            let Some(vector_images) = published_vector_image_records(&pending, &self.recorder) else {
+                return self;
+            };
+            present_with_vector_images(
+                &mut self.presentation,
+                pending,
+                &self.recorder,
+                presenting,
+                &vector_images,
+            )
+        } else {
+            present(&mut self.presentation, pending, &self.recorder, presenting)
+        };
+        self.structural_epoch_on_screen = Some(output.recorded_structural_epoch);
+        self.recorder.published_recording = Some(Arc::clone(&output));
+        self.presented = TickPresented::Frame {
+            output,
+            publishes: false,
+        };
+        self
+    }
+
+    /// Leaves the frame to the host, whose frame on screen a lane that presents no other frame cannot hit test.
     fn leave_frame_to_host(&mut self) {
-        self.recorder.published_hit_test_items = None;
-        self.presented_hit_test_items = None;
+        self.structural_epoch_on_screen = None;
         self.presented = TickPresented::LeftToHost;
     }
 }
@@ -2150,6 +2177,24 @@ pub extern "C" fn document_host_presented_opacity(host: &DocumentHost, element: 
         return false;
     };
     *opacity = presented;
+    true
+}
+
+/// Writes the scroll position of `element` the last frame a tick presented was recorded with to `offset`, in CSS
+/// pixels, and answers whether that frame had a scroll node for the element. For a test.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_presented_scroll_offset(
+    host: &DocumentHost,
+    element: u32,
+    offset: &mut FfiCssPixelPoint,
+) -> bool {
+    super::wait_for_render_side();
+    let Some(presented) =
+        StyleNodeID::from_raw(element).and_then(|element| host.clock_ticks().presented_scroll_offset(element))
+    else {
+        return false;
+    };
+    *offset = presented.into();
     true
 }
 

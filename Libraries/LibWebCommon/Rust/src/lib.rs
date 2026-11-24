@@ -19,4 +19,5 @@ pub mod page_appearance;
 pub mod page_appearance_ffi;
 pub mod fetch;
 pub mod html;
+pub mod infra;
 pub mod mime_sniff;

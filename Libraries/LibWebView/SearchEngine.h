@@ -55,6 +55,10 @@ struct SearchEngine {
 
     String name;
     String query_url;
+    // The flat upstream shape; `suggestions` below is the fork's format-aware model. The query-URL method accepts
+    // either, and `suggestions_url` must stay right after `query_url` for designated initializers that skip the
+    // fork-only fields.
+    Optional<String> suggestions_url {};
     Optional<SearchSuggestions> suggestions {};
 
     // Stable persistent identity. Built-in IDs are fixed; custom IDs are generated once and survive edits/renames.
@@ -73,6 +77,7 @@ struct ResolvedSearchQuery {
     SearchEngine engine;
     String query;
     bool used_nickname { false };
+};
 };
 
 WEBVIEW_API ReadonlySpan<SearchEngine> builtin_search_engines();

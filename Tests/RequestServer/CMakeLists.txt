@@ -7,6 +7,8 @@ set(TEST_SOURCES
     TestContentCodingRetry.cpp
     TestCookieResponses.cpp
     TestDiskCacheWaiters.cpp
+    TestNetworkUsage.cpp
+    TestProxyHostResolution.cpp
     TestRequestTimingInfo.cpp
     ${LADYBIRD_SOURCE_DIR}/Services/RequestServer/AIA.cpp
 )

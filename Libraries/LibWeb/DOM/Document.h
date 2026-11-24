@@ -27,8 +27,10 @@
 #include <LibCompositing/Scrolling/AsyncScrollingState.h>
 #include <LibCore/Forward.h>
 #include <LibCore/SharedVersion.h>
+#include <LibGC/Weak.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibGfx/Point.h>
+#include <LibHTTP/Cache/CacheMode.h>
 #include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
@@ -75,7 +77,6 @@
 #include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
-#include <LibWeb/XPath/EvaluateResult.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
@@ -90,6 +91,14 @@ namespace Web {
 
 class HoverLinkReporter;
 struct RenderingStats;
+
+}
+
+namespace Web::Animations::RustFFI {
+
+struct DocumentAnimations;
+struct FfiNamedTimelinesHost;
+struct FfiPendingAnimationEvent;
 
 }
 
@@ -118,6 +127,12 @@ class DocumentCosmeticRuntime;
 
 }
 
+namespace Web::Painting {
+
+struct DisplayListDumpOptions;
+
+}
+
 namespace Web::DOM {
 
 struct MutationObserverOptions;
@@ -128,6 +143,7 @@ enum class TemporaryDocumentForFragmentParsing : u8 {
 };
 
 struct AdoptedStyleSheetsAccess;
+struct CompositorAnimationUpdatePass;
 
 enum class QuirksMode {
     No,
@@ -207,6 +223,7 @@ enum class InvalidateLayoutTreeReason {
     X(EventHandlerShowContextMenu, false)           \
     X(EventHandlerTargetNodeAtPosition, false)      \
     X(FontFaceSetReady, false)                      \
+    X(HTMLEmbedElement, false)                      \
     X(HTMLElementGetTheTextSteps, false)            \
     X(HTMLElementOffsetHeight, true)                \
     X(HTMLElementOffsetLeft, true)                  \
@@ -353,7 +370,9 @@ public:
     [[nodiscard]] static GC::Ref<Document> create(Page&, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url = URL::about_blank());
     [[nodiscard]] static GC::Ref<Document> create_for_constructor(JS::Object&);
     [[nodiscard]] static GC::Ref<Document> create_for_fragment_parsing(Page&, GC::Ref<EventTarget> relevant_global_event_target);
-    virtual ~Document() override;
+    // NB: The animations of the document die when it is swept, not when it is finalized, so that the finalizer of
+    //     another dead cell can still reach them.
+    GC_ALLOW_CELL_DESTRUCTOR virtual ~Document() override;
 
     u64 form_controls_version() const { return m_form_controls_version; }
     void bump_form_controls_version() { ++m_form_controls_version; }
@@ -695,17 +714,14 @@ public:
     void update_style_and_layout_once(Layout::BegunRead const&, UpdateLayoutReason, ThrottledAnimationSamplingScope);
     void update_layout_if_needed_for_node(Node const&, UpdateLayoutReason);
     [[nodiscard]] bool layout_is_up_to_date() const;
+    // Whether anything the document's style depends on may have moved since its last style update.
+    [[nodiscard]] bool has_style_work(Layout::BegunRead const&) const;
     [[nodiscard]] bool layout_is_known_stale() const;
     void clear_devtools_layout_inspection_data();
     void sample_animation_effects_needing_style_update();
     void update_style_computer_viewport_rect();
     bool needs_animated_style_update() const { return m_needs_animated_style_update; }
-    void clear_needs_animated_style_update()
-    {
-        m_needs_animated_style_update = false;
-        m_effects_needing_animated_style_update.clear();
-        m_effects_needing_animated_style_update_after_current_update.clear();
-    }
+    void clear_needs_animated_style_update();
     void set_cursor_may_be_stale() { m_cursor_may_be_stale = true; }
     [[nodiscard]] bool take_cursor_may_be_stale() { return exchange(m_cursor_may_be_stale, false); }
     [[nodiscard]] bool is_running_update_layout() const;
@@ -987,19 +1003,23 @@ public:
     void set_text_directive_user_activation(bool value) { m_text_directive_user_activation = value; }
     bool browsing_context_group_has_multiple_contexts() const;
     bool browsing_context_group_has_remote_contexts() const { return m_browsing_context_group_has_remote_contexts; }
-    void set_browsing_context_group_has_remote_contexts(bool value) { m_browsing_context_group_has_remote_contexts = value; }
 
-    // AD-HOC: Whether this document is still loading after a navigation that bypassed the HTTP cache: a reload that
-    //         bypasses it, or a child navigable's navigation while its container document loaded that way. Until it
-    //         has completely loaded, the requests it makes without a cache mode of their own bypass the cache too.
-    bool is_loading_bypassing_cache() const { return m_navigation_bypassed_cache && !is_completely_loaded(); }
+    // AD-HOC: The cache mode of the navigation that created this document, if that was a navigation that bypassed the
+    //         HTTP cache ("reload") or one that used it without revalidation ("force-cache"): a reload that bypasses
+    //         the cache, a history traversal, or a child navigable's navigation while its container document loaded
+    //         that way. Until the document has completely loaded, the requests it makes without a cache mode of their
+    //         own use this cache mode too. Otherwise, this is "default".
+    HTTP::CacheMode cache_mode_while_loading() const { return is_completely_loaded() ? HTTP::CacheMode::Default : m_navigation_cache_mode; }
+
+    // Reports the state of the containers of this document's child navigables to the UI process, which forwards it to
+    // the processes that host child navigables whose documents are in another process.
+    void report_container_state_of_child_navigables();
 
     GC::Ptr<Element> current_script() const { return m_current_script; }
     Variant<GC::Ref<HTML::HTMLScriptElement>, GC::Ref<SVG::SVGScriptElement>, Empty> current_script_for_bindings() const;
     void set_current_script(Badge<HTML::HTMLOrSVGScriptElement>, GC::Ptr<Element> script) { m_current_script = move(script); }
     static constexpr size_t current_script_offset() { return offsetof(Document, m_current_script); }
 
-    u32 ignore_destructive_writes_counter() const { return m_ignore_destructive_writes_counter; }
     void increment_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter++; }
     void decrement_ignore_destructive_writes_counter() { m_ignore_destructive_writes_counter--; }
 
@@ -1059,7 +1079,7 @@ public:
     void update_the_visibility_state(HTML::VisibilityState);
 
     void run_the_resize_steps();
-    void run_the_scroll_steps();
+    void run_the_scroll_steps(double frame_timestamp);
 
     u32 increment_video_frame_request_callback_identifier() { return ++m_video_frame_request_callback_identifier; }
     void run_the_video_frame_request_callbacks(double now);
@@ -1302,6 +1322,11 @@ public:
         Yes,
     };
     WebIDL::ExceptionOr<bool> exec_command(Utf16FlyString const& command, bool show_ui, TrustedTypes::TrustedHTMLOrString const& value);
+
+    // Whether the user changed the value of a text control or the content of an editing host in this document, which
+    // they would lose if the document were unloaded without asking them.
+    bool had_user_edits() const { return m_had_user_edits; }
+    void did_make_user_edit();
     WebIDL::ExceptionOr<bool> exec_command_internal(Utf16FlyString const& command, bool show_ui, Utf16View value, DispatchInputEvent, Optional<Utf16FlyString> const& user_input_type = {}, GC::Ptr<StaticRange> deletion_range = nullptr, GC::Ptr<DocumentFragment> pasted_fragment = nullptr);
     WebIDL::ExceptionOr<bool> query_command_enabled(Utf16FlyString const& command);
     WebIDL::ExceptionOr<bool> query_command_indeterm(Utf16FlyString const& command);
@@ -1386,7 +1411,6 @@ public:
     bool accessibility_caches_bypassed() const { return m_accessibility_caches_bypassed; }
     // For tests: each node whose kept data differs from what computing it again gives.
     Vector<String> cached_accessibility_record_mismatches();
-    size_t cached_accessible_text_count() const { return m_cached_accessible_text.size(); }
     // For tests: each cached name or description that differs from what computing it again gives.
     Vector<String> cached_accessible_text_mismatches();
 
@@ -1428,6 +1452,11 @@ public:
     void stop_intersection_observing_a_lazy_loading_element(Element&);
     void process_lazy_load_intersection_observer_entries(ReadonlySpan<GC::Ref<IntersectionObserver::IntersectionObserverEntry>>);
 
+    void start_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
+    void stop_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
+    // Whether the last update of intersection observations found the video near enough to the viewport to be shown.
+    bool video_intersects_viewport(HTML::HTMLVideoElement const&) const;
+
     void shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::HTMLMetaElement const> meta_element = nullptr);
 
     struct TopOfTheDocument { };
@@ -1452,21 +1481,23 @@ public:
 
     void restore_the_history_object_state(NonnullRefPtr<HTML::SessionHistoryEntry> entry);
 
-    GC::Ref<Animations::DocumentTimeline> timeline();
+    // https://www.w3.org/TR/web-animations-1/#dom-document-timeline
+    Animations::TimelineView timeline();
 
     // The scroll progress timelines and view progress timelines the elements of the document declare by name.
     Animations::NamedTimelines& named_timelines();
+    // Looks the named timeline each CSS animation that follows one looks up again, answering whether that changed the
+    // timeline of any.
+    bool update_named_timelines_of_animations(Animations::RustFFI::FfiNamedTimelinesHost const&);
     bool has_named_timelines() const { return m_named_timelines != nullptr; }
     // Moves on whenever the timelines an element declares by name, or the timeline names it scopes, may have changed.
     u64 timeline_declarations_generation() const { return m_timeline_declarations_generation; }
     void did_change_timeline_declarations() { ++m_timeline_declarations_generation; }
     auto const& last_animation_frame_timestamp() const { return m_last_animation_frame_timestamp; }
 
-    void associate_with_timeline(GC::Ref<Animations::AnimationTimeline>);
-    void disassociate_with_timeline(GC::Ref<Animations::AnimationTimeline>);
-    void associate_with_animation(GC::Ref<Animations::Animation>);
-    void disassociate_with_animation(GC::Ref<Animations::Animation>);
-    bool has_associated_animations() const { return !m_associated_animations.is_empty(); }
+    // What the document knows of the animations associated with its elements.
+    Animations::RustFFI::DocumentAnimations& document_animations() const { return *m_animations; }
+    bool has_associated_animations() const;
     // Negative where `first` comes before `second` in tree order and positive where it comes after, for sorting
     // animations by composite order. Two distinct elements of this document take no walk of their siblings once a tree
     // has been asked about often enough, so that sorting many sibling elements is not quadratic in them per comparison.
@@ -1475,23 +1506,17 @@ public:
     // version stand.
     void keep_element_tree_positions_across_attribute_change(u64 version_before);
 
-    struct PendingAnimationEvent {
-        GC::Ref<DOM::Event> event;
-        GC::Ref<Animations::Animation> animation;
-        GC::Ref<DOM::EventTarget> target;
-        Optional<double> scheduled_event_time;
-
-        void visit_edges(GC::Cell::Visitor&) const;
-    };
-    void append_pending_animation_event(PendingAnimationEvent const&);
+    // https://www.w3.org/TR/web-animations-1/#pending-animation-event-queue
+    // Appends an event of `animation` to the document's pending animation event queue, which holds what the event is
+    // and creates it only as the document dispatches it.
+    void append_pending_animation_event(Animations::AnimationRef const& animation, Animations::RustFFI::FfiPendingAnimationEvent const&);
     void update_animations_and_send_events(double timestamp);
     void prepare_to_observe_css_animation_events();
     void update_compositor_animations(Layout::BegunRead const& read);
-    void dispatch_events_for_animation_if_necessary(GC::Ref<Animations::Animation>);
     void remove_replaced_animations();
 
-    WebIDL::ExceptionOr<GC::RootVector<GC::Ref<Animations::Animation>>> get_animations();
-    HashTable<GC::Ref<Animations::AnimationTimeline>> const& associated_animation_timelines() const { return m_associated_animation_timelines; }
+    // https://www.w3.org/TR/web-animations-1/#timeline-associated-with-a-document
+    Vector<Animations::TimelineView> associated_animation_timelines() const;
     void begin_smil_time_container_once_loaded(SVG::SMILTimeContainer&);
     void schedule_svg_referenced_motion_path_update(SVG::SVGAnimateMotionElement&);
 
@@ -1528,7 +1553,7 @@ public:
     GC::RootVector<GC::Ref<Element>> elements_from_point(double x, double y);
     GC::Ptr<Element const> scrolling_element() const;
 
-    void set_needs_animated_style_update(Animations::KeyframeEffect&);
+    void set_needs_animated_style_update(Animations::EffectRef const&);
 
     // What the style updates of the document measured, for the style update capture tools, and how often a style
     // update stopped at its pass guard.
@@ -1662,6 +1687,9 @@ public:
     [[nodiscard]] bool is_at_style_stabilization_bound(Layout::BegunRead const& read) const;
     // How many times an element's animated custom properties moved in this style stabilization epoch, counting this one.
     [[nodiscard]] u64 note_animated_custom_properties_moved_in_stabilization_epoch(CSS::StyleNodeID);
+    // Whether the dependents of a size container whose box moved are computed again, as they are for its first few
+    // moves in a style stabilization epoch.
+    [[nodiscard]] bool note_size_container_moved_in_stabilization_epoch(CSS::StyleNodeID);
     void end_style_stabilization_epoch();
     void note_style_stabilization_has_style_reactions()
     {
@@ -1714,12 +1742,11 @@ public:
     // Commits the navigable's next frame, a recording of the document, to the render owner, which presents it with
     // `presentation` beside the event loop.
     Painting::DisplayListRecording commit_display_list_recording(Layout::BegunRead const& read, HTML::PaintConfig, Compositor::FlightPresentation&& presentation);
-    void finish_display_list_recording(Layout::BegunRead const& read, Painting::DisplayListRecording const&, Painting::HitTestListStands = Painting::HitTestListStands::Yes);
-    // Takes in the hit-test list `recording` made, read in `hit_test_list_read`, where that still stands for the
-    // document's boxes. Where none does, nothing is read.
-    Painting::HitTestListAdoption adopt_published_recording(Optional<Layout::BegunRead const&> hit_test_list_read, Painting::DisplayListRecording const&);
-    // Indicates whether a query of the hit test list would require a synchronous update to it.
-    [[nodiscard]] bool hit_test_display_list_is_current(Layout::BegunRead const& read);
+    void finish_display_list_recording(Layout::BegunRead const& read, Painting::DisplayListRecording const&, Painting::HitTestItemsStand = Painting::HitTestItemsStand::Yes);
+    // Takes note of the hit-test items of the frame `recording` made, where they still stand for the document's boxes.
+    Painting::HitTestItemsAdoption adopt_published_recording(Painting::HitTestItemsStand, Painting::DisplayListRecording const&);
+    // Whether the frame the document adopted last still places what can be hit as the document's rows do.
+    [[nodiscard]] bool hit_test_items_on_screen_are_current(Layout::BegunRead const& read);
     // Where a visual animation sample time is given, the hit test reads the compositor's animations at that time, as a
     // frame of the compositor's shows them.
     Optional<Painting::HitTestQuery> prepare_hit_test_query(Layout::BegunRead const& read, Optional<i64> visual_animation_sample_time_nanoseconds = {});
@@ -1735,7 +1762,7 @@ public:
     RenderingStats& ensure_rendering_stats() const;
 
     void set_needs_to_record_display_list();
-    void set_needs_to_record_display_list_keeping_hit_test_display_list();
+    void set_needs_to_record_display_list_keeping_hit_test_items_on_screen();
 
     Unicode::Segmenter& grapheme_segmenter() const;
     Unicode::Segmenter& line_segmenter() const;
@@ -1878,7 +1905,7 @@ public:
     auto const& script_blocking_style_sheet_set() const { return m_script_blocking_style_sheet_set; }
     void remove_from_script_blocking_style_sheet_set(Element&);
 
-    Utf16String dump_display_list();
+    Utf16String dump_display_list(Painting::DisplayListDumpOptions const&);
     Utf16String dump_stacking_context_tree();
 
     // https://www.w3.org/TR/css-properties-values-api-1/#dom-window-registeredpropertyset-slot
@@ -1928,6 +1955,8 @@ protected:
     void initialize_document();
 
 private:
+    bool script_edits_for_the_user() const;
+
     bool update_is_fully_active() const;
     bool compute_is_fully_active() const;
 
@@ -1945,6 +1974,7 @@ private:
 
     void did_add_supported_property_name();
     friend struct AdoptedStyleSheetsAccess;
+    friend struct CompositorAnimationUpdatePass;
 
     void republish_svg_patterns_inheriting_from(Utf16FlyString const& id, HashTable<SVG::SVGPatternElement const*>& republished);
 
@@ -1952,6 +1982,9 @@ private:
     void service_compositor_animation_wakeup(double timestamp);
 
     void drain_style_update_that_flew(Layout::BegunRead const&);
+    // Sets the effects whose animated style the next animated style update samples aside, and back again.
+    void set_aside_effects_needing_animated_style_update();
+    void restore_effects_needing_animated_style_update();
 
     GC::Ref<WebIDL::ObservableArray> adopted_style_sheets() const;
 
@@ -2001,8 +2034,6 @@ private:
     void queue_an_intersection_observer_entry(IntersectionObserver::IntersectionObserver&, HighResolutionTime::DOMHighResTimeStamp time, GC::Ref<Geometry::DOMRectReadOnly> root_bounds, GC::Ref<Geometry::DOMRectReadOnly> bounding_client_rect, GC::Ref<Geometry::DOMRectReadOnly> intersection_rect, bool is_intersecting, double intersection_ratio, GC::Ref<Element> target);
 
     Element* find_a_potential_indicated_element(Utf16View fragment) const;
-
-    void dispatch_events_for_transition(GC::Ref<CSS::CSSTransition>);
 
     template<typename GetNotifier, typename... Args>
     void notify_each_document_observer(GetNotifier&& get_notifier, Args&&... args)
@@ -2174,6 +2205,7 @@ private:
 
     HashMap<CSS::StyleNodeID, u64> m_animated_custom_property_changes_in_stabilization_epoch;
     u64 m_animated_custom_property_moves_in_stabilization_epoch { 0 };
+    HashMap<CSS::StyleNodeID, u64> m_size_container_moves_in_stabilization_epoch;
     bool m_created_for_appropriate_template_contents { false };
     GC::Ptr<Document> m_associated_inert_template_document;
     GC::Ptr<Document> m_appropriate_template_contents_owner_document;
@@ -2205,7 +2237,7 @@ private:
     // Each Document has a text directive user activation, which is a boolean, initially false.
     bool m_text_directive_user_activation { false };
     bool m_browsing_context_group_has_remote_contexts { false };
-    bool m_navigation_bypassed_cache { false };
+    HTTP::CacheMode m_navigation_cache_mode { HTTP::CacheMode::Default };
     GC::Ptr<Element> m_current_script;
 
     u32 m_ignore_destructive_writes_counter { 0 };
@@ -2280,8 +2312,6 @@ private:
     bool m_needs_animated_style_update { false };
     bool m_cursor_may_be_stale { false };
     bool m_reads_layout_as_it_flew { false };
-    GC::WeakHashSet<Animations::KeyframeEffect> m_effects_needing_animated_style_update;
-    GC::WeakHashSet<Animations::KeyframeEffect> m_effects_needing_animated_style_update_after_current_update;
     bool m_is_updating_animated_style { false };
     bool m_has_throttled_animation_style_update { false };
     bool m_needs_throttled_animation_style_update_check { false };
@@ -2448,6 +2478,8 @@ private:
     // Each Document has a lazy load intersection observer, initially set to null but can be set to an IntersectionObserver instance.
     GC::Ptr<IntersectionObserver::IntersectionObserver> m_lazy_load_intersection_observer;
 
+    GC::Ptr<IntersectionObserver::IntersectionObserver> m_video_viewport_intersection_observer;
+
     Vector<GC::Weak<ResizeObserver::ResizeObserver>> m_resize_observers;
 
     ShadowRoot::DocumentSlotAssignmentList m_shadow_roots_needing_slot_assignment;
@@ -2481,14 +2513,14 @@ private:
     //     most url() values are.
     HashMap<CSS::ImageStyleValueResourceKey, OwnPtr<CSS::ImageStyleValueResource>> m_css_image_resources_with_request_url_modifiers;
 
-    // https://www.w3.org/TR/web-animations-1/#timeline-associated-with-a-document
-    HashTable<GC::Ref<Animations::AnimationTimeline>> m_associated_animation_timelines;
     Vector<GC::Ref<SVG::SMILTimeContainer>> m_smil_time_containers_to_begin;
     Vector<GC::Ref<SVG::SVGAnimateMotionElement>> m_animate_motion_elements_to_update;
 
-    // NB: Weak so the document does not unnecessarily keep animations alive. Note that this also includes animations
-    //     associated with elements in shadow trees so differs from getAnimations()
-    GC::WeakHashSet<Animations::Animation> m_associated_animations;
+    // The animations associated with the document's elements, and those associated with it during the current style
+    // stabilization epoch, none of which the document keeps alive.
+    // NB: The associated animations include those associated with elements in shadow trees, so they differ from
+    //     getAnimations().
+    Animations::RustFFI::DocumentAnimations* m_animations { nullptr };
     // The tree position of every element of the document by its unique ID, valid for one DOM tree version. Sorting
     // animations fills it once it asked the tree enough at that version.
     HashMap<UniqueNodeID, u32> m_element_tree_positions;
@@ -2496,18 +2528,9 @@ private:
     u32 m_tree_order_compares_at_dom_tree_version { 0 };
     u32 m_element_count_at_last_tree_positions_walk { 0 };
 
-    // https://www.w3.org/TR/web-animations-1/#document-default-document-timeline
-    GC::Ptr<Animations::DocumentTimeline> m_default_timeline;
     GC::Ptr<Animations::NamedTimelines> m_named_timelines;
     u64 m_timeline_declarations_generation { 0 };
     Optional<double> m_last_animation_frame_timestamp;
-
-    // https://www.w3.org/TR/web-animations-1/#pending-animation-event-queue
-    Vector<PendingAnimationEvent> m_pending_animation_event_queue;
-    // Events produced while style and layout feedback is provisional move to the public queue only
-    // when the outer epoch commits.
-    Vector<PendingAnimationEvent> m_provisional_animation_event_queue;
-    GC::WeakHashSet<Animations::Animation> m_animations_created_in_stabilization_epoch;
 
     // https://drafts.csswg.org/css-transitions-2/#current-transition-generation
     size_t m_transition_generation { 0 };
@@ -2553,9 +2576,15 @@ private:
     HashTable<GC::Ref<Element>> m_list_owners_pending_item_renumber;
     HashTable<GC::Ref<Element>> m_list_owners_with_stale_item_counters;
     bool m_stale_list_item_counter_rendered { false };
-    RefPtr<Painting::HitTestDisplayList> m_hit_test_display_list;
-    // The previous recording's list, retained so cached per-paintable item ranges can be spliced into
-    // the next recording. Rotated only by cache-read-write recordings; survives display list invalidation.
+    // The hit-test items of the frame the document adopted last: their generation as the frame landed, and the
+    // structural epoch of the visual context tree the frame was recorded against. None once something that can be hit
+    // changed, or where the boxes of the frame may be gone.
+    struct HitTestItemsOnScreen {
+        u64 generation { 0 };
+        u64 visual_context_tree_structural_epoch { 0 };
+    };
+    Optional<HitTestItemsOnScreen> m_hit_test_items_on_screen;
+    [[nodiscard]] bool hit_test_items_on_screen_are_as_adopted() const;
     Optional<CSSPixelRect> m_caret_hit_test_debug_rect;
 
     mutable StyleUpdateStatistics m_style_update_statistics;
@@ -2646,6 +2675,8 @@ private:
     GC::Ptr<Editing::EditingHistory> m_editing_history;
 
     bool m_inside_exec_command { false };
+    bool m_inside_script_edit_on_its_own { false };
+    bool m_had_user_edits { false };
     bool m_inside_clipboard_exec_command { false };
     bool m_running_editing_command_action { false };
     bool m_preserve_selection_offsets_during_identical_character_data_replacement { false };

@@ -47,7 +47,6 @@ void PageHost::setup_palette()
     auto buffer = buffer_or_error.release_value();
     auto* theme = buffer.data<Gfx::SystemTheme>();
     theme->color[to_underlying(Gfx::ColorRole::Window)] = Color(Color::Magenta).value();
-    theme->color[to_underlying(Gfx::ColorRole::WindowText)] = Color(Color::Cyan).value();
     m_palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(buffer);
 }
 
@@ -191,6 +190,11 @@ void PageHost::ensure_compositor_host()
 void PageHost::compositor_process_lost()
 {
     page().notify_all_webgl_contexts_lost();
+}
+
+void PageHost::compositor_process_reconnected()
+{
+    page().notify_all_canvas_elements_of_lost_backing_storage();
 }
 
 void PageHost::did_finish_loading_worker_script(bool worker_is_secure_context)

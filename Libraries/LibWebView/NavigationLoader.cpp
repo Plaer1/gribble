@@ -5,16 +5,22 @@
  */
 
 #include <AK/AnyOf.h>
+#include <LibCore/Directory.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/File.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
+#include <LibThreading/ThreadPool.h>
+#include <LibURL/Parser.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicyEnforcement.h>
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
+#include <LibWebCommon/Loader/FileResponseHeaders.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowserOwnedNavigation.h>
@@ -29,22 +35,16 @@
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
+#include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
 
-NonnullRefPtr<NavigationLoader> NavigationLoader::create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation)
+NonnullRefPtr<NavigationLoader> NavigationLoader::create(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation, LocalFileAccess local_file_access)
 {
-    return adopt_ref(*new NavigationLoader(source_session, move(request), move(browser_owned_navigation)));
-}
-
-NavigationLoader::NavigationLoader(BrowsingSession& source_session, Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> browser_owned_navigation)
-    : m_source_session(source_session.make_weak_ptr())
-    , m_request(move(request))
-    , m_browser_owned_navigation(move(browser_owned_navigation))
-{
+    return adopt_ref(*new NavigationLoader(source_session, move(request), move(browser_owned_navigation), move(local_file_access)));
 }
 
 RefPtr<BrowserOwnedNavigation> NavigationLoader::browser_owned_navigation() const
@@ -197,21 +197,23 @@ NavigationLoader::~NavigationLoader()
 }
 
 // NB: The process that fetched the response reports the URLs it reached. Fetching never redirects a request to a
-//     file: URL, so one among them on a navigation the UI process did not admit to a file: URL is made up: the
-//     document it would create could read local files. Such a navigation creates an error document instead.
+//     file: URL, so one among them other than the file: URL of a navigation the UI process admitted is made up: the
+//     document it would create could read local files, and the UI process would read the file it names. Such a
+//     navigation creates an error document instead.
 void NavigationLoader::refuse_made_up_local_file_urls(WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult& result) const
 {
-    if (m_request.history_entry.url.scheme() == "file"sv)
-        return;
-
-    auto is_file_url = [](URL::URL const& url) { return url.scheme() == "file"sv; };
-    auto names_a_local_file = result.redirected_url.has_value() && is_file_url(*result.redirected_url);
+    auto is_made_up_file_url = [&](URL::URL const& url) {
+        if (url.scheme() != "file"sv)
+            return false;
+        return m_requested_url.scheme() != "file"sv || !url.equals(m_requested_url, URL::ExcludeFragment::Yes);
+    };
+    auto names_a_made_up_local_file = result.redirected_url.has_value() && is_made_up_file_url(*result.redirected_url);
     if (auto const* navigation_params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>()) {
-        names_a_local_file |= any_of(navigation_params->response.url_list, is_file_url);
+        names_a_made_up_local_file |= any_of(navigation_params->response.url_list, is_made_up_file_url);
         if (navigation_params->request.has_value())
-            names_a_local_file |= any_of(navigation_params->request->url_list, is_file_url);
+            names_a_made_up_local_file |= any_of(navigation_params->request->url_list, is_made_up_file_url);
     }
-    if (names_a_local_file) {
+    if (names_a_made_up_local_file) {
         if (auto* source_session = m_source_session.ptr())
             discard(*source_session, population_worker, result);
         result.navigation_params = Web::HTML::NavigationParamsNullOrError {};
@@ -290,8 +292,8 @@ void NavigationLoader::obtain_the_response_policies(CanonicalNavigable const& na
 
     auto const& response_url = navigation_params->response.url_list.is_empty() ? m_request.history_entry.url : navigation_params->response.url_list.last();
 
-    // NB: A response that the fetching process read from its own HTTP memory cache has no RequestServer request, so
-    //     its headers are the ones that process reported.
+    // NB: A response without a RequestServer request, such as one for a non-HTTP(S) URL or one that WebDriver BiDi
+    //     provided, has the headers that the fetching process reported.
     auto header_list = m_response_header_list ? NonnullRefPtr { *m_response_header_list } : HTTP::HeaderList::create(navigation_params->response.headers);
 
     // 17. Let responseCOOP be a new opener policy.
@@ -490,10 +492,21 @@ void NavigationLoader::acquire_response_body(WebContentClient const& population_
         return;
     }
 
-    auto* body_handle = response_body_handle(*m_result);
-
+    auto const* body_handle = response_body_handle(*m_result);
+    if (auto const* navigation_params = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>()) {
+        auto const& response_url = navigation_params->response.url_list.is_empty() ? m_request.history_entry.url : navigation_params->response.url_list.last();
+        if (response_url.scheme() == "file"sv) {
+            // NB: Only the UI process reads the file, so a response for it that names a body is made up.
+            if (body_handle) {
+                did_acquire(false);
+                return;
+            }
+            read_local_file_for_response();
+            return;
+        }
+    }
     if (!body_handle) {
-        did_acquire(true);
+        did_acquire(!reports_an_http_response_of_its_own());
         return;
     }
     if (!response_body_was_fetched_by(*body_handle, population_worker)) {
@@ -522,15 +535,147 @@ void NavigationLoader::acquire_response_body(WebContentClient const& population_
     m_response_body_request = request;
 }
 
+// NB: The process that fetched a navigation's response to a file: URL ran the navigation's population steps for a
+//     source document that can be web content, so it did not read the file. The UI process reads it off its main
+//     thread, with the navigation's local file access, and hands its contents to the process creating the document.
+void NavigationLoader::read_local_file_for_response()
+{
+    if (m_local_file_access.has<Empty>() || m_requested_url.scheme() != "file"sv) {
+        did_read_local_file_for_response(Error::from_errno(EACCES));
+        return;
+    }
+
+    Threading::ThreadPool::the().submit([weak_this = make_weak_ptr(), path = m_requested_url.file_path(), access = m_local_file_access, event_loop = Core::EventLoop::current_weak()] mutable {
+        auto read_local_file = [&] -> ErrorOr<LocalFile> {
+            auto opened = TRY(access.has<UserSelectedLocalFile>()
+                    ? open_local_file_the_user_chose(path)
+                    : open_local_file_for_renderer(path, access.get<Vector<LocalFileRoot>>()));
+            auto file = TRY(Core::File::adopt_fd(opened.file.fd(), Core::File::OpenMode::Read));
+            (void)opened.file.take_fd();
+            if (TRY(Core::Directory::is_valid_directory(file->fd())))
+                return Error::from_errno(EISDIR);
+            auto stat = TRY(file->stat());
+            return LocalFile { TRY(file->read_until_eof()), stat.st_mtime, move(opened.canonical_path) };
+        };
+        auto local_file = read_local_file();
+
+        auto origin_event_loop = event_loop->take();
+        if (!origin_event_loop.is_alive())
+            return;
+        origin_event_loop->deferred_invoke([weak_this = move(weak_this), local_file = move(local_file)] mutable {
+            if (auto* loader = weak_this.ptr())
+                loader->did_read_local_file_for_response(move(local_file));
+        });
+    });
+}
+
+Optional<LocalFileRoot> NavigationLoader::root_of_local_file(ByteString const& canonical_path) const
+{
+    if (m_local_file_access.has<UserSelectedLocalFile>())
+        return Application::local_file_grant_policy().root_for_opened_file(canonical_path);
+    return m_local_file_access.get<Vector<LocalFileRoot>>().first_matching([&](auto const& root) { return root.covers(canonical_path); }).copy();
+}
+
+void NavigationLoader::did_read_local_file_for_response(ErrorOr<LocalFile> local_file)
+{
+    if (!m_completion_steps)
+        return;
+
+    if (!local_file.is_error()) {
+        m_local_file_root = root_of_local_file(local_file.value().canonical_path);
+        if (!m_local_file_root.has_value())
+            local_file = Error::from_errno(EACCES);
+    }
+
+    // NB: A file the UI process cannot read creates an error document, as a network error does.
+    if (local_file.is_error()) {
+        m_result->navigation_params = Web::HTML::NavigationParamsNullOrError { Utf16String::formatted("{}", local_file.error()) };
+        did_acquire(true);
+        return;
+    }
+
+    auto& response = m_result->navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response;
+    auto header_list = Web::response_headers_for_file(m_requested_url.file_path(), local_file.value().contents.size(), local_file.value().modified_time);
+    response.headers = header_list->headers();
+    response.body = move(local_file.value().contents);
+    did_acquire(true);
+}
+
+// NB: The process that fetched a navigation's response reports the URLs it reached: the history entry's URL, and the
+//     last URLs of the response's and the request's URL lists.
+template<typename Callback>
+static bool any_reported_url(URL::URL const& history_entry_url, Web::HTML::NavigationParamsDescriptor const* navigation_params, Callback const& callback)
+{
+    if (callback(history_entry_url))
+        return true;
+    if (!navigation_params)
+        return false;
+    if (!navigation_params->response.url_list.is_empty() && callback(navigation_params->response.url_list.last()))
+        return true;
+    return navigation_params->request.has_value() && !navigation_params->request->url_list.is_empty() && callback(navigation_params->request->url_list.last());
+}
+
+// NB: The process that fetched the response reports the URLs it reached, and they name the document, its origin, and
+//     the process that hosts it. RequestServer follows no redirects, so the URL of the request it made for the response
+//     is the response's URL. A navigation that reports another URL is made up: the document it would create could
+//     place another site's response in a process of the fetching process's choosing. Such a navigation is canceled.
+bool NavigationLoader::reported_urls_match_the_response_url(URL::URL const& response_url) const
+{
+    auto const* navigation_params = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
+    // NB: RequestServer's URL is parsed from its serialization, and a URL the UI process gave a navigation need not be.
+    return !any_reported_url(m_request.history_entry.url, navigation_params, [&](URL::URL const& url) {
+        auto parsed_url = URL::Parser::basic_parse(url.serialize());
+        return !parsed_url.has_value() || !parsed_url->equals(response_url, URL::ExcludeFragment::Yes);
+    });
+}
+
+// NB: A navigation's response to a request with an HTTP(S) URL comes from RequestServer, from which the UI process
+//     takes it. One the process that fetched it reports with a response of its own is made up: the document it would
+//     create could run what that process chose with the origin of another site, in a process of that site. Such a
+//     navigation is canceled.
+bool NavigationLoader::reports_an_http_response_of_its_own() const
+{
+    auto const* navigation_params = m_result->navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
+    if (!navigation_params)
+        return false;
+
+    auto reports_an_http_url = any_reported_url(m_request.history_entry.url, navigation_params, [](URL::URL const& url) {
+        return Web::Fetch::Infrastructure::is_http_or_https_scheme(url.scheme());
+    });
+    if (!reports_an_http_url)
+        return false;
+
+    // AD-HOC: WebDriver BiDi provides the responses of the requests it intercepts, which the process running a request
+    //         reports with the body that WebDriver gave it. The Hub saw that body when it routed the command, so the
+    //         process must report exactly those bytes.
+    if (!m_response_provided_by_webdriver.has_value())
+        return true;
+    auto const& provided = *m_response_provided_by_webdriver;
+    auto const& response_url = navigation_params->response.url_list.is_empty() ? m_request.history_entry.url : navigation_params->response.url_list.last();
+    if (!provided.url.equals(response_url, URL::ExcludeFragment::Yes))
+        return true;
+    auto const* reported_body = navigation_params->response.body.get_pointer<ByteBuffer>();
+    auto reported_bytes = reported_body ? reported_body->bytes() : ReadonlyBytes {};
+    if (reported_bytes != provided.body.bytes())
+        return true;
+    return !reported_urls_match_the_response_url(response_url);
+}
+
 void NavigationLoader::set_response_body_callbacks(Requests::Request& request)
 {
     auto weak_this = make_weak_ptr();
     request.set_unbuffered_request_callbacks(
-        [weak_this](NonnullRefPtr<HTTP::HeaderList> response_header_list, Optional<u32>, Optional<String> const&, Requests::CacheState) {
-            if (auto* loader = weak_this.ptr()) {
-                loader->m_response_header_list = move(response_header_list);
-                loader->did_acquire(true);
+        // NB: The request owns its callbacks, so it is alive while they run.
+        [weak_this, &request](NonnullRefPtr<HTTP::HeaderList> response_header_list, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+            auto* loader = weak_this.ptr();
+            if (!loader)
+                return;
+            if (!request.response_url().has_value() || !loader->reported_urls_match_the_response_url(*request.response_url())) {
+                loader->did_acquire(false);
+                return;
             }
+            loader->m_response_header_list = move(response_header_list);
+            loader->did_acquire(true);
         },
         [](Requests::ResponseData) { },
         [](Core::ImmutableBytes) { },

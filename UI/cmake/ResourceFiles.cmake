@@ -223,7 +223,6 @@ list(TRANSFORM CONTENT_BLOCKING_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/r
 
 set(ABOUT_PAGES
     about.html
-    blocking.html
     bookmarks.html
     browser-background.js
     background-controls.js
@@ -235,6 +234,7 @@ set(ABOUT_PAGES
     history.html
     identity.html
     identity.js
+    licenses.html
     newtab.html
     customization.html
     customization.js
@@ -712,12 +712,6 @@ function(copy_resources_to_build base_directory bundle_target)
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
 
-    if (APPLE AND LADYBIRD_ICU_DATA_FILE)
-        copy_resource_set(icu RESOURCES ${LADYBIRD_ICU_DATA_FILE}
-            DESTINATION ${base_directory} TARGET ${bundle_target}
-        )
-    endif()
-
     copy_resource_set(ladybird RESOURCES ${INTERNAL_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -736,6 +730,11 @@ function(copy_resources_to_build base_directory bundle_target)
     copy_resource_set(ladybird/content-blocking RESOURCES ${CONTENT_BLOCKING_RESOURCES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
+    set_source_files_properties("${LADYBIRD_LICENSES_FILE}" PROPERTIES GENERATED TRUE)
+    copy_resource_set(ladybird RESOURCES "${LADYBIRD_LICENSES_FILE}"
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+    add_dependencies(${bundle_target} generate_licenses)
 
     copy_resource_set(ladybird/about-pages RESOURCES ${ABOUT_PAGES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
@@ -815,7 +814,8 @@ function(install_ladybird_resources destination component)
     if (LADYBIRD_ICU_DATA_FILE)
         install(FILES ${LADYBIRD_ICU_DATA_FILE} DESTINATION "${destination}/icu" COMPONENT ${component})
     endif()
-    install(FILES ${INTERNAL_RESOURCES} DESTINATION "${destination}/ladybird" COMPONENT ${component})
+    install(FILES ${INTERNAL_RESOURCES} "${LADYBIRD_LICENSES_FILE}" DESTINATION "${destination}/ladybird"
+        COMPONENT ${component})
     install(FILES ${BUNDLED_USERSCRIPT_RESOURCES} DESTINATION "${destination}/ladybird/userscripts" COMPONENT ${component})
     install(FILES ${LADYBIRD_BRAND_RESOURCES} DESTINATION "${destination}/ladybird/icons" COMPONENT ${component})
     install(FILES ${RADIAL_COMMAND_ICONS} DESTINATION "${destination}/ladybird/icons/commands" COMPONENT ${component})

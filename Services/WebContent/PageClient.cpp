@@ -32,6 +32,7 @@
 #include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibMediaClient/RemotePlaybackManager.h>
 #include <LibWeb/CSS/Serialize.h>
+#include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
@@ -224,11 +225,23 @@ PageClient::~PageClient()
     }
 }
 
+// How many pages of this process have a DevTools client.
+static size_t s_pages_with_devtools_client = 0;
+
+// Errors keep long stacks while a DevTools client or a WebDriver BiDi session may list their frames.
+void PageClient::update_keeps_long_stack_traces()
+{
+    Web::Bindings::main_thread_vm().set_keeps_long_stack_traces(s_pages_with_devtools_client > 0 || Web::WebDriver::BiDi::is_active());
+}
+
 void PageClient::finalize()
 {
     Base::finalize();
-    if (m_has_devtools_client)
+    if (m_has_devtools_client) {
         m_network_activity_observers->page_did_lose_devtools_client();
+        --s_pages_with_devtools_client;
+        update_keeps_long_stack_traces();
+    }
 }
 
 void PageClient::visit_edges(JS::Cell::Visitor& visitor)
@@ -323,7 +336,6 @@ void PageClient::setup_palette()
     auto buffer = buffer_or_error.release_value();
     auto* theme = buffer.data<Gfx::SystemTheme>();
     theme->color[to_underlying(Gfx::ColorRole::Window)] = Color(Color::Magenta).value();
-    theme->color[to_underlying(Gfx::ColorRole::WindowText)] = Color(Color::Cyan).value();
     m_palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(buffer);
 }
 
@@ -2205,8 +2217,11 @@ void PageClient::page_did_close()
     m_content_blocking_log_capture_enabled = false;
 
     // A closed page has no DevTools client.
-    if (exchange(m_has_devtools_client, false))
+    if (exchange(m_has_devtools_client, false)) {
         m_network_activity_observers->page_did_lose_devtools_client();
+        --s_pages_with_devtools_client;
+        update_keeps_long_stack_traces();
+    }
 
     // NOTE: This only removes the strong reference the PageHost has for this PageClient.
     //       It will be GC'd 'later'.
@@ -2216,6 +2231,11 @@ void PageClient::page_did_close()
 void PageClient::page_did_change_needs_beforeunload_check(bool needs_beforeunload_check)
 {
     client().async_did_change_needs_beforeunload_check(m_id, needs_beforeunload_check);
+}
+
+void PageClient::page_did_change_had_user_edits(bool had_user_edits)
+{
+    client().async_did_change_had_user_edits(m_id, had_user_edits);
 }
 
 void PageClient::page_did_consume_user_activation(Web::HTML::UserActivationConsumption consumption)
@@ -2366,6 +2386,19 @@ bool PageClient::page_did_request_has_populated_document_for_testing(Web::HTML::
     return false;
 }
 
+Optional<Web::MediaSession::MediaSessionState> PageClient::page_did_request_now_playing_state_for_testing()
+{
+    if (auto* test_connection = client().test_connection())
+        return test_connection->did_request_now_playing_state_for_testing(m_id);
+    return {};
+}
+
+void PageClient::page_did_trigger_now_playing_action_for_testing(Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek)
+{
+    if (auto* test_connection = client().test_connection())
+        test_connection->async_trigger_now_playing_action_for_testing(m_id, action, seek_offset, seek_time, fast_seek);
+}
+
 bool PageClient::page_did_request_tab_is_playing_audio_for_testing()
 {
     if (auto* test_connection = client().test_connection())
@@ -2504,6 +2537,11 @@ void PageClient::run_webdriver_user_prompt_handling(u64 request_id)
 void PageClient::request_file(Web::FileRequest file_request)
 {
     client().request_file(m_id, move(file_request));
+}
+
+void PageClient::request_file_for_webdriver(u64 command_id, Web::FileRequest file_request)
+{
+    client().request_file_for_webdriver(m_id, command_id, move(file_request));
 }
 
 URL::BlobURLEntry::Token PageClient::page_did_add_blob_url_entry(Web::HTML::EnvironmentSettingsObject const& environment, Utf16String const& url, Web::FileAPI::SerializedBlobURLEntry const& entry)
@@ -2647,6 +2685,11 @@ void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManage
 NonnullRefPtr<Audio::RecordStream::CreatePromise> PageClient::create_audio_record_stream(StringView device_id, Audio::RecordStream::RecordCallback callback)
 {
     return Audio::RecordStream::create(device_id, audio_playback_group(m_id), move(callback));
+}
+
+void PageClient::page_did_change_media_session_state(Optional<Web::MediaSession::MediaSessionState> const& state)
+{
+    client().async_did_change_media_session_state(m_id, state);
 }
 
 void PageClient::page_did_change_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
@@ -3502,10 +3545,14 @@ void PageClient::set_has_devtools_client(bool has_devtools_client)
     if (m_has_devtools_client == has_devtools_client)
         return;
     m_has_devtools_client = has_devtools_client;
-    if (has_devtools_client)
+    if (has_devtools_client) {
         m_network_activity_observers->page_did_gain_devtools_client();
-    else
+        ++s_pages_with_devtools_client;
+    } else {
         m_network_activity_observers->page_did_lose_devtools_client();
+        --s_pages_with_devtools_client;
+    }
+    update_keeps_long_stack_traces();
 
     for (auto& navigable : Web::HTML::all_local_navigables()) {
         if (&navigable->page() != &page())

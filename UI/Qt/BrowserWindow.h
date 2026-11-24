@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/HashMap.h>
+#include <AK/Array.h>
 #include <AK/Optional.h>
 #include <AK/kmalloc.h>
 #include <Hub/HubClientEndpoint.h>
@@ -21,6 +22,7 @@
 #include <LibWebView/TabHibernationPolicy.h>
 #include <UI/Qt/FullscreenDebounce.h>
 #include <UI/Qt/MacWindow.h>
+#include <UI/Qt/PageCard.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/BookmarkStackPlan.h>
@@ -45,6 +47,8 @@ class QWidget;
 class QWindow;
 
 namespace Ladybird {
+
+class MenuZoomRow;
 
 class Tab;
 class Application;
@@ -197,6 +201,7 @@ public:
     BookmarksBar& bookmarks_bar() const { return m_tabs_container->bookmarks_bar(); }
     // Closes a tab that isn't worth reopening, such as an empty tab that other tabs took the place of.
     void close_tab_without_keeping_it(int index);
+    void discard_tab(Tab&);
 
     // Pinned tabs always fill the start of the strip: indices [0, pinned_tab_count()).
     int pinned_tab_count() const;
@@ -217,6 +222,13 @@ public:
     void restore_tabs(Vector<RestoredSessionTab> const&, i64 active_tab_index);
     Tab* current_tab() const { return m_current_tab; }
     Vector<u64> loaded_download_view_ids() const;
+
+    enum class PageCardSlot : u8 {
+        RestoreSession,
+        Update,
+    };
+    void show_page_card(PageCardSlot, QString const& title, QString const& text, Vector<PageCard::Button>);
+    void reposition_page_cards();
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment);
     // Asks every tab's page if the window may close, without closing it, and reports the answer. Once the pages agree,
     // a close() goes straight through.
@@ -237,6 +249,7 @@ public:
 
     LadybirdButton& ladybird_button() const { return m_tabs_container->ladybird_button(); }
     static bool has_chrome_in_titlebar();
+    void window_control_buttons_changed();
 
     void show_window_context_menu(QPoint global_position);
     bool try_execute_chrome_radial_context_menu(QMenu&, QPoint global_position, QWidget* source = nullptr, QAction** selected_action = nullptr, bool stack_local_menu = false);
@@ -273,6 +286,9 @@ public:
     bool screen_shows_high_dynamic_range() const { return m_screen_observer->screen_shows_high_dynamic_range(); }
 
     void set_window_rect(Optional<Web::DevicePixels> x, Optional<Web::DevicePixels> y, Optional<Web::DevicePixels> width, Optional<Web::DevicePixels> height);
+    // Returns the rect made no larger than the bounds, and moved to be inside them.
+    static QRect rect_fitted_into(QRect, QRect const& bounds);
+    void place_popup_window(Web::HTML::WebViewHints const&, QScreen const& opener_screen);
 
     // Hibernation releases a background page's WebContent host while its logical tab keeps its title, URL, favicon and
     // committed history; activating the tab restores that history into one new host.
@@ -463,9 +479,6 @@ private:
     void initialize_application_menu();
     void initialize_ladybird_menu();
     void update_user_script_commands_menu();
-    QAction* create_ladybird_menu_zoom_row();
-    void update_ladybird_menu_zoom_icons();
-    void update_ladybird_menu_zoom_level();
     void initialize_window_context_menu();
 
     void update_chrome_style();
@@ -502,6 +515,9 @@ private:
     QEvent* m_replayed_chrome_context_event { nullptr };
     QPointer<RadialMenuWidget> m_active_chrome_radial_popup;
     QPointer<QWidget> m_suppressed_context_source;
+    Array<QPointer<PageCard>, 2> m_page_cards;
+    QPointer<WebContentView> m_page_cards_view;
+    QWidget* m_menu_bar_window_controls { nullptr };
 
     bool handle_chrome_radial_input(QObject*, QEvent*);
     void dispatch_chrome_radial_press(bool radial);
@@ -533,13 +549,7 @@ private:
     QMenuBar* m_application_menu_bar { nullptr };
 
     QMenu* m_ladybird_menu { nullptr };
-    QMenu* m_user_script_commands_menu { nullptr };
-    QAction* m_open_customizations_action { nullptr };
-    QAction* m_magic_box_action { nullptr };
-    QWidget* m_ladybird_menu_zoom_row { nullptr };
-    QPushButton* m_ladybird_menu_zoom_out { nullptr };
-    QPushButton* m_ladybird_menu_zoom_level { nullptr };
-    QPushButton* m_ladybird_menu_zoom_in { nullptr };
+    MenuZoomRow* m_ladybird_menu_zoom_row { nullptr };
 
     QMenu* m_window_context_menu { nullptr };
     QAction* m_reopen_closed_tab_action { nullptr };
@@ -556,6 +566,7 @@ private:
     size_t m_acknowledged_failed_download_count { 0 };
     Optional<i64> m_window_close_active_tab_index;
     bool m_window_was_fullscreen_before_page { false };
+    bool m_window_was_maximized_before_page { false };
     QPointer<Tab> m_window_close_original_active_tab;
     QPointer<Tab> m_window_close_current_preflight_tab;
     Vector<QPointer<Tab>> m_window_close_approved_tabs;

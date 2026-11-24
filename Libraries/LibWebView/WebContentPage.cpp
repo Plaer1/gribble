@@ -24,7 +24,6 @@
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebCommon/WebDriver/Error.h>
-#include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowserOwnedNavigation.h>
@@ -616,6 +615,12 @@ void WebContentPage::did_consume_input_event_in_compositor(u64 event_id)
     }
 }
 
+void WebContentPage::did_update_compositor_layers(Compositing::CompositorLayersDescription const& layers)
+{
+    if (displays_tab())
+        view().did_update_compositor_layers({}, layers);
+}
+
 void WebContentPage::did_not_dispatch_input_event_through_compositor(u64 event_id)
 {
     dbgln_if(COMPOSITOR_DEBUG, "[Compositor] UI compositor did not dispatch input event {} for page {}; sending it to WebContent directly", event_id, m_id);
@@ -732,18 +737,26 @@ void WebContentPage::fail_renderer_owned_downloads()
 
 void WebContentPage::close()
 {
+    if (m_traversable) {
+        if (auto view = m_traversable->view(); view.has_value())
+            Application::the().media_session_coordinator().remove({ view->view_id(), m_id, view->is_private() == IsPrivate::Yes });
+    }
     PictureInPictureManager::the().close_window(*this);
     NotificationManager::the().page_did_close(*this);
     m_is_open = false;
     // NB: The process can outlive the page, for the shared workers it runs, or for other pages.
-    if (m_client)
+    if (m_client) {
         WorkerAgentManager::the().remove_web_content_page_owner(*m_client, m_id);
+        // NB: This may have been the only page of the process with a tab that is shown.
+        m_client->did_change_visibility_of_a_tab();
+    }
     // NB: Nothing finishes the input this page held, including a page discarded while its process hosts other pages.
     if (m_traversable) {
         if (auto view = m_traversable->view(); view.has_value())
             view->did_lose_input_event_endpoint({}, *this);
     }
     m_needs_beforeunload_check = true;
+    m_had_user_edits = false;
     m_history_recorded_url_for_current_load.clear();
     if (m_client) {
         m_client->update_audio_capture_permission();
@@ -836,7 +849,7 @@ void WebContentPage::did_request_navigation_of_navigable(Web::HTML::CrossProcess
     //    3. Set initiatorOriginSnapshot to sourceDocument's origin.
     navigation.initiator_origin_snapshot = source_document.origin();
 
-    target->begin_navigation(move(navigation), move(source_page));
+    target->begin_navigation(move(navigation), move(source_page), client().local_file_access());
 }
 
 static bool navigation_can_violate(Web::ContentSecurityPolicy::RemoteViolationDirective directive, CanonicalNavigable const& navigable, Web::HTML::NavigationPopulationRequest const& request)
@@ -1174,7 +1187,7 @@ void WebContentPage::did_click_link(Web::HTML::PreparedNavigationDescriptor navi
         // NB: The renderer sends a link to open in a new tab only for the user's own click, which the view delivered.
         //     That click opens the link whatever activation the page used up for other things, such as a popup its
         //     click handler opened.
-        if (!view().take_input_to_open_link_in_new_tab({}))
+        if (!view().take_input_to_open_link_in_new_tab({}, *this))
             return;
         auto activate_tab = open_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
         if (modifiers == 0 && target == "_blank"sv && Application::settings().tab_settings().open_links_in_background)
@@ -1198,7 +1211,7 @@ void WebContentPage::did_middle_click_link(Web::HTML::PreparedNavigationDescript
     }
     // NB: The renderer sends a link to open in a new tab only for the user's own click, which the view delivered.
     //     That click opens the link whatever activation the page used up for other things.
-    if (!view().take_input_to_open_link_in_new_tab({}))
+    if (!view().take_input_to_open_link_in_new_tab({}, *this))
         return;
     view().open_navigation_in_new_tab(verified_navigation.release_value(), Web::HTML::ActivateTab::No);
 }
@@ -1393,6 +1406,12 @@ void WebContentPage::did_collect_download_candidates(u64 request_id, JsonValue r
     auto callback = move(callback_it->value);
     m_download_candidate_callbacks.remove(callback_it);
     callback(move(result));
+}
+
+void WebContentPage::did_describe_owners_of_visual_context_nodes(u64 structural_epoch, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices, Vector<String> owners)
+{
+    if (displays_tab())
+        view().did_describe_owners_of_visual_context_nodes({}, structural_epoch, spatial_node_indices, effect_node_indices, owners);
 }
 
 void WebContentPage::did_get_selected_text(u64 request_id, ByteString selection)
@@ -1649,6 +1668,30 @@ void WebContentPage::did_change_needs_beforeunload_check(bool needs_beforeunload
     m_needs_beforeunload_check = needs_beforeunload_check;
 }
 
+void WebContentPage::did_change_had_user_edits(bool had_user_edits)
+{
+    m_had_user_edits = had_user_edits;
+}
+
+void WebContentPage::did_save_session_history_entry_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state)
+{
+    if (!has_traversable())
+        return;
+    // NB: A page saves the state of the documents it hosts alone.
+    auto navigable = hosted_navigable(navigable_id);
+    if (!navigable.has_value() || !hosts_active_document_of(*navigable))
+        return;
+    traversable().save_session_history_entry_persisted_state({}, *navigable, persisted_state);
+}
+
+void WebContentPage::did_save_session_history_entry_states()
+{
+    if (!has_traversable())
+        return;
+    if (auto view = traversable().view(); view.has_value())
+        view->did_save_session_history_entry_states({}, *this);
+}
+
 // https://html.spec.whatwg.org/multipage/interaction.html#transient-activation-duration
 static constexpr auto transient_activation_duration = AK::Duration::from_seconds(5);
 
@@ -1663,10 +1706,20 @@ void WebContentPage::notify_about_user_activation(Web::HTML::CrossProcessId docu
     async_notify_about_user_activation(document_id);
 }
 
+// NB: The internals object of a test, and a WebDriver input command in the page it runs in, dispatch input as though
+//     the user produced it.
+static bool may_synthesize_input(WebContentPage const& page)
+{
+    if (WebContentClient::renderers_may_synthesize_input_for_testing())
+        return true;
+    auto view = page.traversable().view();
+    return view.has_value() && view->is_running_webdriver_input_command_in(page);
+}
+
 bool WebContentPage::has_transient_user_activation() const
 {
     // NB: Automation lets a renderer synthesize the input that gives it activation.
-    if (WebContentClient::renderers_may_synthesize_input())
+    if (may_synthesize_input(*this))
         return true;
     if (m_last_user_activation.has_value() && MonotonicTime::now() - *m_last_user_activation < transient_activation_duration)
         return true;
@@ -1717,7 +1770,7 @@ void WebContentPage::did_notify_about_user_activation(Web::HTML::CrossProcessId 
     // NB: The renderer runs the steps for input the view is delivering to it, and it sends this before it reports that
     //     it finished handling that input. So any other claim is a renderer handing out activation for input it never
     //     got, unless automation lets it synthesize input.
-    if (!WebContentClient::renderers_may_synthesize_input()) {
+    if (!may_synthesize_input(*this)) {
         auto view = traversable().view();
         if (!view.has_value() || !view->is_delivering_user_activation_to(*this))
             return;
@@ -1775,7 +1828,9 @@ void WebContentPage::did_update_resource_count(i32 count_waiting)
 // Only WebDriver's window commands and the internals object of a test ask for a change to the window.
 static bool may_change_window(WebContentPage& page, StringView message)
 {
-    if (WebContentClient::renderers_may_synthesize_input())
+    if (WebContentClient::renderers_may_synthesize_input_for_testing())
+        return true;
+    if (auto view = page.traversable().view(); view.has_value() && view->is_running_webdriver_window_command_in(page))
         return true;
     page.client().did_misbehave(message, "not driven by WebDriver or a test"sv);
     return false;
@@ -1828,7 +1883,10 @@ void WebContentPage::did_request_fullscreen_window()
 {
     // Element fullscreen needs and consumes the activation of the user's input, which the renderer checks. A
     // compromised renderer skips that check. The process of an isolated iframe asks for the window of its tab itself.
-    if (!consume_transient_user_activation()) {
+    // NB: WebDriver's Fullscreen Window command makes the document element fullscreen with no input from the user.
+    auto tab_view = traversable().view();
+    auto is_webdriver_window_command = tab_view.has_value() && tab_view->is_running_webdriver_window_command_in(*this);
+    if (!is_webdriver_window_command && !consume_transient_user_activation()) {
         async_deny_fullscreen_window();
         return;
     }
@@ -1857,41 +1915,33 @@ void WebContentPage::did_change_picture_in_picture_player_controls_visibility(bo
     view().did_change_picture_in_picture_player_controls_visibility({}, shown);
 }
 
-// A navigation's population steps run in the process with its source document, which need not have hosted local file
-// content. For a navigation to a file: URL the UI process admitted, that process reads the file the URL names, as it does
-// for a history step to an entry of one.
-bool WebContentPage::populates_a_navigation_to_local_file(ByteString const& path) const
-{
-    if (traversable().page_populates_a_history_entry_for_local_file(*this, path))
-        return true;
-
-    bool result = false;
-    traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-        auto navigation = navigable.uncommitted_navigation();
-        result = navigation
-            && navigation->worker() == this
-            && navigation->url.scheme() == "file"sv
-            && navigation->url.file_path() == path;
-        return result ? IterationDecision::Break : IterationDecision::Continue;
-    });
-    return result;
-}
-
 void WebContentPage::did_request_file(ByteString path, i32 request_id)
 {
     // NB: The renderer's sandbox keeps it out of the local file system, so this is the only way it can read a file.
-    //     Answer only a process that has hosted local file content, or one reading the file a navigation it populates
-    //     names: any other could read every file the user can.
-    if (!client().may_read_local_files() && !populates_a_navigation_to_local_file(path)) {
+    //     Answer only a process that has hosted local file content, for a file under its roots. The UI process reads
+    //     the file a navigation names itself, for the process creating the document.
+    auto file = open_local_file_for_renderer(path, client().local_file_roots());
+    if (file.is_error())
+        async_handle_file_return(file.error().code(), {}, request_id);
+    else
+        async_handle_file_return(0, move(file.value().file), request_id);
+}
+
+// NB: For a file input, Element Send Keys selects the files listed in its text. The page running the command may read
+//     those files and no others.
+void WebContentPage::did_request_file_for_webdriver(u64 command_id, ByteString path, i32 request_id)
+{
+    auto view = traversable().view();
+    if (!view.has_value() || !view->is_running_webdriver_command_to_select_file(*this, command_id, path)) {
         async_handle_file_return(EACCES, {}, request_id);
         return;
     }
 
-    auto file = open_local_file_for_renderer(path);
+    auto file = open_local_file_the_user_chose(path);
     if (file.is_error())
         async_handle_file_return(file.error().code(), {}, request_id);
     else
-        async_handle_file_return(0, file.release_value(), request_id);
+        async_handle_file_return(0, move(file.value().file), request_id);
 }
 
 void WebContentPage::did_request_color_picker(Color current_color)
@@ -1978,6 +2028,11 @@ bool WebContentPage::document_may_use(Web::HTML::CrossProcessId document_id, Web
         return m_file_permission_grants.find_first_index_if([&](auto const& grant) { return grant.document_id == document_id && grant.name == name; }).has_value();
     }
     return manager.effective_state(name, *top_level_origin) == Web::Permissions::EffectiveState::Granted;
+}
+
+bool WebContentPage::hosts_a_local_file_document_that_may_use(Web::Permissions::PermissionName name) const
+{
+    return any_of(m_file_permission_grants, [&](auto const& grant) { return grant.name == name && document_may_use(grant.document_id, name); });
 }
 
 void WebContentPage::did_request_geolocation_position(u64 request_id, Web::HTML::CrossProcessId document_id)
@@ -2391,6 +2446,17 @@ void WebContentPage::did_insert_clipboard_item(Web::Clipboard::SystemClipboardIt
 {
     if (!has_transient_user_activation())
         return;
+
+    // A page writes only text, HTML and PNG data. Any other format can carry more, like a list of file URLs that the
+    // next paste opens for the page. The internals object stands in for other applications, so tests write any format.
+    if (!WebContentClient::renderers_may_synthesize_input_for_testing()) {
+        item.system_clipboard_representations.remove_all_matching([](Web::Clipboard::SystemClipboardRepresentation const& representation) {
+            return !representation.data.has<ByteString>() || !representation.name.is_one_of("text/plain"sv, "text/html"sv, "image/png"sv);
+        });
+        if (item.system_clipboard_representations.is_empty())
+            return;
+    }
+
     if (writing_document_id.has_value()) {
         if (auto document = hosted_document_with_id(*writing_document_id))
             view().did_insert_clipboard_item_written_by(document->origin(), item);
@@ -2418,6 +2484,16 @@ void WebContentPage::set_capturing_audio(bool capturing)
         if (auto view = m_traversable->view(); view.has_value())
             view->update_microphone_capture({});
     }
+}
+
+void WebContentPage::did_change_media_session_state(Optional<Web::MediaSession::MediaSessionState> state)
+{
+    if (!m_is_open || !m_traversable)
+        return;
+    auto view = m_traversable->view();
+    if (!view.has_value())
+        return;
+    Application::the().media_session_coordinator().update({ view->view_id(), m_id, view->is_private() == IsPrivate::Yes }, move(state), view->title().to_utf8());
 }
 
 void WebContentPage::did_change_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
@@ -2468,8 +2544,8 @@ void WebContentPage::did_request_key_event_for_testing(Web::KeyEvent event)
 {
     // NB: The event enters the tab's input path as the user's own, reaching the focused navigable in whatever process
     //     hosts it and granting user activation, so only automation may ask for one.
-    if (!WebContentClient::renderers_may_synthesize_input()) {
-        client().did_misbehave("did_request_key_event_for_testing"sv, "not driven by WebDriver or a test"sv);
+    if (!WebContentClient::renderers_may_synthesize_input_for_testing()) {
+        client().did_misbehave("did_request_key_event_for_testing"sv, "not a test"sv);
         return;
     }
     // Only the compositor sets these, on its way to WebContent.
@@ -2483,10 +2559,6 @@ void WebContentPage::request_history_operation(Web::HTML::CrossProcessId operati
     // Only the process hosting a navigable's active document appends its synchronous navigation steps.
     if (auto const* same_document = parameters.get_pointer<Web::FinalizeSameDocumentNavigationHistoryOperationParameters>(); same_document && !hosted_navigable(same_document->navigable_id).has_value()) {
         async_complete_history_operation(operation_id, {}, traversable().session_history().size());
-        return;
-    }
-    if (auto const* resume = parameters.get_pointer<Web::ResumeTraverseHistoryOperationParameters>(); resume && !traversable().session_history().get_the_used_step(resume->target_step).has_value()) {
-        client().did_misbehave("request_history_operation"sv, "resumed traversal to a step before every used step"sv);
         return;
     }
     traversable().enqueue_history_operation(operation_id, move(parameters), *this);
@@ -2730,7 +2802,7 @@ void WebContentPage::did_update_indexed_database(String update)
 void WebContentPage::did_request_clipboard_entries_for_paste(u64 request_id)
 {
     Vector<Web::Clipboard::SystemClipboardItem> items;
-    if (!WebContentClient::renderers_may_synthesize_input() && !view().take_paste_shortcut_handled_by({}, *this)) {
+    if (!may_synthesize_input(*this) && !view().take_paste_shortcut_handled_by({}, *this)) {
         async_retrieved_clipboard_entries(request_id, items);
         return;
     }
@@ -2766,8 +2838,8 @@ void WebContentPage::did_request_clipboard_entries(u64 request_id, Web::HTML::Cr
 void WebContentPage::did_request_paste_from_clipboard_for_testing()
 {
     // NB: This stands in for the browser's Paste command, which hands the page the system clipboard data.
-    if (!WebContentClient::renderers_may_synthesize_input()) {
-        client().did_misbehave("did_request_paste_from_clipboard_for_testing"sv, "not driven by WebDriver or a test"sv);
+    if (!WebContentClient::renderers_may_synthesize_input_for_testing()) {
+        client().did_misbehave("did_request_paste_from_clipboard_for_testing"sv, "not a test"sv);
         return;
     }
     view().paste_from_clipboard(Web::Clipboard::PasteMode::AllMimeTypes);
@@ -2881,6 +2953,7 @@ void WebContentPage::did_request_navigation_start(Web::HTML::CrossProcessId navi
         .sequence_number = target_navigable->top_level_traversable().next_sequence_number(),
         .state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { start_request.release_value() },
         .page = this,
+        .local_file_access = client().local_file_access(),
     });
     begin_navigation_unload_check(*target_navigable, navigation_id);
 }
@@ -2990,7 +3063,9 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
     }
 
     ongoing_navigation->history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_session_history_entry_descriptor(population_request.history_entry, 0)));
-    ongoing_navigation->state = CanonicalNavigation::CreatingNavigationParams { NavigationLoader::create(client().session(), move(population_request), move(browser_owned_navigation)) };
+    // NB: The UI process admitted the navigation, so it reads a file: URL's file itself, with the navigation's local
+    //     file access.
+    ongoing_navigation->state = CanonicalNavigation::CreatingNavigationParams { NavigationLoader::create(client().session(), move(population_request), move(browser_owned_navigation), ongoing_navigation->local_file_access) };
     async_create_navigation_params(ongoing_navigation->loader()->request());
 
     // Requesting navigation params starts the fetch, so a view's top-level population begins its recorded
@@ -3521,8 +3596,8 @@ void WebContentPage::did_finish_loading(Web::HTML::CrossProcessId navigable_id, 
     if (navigable->tracked_load_navigation_id() != navigable->active_document_load().navigation_id)
         return;
 
-    // NB: The document a traversal is fetching a replacement for does not finish the traversal's load.
-    if (navigable->is_top_level_traversable() && traversable().has_unactivated_traversal_load())
+    // NB: The document a history operation is fetching a replacement for does not finish the operation's load.
+    if (navigable->is_top_level_traversable() && traversable().has_unactivated_load())
         return;
 
     navigable->clear_active_document_load();
@@ -3602,8 +3677,8 @@ void WebContentPage::did_request_context_menu(Web::HTML::CrossProcessId local_ro
 void WebContentPage::did_request_spelling_menu_action_for_testing(Web::SpellingMenuActionForTesting action, u32 guess_index)
 {
     // NB: This activates the tab's own menu actions, so only automation may ask for it.
-    if (!WebContentClient::renderers_may_synthesize_input()) {
-        client().did_misbehave("did_request_spelling_menu_action_for_testing"sv, "not driven by WebDriver or a test"sv);
+    if (!WebContentClient::renderers_may_synthesize_input_for_testing()) {
+        client().did_misbehave("did_request_spelling_menu_action_for_testing"sv, "not a test"sv);
         return;
     }
     view().activate_spelling_menu_action_for_testing({}, *this, action, guess_index);
@@ -3612,8 +3687,8 @@ void WebContentPage::did_request_spelling_menu_action_for_testing(Web::SpellingM
 void WebContentPage::did_request_page_translation_for_testing(String target_language)
 {
     // NB: This translates the tab as its menu would, so only automation may ask for it.
-    if (!WebContentClient::renderers_may_synthesize_input()) {
-        client().did_misbehave("did_request_page_translation_for_testing"sv, "not driven by WebDriver or a test"sv);
+    if (!WebContentClient::renderers_may_synthesize_input_for_testing()) {
+        client().did_misbehave("did_request_page_translation_for_testing"sv, "not a test"sv);
         return;
     }
     view().page_translation().translate_for_testing({}, move(target_language));
@@ -3848,8 +3923,11 @@ void WebContentPage::did_change_favicon(Gfx::ShareableBitmap favicon)
 
 void WebContentPage::did_request_delete_all_cookies(u64 request_id, URL::URL url)
 {
-    if (!WebContentClient::renderers_may_access_cookies_like_http()) {
-        client().did_misbehave("did_request_delete_all_cookies"sv, "not driven by WebDriver"sv);
+    if (auto access = client().http_cookie_access_for(url); access != WebContentClient::HTTPCookieAccess::Allowed) {
+        if (access == WebContentClient::HTTPCookieAccess::Refused)
+            client().did_misbehave("did_request_delete_all_cookies"sv, "not running a WebDriver cookie command"sv);
+        else
+            async_did_delete_all_cookies(request_id);
         return;
     }
 
@@ -3979,8 +4057,8 @@ void WebContentPage::did_update_session_history_entry_scroll_restoration_mode(We
 void WebContentPage::did_request_pinch_event_for_testing(Web::HTML::CrossProcessId local_root_id, Web::PinchEvent event)
 {
     // NB: As for a key event for testing, the event is dispatched as the user's own.
-    if (!WebContentClient::renderers_may_synthesize_input()) {
-        client().did_misbehave("did_request_pinch_event_for_testing"sv, "not driven by WebDriver or a test"sv);
+    if (!WebContentClient::renderers_may_synthesize_input_for_testing()) {
+        client().did_misbehave("did_request_pinch_event_for_testing"sv, "not a test"sv);
         return;
     }
 
@@ -3995,24 +4073,49 @@ void WebContentPage::did_request_pinch_event_for_testing(Web::HTML::CrossProcess
 void WebContentPage::did_request_webdriver_mouse_event(u64 request_id, Web::HTML::CrossProcessId local_root_id, Web::MouseEvent event)
 {
     // NB: As for a key event for testing, the event is dispatched as the user's own.
-    if (!WebContentClient::renderers_may_synthesize_input()) {
+    if (!may_synthesize_input(*this)) {
         client().did_misbehave("did_request_webdriver_mouse_event"sv, "not driven by WebDriver or a test"sv);
         return;
     }
-    auto on_handled = [page = NonnullRefPtr<WebContentPage>(*this), request_id]() {
-        page->async_did_handle_webdriver_mouse_event(request_id);
-    };
+
+    // NB: The renderer dispatches the event to a local root it hosts, so naming another would aim it at a document of
+    //     another page. The renderer reports the viewports of the child navigables it hosts with their parents, so
+    //     only a local root's viewport bounds the event below.
+    auto root = hosted_navigable(local_root_id);
+    if (!root.has_value() || (!root->is_top_level_traversable() && !root->has_remote_host())) {
+        client().did_misbehave("did_request_webdriver_mouse_event"sv, "not a local root hosted by the page"sv);
+        return;
+    }
+
+    // NB: The event enters the tab's input path at its position in the tab, so a position outside the viewport of the
+    //     local root would reach whatever the tab shows there. A legitimate one is inside, as WebDriver's actions move
+    //     the pointer only within the viewport. The viewport of an isolated iframe may not be known yet.
+    auto viewport_size = root->is_top_level_traversable() ? view().viewport_size() : root->viewport_rect().map([](auto const& rect) { return rect.size(); }).value_or({});
+    Web::DevicePixelRect viewport { {}, viewport_size };
+    if (!viewport.contains(event.position)) {
+        // NB: The viewport can shrink while a button is pressed, and the page must still get the button's release, so
+        //     it goes to the nearest position in the viewport.
+        if (event.type != Web::MouseEvent::Type::MouseUp || viewport.is_empty()) {
+            async_did_handle_webdriver_mouse_event(request_id);
+            return;
+        }
+        auto clamped_x = clamp(event.position.x(), viewport.left(), viewport.right() - 1);
+        auto clamped_y = clamp(event.position.y(), viewport.top(), viewport.bottom() - 1);
+        event.screen_position.translate_by(Web::DevicePixelPoint { clamped_x, clamped_y } - event.position);
+        event.position = { clamped_x, clamped_y };
+    }
 
     // The event is relative to the viewport of the local root its page dispatches input to.
-    if (auto root = view().traversable().find(local_root_id); root.has_value()) {
-        auto offset = view().traversable().local_root_offset(*root);
-        event.position.translate_by(offset);
-        event.screen_position.translate_by(offset);
-    }
+    auto offset = view().traversable().local_root_offset(*root);
+    event.position.translate_by(offset);
+    event.screen_position.translate_by(offset);
     // Only the compositor sets these, on its way to WebContent.
     event.async_scroll_performed_default_action = false;
     event.scrollbar_dragged_by_compositor = {};
     event.wheel_gesture_mark = {};
+    auto on_handled = [page = NonnullRefPtr<WebContentPage>(*this), request_id]() {
+        page->async_did_handle_webdriver_mouse_event(request_id);
+    };
     view().enqueue_webdriver_mouse_event({}, move(event), move(on_handled));
 }
 
@@ -4105,6 +4208,24 @@ Messages::WebContentTestClient::DidRequestUiProcessSessionHistoryForTestingRespo
 Messages::WebContentTestClient::DidRequestSiteIsolationProcessTreeForTestingResponse WebContentPage::did_request_site_isolation_process_tree_for_testing()
 {
     return { dump_process_tree() };
+}
+
+Messages::WebContentTestClient::DidRequestNowPlayingStateForTestingResponse WebContentPage::did_request_now_playing_state_for_testing()
+{
+    if (!m_traversable)
+        return Optional<Web::MediaSession::MediaSessionState> {};
+    auto view = m_traversable->view();
+    if (!view.has_value())
+        return Optional<Web::MediaSession::MediaSessionState> {};
+    return Application::the().media_session_coordinator().state_for_view(view->view_id());
+}
+
+void WebContentPage::trigger_now_playing_action_for_testing(Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek)
+{
+    if (!m_traversable)
+        return;
+    if (auto view = m_traversable->view(); view.has_value())
+        Application::the().media_session_coordinator().handle_action_for_view(view->view_id(), action, seek_offset, seek_time, fast_seek);
 }
 
 Messages::WebContentTestClient::DidRequestTabIsPlayingAudioForTestingResponse WebContentPage::did_request_tab_is_playing_audio_for_testing()
@@ -4254,10 +4375,14 @@ Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentPage::did_add_b
     entry.origin = environment->origin();
 
     // 4. Set store[url] to entry.
-    // NB: A document created from the URL in another process reads local files as local file content does, so the
-    //     store remembers whether local file content added the entry.
-    auto added_by_local_file_content = client().may_read_local_files() ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    return client().session().blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebContentClient> { client() }, added_by_local_file_content);
+    // NB: A document created from the URL in another process reads local files under the root of the content that
+    //     added the entry, or of its process when that has just one.
+    Optional<LocalFileRoot> root_of_adder;
+    if (auto document = document_with_hosted_environment(environment_id); document.has_value() && document->local_file_root().has_value())
+        root_of_adder = document->local_file_root();
+    else if (client().local_file_roots().size() == 1)
+        root_of_adder = client().local_file_roots().first();
+    return client().session().blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebContentClient> { client() }, move(root_of_adder));
 }
 
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
@@ -4330,8 +4455,9 @@ void WebContentPage::did_set_cookie(Optional<Web::HTML::EnvironmentId> environme
 {
     // NB: Only WebDriver sets cookies like HTTP does, for the top-level documents it drives.
     if (source == HTTP::Cookie::Source::Http) {
-        if (!WebContentClient::renderers_may_access_cookies_like_http()) {
-            client().did_misbehave("did_set_cookie"sv, "HTTP cookie source"sv);
+        if (auto access = client().http_cookie_access_for(url); access != WebContentClient::HTTPCookieAccess::Allowed) {
+            if (access == WebContentClient::HTTPCookieAccess::Refused)
+                client().did_misbehave("did_set_cookie"sv, "HTTP cookie source"sv);
             return;
         }
         client().session().cookie_jar->set_cookie(url, cookie, source, {}, HTTP::Cookie::SameSiteContext::same_site());

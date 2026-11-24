@@ -12,7 +12,7 @@
 #include <LibGfx/GradientInterpolation.h>
 #include <LibGfx/Matrix4x4.h>
 #include <LibGfx/TextLayout.h>
-#include <LibWeb/Animations/DocumentTimeline.h>
+#include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
 #include <LibWeb/CSS/VisualViewport.h>
@@ -244,7 +244,7 @@ static void push_debug_description(DOM::Document const& document, Compositing::R
     Layout::RustFFI::layout_arena_paint_push_bytes(description_sink, bytes.data(), bytes.size());
 }
 
-Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document const& document)
+Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document const& document, DisplayListDumpOptions const& options)
 {
     struct DumpContext {
         GC::Ref<DOM::Document const> document;
@@ -255,10 +255,68 @@ Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document
         .context = &context,
         .debug_description = [](void* context_pointer, Compositing::RustFFI::NodeSlotId slot, void* description_sink) { push_debug_description(*static_cast<DumpContext*>(context_pointer)->document, slot, description_sink); },
         .append_text = [](void* context_pointer, u8 const* bytes, size_t byte_count) { static_cast<DumpContext*>(context_pointer)->dump = Utf16String::from_utf8_without_validation(StringView { bytes, byte_count }); },
+        .describe_font = [](void*, void const* font_pointer, void* description_sink) {
+            auto const& font = *static_cast<Gfx::Font const*>(font_pointer);
+            auto description = ByteString::formatted("{} {}px {}", font.family(), font.pixel_size(), font.weight());
+            Layout::RustFFI::layout_arena_paint_push_bytes(description_sink, reinterpret_cast<u8 const*>(description.characters()), description.length()); },
     };
-    Gfx::IntRect device_viewport_rect { {}, document.page().css_to_device_rect(document.viewport_rect()).size().to_type<int>() };
-    Layout::RustFFI::painting_dump(document_host(document), &read, viewport_row_slot(read, document), device_viewport_rect, callbacks);
+    auto navigable = document.navigable();
+    Gfx::IntRect device_viewport_rect { {}, navigable ? navigable->viewport_size_in_device_pixels() : Gfx::IntSize {} };
+    Layout::RustFFI::FfiDisplayListDumpOptions ffi_options {
+        .owners = options.owners,
+        .text = options.text,
+        .fonts = options.fonts,
+        .record_ids = options.record_ids,
+        .chunks = options.chunks,
+        .raw_node_indices = options.raw_node_indices,
+        .jsonl = options.jsonl,
+    };
+    Layout::RustFFI::painting_dump(document_host(document), &read, viewport_row_slot(read, document), device_viewport_rect, ffi_options, callbacks);
     return move(context.dump);
+}
+
+OwnersOfVisualContextNodes describe_owners_of_visual_context_nodes(DOM::Document const& document, ReadonlySpan<u32> spatial_node_indices, ReadonlySpan<u32> effect_node_indices)
+{
+    struct DescribeContext {
+        GC::Ref<DOM::Document const> document;
+        Vector<String> owners;
+    } context { document, {} };
+    context.owners.resize(spatial_node_indices.size() + effect_node_indices.size());
+
+    Layout::ForcedReadScope read_scope { document };
+    Layout::BegunRead const& read = read_scope;
+    // NB: Bringing the tree up to date describes the paint servers it paints with, which the elements its boxes refer to
+    //     have to have styles for. With style work pending, those can be elements no style update has styled yet, so
+    //     this answers for no tree, which the view asks of again with the next frame, rather than updating style for a
+    //     debugging aid.
+    if (!document.has_committed_viewport_box() || document.has_style_work(read))
+        return { .structural_epoch = 0, .owners = move(context.owners) };
+
+    Layout::RustFFI::FfiVisualContextNodeOwnerCallbacks callbacks {
+        .context = &context,
+        .debug_description = [](void* context_pointer, Compositing::RustFFI::NodeSlotId slot, void* description_sink) { push_debug_description(*static_cast<DescribeContext*>(context_pointer)->document, slot, description_sink); },
+        .take_owner = [](void* context_pointer, size_t position, u8 const* bytes, size_t byte_count) {
+            auto& context = *static_cast<DescribeContext*>(context_pointer);
+            VERIFY(position < context.owners.size());
+            context.owners[position] = String::from_utf8_with_replacement_character(StringView { bytes, byte_count }); },
+    };
+    auto structural_epoch = Layout::RustFFI::painting_describe_owners_of_visual_context_nodes(document_host(document), &read, viewport_row_slot(read, document),
+        spatial_node_indices.data(), spatial_node_indices.size(), effect_node_indices.data(), effect_node_indices.size(), callbacks);
+    return { .structural_epoch = structural_epoch, .owners = move(context.owners) };
+}
+
+Utf16String display_list_dump_changes(Optional<StringView> previous_jsonl, StringView jsonl)
+{
+    Utf16String changes;
+    Layout::RustFFI::painting_dump_changes(
+        previous_jsonl.has_value() ? reinterpret_cast<u8 const*>(previous_jsonl->characters_without_null_termination()) : nullptr,
+        previous_jsonl.has_value() ? previous_jsonl->length() : 0,
+        previous_jsonl.has_value(),
+        reinterpret_cast<u8 const*>(jsonl.characters_without_null_termination()),
+        jsonl.length(),
+        &changes,
+        [](void* context, u8 const* bytes, size_t byte_count) { *static_cast<Utf16String*>(context) = Utf16String::from_utf8_without_validation(StringView { bytes, byte_count }); });
+    return changes;
 }
 
 static void append_bytes_to_string_builder(void* context, u8 const* bytes, size_t byte_count)
@@ -440,7 +498,7 @@ void take_recording_trace_if_pending(Layout::BegunRead const& read, DOM::Documen
 // update's never show them before it.
 static double rendering_update_timestamp(DOM::Document& document)
 {
-    if (auto time = document.timeline()->current_time(); time.has_value() && time->type == Animations::TimeValue::Type::Milliseconds)
+    if (auto time = document.timeline().current_time(); time.has_value() && time->type == Animations::RustFFI::TimeValueType::Milliseconds)
         return time->value;
     return -AK::Infinity<double>;
 }
@@ -457,7 +515,8 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
 {
     auto* host = document_host(document);
     auto device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel();
-    auto device_viewport_rect = document.page().css_to_device_rect(document.viewport_rect());
+    auto navigable_of_document = document.navigable();
+    auto device_viewport_rect = navigable_of_document ? navigable_of_document->present_viewport_rect() : Gfx::IntRect {};
     auto wheel_event_region_state = document.paint_state().collect_root_blocking_wheel_event_regions(document);
     Layout::RustFFI::FfiRecordingInputs inputs {};
     Vector<Layout::RustFFI::FfiTextFragmentIndicationRange> text_fragment_indications;
@@ -541,7 +600,7 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
             .text_byte_count = inspector_highlight_label_text.length(),
         };
     }
-    inputs.device_viewport_rect = device_viewport_rect.to_type<int>();
+    inputs.device_viewport_rect = device_viewport_rect;
     if (auto navigable = document.navigable())
         inputs.css_viewport_rect = navigable->viewport_rect();
     inputs.should_show_line_box_borders = config.should_show_line_box_borders;
@@ -560,6 +619,9 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
     inputs.appearance_light_background = appearance_theme.light_background;
     inputs.appearance_light_text = appearance_theme.light_text;
     inputs.should_paint_overlay = config.paint_overlay;
+    inputs.records_in_finest_runs = config.records_in_finest_runs;
+    inputs.records_whole_document = config.records_whole_document;
+    inputs.notes_record_origins = config.notes_record_origins;
     inputs.has_blocking_wheel_event_region_covering_viewport = wheel_event_region_state.has_blocking_wheel_event_region_covering_viewport;
     inputs.wheel_event_listener_state_generation = document.page().wheel_event_listener_state_generation();
     inputs.chrome_metrics = document.page().chrome_metrics();
@@ -617,7 +679,7 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
         inputs.canvas_fill_rect = config.canvas_fill_rect;
         inputs.canvas_color = CSS::SystemColor::canvas(color_scheme);
         inputs.opaque_canvas = opaque_canvas;
-        Gfx::IntRect bitmap_rect { {}, device_viewport_rect.size().to_type<int>() };
+        Gfx::IntRect bitmap_rect { {}, device_viewport_rect.size() };
         inputs.bitmap_rect = bitmap_rect;
         inputs.background_color = document.background_color(read);
     }
@@ -634,7 +696,7 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
         inputs.async_scrolling_metadata = {
             .has_document_id = true,
             .document_id = document.unique_id().value(),
-            .viewport_rect = device_viewport_rect.to_type<int>(),
+            .viewport_rect = device_viewport_rect,
             .wheel_event_listener_state_generation = navigable->page().wheel_event_listener_state_generation(),
             .has_blocking_wheel_event_listeners = wheel_event_region_state.has_blocking_wheel_event_listeners,
             .has_blocking_wheel_event_region_covering_viewport = wheel_event_region_state.has_blocking_wheel_event_region_covering_viewport,

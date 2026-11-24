@@ -15,9 +15,8 @@
 #include <LibGC/HeapAccess.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibWeb/Animations/NamedTimelines.h>
-#include <LibWeb/Animations/ScrollTimeline.h>
+#include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/CSS/CSSTransition.h>
 #include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
@@ -769,22 +768,6 @@ void EventLoop::finish_rendering_update(double update_start_time)
     m_last_rendering_update_end_time = update_end_time;
 }
 
-// Whether `animation` is a CSS animation or transition that the style of a rendering update began, which the update
-// makes ready once its style and layout are done.
-static bool rendering_update_makes_ready(Animations::Animation const& animation)
-{
-    auto const* effect = as_if<Animations::KeyframeEffect>(animation.effect().ptr());
-    return animation.pending() && (animation.is_css_animation() || animation.is_css_transition()) && effect && !effect->may_run_on_the_compositor();
-}
-
-// Whether `animation` runs on the compositor, whose animations, the wake-ups they arm and the ones that leave it, a
-// rendering update publishes with its frame.
-static bool runs_on_the_compositor(Animations::Animation const& animation)
-{
-    auto const* effect = as_if<Animations::KeyframeEffect>(animation.effect().ptr());
-    return effect && effect->is_compositor_driven();
-}
-
 enum class StyleTakenIn : u8 {
     No,
     Yes,
@@ -827,12 +810,8 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
         return HeldTasks::OfLastDocument;
     if (lanes_wait(document))
         return HeldTasks::OfLastDocument;
-    for (auto const& timeline : document.associated_animation_timelines()) {
-        for (auto const& animation : timeline->associated_animations()) {
-            if (style_taken_in == StyleTakenIn::No || rendering_update_makes_ready(animation) || runs_on_the_compositor(animation))
-                return HeldTasks::OfLastDocument;
-        }
-    }
+    if (Animations::RustFFI::animations_document_timelines_hold_rendering_update_tasks(&document.document_animations(), style_taken_in == StyleTakenIn::Yes))
+        return HeldTasks::OfLastDocument;
     if (style_taken_in == StyleTakenIn::No && document.style_computer().style_engine().css_transitions_may_observe_style_changes())
         return HeldTasks::OfLastDocument;
     return HeldTasks::None;
@@ -924,7 +903,7 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         // their reactions run once every document took in what its lanes did.
         HTML::TemporaryExecutionContext execution_context { documents_with_lanes.first()->relevant_settings_object() };
         for (auto& document : documents_with_lanes)
-            CSS::CSSTransition::adopt_lane_transitions(*document);
+            document->style_computer().adopt_lane_transitions();
     }
 
     process_input_events();
@@ -1090,7 +1069,7 @@ void EventLoop::update_the_rendering()
         //         at FormAssociatedTextControlElement::CursorRevealAfterEdit.
         if (auto* text_control = as_if<FormAssociatedTextControlElement>(document->focused_area().ptr()))
             text_control->reveal_cursor_if_pending();
-        document->run_the_scroll_steps();
+        document->run_the_scroll_steps(frame_timestamp);
     }
 
     // 10. For each doc of docs, evaluate media queries and report changes for doc. [CSSOMVIEW]
@@ -1334,19 +1313,18 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
     if (animations_changed_timeline)
         requires_style_and_layout_update = true;
 
-    GC::RootVector timelines = { document.associated_animation_timelines().values() };
-    for (auto const& timeline : timelines) {
-        auto* scroll_timeline = as_if<Animations::ScrollTimeline>(*timeline);
-
-        if (!scroll_timeline)
-            continue;
-
-        if (!animations_changed_timeline && !scroll_timeline->is_stale())
-            continue;
-
-        // NB: The passed timestamp is ignored for ScrollTimelines so we can just use 0.
-        timeline->update_current_time(0);
-        requires_style_and_layout_update = true;
+    {
+        // NB: The animations the timelines update stay alive through it, which can run script.
+        GC::RootVector<Animations::AnimationRef> updated_animations;
+        Animations::RustFFI::FfiTimelineAnimationsHost host {
+            .context = &updated_animations,
+            .keep_alive = Animations::keep_animation_alive_in,
+            .perform = Animations::web_animation_perform_host_effect,
+        };
+        // https://drafts.csswg.org/scroll-animations-1/#stale-timelines
+        auto update = animations_changed_timeline ? Animations::RustFFI::FfiTimelinesUpdate::ScrollTimelines : Animations::RustFFI::FfiTimelinesUpdate::StaleScrollTimelines;
+        if (Animations::RustFFI::animations_document_update_timelines(&document.document_animations(), update, 0, &host))
+            requires_style_and_layout_update = true;
     }
 
     if (requires_style_and_layout_update)
@@ -1368,16 +1346,9 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     for (auto& document : docs) {
         // NB: A play task resolves the animation's ready promise.
         TemporaryExecutionContext execution_context { document->relevant_settings_object() };
-        GC::RootVector timelines = { document->associated_animation_timelines().values() };
-        for (auto const& timeline : timelines) {
-            GC::RootVector<GC::Ref<Animations::Animation>> pending_css_animations;
-            for (auto& animation : timeline->associated_animations()) {
-                if (rendering_update_makes_ready(animation))
-                    pending_css_animations.append(animation);
-            }
-            for (auto& animation : pending_css_animations)
-                animation->run_pending_play_task_if_ready();
-        }
+        // NB: Running a play task can run script, which the animations stay alive through.
+        GC::RootVector<Animations::AnimationRef> pending_css_animations;
+        Animations::RustFFI::animations_document_run_pending_css_play_tasks(&document->document_animations(), &pending_css_animations, Animations::keep_animation_alive_in, Animations::web_animation_perform_host_effect);
     }
 
     // 17. For each doc of docs, if the focused area of doc is not a focusable area, then run the focusing steps for doc's viewport, and set doc's relevant global object's navigation API's focus changed during ongoing navigation to false.
@@ -1528,10 +1499,8 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
         return Blocker::ScrollStateContainer;
     if (document.has_boxes_with_auto_content_visibility())
         return Blocker::ContentVisibilityAuto;
-    for (auto const& timeline : document.associated_animation_timelines()) {
-        if (is<Animations::ScrollTimeline>(*timeline))
-            return Blocker::ScrollTimeline;
-    }
+    if (Animations::RustFFI::animations_document_animations_query(&document.document_animations(), Animations::RustFFI::DocumentAnimationsQuery::AnyScrollTimeline))
+        return Blocker::ScrollTimeline;
     // The animations that name their timeline look it up again after style and layout.
     if (document.has_named_timelines())
         return Blocker::ScrollTimeline;
@@ -2060,6 +2029,38 @@ void EventLoop::pop_backup_incumbent_realm_stack()
 EnvironmentSettingsObject& EventLoop::top_of_backup_incumbent_realm_stack()
 {
     return m_backup_incumbent_realm_stack.last();
+}
+
+u32 EventLoop::skip_when_determining_incumbent_counter(JS::ExecutionContext const& execution_context) const
+{
+    for (auto const& counter : m_skip_when_determining_incumbent_counters) {
+        if (counter.execution_context == &execution_context)
+            return counter.count;
+    }
+    return 0;
+}
+
+void EventLoop::increment_skip_when_determining_incumbent_counter(JS::ExecutionContext const& execution_context)
+{
+    for (auto& counter : m_skip_when_determining_incumbent_counters) {
+        if (counter.execution_context == &execution_context) {
+            ++counter.count;
+            return;
+        }
+    }
+    m_skip_when_determining_incumbent_counters.append({ &execution_context, 1 });
+}
+
+void EventLoop::decrement_skip_when_determining_incumbent_counter(JS::ExecutionContext const& execution_context)
+{
+    auto index = m_skip_when_determining_incumbent_counters.find_first_index_if([&](auto const& counter) {
+        return counter.execution_context == &execution_context;
+    });
+    VERIFY(index.has_value());
+    auto& counter = m_skip_when_determining_incumbent_counters[*index];
+    VERIFY(counter.count > 0);
+    if (--counter.count == 0)
+        m_skip_when_determining_incumbent_counters.remove(*index);
 }
 
 void EventLoop::register_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject& environment_settings_object)

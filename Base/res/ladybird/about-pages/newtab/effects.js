@@ -1055,6 +1055,10 @@ const MAX_PIXELS = 1_800_000;
 const BACKPRESSURE_PIXELS = 600_000;
 const BACKPRESSURE_MIN_INTERVAL = 200;
 const MAX_BACKPRESSURE_INTERVAL = 300;
+// Drift patterns hold a smooth cadence under backpressure (see scheduleFrame):
+// the cost is paid by drawing fewer shards instead of stretching the interval,
+// which teleported them from point to point.
+const DRIFT_BACKPRESSURE_MAX_INTERVAL = 66;
 const MAX_FRAME_DELTA = 500;
 const LATE_PAINT_THRESHOLD_MS = 40;
 const MAX_PARTICLES = 180;
@@ -1559,7 +1563,7 @@ function drawGem(context,scene,time,pref,colors,reducedMotion,controls) {
   scene.driftRenderTime=time;
   const elapsed=previousTime==null?0:(time<=previousTime?0:Math.min(250,time-previousTime));
   const lerp=previousTime==null?1:(time<=previousTime?0:1-Math.exp(-elapsed/48));
-  const count=Math.min(scene.shards.length, Math.round(scene.baseCount * controls.totalQuantity));
+  const count=Math.min(scene.shards.length, Math.round(scene.baseCount * controls.totalQuantity * (scene.pressureScale || 1)));
   for(let index=0;index<count;index++){const shard=scene.shards[index];
     const speed=controls.driftSpeed*(1+(shard.driftSpeedNoise*2-1)*controls.driftSpeedVariation*.65),phaseTime=reducedMotion?0:time*speed;
     const rawX=shard.x+Math.sin(phaseTime/(5900+index%7*340)+shard.phase)*shard.drift*speed;
@@ -1789,7 +1793,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
     drawGem(context, scene, time, pref, colors, reducedMotion, driftControls);
   } else if (scene.kind === 'clanker-emoji-drift') {
     const frame = sourceDriftFrame(scene, time);
-    const count = Math.min(scene.shards.length, Math.round(scene.baseCount * driftControls.totalQuantity));
+    const count = Math.min(scene.shards.length, Math.round(scene.baseCount * driftControls.totalQuantity * (scene.pressureScale || 1)));
     context.textAlign = 'center'; context.textBaseline = 'middle';
     for (let index = 0; index < count; index++) {
       const shard = scene.shards[index];
@@ -2148,11 +2152,16 @@ export function createDashboardEffect({ host, preferences, windowObject = global
 
   function scheduleFrame() {
     if (raf || frameTimer || !shouldRun()) return;
+    const drift = current.pattern === 'clanker-gem-drift' || current.pattern === 'clanker-emoji-drift';
+    const interval = backpressureActive
+      ? Math.max(frameInterval(), drift
+        ? Math.min(DRIFT_BACKPRESSURE_MAX_INTERVAL, Math.min(MAX_BACKPRESSURE_INTERVAL, probeCost * 3))
+        : Math.max(BACKPRESSURE_MIN_INTERVAL, Math.min(MAX_BACKPRESSURE_INTERVAL, probeCost * 3)))
+      : frameInterval();
     frameTimer = windowObject.setTimeout(() => {
       frameTimer = 0;
       if (shouldRun()) raf = windowObject.requestAnimationFrame(frame);
-    }, backpressureActive ? Math.max(frameInterval(), BACKPRESSURE_MIN_INTERVAL,
-      Math.min(MAX_BACKPRESSURE_INTERVAL, probeCost * 3)) : frameInterval());
+    }, interval);
   }
 
   function probePaint(startedAt) {
@@ -2183,6 +2192,13 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     lastFrame = timestamp;
     animationTime += elapsed;
     const submittedAt = windowObject.performance?.now?.() ?? 0;
+    if (state?.sourceScene) {
+      // Keep drift paints cheap enough to hold the smooth cadence: under
+      // backpressure draw fewer shards (floor 35%) instead of painting rarely.
+      state.sourceScene.pressureScale = backpressureActive
+        ? Math.max(.35, Math.min(1, 16 / Math.max(8, probeCost)))
+        : 1;
+    }
     drawFrame(context, state, animationTime, false);
     probePaint(submittedAt);
     // Keep configured speed under the longer adaptive cadence while bounding pause recovery.

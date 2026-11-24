@@ -66,8 +66,10 @@ set(SOURCES
     Loader/IdentityClientHints.cpp
     Loader/BrowserNavigationRequest.cpp
     Loader/DownloadFilename.cpp
+    Loader/FileResponseHeaders.cpp
     Loader/LoaderConfigSnapshot.cpp
     Loader/SiteCompatibility.cpp
+    MediaSession/MediaSessionState.cpp
     MimeSniff/MimeType.cpp
     MimeSniff/Resource.cpp
     Page/DragEvent.cpp
@@ -104,7 +106,6 @@ set(SOURCES
     WebView/DOMNodeProperties.cpp
     WebView/Geolocation.cpp
     WebView/Mutation.cpp
-    WebView/SiteIsolation.cpp
     WebView/Utilities.cpp
 )
 

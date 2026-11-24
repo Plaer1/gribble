@@ -28,9 +28,15 @@ pub enum ReplacedContentInput {
     None,
     /// A `<textarea>`'s `cols` and `rows`: its natural size is that many `ch` by that many `lh`.
     TextArea { cols: u32, rows: u32 },
-    /// An `<input>`'s `size`, and whether its type makes it a text entry widget, whose default
-    /// preferred size is that many `ch` by one line.
-    Input { size: u32, is_text_entry: bool },
+    /// An `<input>`'s preferred character count and whether its type makes it a text entry widget.
+    /// Number inputs with a range-derived or explicit count reserve space for their stepper too.
+    Input {
+        size: u32,
+        is_text_entry: bool,
+        include_number_stepper: bool,
+    },
+    /// An `<input>` in the Range state, a slider.
+    RangeInput,
     /// A `<canvas>`'s `width` and `height`, its natural size in CSS pixels.
     Canvas { width: u32, height: u32 },
     /// The natural size of what an element has loaded, such as a video's or an image's.
@@ -69,7 +75,9 @@ impl ReplacedContentInput {
             kind if kind == Kind::Input as u8 || kind == Kind::TextEntryInput as u8 => Self::Input {
                 size: values[0],
                 is_text_entry: kind == Kind::TextEntryInput as u8,
+                include_number_stepper: values[1] != 0,
             },
+            kind if kind == Kind::RangeInput as u8 => Self::RangeInput,
             kind if kind == Kind::Canvas as u8 => Self::Canvas {
                 width: values[0],
                 height: values[1],
@@ -586,6 +594,47 @@ impl RetainedState {
             };
         }
         self.projection.construction_facts(node)
+    }
+
+    /// https://drafts.csswg.org/css-values-4/#font-relative-lengths
+    /// Wants the loads of the faces still loading ahead of the first available fonts that `reads`
+    /// names for `node`, or for its pseudo-element `pseudo`, as the lengths that read their metrics
+    /// would once they load: the element's or pseudo-element's own, its parent's, and the document
+    /// element's.
+    pub(crate) fn want_first_available_font_loads_for(
+        &self,
+        node: StyleNodeID,
+        pseudo: Option<u8>,
+        reads: crate::css::animation::FontMetricReads,
+    ) {
+        let want = |record: Option<u64>| {
+            let font = record
+                .and_then(|record| self.published_record_view(record))
+                .map(|view| view.font());
+            if let Some(list) = font.and_then(|font| font.frozen_font_list.list()) {
+                list.want_first_available_font_loads();
+            }
+        };
+        let element_record =
+            |node: Option<StyleNodeID>| node.and_then(|node| self.element_published_style_record(node));
+        if reads.own {
+            want(match pseudo {
+                Some(kind) => self.published_pseudo_record(node, kind).map(|record| record.raw()),
+                None => element_record(Some(node)),
+            });
+        }
+        // NB: A pseudo-element inherits from its originating element.
+        if reads.parent {
+            want(element_record(match pseudo {
+                Some(_) => Some(node),
+                None => self.inheritance_parent(node),
+            }));
+        }
+        if reads.root {
+            want(element_record(
+                std::iter::successors(Some(node), |&ancestor| self.inheritance_parent(ancestor)).last(),
+            ));
+        }
     }
 
     /// The record the element published, which its box is built from: the one a clock frame shows in its place, the
@@ -1470,14 +1519,13 @@ impl RetainedState {
 
     /// Record the CSS animations the host holds for one of an element's animation lists, in the
     /// order it holds them: each one's name, and the definition the last plan applied to it.
-    pub fn set_element_css_defined_animations(
+    pub(crate) fn set_element_css_defined_animations(
         &mut self,
         node: StyleNodeID,
         slot: animations::AnimationSlot,
-        names: Box<[crate::css::css_string::CssString]>,
-        definitions: Box<[animations::HeldAppliedAnimationDefinition]>,
+        animations: Box<[animations::CssDefinedAnimation]>,
     ) {
-        self.css_defined_animations.set(node, slot, names, definitions);
+        self.css_defined_animations.set(node, slot, animations);
     }
 
     /// The CSS animations the host holds for one of an element's animation lists.
@@ -1530,8 +1578,8 @@ impl RetainedState {
     pub(crate) fn refresh_element_animation_effect_timing(
         &mut self,
         node: StyleNodeID,
-        identity: u64,
-        timing: &crate::css::style_compute::FfiEffectTiming,
+        identity: crate::animations::effect::AnimationEffectId,
+        timing: &crate::animations::snapshot::EffectTimingSnapshot,
     ) {
         self.animation_effect_descriptions
             .refresh_timing(node, identity, timing);
@@ -1540,22 +1588,15 @@ impl RetainedState {
     /// Keeps the timing the host samples one of an element's described effects with, and answers the
     /// key the effect samples its keyframes at (see
     /// [`super::effect_descriptions::AnimationEffectDescriptions::time_effect`]).
-    ///
-    /// # Safety
-    /// The linear points `easing` names must be live.
-    pub(crate) unsafe fn time_element_animation_effect(
+    pub(crate) fn time_element_animation_effect(
         &mut self,
         node: StyleNodeID,
         slot: animations::AnimationSlot,
-        identity: u64,
-        timing: &crate::css::style_compute::FfiEffectTiming,
-        easing: &crate::css::easing::FfiEasingDescriptor,
-        host_key: Option<f64>,
+        description: &std::sync::Arc<super::effect_descriptions::EffectDescription>,
+        timing: crate::animations::snapshot::CompactEffectTiming,
     ) -> Option<f64> {
-        unsafe {
-            self.animation_effect_descriptions
-                .time_effect(node, slot, identity, timing, easing, host_key)
-        }
+        self.animation_effect_descriptions
+            .time_effect(node, slot, description, timing)
     }
 
     pub fn set_tree_scope_root(&mut self, tree_scope: TreeScopeID, root: StyleNodeID) {
@@ -1636,15 +1677,6 @@ impl StyleEngine {
                 document_media: Default::default(),
                 document_functions: Default::default(),
                 custom_property_registry: None,
-                monospace_font_family: RetainedStyleValueData::from_owned(
-                    crate::css::parser::value_parser::value_list(
-                        vec![StyleValueData::Keyword {
-                            keyword: crate::css::style_compute::keyword::MONOSPACE,
-                        }],
-                        1,
-                        true,
-                    ),
-                ),
                 font_resolution: None,
                 pass_fonts: None,
                 computed_group_sets: Default::default(),
@@ -2544,7 +2576,6 @@ impl RetainedState {
             custom_property_registry: _,
             font_resolution: _,
             pass_fonts: _,
-            monospace_font_family: _,
             computed_group_sets,
             style_record_view_epoch_depth: _,
             custom_property_environments: _,

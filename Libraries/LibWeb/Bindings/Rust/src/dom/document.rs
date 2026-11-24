@@ -4,21 +4,32 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+//! The members of Document that are implemented in Rust, https://dom.spec.whatwg.org/#interface-document
+
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::{MarkedVec, Trace, Vm};
 use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
+use libweb_rust::web_animations::TimelineRecordRef;
 
+use crate::animations::animation::AnyAnimation;
+use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
+use crate::animations::document_or_shadow_root;
+use crate::animations::document_timeline::DocumentTimeline;
+use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
+use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::navigable::CppNavigable;
 use crate::html::visibility_state::VisibilityState;
 use crate::navigation_timing::performance_navigation_timing::PerformanceNavigationTiming;
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 
 unsafe extern "C" {
+    fn web_animation_document_of_wrapper(document_wrapper: *mut c_void) -> *mut c_void;
     fn web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(
         host_suffix_string: usize,
         original_host: *const FfiUrlHost,
@@ -33,6 +44,14 @@ unsafe extern "C" {
         on_origin: unsafe extern "C" fn(*mut c_void, *const FfiOrigin),
     );
     fn web_bindings_document_has_focus(document: *mut c_void) -> bool;
+    fn web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(
+        document: *mut c_void,
+    ) -> bool;
+    fn web_bindings_document_observe_visibility_state(
+        document: *mut c_void,
+        cell: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+    ) -> *mut c_void;
     fn web_bindings_document_has_been_destroyed(document: *mut c_void) -> bool;
     fn web_bindings_document_url(document: *mut c_void) -> liburl_rust::RustUrl;
     fn web_bindings_document_load_timing_info(document: *mut c_void, load_timing_info: *mut DocumentLoadTimingInfo);
@@ -133,6 +152,33 @@ impl CppDocument {
         }
     }
 
+    /// https://html.spec.whatwg.org/multipage/interaction.html#fully-active-descendant-of-a-top-level-traversable-with-user-attention
+    pub(crate) fn is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(&self) -> bool {
+        // SAFETY: The Document is live.
+        unsafe {
+            web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(
+                self.0.as_ptr(),
+            )
+        }
+    }
+
+    /// Calls the steps with the VM, the cell and whether the Document is visible whenever its visibility state
+    /// changes, for as long as the returned DocumentObserver lives.
+    pub(crate) fn observe_visibility_state(
+        &self,
+        cell: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+    ) -> CppCell {
+        // SAFETY: The Document and the cell are live, and LibWeb returns a live DocumentObserver.
+        unsafe {
+            CppCell::from_raw(web_bindings_document_observe_visibility_state(
+                self.0.as_ptr(),
+                cell,
+                steps,
+            ))
+        }
+    }
+
     /// https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
     pub(crate) fn has_focus(&self) -> bool {
         // SAFETY: The Document is live.
@@ -202,4 +248,25 @@ pub(crate) fn is_a_registrable_domain_suffix_of_or_is_equal_to(
             &raw const original_host,
         )
     }
+}
+
+/// https://drafts.csswg.org/web-animations-1/#dom-document-timeline
+pub(crate) fn timeline(this: &CppInterface, cx: &mut CallContext) -> WebIdlResult<Ref<DocumentTimeline>> {
+    // The DocumentTimeline object representing the default document timeline.
+    // SAFETY: The wrapper is live, and LibWeb returns the document it wraps.
+    let document = NonNull::new(unsafe { web_animation_document_of_wrapper(this.wrapper().as_ptr().cast()) })
+        .expect("a wrapper of a Document wraps a document");
+    let record = TimelineRecordRef::default_of_document(document);
+    let AnyAnimationTimeline::DocumentTimeline(timeline) = timeline_object_of_record(cx.vm(), &record) else {
+        unreachable!("the default document timeline is a document timeline");
+    };
+    Ok(timeline)
+}
+
+/// https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations
+pub(crate) fn get_animations<'vm>(
+    this: &CppInterface,
+    cx: &mut CallContext<'vm>,
+) -> WebIdlResult<MarkedVec<'vm, AnyAnimation>> {
+    document_or_shadow_root::get_animations(this, cx)
 }

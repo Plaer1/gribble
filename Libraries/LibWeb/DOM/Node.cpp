@@ -18,12 +18,11 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibWeb/Animations/Animation.h>
+#include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/Node.h>
 #include <LibWeb/Bindings/Sanitizer.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CountersSet.h>
-#include <LibWeb/CSS/GeneratedContent.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/Invalidation/LanguageInvalidator.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
@@ -73,6 +72,7 @@
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLInsertion.h>
 #include <LibWeb/HTML/HTMLLegendElement.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLScriptElement.h>
@@ -1029,8 +1029,11 @@ static void run_post_connection_steps(Nodes const& nodes)
     for (auto& node : nodes) {
         // 1. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree
         //    order: append inclusiveDescendant to staticNodeList.
+        // OPTIMIZATION: The post-connection steps of a node whose class has none do nothing, so only nodes with some
+        //               are collected.
         node->for_each_shadow_including_inclusive_descendant([&static_node_list](Node& inclusive_descendant) {
-            static_node_list.append(inclusive_descendant);
+            if (inclusive_descendant.has_post_connection_steps())
+                static_node_list.append(inclusive_descendant);
             return TraversalDecision::Continue;
         });
     }
@@ -1431,7 +1434,9 @@ void Node::update_layout_tree_for_removal(Node& parent)
 }
 
 // The layout nodes a removal leaves for the parent's rebuild stop being the removed nodes' layout nodes once the style
-// engine retires their StyleNodeIDs, so anything the removal does to them has to happen before.
+// engine retires their StyleNodeIDs, so anything the removal does to them has to happen before. The detach pins the
+// style record of each box the rebuild still reads and frees the boxes of synthetic pseudo-elements, so a removal that
+// detaches has no style records left to pin itself.
 void Node::detach_remaining_layout_nodes_for_removal()
 {
     auto* arena = document().layout_node_arena_if_created();
@@ -1631,8 +1636,6 @@ void Node::remove(bool suppress_observers)
     auto old_flat_tree_parent = old_flat_tree_parent_for_focus_within(*this, *parent);
     bool const holds_a_propagating_state_source = CSS::Invalidation::holds_a_propagating_state_source(*this);
 
-    if (was_tracked_by_style_engine)
-        pin_bound_box_style_records_for_detachment(*this);
     if (was_tracked_by_style_engine) {
         // Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires.
         update_layout_tree_for_removal(*parent);
@@ -1676,7 +1679,7 @@ void Node::remove(bool suppress_observers)
     auto affects_elements = ChildrenChangedMetadata::AffectsElements::No;
     if (document().has_valid_html_collection_caches())
         affects_elements = mutation_affects_elements(*this);
-    ChildrenChangedMetadata metadata { ChildrenChangedMetadata::Type::Removal, *this, affects_elements };
+    ChildrenChangedMetadata metadata { ChildrenChangedMetadata::Type::Removal, *this, affects_elements, old_previous_sibling };
     parent->children_changed(metadata);
     parent->invalidate_html_collection_caches_in_ancestors(affects_elements);
 
@@ -2125,11 +2128,17 @@ WebIDL::ExceptionOr<void> Node::move_node(Node& new_parent, Node* child)
     old_parent->invalidate_html_collection_caches_in_ancestors(affects_elements);
     new_parent.invalidate_html_collection_caches_in_ancestors(affects_elements);
 
-    // NB: A move runs no children changed steps, which is where an <html> element publishes which child is the body.
+    // NB: A move runs no children changed steps, which is where an <html> element publishes which child is the body,
+    //     and where a media element keeps its resource selection pointer in place and resumes a selection that waits
+    //     for a new source.
     for (auto* parent : { old_parent, &new_parent }) {
         if (auto* html_element = as_if<HTML::HTMLHtmlElement>(*parent))
             html_element->publish_body_construction_facts();
     }
+    if (auto* media_element = as_if<HTML::HTMLMediaElement>(*old_parent))
+        media_element->child_moved_out(*this, old_previous_sibling);
+    if (auto* media_element = as_if<HTML::HTMLMediaElement>(new_parent))
+        media_element->child_moved_in();
 
     old_parent->bump_dom_tree_version();
     new_parent.bump_dom_tree_version();
@@ -2329,10 +2338,6 @@ bool Node::recompute_editable_subtree_flag()
     bool new_value;
     if (is_document()) {
         new_value = as<Document>(*this).design_mode_enabled_state();
-    } else if (is<HTML::HTMLSelectElement>(*this) || is<HTML::HTMLOptGroupElement>(*this) || is<HTML::HTMLOptionElement>(*this)) {
-        // INTEROP: Browsers do not let editing modify the content of select, optgroup and option elements, even if
-        //          they are in an editing host or have a contenteditable attribute. Their descendants are not editable.
-        new_value = false;
     } else if (auto const* html_element = as_if<HTML::HTMLElement>(*this)) {
         auto state = html_element->content_editable_state();
         if (state == HTML::ContentEditableState::True || state == HTML::ContentEditableState::PlaintextOnly)
@@ -2341,6 +2346,11 @@ bool Node::recompute_editable_subtree_flag()
             new_value = false;
         else
             new_value = parent() && parent()->m_in_editable_subtree;
+
+        // INTEROP: Browsers do not let editing modify the content of select, optgroup and option elements, even if
+        //          they are in an editing host or have a contenteditable attribute. Their descendants are not editable.
+        if (new_value && (is<HTML::HTMLSelectElement>(*this) || is<HTML::HTMLOptGroupElement>(*this) || is<HTML::HTMLOptionElement>(*this)))
+            new_value = false;
     } else {
         new_value = parent() && parent()->m_in_editable_subtree;
     }
@@ -2749,6 +2759,11 @@ void Node::removed_from(IsSubtreeRoot, Node* old_parent, Node&)
     m_is_connected = false;
     m_in_editable_subtree = false;
 
+    // The nodes of a shadow tree count the versions of their tree on the document while they are connected, and on
+    // their shadow root otherwise. The shadow root has missed every change made in the meantime, so it starts over.
+    if (auto* shadow_root = as_if<ShadowRoot>(*this))
+        shadow_root->m_dom_tree_version = shadow_root->m_character_data_version = ++s_last_tree_version;
+
     // https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-remove-ext
     // 1. Let document be removedNode's node document.
     auto& document = this->document();
@@ -3015,8 +3030,6 @@ void Node::remove_all_children(bool suppress_observers)
         auto old_flat_tree_parent = old_flat_tree_parent_for_focus_within(*child, *this);
         bool const child_holds_a_propagating_state_source = a_child_holds_a_propagating_state_source && CSS::Invalidation::holds_a_propagating_state_source(*child);
 
-        if (was_tracked_by_style_engine)
-            pin_bound_box_style_records_for_detachment(*child);
         if (was_tracked_by_style_engine) {
             child->update_layout_tree_for_removal(*this);
             child->detach_remaining_layout_nodes_for_removal();
@@ -3098,9 +3111,21 @@ u16 Node::compare_document_position(GC::Ptr<Node> other)
 
         // 2. If attr1 and node1 are non-null, and node2 is node1, then:
         if (attr1 && node1 && node2 == node1) {
-            // FIXME: 1. For each attr of node2’s attribute list:
-            //     1. If attr equals attr1, then return the result of adding DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC and DOCUMENT_POSITION_PRECEDING.
-            //     2. If attr equals attr2, then return the result of adding DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC and DOCUMENT_POSITION_FOLLOWING.
+            // 1. For each attr of node2’s attribute list:
+            auto const& element = as<Element>(*node2);
+            for (size_t i = 0; i < element.attribute_list_size(); ++i) {
+                auto const* attr = element.attributes()->item(i).ptr();
+
+                // 1. If attr equals attr1, then return the result of adding DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
+                //    and DOCUMENT_POSITION_PRECEDING.
+                if (attr == attr1)
+                    return DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | DOCUMENT_POSITION_PRECEDING;
+
+                // 2. If attr equals attr2, then return the result of adding DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
+                //    and DOCUMENT_POSITION_FOLLOWING.
+                if (attr == attr2)
+                    return DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | DOCUMENT_POSITION_FOLLOWING;
+            }
         }
     }
 

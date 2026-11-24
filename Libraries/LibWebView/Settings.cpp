@@ -326,6 +326,8 @@ static constexpr auto INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY = "includeActi
 static constexpr auto AUDIO_POLICY_KEY = "audioPolicy"sv;
 static constexpr auto TILING_ENABLED_KEY = "tilingEnabled"sv;
 static constexpr auto SHOW_TITLE_BAR_ON_EACH_TILE_KEY = "showTitleBarOnEachTile"sv;
+static constexpr auto DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY = "discardHiddenTabsAfterMinutes"sv;
+static constexpr auto TAB_PROCESSES_KEY = "tabProcesses"sv;
 static constexpr size_t MAX_HIBERNATION_SITE_EXCLUSIONS = 256;
 static constexpr size_t MAX_HIBERNATION_SITE_BYTES = 512;
 
@@ -532,6 +534,9 @@ static constexpr auto CRASH_REPORT_SENDING_KEY = "crashReportSending"sv;
 static constexpr auto BACKGROUND_NETWORKING_KEY = "backgroundNetworking"sv;
 static constexpr auto BACKGROUND_NETWORKING_ENABLED_KEY = "enabled"sv;
 static constexpr auto BACKGROUND_NETWORKING_FEATURES_KEY = "features"sv;
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+static constexpr auto UPDATE_CHECKS_KEY = "updateChecks"sv;
+#endif
 
 static constexpr auto CUSTOMIZATION_SITES_KEY = "customizationSites"sv;
 static constexpr auto CUSTOMIZATION_DISABLED_SCRIPT_SITES_KEY = "disabledScriptSites"sv;
@@ -659,6 +664,16 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .default_value = false,
         .array_element_type = {},
     },
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    {
+        .id = ConfigVariableID::UpdateCheckInterval,
+        .name = "updates.check_interval_minutes"sv,
+        .title = "Update check interval"sv,
+        .description = "How many minutes Ladybird waits after one check for a newer release before it checks again, while it checks for updates by itself. At least 5."sv,
+        .default_value = 4 * 60,
+        .array_element_type = {},
+    },
+#endif
 } };
 
 ReadonlySpan<ConfigVariableDefinition> config_variable_definitions()
@@ -1152,6 +1167,31 @@ static void normalize_tab_settings(TabSettings& tabs, TabSettings const& previou
         tabs.vertical_tabs_position = VerticalTabsPosition::Right;
         break;
     }
+
+static constexpr StringView tab_processes_to_string(TabProcesses tab_processes)
+{
+    switch (tab_processes) {
+    case TabProcesses::PerTab:
+        return "perTab"sv;
+    case TabProcesses::PerOrigin:
+        return "perOrigin"sv;
+    case TabProcesses::PerSite:
+        return "perSite"sv;
+    case TabProcesses::PerTabWithoutSiteIsolation:
+        break;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<TabProcesses> tab_processes_from_string(StringView tab_processes)
+{
+    if (tab_processes == "perTab"sv)
+        return TabProcesses::PerTab;
+    if (tab_processes == "perOrigin"sv)
+        return TabProcesses::PerOrigin;
+    if (tab_processes == "perSite"sv)
+        return TabProcesses::PerSite;
+    return {};
 }
 
 static bool json_value_matches_type(JsonValue const& value, JsonValue::Type type)
@@ -1195,6 +1235,13 @@ static bool config_variable_value_is_valid(ConfigVariableDefinition const& varia
         auto milliseconds = value.get_int();
         return milliseconds.has_value() && *milliseconds >= 0 && value.get_double_with_precision_loss().value() == *milliseconds;
     }
+
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    if (variable.id == ConfigVariableID::UpdateCheckInterval) {
+        auto minutes = value.get_integer<u32>();
+        return minutes.has_value() && *minutes >= 5 && value.get_double_with_precision_loss() == minutes;
+    }
+#endif
 
     if (variable.id == ConfigVariableID::MaximumDiskCacheSize) {
         auto size = value.get_integer<u64>();
@@ -1538,6 +1585,10 @@ void Settings::load_from_json(JsonValue const& json_value)
         if (auto features = background_networking->get_object(BACKGROUND_NETWORKING_FEATURES_KEY); features.has_value()) {
             if (auto filter_list_updates_enabled = features->get_bool(CONTENT_BLOCKER_SUBSCRIPTION_UPDATES_KEY); filter_list_updates_enabled.has_value())
                 m_filter_list_updates_enabled = *filter_list_updates_enabled;
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+            if (auto update_checks_enabled = features->get_bool(UPDATE_CHECKS_KEY); update_checks_enabled.has_value())
+                m_update_checks_enabled = *update_checks_enabled;
+#endif
         }
     }
 
@@ -2138,6 +2189,8 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(HIBERNATION_SITE_EXCLUSIONS_KEY, move(hibernation_site_exclusions));
     tab_settings.set(EVERYTHING_IN_SIDEBAR_KEY, m_tab_settings.everything_in_sidebar);
     tab_settings.set(INLINE_ADDRESS_EDITING_KEY, m_tab_settings.inline_address_editing);
+    tab_settings.set(DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY, m_tab_settings.discard_hidden_tabs_after_minutes);
+    tab_settings.set(TAB_PROCESSES_KEY, tab_processes_to_string(m_tab_settings.tab_processes));
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
 
     auto gesture_settings = MUST(Web::Interaction::encode_gesture_configuration(m_gesture_settings));
@@ -2231,6 +2284,9 @@ JsonValue Settings::serialize_json() const
 
     JsonObject background_network_features;
     background_network_features.set(CONTENT_BLOCKER_SUBSCRIPTION_UPDATES_KEY, m_filter_list_updates_enabled);
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    background_network_features.set(UPDATE_CHECKS_KEY, m_update_checks_enabled);
+#endif
 
     JsonObject background_networking;
     background_networking.set(BACKGROUND_NETWORKING_ENABLED_KEY, m_background_networking_enabled);
@@ -2801,6 +2857,12 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
         tab_settings.everything_in_sidebar = *everything_in_sidebar;
     if (auto inline_address_editing = settings.as_object().get_bool(INLINE_ADDRESS_EDITING_KEY); inline_address_editing.has_value())
         tab_settings.inline_address_editing = *inline_address_editing;
+    if (auto minutes = settings.as_object().get_integer<u32>(DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY); minutes.has_value())
+        tab_settings.discard_hidden_tabs_after_minutes = *minutes;
+    if (auto tab_processes = settings.as_object().get_string(TAB_PROCESSES_KEY); tab_processes.has_value()) {
+        if (auto parsed_tab_processes = tab_processes_from_string(*tab_processes); parsed_tab_processes.has_value())
+            tab_settings.tab_processes = *parsed_tab_processes;
+    }
 
     if (auto tabs_on_top = settings.as_object().get_bool(TABS_ON_TOP_KEY); tabs_on_top.has_value())
         tab_settings.tabs_on_top = *tabs_on_top;
@@ -3703,6 +3765,20 @@ void Settings::set_filter_list_updates_enabled(bool enabled)
     for (auto& observer : m_observers)
         observer.background_networking_settings_changed();
 }
+
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+void Settings::set_update_checks_enabled(bool enabled)
+{
+    if (m_update_checks_enabled == enabled)
+        return;
+
+    m_update_checks_enabled = enabled;
+    persist_settings();
+
+    for (auto& observer : m_observers)
+        observer.background_networking_settings_changed();
+}
+#endif
 
 Optional<ContentBlockerList const&> Settings::content_blocker_list(StringView identifier) const
 {

@@ -118,6 +118,24 @@ impl LengthPercentageRef<'_> {
         }
     }
 
+    /// The percentage the value is, as a fraction, when it is a percentage or a calculation that simplified to one,
+    /// as `calc(10% + 15%)` does.
+    pub(crate) fn percentage_fraction(self) -> Option<f64> {
+        match self.value {
+            StyleValueData::Percentage { .. } => Some(self.as_fraction()),
+            StyleValueData::Calculated(calculated_payload) => {
+                let CalculatedPayload { rust_calculation, .. } = &**calculated_payload;
+                match rust_calculation.node() {
+                    crate::css::calc::CalcNode::Numeric(crate::css::calc::CalcNumericValue::Percentage(value)) => {
+                        Some(value * 0.01)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn contains_anchor_function(self) -> bool {
         matches!(self.value, StyleValueData::Calculated(calculated) if calculated.rust_calculation.node().contains_anchor_function())
     }
@@ -289,6 +307,16 @@ impl ComputedSize {
         self.value
             .length_percentage()
             .expect("computed length-percentage size lost its style value")
+    }
+
+    /// The percentage the size is, as a fraction, when it is a percentage or a calculation that simplified to one.
+    pub(crate) fn percentage_fraction(&self) -> Option<f64> {
+        match self.kind {
+            ComputedSizeKind::Percentage | ComputedSizeKind::Calculated => {
+                self.length_percentage().percentage_fraction()
+            }
+            _ => None,
+        }
     }
 
     /// The fit-content argument; None for the keyword-only form.
@@ -604,6 +632,7 @@ scalar_accessors! {
         appearance: u8 => appearance,
         native_appearance_disabled: bool => native_appearance_disabled,
         native_appearance_ignore_image_analysis: bool => native_appearance_ignore_image_analysis,
+        user_agent_margin_sides: u8 => user_agent_margin_sides,
         column_fill: u8 => column_fill,
         column_span: u8 => column_span,
         column_rule_style: u8 => column_rule_style,
@@ -645,11 +674,15 @@ scalar_accessors! {
     }
     alignment: {
         webkit_box_orient: u8 => webkit_box_orient,
+        webkit_box_align: u8 => webkit_box_align,
+        webkit_box_pack: u8 => webkit_box_pack,
         flex_direction: u8 => flex_direction,
         flex_wrap: u8 => flex_wrap,
         flex_grow: f64 => flex_grow,
         flex_shrink: f64 => flex_shrink,
         order: i32 => order,
+        webkit_box_ordinal_group: i32 => webkit_box_ordinal_group,
+        webkit_box_flex: f64 => webkit_box_flex,
         align_items: u8 => align_items,
         align_self: u8 => align_self,
         align_items_is_last_baseline: bool => align_items_is_last_baseline,
@@ -938,7 +971,7 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    fn alignment(self) -> &'a AlignmentValues {
+    pub(crate) fn alignment(self) -> &'a AlignmentValues {
         self.native_group(group_index::ALIGNMENT)
     }
 
@@ -1051,6 +1084,16 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn word_break(self) -> u8 {
         self.bit(StyleBitField::WordBreak)
+    }
+
+    #[inline]
+    pub(crate) fn text_align_last(self) -> u8 {
+        self.bit(StyleBitField::TextAlignLast)
+    }
+
+    #[inline]
+    pub(crate) fn hyphens(self) -> u8 {
+        self.bit(StyleBitField::Hyphens)
     }
 
     #[inline]

@@ -50,6 +50,7 @@
 #include <QVector>
 #include <QVariantAnimation>
 #include <QWheelEvent>
+#include <QWindow>
 #include <QtMath>
 
 namespace Ladybird {
@@ -1587,6 +1588,16 @@ void BookmarksBarContainer::set_sidebar(QWidget& sidebar)
     m_sidebar->installEventFilter(this);
 }
 
+void BookmarksBarContainer::set_suppressed(bool suppressed)
+{
+    if (m_suppressed == suppressed)
+        return;
+    m_suppressed = suppressed;
+    if (suppressed)
+        set_hover_expanded(false);
+    update_geometry();
+}
+
 bool BookmarksBarContainer::shows_over_page() const
 {
     auto const& appearance = Application::settings().appearance();
@@ -1597,7 +1608,7 @@ bool BookmarksBarContainer::shows_over_page() const
 bool BookmarksBarContainer::can_expand_on_hover() const
 {
     auto const& appearance = Application::settings().appearance();
-    return shows_over_page() && (!appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab_page(m_tab))
+    return !m_suppressed && shows_over_page() && (!appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab_page(m_tab))
         && m_page_stack.isVisible() && m_toolbar.isVisible() && !window()->isFullScreen()
         && !(m_tab && m_tab->is_loaded() && m_tab->location_edit().property("autocompleteOpen").toBool());
 }
@@ -1683,7 +1694,7 @@ void BookmarksBarContainer::update_geometry()
         m_hover_expanded = false;
         m_hover_expand_progress = 0;
     }
-    auto visible = !window()->isFullScreen() && is_allowed_page
+    auto visible = !m_suppressed && !window()->isFullScreen() && is_allowed_page
         && (is_forced_new_tab_bar
             || show_bookmarks_bar == WebView::ShowBookmarksBar::Always
             || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover && m_hover_expanded));
@@ -1703,8 +1714,13 @@ void BookmarksBarContainer::update_geometry()
     m_bar->setGeometry(0, height - full_height, width(), full_height);
     set_view_overlay_height(use_hover_geometry && visible ? height : 0);
     setVisible(visible);
-    if (use_hover_geometry && visible)
+    if (use_hover_geometry && visible) {
         raise();
+
+        // A newly shown page can place its native view above the bar even when the bar is already the topmost widget.
+        if (auto* handle = windowHandle())
+            handle->raise();
+    }
 
 #if defined(AK_OS_MACOS)
     ensure_appkit_window_is_exposed(*this);

@@ -114,7 +114,6 @@ public:
 
     bool microtask_queue_empty() const { return m_microtask_queue.is_empty(); }
     void enqueue_microtask(GC::Ref<HTML::Task> task) { m_microtask_queue.enqueue(task); }
-    GC::Ref<HTML::Task> dequeue_microtask() { return m_microtask_queue.dequeue(); }
 
     void spin_until(GC::Ref<GC::Function<bool()>> goal_condition);
     void process();
@@ -172,6 +171,12 @@ public:
     void pop_backup_incumbent_realm_stack();
     EnvironmentSettingsObject& top_of_backup_incumbent_realm_stack();
     bool is_backup_incumbent_realm_stack_empty() const { return m_backup_incumbent_realm_stack.is_empty(); }
+
+    // NB: The skip-when-determining-incumbent counter of an execution context is here, and only native code that runs
+    //     a callback above the context makes it nonzero, until the callback is done.
+    u32 skip_when_determining_incumbent_counter(JS::ExecutionContext const&) const;
+    void increment_skip_when_determining_incumbent_counter(JS::ExecutionContext const&);
+    void decrement_skip_when_determining_incumbent_counter(JS::ExecutionContext const&);
 
     void register_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
     void unregister_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
@@ -234,8 +239,6 @@ public:
     void hold_next_frame_for_testing() { m_holds_next_frame_for_testing = true; }
     void hold_next_layout_for_testing() { m_holds_next_layout_for_testing = true; }
     void release_held_frames_for_testing();
-
-    RenderingSchedulerCounters const& rendering_scheduler_counters() const { return m_rendering_scheduler_counters; }
 
     void begin_rendering_trace() { m_rendering_trace = Vector<RenderingTraceLine> {}; }
     String take_rendering_trace();
@@ -314,6 +317,13 @@ private:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#backup-incumbent-settings-object-stack
     Vector<GC::Ref<EnvironmentSettingsObject>> m_backup_incumbent_realm_stack;
+
+    struct SkipWhenDeterminingIncumbentCounter {
+        JS::ExecutionContext const* execution_context { nullptr };
+        u32 count { 0 };
+    };
+    // NB: Only the contexts whose counter is nonzero.
+    Vector<SkipWhenDeterminingIncumbentCounter, 4> m_skip_when_determining_incumbent_counters;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#termination-nesting-level
     size_t m_termination_nesting_level { 0 };

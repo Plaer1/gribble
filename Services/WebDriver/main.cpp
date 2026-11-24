@@ -18,7 +18,6 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibMain/Main.h>
 #include <LibWebCommon/WebDriver/Capabilities.h>
-#include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <WebDriver/Client.h>
 #include <WebDriver/Session.h>
@@ -92,8 +91,6 @@ static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint,
     if (proxy_autoconfig_url.has_value())
         arguments.append(ByteString::formatted("--proxy-autoconfig-url={}", *proxy_autoconfig_url));
 
-    arguments.append(ByteString::formatted("--site-isolation={}", site_isolation_mode));
-
     if (auto* stats_log = Core::StatsLog::the())
         arguments.append(ByteString::formatted("--stats-log-dir={}", stats_log->directory()));
 
@@ -125,7 +122,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Optional<StringView> managed_identity_policy_path;
     Optional<StringView> profiles_directory;
     Optional<StringView> resource_substitution_map_path;
-    StringView site_isolation_mode = "iframe"sv;
 
     StringView stats_log_directory;
     Core::ArgsParser args_parser;
@@ -145,18 +141,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(managed_identity_policy_path, "Read a bounded managed identity policy at browser startup", "managed-identity-policy", 0, "path");
     args_parser.add_option(profiles_directory, "Directory in which to create the browser profile", "profiles-directory", 0, "path");
     args_parser.add_option(resource_substitution_map_path, "Path to JSON file mapping URLs to local files", "resource-map", 0, "path");
-    args_parser.add_option(Core::ArgsParser::Option {
-        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
-        .help_string = "Launch browser with the given site isolation mode ('disable', 'top-level', or 'iframe')",
-        .long_name = "site-isolation",
-        .value_name = "mode",
-        .accept_value = [&](StringView value) {
-            if (!WebView::site_isolation_mode_from_string(value).has_value())
-                return false;
-            site_isolation_mode = value;
-            return true;
-        },
-    });
     args_parser.parse(arguments);
 
     auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "WebDriver"sv));

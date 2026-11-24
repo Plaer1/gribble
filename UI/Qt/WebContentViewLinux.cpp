@@ -843,6 +843,22 @@ struct WebContentView::VulkanRenderer {
     size_t next_imported_texture_slot { 0 };
 };
 
+// Whether one of the queue families of the window's device can present to it.
+static bool can_present_to(QVulkanWindow& window)
+{
+    auto* physical_device = window.physicalDevice();
+    u32 queue_family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_family_count, nullptr);
+    for (u32 queue_family_index = 0; queue_family_index < queue_family_count; ++queue_family_index) {
+        if (window.vulkanInstance()->supportsPresent(physical_device, queue_family_index, &window))
+            return true;
+    }
+    return false;
+}
+
+// Whether the window system has refused to present the window of a view.
+static bool s_vulkan_windows_cannot_present { false };
+
 struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer {
     AK_ALLOC_WITH_KMALLOC;
 
@@ -850,6 +866,12 @@ struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer
         : m_view(view)
         , m_window(window)
     {
+    }
+
+    virtual void preInitResources() override
+    {
+        if (!can_present_to(m_window))
+            m_view.fall_back_from_vulkan_window();
     }
 
     virtual void releaseSwapChainResources() override
@@ -1058,7 +1080,7 @@ struct WebContentView::VulkanWindow final : public QVulkanWindow {
 void WebContentView::create_vulkan_window()
 {
     auto* instance = vulkan_instance();
-    if (!instance)
+    if (!instance || s_vulkan_windows_cannot_present)
         return;
 
     m_vulkan_window = new VulkanWindow(*this);
@@ -1178,6 +1200,30 @@ void WebContentView::fall_back_to_bitmap_rendering()
         set_vulkan_window_container_visible(false);
         update();
     });
+}
+
+void WebContentView::fall_back_from_vulkan_window()
+{
+    if (!s_vulkan_windows_cannot_present) {
+        dbgln("The window system cannot present frames drawn with Vulkan, so Qt shows the pages instead");
+        s_vulkan_windows_cannot_present = true;
+    }
+    // NB: This is invoked while QVulkanWindow initializes, which must finish before the window is destroyed.
+    QTimer::singleShot(0, this, [this] {
+        destroy_vulkan_window();
+        schedule_vulkan_window_update();
+    });
+}
+
+void WebContentView::release_vulkan_window_surface_for_move()
+{
+    if (!m_vulkan_window || !QGuiApplication::platformName().startsWith(QStringLiteral("wayland")))
+        return;
+
+    // Qt can destroy a Wayland surface during reparenting without notifying QVulkanWindow. Destroy the native window
+    // explicitly so QVulkanWindow releases its swapchain before Qt destroys the surface.
+    set_vulkan_window_container_visible(false);
+    m_vulkan_window->destroy();
 }
 
 void WebContentView::destroy_vulkan_window()
@@ -1308,6 +1354,14 @@ bool WebContentView::page_surface_can_show_frames() const
     return !scales_frames_to_fit() || !has_hover_expanded_chrome;
 }
 
+void WebContentView::backing_stores_were_retired()
+{
+    // NB: A hidden view presents nothing, which is when the page surface would let go of the buffers of retired backing
+    //     stores, so their dma-bufs would stay with the compositor of the desktop until the view is shown again.
+    if (m_page_surface)
+        m_page_surface->forget_buffers_except(backing_stores().shared_image_buffers());
+}
+
 void WebContentView::hide_page_surface()
 {
     // NB: Qt paints the page from here on, and shows it once the browser window commits. The page surface stays on
@@ -1362,7 +1416,7 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
     }
 
     auto to_logical = [&](int device_pixels) { return max(1, qRound(device_pixels / device_pixel_ratio())); };
-    auto view_position = mapTo(window(), QPoint { 0, 0 });
+    auto view_position = position_in_surface_of(*parent, QPoint { 0, 0 });
     WaylandPageSurface::Frame frame {
         .shared_image_buffer = *paintable->shared_image_buffer,
         .dmabuf = *dmabuf,
@@ -1418,10 +1472,16 @@ QRect WebContentView::rect_shown_in_window() const
     return shown;
 }
 
+QPoint WebContentView::position_in_surface_of(QWindow const& parent, QPoint position) const
+{
+    auto frame_margins = parent.frameMargins();
+    return mapTo(window(), position) + QPoint { frame_margins.left(), frame_margins.top() };
+}
+
 bool WebContentView::show_image_over_page(QImage const& image, QPoint position)
 {
     auto* parent = window()->windowHandle();
-    if (!m_page_surface || !parent || !m_page_surface->show_overlay(*parent, image, mapTo(window(), position)))
+    if (!m_page_surface || !parent || !m_page_surface->show_overlay(*parent, image, position_in_surface_of(*parent, position)))
         return false;
     // NB: The overlay changes on screen when the browser window commits next, so have Qt repaint a pixel of it.
     update(0, 0, 1, 1);

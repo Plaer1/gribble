@@ -13,7 +13,9 @@
 #include <LibCore/Socket.h>
 #include <LibCore/System.h>
 #include <LibCore/TCPServer.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibGfx/SystemTheme.h>
+#include <LibHTTP/HeaderList.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibTest/TestCase.h>
@@ -236,7 +238,7 @@ void load_page(WebView::HeadlessWebView& view, URL::URL const& url)
 {
     IGNORE_USE_IN_ESCAPING_LAMBDA bool loaded = false;
     view.on_load_finish = [&](URL::URL const&) { loaded = true; };
-    view.load(url);
+    view.load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return loaded; });
     view.on_load_finish = nullptr;
 }
@@ -280,6 +282,13 @@ public:
     // Fetches the response through the client, and has the UI process acquire its body.
     void fetch_response_through(Requests::RequestClient& client, Optional<Utf16String> top_level_site = {})
     {
+        VERIFY(try_fetch_response_through(client, move(top_level_site), [](auto&) { }));
+    }
+
+    // Fetches the response through the client, and has the UI process acquire its body with the result as the client's
+    // process reports it. Returns whether the UI process acquired the body.
+    bool try_fetch_response_through(Requests::RequestClient& client, Optional<Utf16String> top_level_site, Function<void(Web::HTML::NavigationPopulationResult&)> const& report)
+    {
         m_fetch = start_leased_request(client, m_url);
         m_fetch->set_unbuffered_request_callbacks(
             [this](auto, auto, auto const&, auto) { m_received_response_headers = true; },
@@ -288,14 +297,33 @@ public:
             [](auto, auto const&, auto) { });
         Core::EventLoop::current().spin_until([&] { return m_received_response_headers; });
 
-        MUST(m_loader->did_finish_navigation_params_creation(result_with_response_body_of(client.request_server_client_id(), m_fetch->id(), move(top_level_site))));
+        auto result = result_with_response_body_of(client.request_server_client_id(), m_fetch->id(), move(top_level_site));
+        report(result);
+        m_loader->did_finish_navigation_params_creation(move(result));
 
         Optional<bool> acquired;
         m_loader->acquire_response_body(m_view.page().client(), [&](bool succeeded) { acquired = succeeded; });
         Core::EventLoop::current().spin_until([&] { return acquired.has_value(); });
-        VERIFY(*acquired);
+        if (!*acquired)
+            return false;
 
         m_view.traversable().navigation_with_id(m_navigation_id)->state = WebView::CanonicalNavigation::Populating { m_loader };
+        return true;
+    }
+
+    // Has the UI process acquire the response that the view's process reports with a body of its own. Returns whether
+    // the UI process acquired it.
+    bool try_acquire_response_with_a_body_of_its_own(Function<void(Web::HTML::NavigationPopulationResult&)> const& report)
+    {
+        auto result = result_with_response_body_of(m_view.page().client().request_server_site_bindings().client_id().value(), 0);
+        result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response.body = MUST(ByteBuffer::copy("<!DOCTYPE html><script>document.title = location.origin</script>"sv.bytes()));
+        report(result);
+        m_loader->did_finish_navigation_params_creation(move(result));
+
+        Optional<bool> acquired;
+        m_loader->acquire_response_body(m_view.page().client(), [&](bool succeeded) { acquired = succeeded; });
+        Core::EventLoop::current().spin_until([&] { return acquired.has_value(); });
+        return *acquired;
     }
 
     void move_response_body_to(WebView::HeadlessWebView const& host_view)
@@ -696,6 +724,143 @@ TEST_CASE(made_up_file_url_does_not_reach_a_navigation)
     auto navigation = view->traversable().navigation_with_id(navigation_id);
     VERIFY(navigation);
     EXPECT_NE(navigation->url.scheme(), "file"sv);
+}
+
+// The process running a navigation's population steps can host web content, so it does not read the local file that a
+// file: URL names. The UI process reads the file of a navigation it admitted, the user's choice or one under the roots
+// the navigation came with, for the process creating the document. It reads no other file, and ignores any body the
+// process reports.
+TEST_CASE(ui_process_reads_the_local_file_of_a_navigation)
+{
+    TestFixture fixture;
+    auto view = fixture.create_view();
+
+    auto write_file = [&](StringView name, StringView contents) {
+        auto path = LexicalPath::join(fixture.directory(), name).string();
+        auto file = MUST(Core::File::open(path, Core::File::OpenMode::Write));
+        MUST(file->write_until_depleted(contents.bytes()));
+        return URL::create_with_file_scheme(path).release_value();
+    };
+    auto local_file_url = write_file("local.html"sv, "<p>The local file.</p>"sv);
+    auto other_local_file_url = write_file("other.html"sv, "<p>Another local file.</p>"sv);
+
+    auto acquire = [&](WebView::LocalFileAccess local_file_access, Function<void(Web::HTML::NavigationParamsDescriptor&)> report) {
+        auto loader = WebView::NavigationLoader::create(population_request_for(*view, local_file_url, Utf16String::from_utf8(generate_random_uuid())), move(local_file_access));
+        auto result = result_with_response_body_of(0, 0);
+        auto& navigation_params = result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>();
+        navigation_params.response.url_list = { local_file_url };
+        navigation_params.response.body = MUST(ByteBuffer::copy("Made up by the process."sv.bytes()));
+        report(navigation_params);
+        loader->refuse_made_up_local_file_urls(view->page().client(), result);
+        loader->did_finish_navigation_params_creation(move(result));
+
+        Optional<bool> acquired;
+        loader->acquire_response_body(view->page().client(), [&](bool succeeded) { acquired = succeeded; });
+        Core::EventLoop::current().spin_until([&] { return acquired.has_value(); });
+        EXPECT(*acquired);
+        return loader->take_result().navigation_params;
+    };
+
+    auto navigation_params = acquire(WebView::UserSelectedLocalFile {}, [](auto&) { });
+    VERIFY(navigation_params.has<Web::HTML::NavigationParamsDescriptor>());
+    auto const& response = navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response;
+    EXPECT_EQ(StringView { response.body.get<ByteBuffer>() }, "<p>The local file.</p>"sv);
+    EXPECT_EQ(HTTP::HeaderList::create(response.headers)->get("Content-Type"sv).value_or({}), "text/html"sv);
+
+    // A navigation under a root that covers the file reads it too.
+    auto directory = MUST(FileSystem::real_path(fixture.directory()));
+    Vector<WebView::LocalFileRoot> covering_roots { { directory, WebView::LocalFileRoot::Scope::Directory } };
+    EXPECT(acquire(covering_roots, [](auto&) { }).has<Web::HTML::NavigationParamsDescriptor>());
+
+    // A navigation with no local file access gets an error document, as does one under roots that don't cover the file.
+    EXPECT(acquire({}, [](auto&) { }).has<Web::HTML::NavigationParamsNullOrError>());
+    Vector<WebView::LocalFileRoot> other_roots { { LexicalPath::join(directory, "other.html"sv).string(), WebView::LocalFileRoot::Scope::File } };
+    EXPECT(acquire(other_roots, [](auto&) { }).has<Web::HTML::NavigationParamsNullOrError>());
+
+    // So does a navigation whose response the process reports for another local file.
+    EXPECT(acquire(WebView::UserSelectedLocalFile {}, [&](auto& navigation_params) {
+        navigation_params.response.url_list = { other_local_file_url };
+    }).has<Web::HTML::NavigationParamsNullOrError>());
+    EXPECT(view->page().client().is_open());
+}
+
+// The URLs a process reports for a navigation's response name its document and the process that hosts it. The UI
+// process acquires the response body only if they are the URL that RequestServer fetched, apart from the fragment.
+TEST_CASE(reported_response_url_is_the_url_requestserver_fetched)
+{
+    TestFixture fixture;
+    TestResponseServer server;
+    auto view = fixture.create_view();
+    auto fetching_client = connect_client(*view);
+    auto made_up_url = URL::Parser::basic_parse("https://victim.example/"sv).release_value();
+
+    auto acquires = [&](Function<void(URL::URL const& fetched_url, Web::HTML::NavigationPopulationResult&)> report) {
+        auto url = server.unique_url();
+        TestPopulation population { *view, url };
+        return population.try_fetch_response_through(*fetching_client, {}, [&](auto& result) { report(url, result); });
+    };
+    auto navigation_params = [](Web::HTML::NavigationPopulationResult& result) -> Web::HTML::NavigationParamsDescriptor& {
+        return result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>();
+    };
+    auto request_with_url_list = [](Vector<URL::URL> url_list) {
+        return Web::HTML::NavigationRequestDescriptor {
+            .url_list = move(url_list),
+            .method = "GET"sv,
+            .client_is_null = false,
+            .referrer = Web::Fetch::Infrastructure::RequestReferrer::NoReferrer,
+            .referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::EmptyString,
+            .policy_container = {},
+            .redirect_count = 0,
+            .text_directive_user_activation = false,
+            .browsing_context_group_has_multiple_contexts = false,
+            .cache_mode = HTTP::CacheMode::Default,
+        };
+    };
+
+    EXPECT(acquires([&](auto const& fetched_url, auto& result) {
+        auto url_with_fragment = fetched_url;
+        url_with_fragment.set_fragment("fragment"sv);
+        navigation_params(result).response.url_list = { url_with_fragment };
+        navigation_params(result).request = request_with_url_list({ fetched_url });
+        result.redirected_url = url_with_fragment;
+    }));
+
+    EXPECT(!acquires([&](auto const&, auto& result) {
+        navigation_params(result).response.url_list = { made_up_url };
+    }));
+    EXPECT(!acquires([&](auto const& fetched_url, auto& result) {
+        navigation_params(result).request = request_with_url_list({ fetched_url, made_up_url });
+    }));
+    EXPECT(!acquires([&](auto const&, auto& result) {
+        result.redirected_url = made_up_url;
+    }));
+    EXPECT(view->page().client().is_open());
+}
+
+// A response to a request with an HTTP(S) URL comes from RequestServer. The UI process acquires a response that a
+// process reports with a body of its own only if none of the navigation's URLs is an HTTP(S) URL.
+TEST_CASE(reported_http_response_with_a_body_of_its_own_is_refused)
+{
+    TestFixture fixture;
+    auto view = fixture.create_view();
+    auto victim_url = URL::Parser::basic_parse("https://victim.example/account"sv).release_value();
+    auto data_url = URL::Parser::basic_parse("data:text/html,<title>data</title>"sv).release_value();
+
+    auto acquires = [&](URL::URL const& url, Function<void(Web::HTML::NavigationPopulationResult&)> const& report) {
+        TestPopulation population { *view, url };
+        return population.try_acquire_response_with_a_body_of_its_own(report);
+    };
+    auto response_url_list = [](Web::HTML::NavigationPopulationResult& result) -> Vector<URL::URL>& {
+        return result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response.url_list;
+    };
+
+    EXPECT(acquires(data_url, [&](auto& result) { response_url_list(result) = { data_url }; }));
+
+    EXPECT(!acquires(victim_url, [&](auto& result) { response_url_list(result) = { victim_url }; }));
+    EXPECT(!acquires(victim_url, [](auto&) { }));
+    EXPECT(!acquires(data_url, [&](auto& result) { response_url_list(result) = { victim_url }; }));
+    EXPECT(!acquires(data_url, [&](auto& result) { result.redirected_url = victim_url; }));
+    EXPECT(view->page().client().is_open());
 }
 
 // A renderer whose connection to RequestServer was replaced keeps the earlier connection until it closes it. The UI
