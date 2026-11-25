@@ -702,10 +702,9 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(LoadRequest& 
 
     auto network_transport = Fetch::Engine::NetworkTransportHandle::create(*protocol_request);
 
-    auto protocol_headers_received = [on_headers_received = move(on_headers_received), request, document_csp_policies = move(document_csp_policies), &protocol_request = *protocol_request, network_transport](auto const& response_headers, auto status_code, auto const& reason_phrase, auto cache_state) {
-        if (auto page = request.page())
-            page->client().page_did_receive_network_response_headers(protocol_request.id(), status_code.value_or(0), reason_phrase, response_headers->headers(), cache_state);
-
+    auto protocol_headers_received = [on_headers_received = move(on_headers_received), document_csp_policies = move(document_csp_policies), network_transport](auto const& response_headers, auto status_code, auto const& reason_phrase, auto cache_state) {
+        // NB: The page hears of response headers through the fetch engine's network-activity events, which cover
+        // every request this serves, so nothing reports them from here.
         if (document_csp_policies.is_empty()) {
             on_headers_received->function()(network_transport.ptr(), response_headers, move(status_code), reason_phrase, cache_state);
             return;
