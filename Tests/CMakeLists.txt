@@ -54,6 +54,9 @@ if (NOT WIN32)
                 --manifest-path "${LADYBIRD_SOURCE_DIR}/Cargo.toml"
                 --target "${RUST_TARGET_TRIPLE}"
                 --all-targets
+                # The vendored adblock crate ships without its upstream unit-test files, which its #[path] test
+                # modules reference, so its own tests cannot compile.
+                --exclude adblock
     )
     set(flap_test_command
         "${CMAKE_COMMAND}" -E env

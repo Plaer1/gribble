@@ -379,7 +379,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     private_view->on_load_finish = [&](auto const&) { ++private_load_count; };
     Core::EventLoop::current().spin_until([&] { return private_load_count >= 1; });
     private_load_count = 0;
-    private_view->load(url("data:text/html,retirement"sv));
+    private_view->load(private_view->traversable().prepare_navigation(url("data:text/html,retirement"sv)));
     Core::EventLoop::current().spin_until([&] { return private_load_count >= 1; });
     auto private_manager = TRY(private_view->session().ensure_customization_manager(WebView::Application::profile().paths().data));
     auto& private_runtime = private_manager->runtime(private_view->session());

@@ -12,7 +12,7 @@
 #include <AK/QuickSort.h>
 #include <AK/StdLibExtras.h>
 #include <AK/Utf8View.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
@@ -312,7 +312,7 @@ static ErrorOr<u64> validate_session_storage_payload(ReadonlyBytes payload)
 
 static String snapshot_digest(ReadonlyBytes payload)
 {
-    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::SHA256::hash(payload).bytes())));
+    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, payload).bytes())));
 }
 
 static ErrorOr<Vector<DecodedShelf>> decode_session_storage_payload(ReadonlyBytes payload)

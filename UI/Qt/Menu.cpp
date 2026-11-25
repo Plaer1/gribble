@@ -148,6 +148,7 @@ static char const* radial_icon_resource(ActionID id)
     case ActionID::CollectGarbage: return "debug-collect-garbage";
     case ActionID::CrashCurrentPage: return "browser-action";
     case ActionID::CrashCompositorProcess: return "browser-action";
+    case ActionID::ShowCompositorLayers: return "browser-action";
     case ActionID::SpoofUserAgent: return "open-user-agent-chooser";
     case ActionID::NavigatorCompatibilityMode: return "open-navigator-mode-chooser";
     case ActionID::EnableScripting: return "toggle-scripting";

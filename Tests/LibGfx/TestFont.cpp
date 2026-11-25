@@ -699,7 +699,7 @@ TEST_CASE(frozen_cascade_comparison_includes_fallback_fonts)
     EXPECT(build(first_font)->equals(*build(first_font)));
 }
 
-static void count_emitted_glyphs(void* sink, Gfx::FFI::ShapedGlyph const*, size_t glyph_count, float, size_t, float)
+static void count_emitted_glyphs(void* sink, Gfx::FFI::ShapedGlyph const*, size_t glyph_count, float, size_t, float, float, bool)
 {
     *static_cast<size_t*>(sink) += glyph_count;
 }

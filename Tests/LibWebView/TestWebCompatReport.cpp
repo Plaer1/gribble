@@ -61,7 +61,7 @@ TEST_CASE(web_compat_report_draft_and_local_export)
     VERIFY(report.diagnostics(WebCompatReport::IncludePageDumps::No) == diagnostics_without_dumps);
     VERIFY(report.diagnostics(WebCompatReport::IncludePageDumps::Yes).ends_with(ByteString::formatted("\n\n{}", page_dumps)));
 
-    auto bug_url = new_bug_report_url(DisableSandbox::No).serialize();
+    auto bug_url = new_bug_report_url({ .disable_sandbox = DisableSandbox::No }).serialize();
     VERIFY(bug_url.bytes_as_string_view().starts_with("https://github.com/Plaer1/gribble/issues/new?template=bug_report.yml"sv));
     VERIFY(bug_url.contains("browser-version="sv));
     VERIFY(bug_url.contains("upstream-base=37fc28c05f7a8be4227bf9c1efd570abe183ff44"sv));

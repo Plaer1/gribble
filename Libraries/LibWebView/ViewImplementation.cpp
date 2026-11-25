@@ -1020,7 +1020,7 @@ Optional<ViewImplementation&> ViewImplementation::open_url_in_new_tab_with_handl
     auto view = Application::the().open_blank_new_tab(activate_tab, this);
     if (!view.has_value())
         return {};
-    view->load(url);
+    view->load(view->traversable().prepare_navigation(url));
     return view;
 }
 

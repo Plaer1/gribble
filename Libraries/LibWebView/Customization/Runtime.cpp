@@ -19,7 +19,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/Timer.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibUserCSSCompilerClient/CompilerIdentity.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
@@ -3143,7 +3143,7 @@ void Runtime::fetch_dependencies(String source, bool refresh, DependencyCompleti
 
 String Runtime::source_digest(StringView source)
 {
-    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::SHA256::hash(source.bytes()).bytes())));
+    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, source.bytes()).bytes())));
 }
 
 void Runtime::check_for_update(StringView installation_id, Function<void(ErrorOr<UpdateCheckResult>)> completion)

@@ -299,7 +299,7 @@ public:
 
         auto result = result_with_response_body_of(client.request_server_client_id(), m_fetch->id(), move(top_level_site));
         report(result);
-        m_loader->did_finish_navigation_params_creation(move(result));
+        MUST(m_loader->did_finish_navigation_params_creation(move(result)));
 
         Optional<bool> acquired;
         m_loader->acquire_response_body(m_view.page().client(), [&](bool succeeded) { acquired = succeeded; });
@@ -318,7 +318,7 @@ public:
         auto result = result_with_response_body_of(m_view.page().client().request_server_site_bindings().client_id().value(), 0);
         result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response.body = MUST(ByteBuffer::copy("<!DOCTYPE html><script>document.title = location.origin</script>"sv.bytes()));
         report(result);
-        m_loader->did_finish_navigation_params_creation(move(result));
+        MUST(m_loader->did_finish_navigation_params_creation(move(result)));
 
         Optional<bool> acquired;
         m_loader->acquire_response_body(m_view.page().client(), [&](bool succeeded) { acquired = succeeded; });
@@ -745,14 +745,14 @@ TEST_CASE(ui_process_reads_the_local_file_of_a_navigation)
     auto other_local_file_url = write_file("other.html"sv, "<p>Another local file.</p>"sv);
 
     auto acquire = [&](WebView::LocalFileAccess local_file_access, Function<void(Web::HTML::NavigationParamsDescriptor&)> report) {
-        auto loader = WebView::NavigationLoader::create(population_request_for(*view, local_file_url, Utf16String::from_utf8(generate_random_uuid())), move(local_file_access));
+        auto loader = WebView::NavigationLoader::create(view->session(), population_request_for(*view, local_file_url, Utf16String::from_utf8(generate_random_uuid())), {}, move(local_file_access));
         auto result = result_with_response_body_of(0, 0);
         auto& navigation_params = result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>();
         navigation_params.response.url_list = { local_file_url };
         navigation_params.response.body = MUST(ByteBuffer::copy("Made up by the process."sv.bytes()));
         report(navigation_params);
         loader->refuse_made_up_local_file_urls(view->page().client(), result);
-        loader->did_finish_navigation_params_creation(move(result));
+        MUST(loader->did_finish_navigation_params_creation(move(result)));
 
         Optional<bool> acquired;
         loader->acquire_response_body(view->page().client(), [&](bool succeeded) { acquired = succeeded; });

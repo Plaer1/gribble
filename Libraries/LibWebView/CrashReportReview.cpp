@@ -7,7 +7,7 @@
 #include <AK/Hex.h>
 #include <AK/WeakPtr.h>
 #include <AK/StringBuilder.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibCrypto/Hash/Hash.h>
 #include <LibURL/URL.h>
 #include <LibURL/Parser.h>

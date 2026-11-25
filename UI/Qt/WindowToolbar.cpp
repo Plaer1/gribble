@@ -887,42 +887,6 @@ static constexpr int DOWNLOADS_POPOVER_WIDTH = 380;
 // Drag-resize bounds for the downloads popover; the Hub's toolbarPopoverHeight preference shares them.
 static constexpr int DOWNLOADS_POPOVER_MIN_HEIGHT = 150;
 static constexpr int DOWNLOADS_POPOVER_MAX_HEIGHT = 1200;
-class ElidedLabel final : public QLabel {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    explicit ElidedLabel(QString text, Qt::TextElideMode elide_mode, QWidget* parent = nullptr)
-        : QLabel(text, parent)
-        , m_elide_mode(elide_mode)
-    {
-        setMinimumWidth(0);
-        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    }
-
-    virtual QSize sizeHint() const override
-    {
-        auto size = QLabel::sizeHint();
-        size.setWidth(0);
-        return size;
-    }
-
-    virtual QSize minimumSizeHint() const override
-    {
-        return { 0, QLabel::minimumSizeHint().height() };
-    }
-
-protected:
-    virtual void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        painter.setFont(font());
-        painter.setPen(palette().color(foregroundRole()));
-        painter.drawText(rect(), alignment() | Qt::TextSingleLine, fontMetrics().elidedText(text(), m_elide_mode, width()));
-    }
-
-private:
-    Qt::TextElideMode m_elide_mode { Qt::ElideRight };
-};
 
 // A small page with the file's extension on it.
 class DownloadFileIcon final : public QWidget {

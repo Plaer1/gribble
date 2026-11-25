@@ -23,6 +23,7 @@
 #include <LibRequests/RequestTransferLease.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/LocalFileRoot.h>

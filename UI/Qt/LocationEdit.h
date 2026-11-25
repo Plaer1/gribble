@@ -44,6 +44,8 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     LocationEdit(QWidget*, WebView::IsPrivate, Optional<WebView::SessionWindowId> = {}, Optional<WebView::SessionTabId> = {});
+    // A test seam: the same field with the suggestions it asks handed to it.
+    LocationEdit(QWidget*, WebView::Settings&, NonnullOwnPtr<WebView::OmniboxSuggestionProvider>);
 
     void set_local_suggestion_context(Optional<WebView::SessionWindowId>, Optional<WebView::SessionTabId>);
     void set_trailing_action(QAction*);
@@ -106,6 +108,7 @@ signals:
     void editing_location_changed();
 
 private:
+    LocationEdit(QWidget*, WebView::Settings&, WebView::IsPrivate, NonnullOwnPtr<WebView::OmniboxSuggestionProvider>);
     virtual void changeEvent(QEvent* event) override;
     virtual bool event(QEvent* event) override;
     virtual bool eventFilter(QObject* watched, QEvent* event) override;

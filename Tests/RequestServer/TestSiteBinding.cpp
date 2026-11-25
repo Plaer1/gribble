@@ -77,22 +77,6 @@ struct TestServer {
         VERIFY(response);
     }
 
-    // Puts associated data in the cache partition of the key, and returns whether RequestServer reads it back.
-    bool can_use_cache_partition(HTTP::NetworkIsolationKey const& network_isolation_key)
-    {
-        auto url = URL::Parser::basic_parse("https://cdn.example/library.js"sv).release_value();
-        auto partition = *network_isolation_key.disk_cache_partition();
-        (void)MUST(disk_cache->create_synthetic_entry(partition, url, "GET"sv));
-        auto request_headers = HTTP::HeaderList::create();
-        auto stored = MUST(disk_cache->store_associated_data(partition, url, "GET"sv, *request_headers, 0, HTTP::CacheEntryAssociatedData::JavaScriptBytecode, "data"sv.bytes()));
-        VERIFY(stored.has_value());
-        (void)Core::System::close(stored->fd);
-
-        auto& stub = static_cast<RequestServerEndpoint::Stub&>(*connection);
-        auto response = stub.retrieve_cache_associated_data(network_isolation_key, url, ByteString { "GET" }, {}, 0u, HTTP::CacheEntryAssociatedData::JavaScriptBytecode);
-        return response.data().has_value();
-    }
-
     void start_request(u64 request_id, StringView url, HTTP::NetworkIsolationKey const& network_isolation_key)
     {
         auto message = make<Messages::RequestServer::StartRequest>(

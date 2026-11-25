@@ -23,7 +23,7 @@
 #include <LibCore/Resource.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
@@ -1167,6 +1167,7 @@ static void normalize_tab_settings(TabSettings& tabs, TabSettings const& previou
         tabs.vertical_tabs_position = VerticalTabsPosition::Right;
         break;
     }
+}
 
 static constexpr StringView tab_processes_to_string(TabProcesses tab_processes)
 {
@@ -1996,7 +1997,7 @@ void Settings::merge_content_blocking_catalog(ContentBlockingCatalog const& cata
         });
         if (existing == m_content_blocker_lists.end()) {
             // Catalog URLs are not safe filenames. Keep identifiers opaque and compatible with saved settings.
-            auto digest = encode_hex(Crypto::Hash::SHA256::hash(entry.stable_id.bytes()).bytes());
+            auto digest = encode_hex(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, entry.stable_id.bytes()).bytes());
             auto identifier = MUST(String::formatted("catalog-{}", digest));
             m_content_blocker_lists.append({ move(identifier), entry.title, entry.url, is_default_subscription(entry), true,
                 entry.category == ContentBlockingCategory::Language });

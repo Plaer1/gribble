@@ -301,6 +301,7 @@ impl ContextState {
             layer_plan: self.scene.layer_plan_unless_visual_viewport_differs().cloned(),
             presented_scroll_state_snapshot,
             scrollbars,
+            viewport_scroll_node_index: self.async_scroll_tree.viewport_scroll_node_index(),
             painted_at: now,
             overlays,
         }

@@ -73,8 +73,8 @@ struct DeferredTab {
     QString title;
     QIcon favicon;
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
-    Optional<WebView::SessionHistorySnapshot> history;
-    Optional<u64> discarded_tab_state_id;
+    Optional<WebView::SessionHistorySnapshot> history {};
+    Optional<u64> discarded_tab_state_id {};
 };
 
 class Popover;
@@ -188,10 +188,6 @@ public:
     void set_url_is_hidden(bool url_is_hidden) { m_location_edit->set_url_is_hidden(url_is_hidden); }
 
 public:
-    void show_private_session_popover();
-    void show_bookmark_popover();
-    void close_popovers();
-
     enum class FocusRingTransition : u8 {
         FadeIn,
         Immediate,
@@ -201,7 +197,6 @@ public:
     void show_site_customizations_popover(QWidget* anchor = nullptr, bool emphasize_styles = false);
     void update_site_customizations_activity_button();
     void refresh_site_settings_popover();
-    void show_zoom_popover();
     void show_translation_menu();
     void show_bookmark_popover();
     void close_popovers();
@@ -240,10 +235,7 @@ private:
     virtual void mouse_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
-    void show_site_settings_popover();
-    void refresh_site_settings_popover();
     void show_zoom_popover(QAction& zoom_level);
-    void show_translation_menu();
 
     void recreate_location_edit_icons();
     void update_gesture_input_filter();

@@ -351,6 +351,13 @@ static constexpr qreal HORIZONTAL_TAB_SEPARATOR_WIDTH = 1;
 static constexpr qreal HORIZONTAL_TAB_SEPARATOR_HEIGHT = 16;
 static constexpr int TAB_CONTENT_HORIZONTAL_INSET = 8;
 static constexpr int VERTICAL_TABS_HOVER_COLLAPSE_POLL_INTERVAL_MS = 250;
+static constexpr int TAB_PREVIEW_HOVER_DELAY_MS = 350;
+static constexpr int TAB_PREVIEW_THUMBNAIL_WIDTH = 320;
+static constexpr int TAB_PREVIEW_THUMBNAIL_HEIGHT = 180;
+// NB: The shadow falls downward, so it needs less room above the card.
+static constexpr QMargins TAB_PREVIEW_SHADOW_MARGINS { 60, 36, 60, 90 };
+static constexpr int TAB_PREVIEW_CARD_GAP = 6;
+static constexpr int ALL_TABS_BUTTON_LEADING_GAP = 6;
 // A tab's close button is a smaller square than its speaker button, and both draw their icons at the same size. The
 // close button takes clicks from the whole height of its tab, in a slot a little wider than its square.
 static constexpr int TAB_CLOSE_BUTTON_SIZE = 18;
@@ -2652,7 +2659,6 @@ qreal TabBar::tab_drag_card_radius() const
 QPixmap TabBar::render_tab_drag_pixmap(int index) const
 {
     auto tab_rect = tab_drag_card_rect(index);
-    auto radius = tab_drag_card_radius();
     auto device_pixel_ratio = devicePixelRatioF();
     auto dark = Theme::is_dark(*this);
 

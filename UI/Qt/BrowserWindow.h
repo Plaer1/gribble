@@ -552,8 +552,11 @@ private:
     MenuZoomRow* m_ladybird_menu_zoom_row { nullptr };
 
     QMenu* m_window_context_menu { nullptr };
+    QMenu* m_user_script_commands_menu { nullptr };
     QAction* m_reopen_closed_tab_action { nullptr };
     QAction* m_always_on_top_action { nullptr };
+    QAction* m_open_customizations_action { nullptr };
+    QAction* m_magic_box_action { nullptr };
     QActionGroup* m_tab_layout_actions { nullptr };
 
     IsPopupWindow m_is_popup_window { IsPopupWindow::No };

@@ -1384,7 +1384,7 @@ ScriptWorld::ScriptWorld(GC::Ref<DOM::Document> document, GC::Ref<HTML::Window> 
     , m_window(window)
     , m_principal_realm(principal_realm)
     , m_wrapper_world(wrapper_world)
-    , m_realm(*execution_context->realm)
+    , m_realm(*execution_context->realm())
     , m_execution_context(move(execution_context))
 {
 }
@@ -1424,7 +1424,7 @@ WebIDL::ExceptionOr<GC::Ref<ScriptWorld>> ScriptWorld::create(DOM::Document& doc
             return browsing_context->window_proxy_for(*wrapper_world, realm)->object();
         });
 
-    auto& realm = *execution_context->realm;
+    auto& realm = *execution_context->realm();
     auto intrinsics = realm.create<Bindings::Intrinsics>(realm);
     realm.set_host_defined(realm.heap().allocate<Bindings::HostDefined>(intrinsics, *wrapper_world, window->principal_realm()));
     Bindings::cache_global_object_wrapper(realm);

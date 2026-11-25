@@ -10,7 +10,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibCore/System.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibDatabase/Database.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -42,7 +42,7 @@ struct StorageJarTestAccess {
 
 static String session_snapshot_digest(ReadonlyBytes payload)
 {
-    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::SHA256::hash(payload).bytes())));
+    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, payload).bytes())));
 }
 
 static u32 read_u32_le_for_test(ByteBuffer const& buffer, size_t offset)

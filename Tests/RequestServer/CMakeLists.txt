@@ -31,6 +31,7 @@ target_sources(TestExportImport PRIVATE ResourceSubstitutionMap.cpp)
 target_include_directories(TestExportImport PRIVATE ${LADYBIRD_SOURCE_DIR}/Services)
 
 ladybird_test(TestSiteBinding.cpp RequestServer LIBS requestserverservice)
+target_sources(TestSiteBinding PRIVATE ResourceSubstitutionMap.cpp)
 target_include_directories(TestSiteBinding PRIVATE ${LADYBIRD_SOURCE_DIR}/Services)
 
 if (LINUX)

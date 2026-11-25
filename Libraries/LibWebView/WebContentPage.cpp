@@ -373,7 +373,7 @@ bool WebContentPage::continue_navigation_population_in_selected_process(Web::HTM
         if (auto install_page = Customization::install_page_for_navigation(navigation->history_entry->url); install_page.has_value()) {
             Core::deferred_invoke([page = NonnullRefPtr<WebContentPage>(*this), url = install_page.release_value()] {
                 if (page->is_open())
-                    page->view().load(url);
+                    page->view().load(page->view().traversable().prepare_navigation(url));
             });
             return false;
         }

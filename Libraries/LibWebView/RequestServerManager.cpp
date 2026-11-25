@@ -153,10 +153,10 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
     instance.m_control_client = move(control_client);
     instance.m_ui_client = nullptr;
 
-    auto is_private = instance.session().is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
+    auto request_server_is_private = instance.session().is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
     bool connected = false;
     for (size_t attempt = 0; attempt < 8; ++attempt) {
-        auto response = instance.control_client().send_sync_but_allow_failure<Messages::RequestServerControl::ConnectBrowserClient>(is_private);
+        auto response = instance.control_client().send_sync_but_allow_failure<Messages::RequestServerControl::ConnectBrowserClient>(request_server_is_private);
         if (!response || response->client_id() < 0)
             return Error::from_string_literal("Failed to connect browser RequestClient to RequestServer");
         auto client_id = response->client_id();

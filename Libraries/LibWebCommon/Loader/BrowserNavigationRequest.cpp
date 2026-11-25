@@ -7,7 +7,7 @@
 #include <AK/Array.h>
 #include <AK/Checked.h>
 #include <AK/StringBuilder.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibHTTP/Port.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/Loader/BrowserNavigationRequest.h>
@@ -22,26 +22,26 @@ static constexpr size_t MAXIMUM_HEADERS = 256;
 static constexpr size_t MAXIMUM_HEADER_BYTES = 64 * 1024;
 static constexpr size_t MAXIMUM_ENCODED_FIELD_BYTES = NumericLimits<u32>::max();
 
-static void update_u8(Crypto::Hash::SHA256& hash, u8 value)
+static void update_u8(Crypto::Hash::Hasher& hash, u8 value)
 {
-    hash.update(&value, sizeof(value));
+    hash.update(ReadonlyBytes { &value, sizeof(value) });
 }
 
-static void update_u32_le(Crypto::Hash::SHA256& hash, u32 value)
+static void update_u32_le(Crypto::Hash::Hasher& hash, u32 value)
 {
     Array<u8, 4> bytes { static_cast<u8>(value), static_cast<u8>(value >> 8), static_cast<u8>(value >> 16), static_cast<u8>(value >> 24) };
-    hash.update(bytes.data(), bytes.size());
+    hash.update(ReadonlyBytes { bytes.data(), bytes.size() });
 }
 
-static void update_u64_le(Crypto::Hash::SHA256& hash, u64 value)
+static void update_u64_le(Crypto::Hash::Hasher& hash, u64 value)
 {
     Array<u8, 8> bytes {};
     for (size_t i = 0; i < bytes.size(); ++i)
         bytes[i] = static_cast<u8>(value >> (i * 8));
-    hash.update(bytes.data(), bytes.size());
+    hash.update(ReadonlyBytes { bytes.data(), bytes.size() });
 }
 
-static ErrorOr<void> update_length(Crypto::Hash::SHA256& hash, size_t length)
+static ErrorOr<void> update_length(Crypto::Hash::Hasher& hash, size_t length)
 {
     if (length > MAXIMUM_ENCODED_FIELD_BYTES)
         return Error::from_string_literal("Request fingerprint field is too large");
@@ -49,14 +49,14 @@ static ErrorOr<void> update_length(Crypto::Hash::SHA256& hash, size_t length)
     return {};
 }
 
-static ErrorOr<void> update_string(Crypto::Hash::SHA256& hash, StringView value)
+static ErrorOr<void> update_string(Crypto::Hash::Hasher& hash, StringView value)
 {
     TRY(update_length(hash, value.bytes().size()));
     hash.update(value.bytes());
     return {};
 }
 
-static ErrorOr<void> update_utf16_string(Crypto::Hash::SHA256& hash, Utf16String const& value)
+static ErrorOr<void> update_utf16_string(Crypto::Hash::Hasher& hash, Utf16String const& value)
 {
     auto view = value.utf16_view();
     TRY(update_length(hash, view.length_in_code_units()));
@@ -69,7 +69,7 @@ static ErrorOr<void> update_utf16_string(Crypto::Hash::SHA256& hash, Utf16String
             buffer[i * 2] = static_cast<u8>(code_unit);
             buffer[i * 2 + 1] = static_cast<u8>(code_unit >> 8);
         }
-        hash.update(buffer.data(), units * 2);
+        hash.update(ReadonlyBytes { buffer.data(), units * 2 });
         offset += units;
     }
     return {};
@@ -154,21 +154,21 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
 {
     TRY(validate_request(request));
 
-    auto hash = Crypto::Hash::SHA256::create();
+    Crypto::Hash::Hasher hash(Crypto::Hash::HashKind::SHA256);
     // Versioned binary domain, fixed GET method and zero-length body.
     static constexpr u8 prefix[] { 'L', 'B', 'N', 'R', 2, 0, 'G', 'E', 'T', 0 };
     static constexpr u8 reload_prefix[] { 'L', 'B', 'N', 'R', 3, 0, 'G', 'E', 'T', 0 };
     if (request.reload_navigation)
-        hash->update(reload_prefix, sizeof(reload_prefix));
+        hash.update(ReadonlyBytes { reload_prefix, sizeof(reload_prefix) });
     else
-        hash->update(prefix, sizeof(prefix));
-    update_u64_le(*hash, 0);
+        hash.update(ReadonlyBytes { prefix, sizeof(prefix) });
+    update_u64_le(hash, 0);
 
-    TRY(update_string(*hash, request.url.serialize().bytes_as_string_view()));
-    update_u32_le(*hash, static_cast<u32>(request.headers.size()));
+    TRY(update_string(hash, request.url.serialize().bytes_as_string_view()));
+    update_u32_le(hash, static_cast<u32>(request.headers.size()));
     for (auto const& header : request.headers) {
         auto name = header.name.view();
-        TRY(update_length(*hash, name.bytes().size()));
+        TRY(update_length(hash, name.bytes().size()));
         Array<u8, 128> lowercase_buffer {};
         size_t offset = 0;
         while (offset < name.bytes().size()) {
@@ -179,31 +179,31 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
                     character += 'a' - 'A';
                 lowercase_buffer[i] = character;
             }
-            hash->update(lowercase_buffer.data(), count);
+            hash.update(ReadonlyBytes { lowercase_buffer.data(), count });
             offset += count;
         }
-        TRY(update_string(*hash, header.value.view()));
+        TRY(update_string(hash, header.value.view()));
     }
-    update_u8(*hash, static_cast<u8>(request.cache_mode));
+    update_u8(hash, static_cast<u8>(request.cache_mode));
     if (request.reload_navigation) {
-        update_u8(*hash, 1);
-        update_u8(*hash, static_cast<u8>(*request.reloaded_document_same_site_status));
+        update_u8(hash, 1);
+        update_u8(hash, static_cast<u8>(*request.reloaded_document_same_site_status));
     }
-    update_u8(*hash, static_cast<u8>(request.include_credentials));
-    update_u8(*hash, static_cast<u8>(request.same_site_context.status));
-    update_u8(*hash, request.same_site_context.is_top_level_navigation ? 1 : 0);
-    update_u8(*hash, request.same_site_context.is_safe_method ? 1 : 0);
-    TRY(update_utf16_string(*hash, request.network_isolation_key.top_level_site));
+    update_u8(hash, static_cast<u8>(request.include_credentials));
+    update_u8(hash, static_cast<u8>(request.same_site_context.status));
+    update_u8(hash, request.same_site_context.is_top_level_navigation ? 1 : 0);
+    update_u8(hash, request.same_site_context.is_safe_method ? 1 : 0);
+    TRY(update_utf16_string(hash, request.network_isolation_key.top_level_site));
     // URL-bound HTTP(S) requests require a non-opaque frame site; retain an explicit presence bit in the wire digest.
-    update_u8(*hash, request.network_isolation_key.frame_site.has_value() ? 1 : 0);
-    TRY(update_utf16_string(*hash, *request.network_isolation_key.frame_site));
-    update_u8(*hash, request.network_isolation_key.is_subframe_document ? 1 : 0);
-    update_u8(*hash, request.network_isolation_key.is_cross_site_main_frame_navigation ? 1 : 0);
-    update_u8(*hash, request.network_isolation_key.has_cross_site_ancestor ? 1 : 0);
+    update_u8(hash, request.network_isolation_key.frame_site.has_value() ? 1 : 0);
+    TRY(update_utf16_string(hash, *request.network_isolation_key.frame_site));
+    update_u8(hash, request.network_isolation_key.is_subframe_document ? 1 : 0);
+    update_u8(hash, request.network_isolation_key.is_cross_site_main_frame_navigation ? 1 : 0);
+    update_u8(hash, request.network_isolation_key.has_cross_site_ancestor ? 1 : 0);
 
-    auto digest = hash->digest();
+    auto digest = hash.finish();
     static constexpr char hex[] = "0123456789abcdef";
-    StringBuilder builder(digest.data_length() * 2);
+    StringBuilder builder(digest.size * 2);
     for (auto byte : digest.bytes()) {
         TRY(builder.try_append(hex[byte >> 4]));
         TRY(builder.try_append(hex[byte & 0x0f]));

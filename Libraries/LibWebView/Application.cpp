@@ -29,7 +29,7 @@
 #include <LibCore/TimeZone.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibDatabase/Database.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibDevTools/DevToolsServer.h>
 #include <LibDevTools/StorageHelpers.h>
 #include <LibFileSystem/FileSystem.h>
@@ -807,8 +807,6 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 
     if (m_web_content_options.file_scheme_urls_have_tuple_origins == FileSchemeUrlsHaveTupleOrigins::Yes)
         URL::set_file_scheme_urls_have_tuple_origins();
-
-    set_site_isolation_mode(m_web_content_options.site_isolation_mode);
 
     // Retain the packaged redirect resource pack after platform_init has installed the resource root.
     // A missing or oversized pack is non-fatal: the empty v1 pack keeps ordinary rule matching available.
@@ -1802,7 +1800,7 @@ static ErrorOr<Array<u8, 32>> content_blocker_source_id(Web::ContentBlocking::So
     identity.bytes().copy_to(bytes.slice(offset));
     offset += identity.bytes().size();
     write_content_blocker_u64_be(bytes, offset, occurrence);
-    auto digest = Crypto::Hash::SHA256::hash(frame.bytes());
+    auto digest = Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, frame.bytes());
     Array<u8, 32> id;
     digest.bytes().copy_to(Bytes { id.data(), id.size() });
     return id;

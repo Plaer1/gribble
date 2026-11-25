@@ -5,7 +5,7 @@
  */
 
 #include <AK/StringBuilder.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibWeb/ContentBlocking/PackagedScriptletCatalog.h>
 
 namespace Web::ContentBlocking {
@@ -43,10 +43,10 @@ static Optional<u8> maximum_source_permissions(ScriptletSourceAuthority authorit
 
 static String sha256_hex(ReadonlyBytes bytes)
 {
-    auto digest = Crypto::Hash::SHA256::hash(bytes);
+    auto digest = Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, bytes);
     StringBuilder builder;
     constexpr char hex[] = "0123456789abcdef";
-    for (size_t index = 0; index < Crypto::Hash::SHA256::digest_size(); ++index) {
+    for (size_t index = 0; index < Crypto::Hash::digest_size(Crypto::Hash::HashKind::SHA256); ++index) {
         auto byte = digest.data[index];
         builder.append(hex[byte >> 4]);
         builder.append(hex[byte & 0x0f]);

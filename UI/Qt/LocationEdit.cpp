@@ -9,7 +9,9 @@
 #include <AK/kmalloc.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/URL.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/Autocomplete.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
@@ -17,6 +19,7 @@
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 
@@ -329,10 +332,20 @@ private:
 };
 
 LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private, Optional<WebView::SessionWindowId> session_window_id, Optional<WebView::SessionTabId> current_tab_id)
+    : LocationEdit(parent, Application::settings(), is_private, make<SuggestionProvider>(is_private, false, session_window_id, current_tab_id))
+{
+}
+
+LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, NonnullOwnPtr<WebView::OmniboxSuggestionProvider> suggestion_provider)
+    : LocationEdit(parent, settings, WebView::IsPrivate::No, AK::move(suggestion_provider))
+{
+}
+
+LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView::IsPrivate is_private, NonnullOwnPtr<WebView::OmniboxSuggestionProvider> suggestion_provider)
     : NativeTextEditingLineEdit(parent)
-    , WebView::SettingsObserver(Application::settings())
+    , WebView::SettingsObserver(settings)
     , m_is_private(is_private)
-    , m_omnibox(make<SuggestionProvider>(is_private, false, session_window_id, current_tab_id))
+    , m_omnibox(AK::move(suggestion_provider))
     , m_autocomplete(new Autocomplete(this))
 {
     setObjectName("LadybirdLocationEdit");
@@ -1819,7 +1832,7 @@ static bool is_new_tab_page(URL::URL const& url, WebView::Settings const& settin
 QString LocationEdit::serialized_url() const
 {
     VERIFY(m_url.has_value());
-    if (is_new_tab_page(*m_url, m_settings))
+    if (is_new_tab_page(*m_url, Application::settings()))
         return {};
     return qstring_from_ak_string(m_url->serialize());
 }
@@ -1827,7 +1840,7 @@ QString LocationEdit::serialized_url() const
 QString LocationEdit::display_url() const
 {
     VERIFY(m_url.has_value());
-    if (is_new_tab_page(*m_url, m_settings))
+    if (is_new_tab_page(*m_url, Application::settings()))
         return {};
     if (m_shows_host_only && m_url->scheme().is_one_of("http"sv, "https"sv))
         return qstring_from_ak_string(WebView::authority_for_display(*m_url));

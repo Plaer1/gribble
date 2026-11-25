@@ -22,7 +22,6 @@
 #include <LibWebCommon/Loader/SiteCompatibility.h>
 #include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
-#include <LibWebCommon/WebView/SiteIsolation.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalBrowsingContext.h>

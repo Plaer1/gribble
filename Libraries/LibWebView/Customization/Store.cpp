@@ -18,7 +18,7 @@
 #include <AK/StringBuilder.h>
 #include <LibDatabase/Database.h>
 #include <LibDatabase/ResultRow.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibWebCommon/Customization/UserCSSMetadata.h>
 #include <LibWebCommon/Customization/UserCSSResourcePolicy.h>
 #include <LibWebCommon/Customization/UserCSSSections.h>
@@ -52,7 +52,7 @@ static constexpr size_t MAX_COMPILER_IDENTITY_BYTES = 192;
 
 static ErrorOr<String> sha256_hex(StringView input)
 {
-    auto hash = Crypto::Hash::SHA256::hash(input.bytes());
+    auto hash = Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, input.bytes());
     return String::from_byte_string(encode_hex(hash.bytes()));
 }
 

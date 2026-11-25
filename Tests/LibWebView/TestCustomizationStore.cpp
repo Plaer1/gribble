@@ -12,7 +12,7 @@
 #include <AK/StringBuilder.h>
 #include <LibCore/Directory.h>
 #include <LibCore/StandardPaths.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibDatabase/Database.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
@@ -28,7 +28,7 @@ static NonnullRefPtr<Database::Database> create_database()
 
 static String sha256_source_for_test(StringView source)
 {
-    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::SHA256::hash(source.bytes()).bytes())));
+    return MUST(String::from_byte_string(encode_hex(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, source.bytes()).bytes())));
 }
 
 static NonnullOwnPtr<Store> create_store(Database::Database& database)

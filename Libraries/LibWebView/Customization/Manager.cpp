@@ -10,7 +10,7 @@
 #include <AK/JsonValue.h>
 #include <AK/Random.h>
 #include <AK/StdLibExtras.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibUserCSSCompilerClient/CompilerIdentity.h>
 #include <LibWebCommon/Customization/URLMatcher.h>
 #include <LibWebCommon/Customization/UserCSSMetadata.h>
@@ -114,7 +114,7 @@ static ErrorOr<CompiledStyleInput> compiled_style_input(StringView source, Strin
 
 static ErrorOr<String> source_sha256(StringView source)
 {
-    auto digest = Crypto::Hash::SHA256::hash(source.bytes());
+    auto digest = Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, source.bytes());
     return String::from_byte_string(encode_hex(digest.bytes()));
 }
 
@@ -844,7 +844,7 @@ ErrorOr<String> Manager::digest(RevisionedInstallation const& revisioned)
     snapshot.set("localEdits"sv, installation.has_local_edits);
     snapshot.set("revision"sv, revisioned.revision);
     auto serialized = snapshot.serialized();
-    auto hash = Crypto::Hash::SHA256::hash(serialized.bytes());
+    auto hash = Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, serialized.bytes());
     auto encoded = encode_hex(hash.bytes());
     return String::from_utf8(encoded.bytes());
 }

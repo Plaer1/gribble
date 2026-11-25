@@ -222,7 +222,7 @@ TEST_CASE(promise_jobs_preserve_null_realm_forwarding_and_skip_detached_world)
     VERIFY(!principal_completion.is_throw_completion());
 
     auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(vm, Web::HTML::CrossOriginIsolationMode::None, nullptr, nullptr);
-    auto& extension_realm = *extension_execution_context->realm;
+    auto& extension_realm = *extension_execution_context->realm();
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
     vm.push_execution_context(*extension_execution_context);
 

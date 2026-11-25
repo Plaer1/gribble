@@ -10,8 +10,10 @@
 #include <LibCore/Directory.h>
 #include <LibCore/StandardPaths.h>
 #include <LibDatabase/Database.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/CacheIndex.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 
 struct CacheIndexTestState {

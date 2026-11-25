@@ -78,7 +78,6 @@ struct ResolvedSearchQuery {
     String query;
     bool used_nickname { false };
 };
-};
 
 WEBVIEW_API ReadonlySpan<SearchEngine> builtin_search_engines();
 WEBVIEW_API bool is_valid_search_engine_nickname(StringView);

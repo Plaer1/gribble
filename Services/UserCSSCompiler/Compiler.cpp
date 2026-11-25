@@ -14,7 +14,7 @@
 #include <AK/Utf16View.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
-#include <LibCrypto/Hash/SHA2.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibJS/Runtime/GlobalObject.h>
 #include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Script.h>
@@ -293,11 +293,11 @@ ErrorOr<NonnullOwnPtr<Compiler>> Compiler::create(ResourceMeasurementFiles measu
 ErrorOr<void> Compiler::initialize(Optional<ResourceMeasurementFiles> measurement_files)
 {
     auto const& selected_bundle = m_kind == CompilerKind::Less ? less_bundle : stylus_bundle;
-    auto actual_bundle_digest = encode_hex(Crypto::Hash::SHA256::hash(selected_bundle.bytes()).bytes());
+    auto actual_bundle_digest = encode_hex(Crypto::Hash::digest(Crypto::Hash::HashKind::SHA256, selected_bundle.bytes()).bytes());
     if (actual_bundle_digest != compiler_bundle_digest_for_kind(m_kind))
         return Error::from_string_literal("Embedded style compiler bundle identity did not match the pinned release");
 
-    m_realm = m_execution_context->realm.ptr();
+    m_realm = m_execution_context->realm().ptr();
     m_vm->push_execution_context(*m_execution_context);
     auto pop_context = ScopeGuard([&] { m_vm->pop_execution_context(); });
     // Both UMD distributions export through this short-lived module facade. Less also probes a tiny inert browser

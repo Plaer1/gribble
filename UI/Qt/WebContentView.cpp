@@ -351,6 +351,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 #endif
 
     on_ready_to_paint = [this]() {
+        m_tab_preview_is_stale = true;
         if (m_screenshot_selection_overlay)
             m_screenshot_selection_overlay->page_did_paint();
 
@@ -362,6 +363,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             schedule_repaint();
 #endif
         }
+        emit ready_to_paint();
     };
 
     on_cursor_change = [this](auto cursor) {
@@ -1401,6 +1403,51 @@ void WebContentView::take_visible_snapshot(Function<void(QImage)> on_snapshot)
         QImage image(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), bitmap->pitch(), QImage::Format_RGB32);
         on_snapshot(image.copy());
     });
+}
+
+// One request at a time, and only once a frame was presented since the last, as a page that animates presents a frame
+// each refresh.
+void WebContentView::refresh_tab_preview(QSize const& maximum_size)
+{
+    if (m_tab_preview_request_in_flight || (!m_tab_preview_is_stale && m_tab_preview_maximum_size == maximum_size))
+        return;
+    m_tab_preview_request_in_flight = true;
+    m_tab_preview_is_stale = false;
+    take_visible_snapshot([this, maximum_size](QImage snapshot) {
+        m_tab_preview_request_in_flight = false;
+        m_tab_preview_maximum_size = maximum_size;
+        if (!snapshot.isNull() && (snapshot.width() > maximum_size.width() || snapshot.height() > maximum_size.height()))
+            snapshot = snapshot.scaled(maximum_size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        m_tab_preview = snapshot.isNull() ? QPixmap {} : QPixmap::fromImage(snapshot);
+        emit tab_preview_changed();
+    });
+}
+
+Optional<QPixmap> WebContentView::tab_preview_pixmap(QSize const& maximum_size)
+{
+    if (maximum_size.isEmpty())
+        return {};
+
+    if (!holds_displayed_frame() && current_paintable().has_value()) {
+        refresh_tab_preview(maximum_size);
+        if (m_tab_preview.isNull())
+            return {};
+        return m_tab_preview;
+    }
+
+    auto snapshot = visible_snapshot();
+    if (snapshot.isNull())
+        return {};
+
+    auto preview_size = snapshot.size().scaled(maximum_size, Qt::KeepAspectRatio);
+    if (preview_size.isEmpty())
+        return {};
+
+    auto preview = QPixmap::fromImage(snapshot).scaled(preview_size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (preview.isNull())
+        return {};
+
+    return preview;
 }
 
 void WebContentView::add_frame_notification_interest()

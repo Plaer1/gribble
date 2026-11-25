@@ -157,6 +157,35 @@ public:
         VERIFY(!dispatch(move(message)));
     }
 
+    bool start_browser_navigation(u64 request_id, URL::URL url, HTTP::NetworkIsolationKey network_isolation_key, int permitted_client_id)
+    {
+        auto response = dispatch_response<Messages::RequestServer::StartBrowserNavigationResponse>(make<Messages::RequestServer::StartBrowserNavigation>(request_id, move(url), Vector<HTTP::Header> {}, HTTP::CacheMode::Default, move(network_isolation_key), HTTP::Cookie::IncludeCredentials::No, same_site_top_level_get(), false, Optional<HTTP::Cookie::SameSiteStatus> {}, permitted_client_id, static_cast<i32>(Core::System::getpid()), 0));
+        return response->accepted();
+    }
+
+    bool seal_browser_navigation(u64 original_request_id, int final_client_id)
+    {
+        auto response = dispatch_response<Messages::RequestServer::SealBrowserNavigationResponse>(make<Messages::RequestServer::SealBrowserNavigation>(original_request_id, final_client_id));
+        return response->sealed();
+    }
+
+    bool cancel_browser_navigation(u64 original_request_id)
+    {
+        auto response = dispatch_response<Messages::RequestServer::CancelBrowserNavigationResponse>(make<Messages::RequestServer::CancelBrowserNavigation>(original_request_id));
+        return response->canceled();
+    }
+
+    NonnullOwnPtr<Messages::RequestServer::BrowserNavigationMetadataResponse> browser_navigation_metadata(u64 original_request_id)
+    {
+        return dispatch_response<Messages::RequestServer::BrowserNavigationMetadataResponse>(make<Messages::RequestServer::BrowserNavigationMetadata>(original_request_id));
+    }
+
+    void release_request_transfer_lease(Requests::RequestTransferLeaseKey const& lease_key)
+    {
+        auto message = make<Messages::RequestServer::ReleaseRequestTransferLease>(lease_key.source_client_id, lease_key.source_request_id);
+        VERIFY(!dispatch(move(message)));
+    }
+
     // Drain response bodies while waiting so the transfer cannot stall on a full pipe.
     template<typename MessageType>
     NonnullOwnPtr<MessageType> wait_for(Core::EventLoop& event_loop, u64 request_id)

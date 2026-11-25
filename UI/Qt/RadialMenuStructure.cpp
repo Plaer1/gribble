@@ -162,6 +162,7 @@ RadialHome radial_home_for_native_action(ActionID id)
     case ActionID::CollectGarbage:
     case ActionID::CrashCurrentPage:
     case ActionID::CrashCompositorProcess:
+    case ActionID::ShowCompositorLayers:
     case ActionID::SpoofUserAgent:
     case ActionID::NavigatorCompatibilityMode:
         return RadialHome::Tools;

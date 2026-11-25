@@ -242,7 +242,7 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
         EXPECT_EQ(self_detach_count.value(), "1"_utf16);
 
     auto callback_execution_context = Web::Bindings::create_a_new_javascript_realm(vm, Web::HTML::CrossOriginIsolationMode::None, nullptr, nullptr);
-    auto& callback_realm = *callback_execution_context->realm;
+    auto& callback_realm = *callback_execution_context->realm();
     IGNORE_USE_IN_ESCAPING_LAMBDA auto callback_wrapper_world = vm.heap().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
     auto callback_intrinsics = callback_realm.create<Web::Bindings::Intrinsics>(callback_realm);
     callback_realm.set_host_defined(vm.heap().allocate<Web::Bindings::HostDefined>(callback_intrinsics, *callback_wrapper_world, principal_realm));
