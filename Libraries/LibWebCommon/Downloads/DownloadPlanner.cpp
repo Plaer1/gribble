@@ -33,4 +33,21 @@ ErrorOr<AK::JsonValue> plan(AK::JsonValue const& request)
     return AK::JsonValue::from_string(result);
 }
 
+void plan_segments(u64 total_size, u64 next_offset, u32 maximum_connections,
+    u64 minimum_size_to_split, u64 minimum_segment_size, void* context, void (*on_segment)(void*, u64, u64))
+{
+    FFI::download_manager_plan_segments(total_size, next_offset, maximum_connections, minimum_size_to_split,
+        minimum_segment_size, context, on_segment);
+}
+
+u32 retry_backoff_ms(u32 base_delay_ms, u8 retries)
+{
+    return FFI::download_manager_retry_backoff_ms(base_delay_ms, retries);
+}
+
+bool range_matches(u64 expected_first, u64 expected_last, u64 first, u64 last, u64 expected_total, u64 total, bool compare_totals)
+{
+    return FFI::download_manager_range_matches(expected_first, expected_last, first, last, expected_total, total, compare_totals);
+}
+
 }

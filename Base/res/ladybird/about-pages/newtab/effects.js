@@ -8,7 +8,7 @@
  */
 
 import { getBackgroundControls, normalizeBackgroundControls } from '../background-controls.js';
-import { STANDARD_EMOJI_FILES } from './emoji-catalog.js';
+import { STANDARD_EMOJI_FILES, SYSTEM_EMOJI_GLYPHS } from './emoji-catalog.js';
 
 export const OPEN_CLANK_EFFECT_PATTERNS = Object.freeze([
   'none', 'dots', 'clanker-routefield', 'clanker-kene-weave',
@@ -48,107 +48,6 @@ const JUNCTION_KATAKANA = 'アイウエオカキクケコサシスセソタチ�
 const JUNCTION_MATRIX = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@#$%^&*()_+-=[]{}|;:,.<>?/~`';
 const JUNCTION_RARE_UPWARD_PROBABILITY = 1 / 10000;
 
-// Local glyph fallback keeps the original emoji drift/rain geometry usable
-// without the reference app's remote emoji catalogue.
-const LOCAL_EMOJI_GLYPHS = Object.freeze(['✨', '🌟', '💫', '🌸', '🍃', '🦋', '🌙', '☀️']);
-const LOCAL_KITCHEN_EMOJI_FILES = Object.freeze([
-  'k_1f004_1f0cf.webp',
-  'k_1f193_1f4ca.webp',
-  'k_1f198_1f440.webp',
-  'k_1f304_1f3ce_fe0f.webp',
-  'k_1f30a_1f6b2.webp',
-  'k_1f31a_1f337.webp',
-  'k_1f31f_1f321_fe0f.webp',
-  'k_1f31f_1f3a4.webp',
-  'k_1f329_fe0f_1f947.webp',
-  'k_1f32d_2764_fe0f_200d_1fa79.webp',
-  'k_1f333_1f58d_fe0f.webp',
-  'k_1f338_1f339.webp',
-  'k_1f338_1f42f.webp',
-  'k_1f33c_1f430.webp',
-  'k_1f341_1fa70.webp',
-  'k_1f347_1f628.webp',
-  'k_1f34c_1f622.webp',
-  'k_1f353_1f373.webp',
-  'k_1f355_1f357.webp',
-  'k_1f358_1f433.webp',
-  'k_1f35e_1f3a7.webp',
-  'k_1f363_1f4c9.webp',
-  'k_1f368_1f642_200d_2194_fe0f.webp',
-  'k_1f36e_1f636_200d_1f32b_fe0f.webp',
-  'k_1f373_26ce.webp',
-  'k_1f37d_fe0f_1f606.webp',
-  'k_1f381_1fa70.webp',
-  'k_1f388_1f4f0.webp',
-  'k_1f39e_fe0f_1f4ab.webp',
-  'k_1f3a2_1f925.webp',
-  'k_1f3a8_1f451.webp',
-  'k_1f3ae_1f92a.webp',
-  'k_1f3b3_1f40d.webp',
-  'k_1f3ba_1f42e.webp',
-  'k_1f3c6_1f508.webp',
-  'k_1f3cf_1f587_fe0f.webp',
-  'k_1f3d5_fe0f_1f971.webp',
-  'k_1f3e0_1f4e0.webp',
-  'k_1f409_1f618.webp',
-  'k_1f414_1f428.webp',
-  'k_1f41f_1fada.webp',
-  'k_1f42d_1f9a9.webp',
-  'k_1f431_1f433.webp',
-  'k_1f435_1f4a1.webp',
-  'k_1f436_1f437.webp',
-  'k_1f43c_1fab3.webp',
-  'k_1f44d_1f451.webp',
-  'k_1f44d_2604_fe0f.webp',
-  'k_1f460_1f4a5.webp',
-  'k_1f47d_1f497.webp',
-  'k_1f48c_1f680.webp',
-  'k_1f494_1f636.webp',
-  'k_1f498_1fa75.webp',
-  'k_1f49c_1f49d.webp',
-  'k_1f49e_1f9c7.webp',
-  'k_1f4aa_26f0_fe0f.webp',
-  'k_1f4b8_1f9a0.webp',
-  'k_1f4c9_1f9e6.webp',
-  'k_1f4e3_1f6cd_fe0f.webp',
-  'k_1f4f7_1f9f3.webp',
-  'k_1f514_1f602.webp',
-  'k_1f573_fe0f_1f916.webp',
-  'k_1f5bc_fe0f_1f911.webp',
-  'k_1f5f3_fe0f_1f916.webp',
-  'k_1f600_1f601.webp',
-  'k_1f602_1f603.webp',
-  'k_1f603_1f94e.webp',
-  'k_1f608_1fa84.webp',
-  'k_1f60d_1f60e.webp',
-  'k_1f60e_1f61f.webp',
-  'k_1f613_1f9a8.webp',
-  'k_1f619_1f633.webp',
-  'k_1f61e_1fad7.webp',
-  'k_1f624_1f9c4.webp',
-  'k_1f62a_1f975.webp',
-  'k_1f62f_1f97a.webp',
-  'k_1f635_1f9e9.webp',
-  'k_1f642_200d_2195_fe0f_2651.webp',
-  'k_1f680_1f69a.webp',
-  'k_1f682_1f974.webp',
-  'k_1f6b2_1f96d.webp',
-  'k_1f6f6_264b.webp',
-  'k_1f913_1f98a.webp',
-  'k_1f922_1fae0.webp',
-  'k_1f92b_1f997.webp',
-  'k_1f945_1fa75.webp',
-  'k_1f952_1fae6.webp',
-  'k_1f968_1faa4.webp',
-  'k_1f976_1f9e9.webp',
-  'k_1f98b_1f98c.webp',
-  'k_1f98b_26d3_fe0f.webp',
-  'k_1f9c7_1fa84.webp',
-  'k_1f9ff_1fab3.webp',
-  'k_1faab_263a_fe0f.webp',
-  'k_1fae6_26c5.webp',
-  'k_2b50_ae_fe0f.webp'
-]);
 const LOCAL_EMOJI_INVALIDATORS = new Set();
 const MAX_OWNED_WIDGET_OBSTACLES = 48;
 const MAX_OWNED_WIDGET_COVERAGE = .55;
@@ -178,11 +77,13 @@ function createEmojiLoadRepaintGate({ requestFrame, cancelFrame, canPaint, isCon
   };
 }
 
-function localEmojiAssetList() {
-  return [
-    ...STANDARD_EMOJI_FILES.map(file => ({ kind: 'standard', file, key: `standard/${file}` })),
-    ...LOCAL_KITCHEN_EMOJI_FILES.map(file => ({ kind: 'kitchen', file: `kitchen/${file}`, key: `kitchen/${file}` })),
-  ];
+function localEmojiAssetList(sceneSeed) {
+  const kitchen = Array.from({ length: 512 }, (_, index) => {
+    const seed = (Math.imul(index + 1, 0x9e3779b9) + sceneSeed) >>> 0;
+    const file = `pack/${seed}.webp`;
+    return { kind: 'kitchen', file, key: file };
+  });
+  return [...STANDARD_EMOJI_FILES.map(file => ({ kind: 'standard', file, key: file })), ...kitchen];
 }
 
 function createEmojiSpriteCache(documentObject, spriteCache = new Map()) {
@@ -461,7 +362,7 @@ function sourceControls(raw = {}) {
 }
 
 function sourceCharset(mode, charset, emojiCharset) {
-  if (mode === 'emoji') return graphemes(emojiCharset);
+  if (mode === 'emoji') return emojiCharset;
   if (charset === 'matrix') return graphemes(JUNCTION_MATRIX);
   return graphemes(JUNCTION_KATAKANA);
 }
@@ -554,13 +455,13 @@ function initialSplashDrop(index, scene, controls, random) {
  * Direct-port scene construction. Source `cols` becomes bounded `columns`;
  * both matrix and emoji follow the same viewport-font density formula.
  */
-function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', controls: rawControls = {}, emojiCharset = '', emojiAssets = [], random = Math.random } = {}) {
+function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', controls: rawControls = {}, emojiCharset = [], emojiAssets = [], random = Math.random } = {}) {
   const controls = sourceControls(rawControls);
   const safeWidth = Math.max(1, number(width, 1));
   const safeHeight = Math.max(1, number(height, 1));
   const fontSize = Math.max(3, Math.round(safeHeight * .014 * Math.max(.2, number(size, 1))));
-  const charset = sourceCharset(mode, mode === 'emoji' ? 'emoji' : (rawControls.charsetPreset || 'katakana'), emojiCharset);
-  const emoji = graphemes(emojiCharset);
+  const emoji = Array.isArray(emojiCharset) ? emojiCharset : graphemes(emojiCharset);
+  const charset = sourceCharset(mode, rawControls.charsetPreset || 'katakana', emoji);
   const scene = {
     mode,
     controls,
@@ -1589,6 +1490,7 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
   const baseCount = Math.max(140, Math.ceil(width * height / 5600));
   const count = Math.min(MAX_PARTICLES, Math.ceil(baseCount * 2.5));
   const emojiDecks = createEmojiDecks(emojiAssets, controls, width * 31 + height * 17 + Math.round(size * 100));
+  const systemGlyphs = createEmojiDeck(SYSTEM_EMOJI_GLYPHS, width * 17 + height * 31);
   return { kind: 'clanker-emoji-drift', width, height, baseCount: Math.min(baseCount, count), driftRenderTime: null, emojiAssets, emojiDecks,
     shards: Array.from({ length: count }, (_, index) => {
       const seed = index * 47 + 11;
@@ -1602,7 +1504,7 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
         driftSpeedNoise: sourceNoise(seed + 43), rotationNoise: sourceNoise(seed + 47),
         rotationSpeedNoise: sourceNoise(seed + 53), rotationDirection: sourceNoise(seed + 59) < .5 ? -1 : 1,
         glowNoise: sourceNoise(seed + 31), intensityNoise: sourceNoise(seed + 37) * 2 - 1,
-        driftMotionTime: 0, glyph: LOCAL_EMOJI_GLYPHS[index % LOCAL_EMOJI_GLYPHS.length],
+        driftMotionTime: 0, glyph: systemGlyphs.next(),
         artwork: chooseEmojiArtwork(emojiDecks, controls, random) };
     }) };
 }
@@ -1614,7 +1516,7 @@ function makeCodeRainScene(pattern, width, height, size, controls, emojiAssets) 
   return { kind: pattern, width, height, mode, lastTime: null, random,
     rain: createJunctionRainScene({ width, height, size, mode,
       controls: junctionRendererControls(pattern, controls),
-      emojiCharset: LOCAL_EMOJI_GLYPHS.join(''), emojiAssets, random }) };
+      emojiCharset: SYSTEM_EMOJI_GLYPHS, emojiAssets, random }) };
 }
 
 function drawEmojiSprite(context, emojiSprites, asset, glyph, x, y, width, height, { centered = false, glowColor = '' } = {}) {
@@ -1808,7 +1710,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
       if (drift.radius <= 0) continue;
       const alpha = Math.min(1, pref.intensity * drift.alphaScale * (drift.bright ? .78 : .34));
       context.save(); context.translate(drift.x, drift.y); context.rotate(drift.rotation); context.scale(shard.stretch, 1);
-      context.font = `${Math.max(8, drift.radius * 2.3)}px system-ui, sans-serif`;
+      context.font = `${Math.max(8, drift.radius * 2.3)}px emoji, system-ui, sans-serif`;
       context.globalAlpha = alpha; context.fillStyle = colors[shard.color];
       context.shadowBlur = 0;
       const artwork = emojiSprites?.get(shard.artwork);
@@ -1840,7 +1742,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
       const paletteIndex = Math.floor(drop.paletteVariant * colors.length) % colors.length;
       context.globalAlpha = Math.min(1, pref.intensity * drop.alpha);
       context.fillStyle = variedRainColor(colors[paletteIndex] || colors[0], drop.colorShift, rain.controls.colorVariance);
-      context.font = `${Math.max(3, Math.round(rain.fontSize * drop.scale))}px monospace`;
+      context.font = `${Math.max(3, Math.round(rain.fontSize * drop.scale))}px ${drop.emoji ? 'emoji, system-ui, sans-serif' : 'monospace'}`;
       const artwork = drop.emoji ? emojiSprites?.get(drop.artwork) : null;
       if (artwork) {
         const imageHeight = Math.max(5, Math.round(rain.fontSize * drop.scale));
@@ -2008,6 +1910,8 @@ export function createDashboardEffect({ host, preferences, windowObject = global
   let canvas = null;
   let context = null;
   let emojiSprites = null;
+  let emojiPackAvailable = false;
+  let emojiPackProbe = null;
   const ensureCanvas = () => {
     if (canvas && context) return true;
     canvas = documentObject.createElement('canvas');
@@ -2075,7 +1979,15 @@ export function createDashboardEffect({ host, preferences, windowObject = global
       ? driftRendererControls(patternControls) : null;
     const needsEmojiImages = current.pattern === 'clanker-emoji-drift' || current.pattern === 'clanker-emoji-rain'
       || (current.pattern === 'clanker-matrix-rain' && patternControls.splashEmojiMix === true);
-    const renderKey = JSON.stringify([current.pattern, width, height, dpr, staticScale, current.size, palette, patternControls]);
+    if (needsEmojiImages && !emojiPackProbe && typeof windowObject.Image === 'function') {
+      emojiPackProbe = new windowObject.Image();
+      emojiPackProbe.onload = () => {
+        emojiPackAvailable = true;
+        if (!disposed) resize();
+      };
+      emojiPackProbe.src = new URL('./emoji-assets/pack/0.webp', import.meta.url).href;
+    }
+    const renderKey = JSON.stringify([current.pattern, width, height, dpr, staticScale, current.size, palette, patternControls, needsEmojiImages && emojiPackAvailable]);
     if (state?.renderKey === renderKey) {
       state.preferences = current;
       state.palette = palette;
@@ -2087,9 +1999,9 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     canvas.width = Math.max(1, Math.floor(width * dpr));
     canvas.height = Math.max(1, Math.floor(height * dpr));
     context.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const emojiAssets = needsEmojiImages ? localEmojiAssetList() : [];
-    if (needsEmojiImages && !emojiSprites) emojiSprites = createEmojiSpriteCache(documentObject);
-    if (!needsEmojiImages && emojiSprites) { emojiSprites.clear(); emojiSprites = null; }
+    const emojiAssets = needsEmojiImages && emojiPackAvailable ? localEmojiAssetList(width * 31 + height * 17) : [];
+    if (emojiAssets.length && !emojiSprites) emojiSprites = createEmojiSpriteCache(documentObject);
+    if (!emojiAssets.length && emojiSprites) { emojiSprites.clear(); emojiSprites = null; }
     const sourceScene = makeSourceScene(current.pattern, width, height, documentObject, palette, current.size, staticScale, dpr, patternControls, emojiAssets);
     if (current.pattern === 'clanker-matrix-rain' || current.pattern === 'clanker-emoji-rain') {
       if (!obstacleCache) obstacleCache = createOwnedWidgetObstacleCache(documentObject, host);
@@ -2098,7 +2010,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     if (emojiInvalidator) LOCAL_EMOJI_INVALIDATORS.delete(emojiInvalidator);
     state = { width, height, preferences: current, palette, documentObject, sourceScene, renderKey, emojiSprites,
       controls: patternControls, driftControls, obstacleCache };
-    emojiInvalidator = needsEmojiImages ? () => {
+    emojiInvalidator = emojiAssets.length ? () => {
       if (shouldRun()) return;
       emojiLoadRepaintGate?.invalidate();
     } : null;
@@ -2251,6 +2163,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     dispose() {
       if (disposed) return;
       disposed = true; stop(); resizeObserver?.disconnect();
+      if (emojiPackProbe) emojiPackProbe.onload = null;
       mediaQuery?.removeEventListener?.('change', reducedMotionChanged);
       documentObject.removeEventListener('visibilitychange', visibilityChanged);
       windowObject.removeEventListener('resize', resize);

@@ -85,10 +85,6 @@ private:
     NonnullRefPtr<Gfx::PaintingSurface> m_surface;
     int m_initial_save_count { 0 };
     Resolvers m_resolvers;
-    struct CachedImage;
-    mutable HashMap<u64, NonnullOwnPtr<CachedImage>> m_cached_images;
-    mutable size_t m_cached_image_bytes { 0 };
-    mutable u64 m_image_cache_clock { 0 };
     // The payload of the record that plays, which the spans of its command address.
     ReadonlyBytes m_payload;
 };

@@ -54,7 +54,6 @@
 #include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/LocalFileRoot.h>
 #include <LibWebView/MediaSessionCoordinator.h>
 #include <LibWebView/Options.h>
 #include <LibWebView/PlatformFeatureDecisions.h>
@@ -110,7 +109,6 @@ public:
 
     static Settings& settings() { return *the().m_settings; }
     static Profile const& profile() { return *the().m_profile; }
-    static LocalFileGrantPolicy const& local_file_grant_policy() { return the().m_local_file_grant_policy; }
     BrowserProcess& browser_process() { return *m_browser_process; }
     bool should_exit_after_profile_coordination() const { return m_should_exit_after_profile_coordination; }
     // Whether the process exits because a browser is running for the profile, but does not take what we were asked to
@@ -394,6 +392,8 @@ public:
 
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const;
     virtual void display_error_dialog(StringView error_message) const;
+    // Tells the user that Ladybird has to be rebuilt against the OpenSSL that the system's curl uses.
+    virtual void display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&) { }
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     virtual void display_update_check_result(UpdateCheckResult const&, UpdateCheckTrigger) { }
 
@@ -723,7 +723,6 @@ private:
     static Application* s_the;
 
     Optional<Profile> m_profile;
-    LocalFileGrantPolicy m_local_file_grant_policy;
     OwnPtr<Settings> m_settings;
     OwnPtr<BrowserProcess> m_browser_process;
     bool m_should_exit_after_profile_coordination { false };

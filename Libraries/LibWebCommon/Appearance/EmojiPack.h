@@ -1,0 +1,17 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Span.h>
+#include <AK/Types.h>
+#include <LibWebCommon/Export.h>
+
+namespace Web::Appearance {
+
+WEBCOMMON_API ReadonlyBytes emoji_pack_image(ReadonlyBytes pack, u32 seed);
+
+}

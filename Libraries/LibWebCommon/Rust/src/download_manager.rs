@@ -25,6 +25,46 @@ const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BATCH_ITEMS: usize = 10_000;
 const MAX_PRESETS: usize = 128;
 
+// Keep the first range anchored at zero. The existing transfer already owns the
+// prefix through next_offset, and the ranges partition the remaining bytes.
+pub fn plan_download_segments(
+    total_size: u64,
+    next_offset: u64,
+    maximum_connections: u32,
+    minimum_size_to_split: u64,
+    minimum_segment_size: u64,
+) -> impl Iterator<Item = (u64, u64)> {
+    let remaining = total_size.saturating_sub(next_offset);
+    let count = if total_size < minimum_size_to_split {
+        0
+    } else {
+        remaining
+            .checked_div(minimum_segment_size)
+            .unwrap_or(0)
+            .min(u64::from(maximum_connections))
+    };
+    let count = if count < 2 { 0 } else { count };
+    let segment_size = remaining.checked_div(count).unwrap_or(0);
+    (0..count).map(move |index| {
+        let start = if index == 0 {
+            0
+        } else {
+            next_offset + index * segment_size
+        };
+        let end = if index == count - 1 {
+            total_size - 1
+        } else {
+            next_offset + (index + 1) * segment_size - 1
+        };
+        (start, end)
+    })
+}
+
+pub fn retry_backoff_ms(base_delay_ms: u32, retries: u8) -> u32 {
+    let delay = u64::from(base_delay_ms) << retries.min(5);
+    delay.min(60_000) as u32
+}
+
 #[derive(Clone, Debug)]
 struct Candidate {
     url: String,

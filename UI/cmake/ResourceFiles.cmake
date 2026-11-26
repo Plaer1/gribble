@@ -224,6 +224,7 @@ list(TRANSFORM CONTENT_BLOCKING_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/r
 set(ABOUT_PAGES
     about.html
     bookmarks.html
+    certificate.html
     browser-background.js
     background-controls.js
     crashes.html
@@ -811,9 +812,6 @@ function(install_ladybird_resources destination component)
     install(FILES ${32x32_ICONS} DESTINATION "${destination}/icons/32x32" COMPONENT ${component})
     install(FILES ${48x48_ICONS} DESTINATION "${destination}/icons/48x48" COMPONENT ${component})
     install(FILES ${THEMES} DESTINATION "${destination}/themes" COMPONENT ${component})
-    if (LADYBIRD_ICU_DATA_FILE)
-        install(FILES ${LADYBIRD_ICU_DATA_FILE} DESTINATION "${destination}/icu" COMPONENT ${component})
-    endif()
     install(FILES ${INTERNAL_RESOURCES} "${LADYBIRD_LICENSES_FILE}" DESTINATION "${destination}/ladybird"
         COMPONENT ${component})
     install(FILES ${BUNDLED_USERSCRIPT_RESOURCES} DESTINATION "${destination}/ladybird/userscripts" COMPONENT ${component})

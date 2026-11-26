@@ -13,10 +13,17 @@
 #include <AK/JsonValue.h>
 #include <AK/StdLibExtras.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/RustFFI.h>
 
 #include <cmath>
 
 namespace Web::Interaction {
+
+void radial_for_each_lattice_cell(i32 ring, void* context, void (*visit)(void*, i32, i32))
+{
+    FFI::radial_for_each_lattice_cell(ring, context, visit);
+}
+
 
 static Error invalid_configuration()
 {

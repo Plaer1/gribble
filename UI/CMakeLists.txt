@@ -46,13 +46,13 @@ endif()
 function(create_ladybird_bundle target_name)
     set_target_properties(${target_name} PROPERTIES
         OUTPUT_NAME "Ladybird"
-        MACOSX_BUNDLE_GUI_IDENTIFIER org.ladybird.Ladybird
+        MACOSX_BUNDLE_GUI_IDENTIFIER ${LADYBIRD_BUNDLE_IDENTIFIER}
         MACOSX_BUNDLE_BUNDLE_VERSION ${LADYBIRD_BROWSER_VERSION}
         MACOSX_BUNDLE_SHORT_VERSION_STRING ${LADYBIRD_BROWSER_VERSION}
         MACOSX_BUNDLE_INFO_PLIST "${LADYBIRD_SOURCE_DIR}/UI/Info.plist"
         MACOSX_BUNDLE TRUE
         WIN32_EXECUTABLE TRUE
-        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER org.ladybird.Ladybird
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER ${LADYBIRD_BUNDLE_IDENTIFIER}
     )
 
     if (APPLE)
@@ -76,17 +76,19 @@ function(create_ladybird_bundle target_name)
         # macOS 26 and later show the Icon Composer icon from the asset catalog, which adapts to the system's icon
         # styles. Earlier versions show the flat app_icon.icns.
         if (LADYBIRD_COMPILE_ICON_COMPOSER_ICON)
-            set(icon_composer_icon "${LADYBIRD_SOURCE_DIR}/UI/Icons/macos/AppIcon.icon")
+            set(icon_composer_manifest "${LADYBIRD_SOURCE_DIR}/UI/Icons/macos/AppIcon.icon/icon.json")
+            set(icon_composer_mark "${LADYBIRD_SOURCE_DIR}/UI/Icons/gribble.png")
+            set(icon_composer_icon "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_icon/AppIcon.icon")
             set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS
-                "${icon_composer_icon}/icon.json"
-                "${icon_composer_icon}/Assets/gribble.png"
-                "${icon_composer_icon}/Assets/gribble-dark.png"
-                "${icon_composer_icon}/Assets/gribble-mono.png"
+                "${icon_composer_manifest}"
+                "${icon_composer_mark}"
             )
 
             set(asset_catalog_dir "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_asset_catalog")
             add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND "${CMAKE_COMMAND}" -E make_directory "${asset_catalog_dir}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${asset_catalog_dir}" "${icon_composer_icon}/Assets"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${icon_composer_manifest}" "${icon_composer_icon}/icon.json"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${icon_composer_mark}" "${icon_composer_icon}/Assets/gribble.png"
                 COMMAND "${CMAKE_COMMAND}"
                     "-DLOG=${CMAKE_CURRENT_BINARY_DIR}/${target_name}-actool.log"
                     -P "${LADYBIRD_SOURCE_DIR}/Meta/CMake/run_quiet.cmake"

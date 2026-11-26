@@ -197,7 +197,6 @@ static ErrorOr<void> set_tab_pin_and_root_order(WebView::TabModel& model, WebVie
     }
     return {};
 }
-static constexpr auto AUDIO_STATE_BUTTON_POSITION = QTabBar::LeftSide;
 static constexpr auto TAB_CLOSE_BUTTON_POSITION = QTabBar::RightSide;
 #if defined(AK_OS_MACOS)
 // NB: AppKit puts the traffic lights 10 px in, so they move this far to sit NATIVE_MACOS_WINDOW_CONTROLS_INSET in.
@@ -977,6 +976,8 @@ void BrowserWindow::initialize_application_actions()
     addAction(application.toggle_bookmark_bar_action());
     addAction(application.toggle_sidebar_action());
     addAction(application.open_location_action());
+    addAction(application.navigate_back_action());
+    addAction(application.navigate_forward_action());
     addAction(application.reload_action());
     addAction(application.reload_bypassing_cache_action());
     addAction(application.find_in_page_action());
@@ -4720,20 +4721,33 @@ Tab& BrowserWindow::materialize_tab(WebView::SessionTabId id)
 bool BrowserWindow::begin_tab_host_materialization(WebView::SessionTabId id, bool allow_failed_retry)
 {
     auto const* record = m_session->tab_model().tab(id);
-    if (!record || record->window_id != m_logical_window_id)
+    if (!record || record->window_id != m_logical_window_id) {
+        warnln("Tab {} cannot start: {} (window {})", id, record ? "its model row belongs to another window" : "it has no model row", m_logical_window_id);
         return false;
+    }
     if (record->lifecycle == WebView::TabLifecycle::Loading || record->lifecycle == WebView::TabLifecycle::Live)
         return true;
     if (record->lifecycle == WebView::TabLifecycle::Hibernating
-        || (record->lifecycle == WebView::TabLifecycle::Failed && !allow_failed_retry))
+        || (record->lifecycle == WebView::TabLifecycle::Failed && !allow_failed_retry)) {
+        warnln("Tab {} cannot start: its lifecycle is busy ({})", id, static_cast<int>(record->lifecycle));
         return false;
+    }
     if (record->lifecycle != WebView::TabLifecycle::Dormant
         && record->lifecycle != WebView::TabLifecycle::Hibernated
-        && record->lifecycle != WebView::TabLifecycle::Failed)
+        && record->lifecycle != WebView::TabLifecycle::Failed) {
+        warnln("Tab {} cannot start: its lifecycle is not a restorable one ({})", id, static_cast<int>(record->lifecycle));
         return false;
-    if (record->generation == NumericLimits<u64>::max())
+    }
+    if (record->generation == NumericLimits<u64>::max()) {
+        warnln("Tab {} cannot start: its model generation wrapped", id);
         return false;
-    return !m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Loading, record->generation, record->generation + 1).is_error();
+    }
+    auto updated = m_session->tab_model().update_lifecycle(id, WebView::TabLifecycle::Loading, record->generation, record->generation + 1);
+    if (updated.is_error()) {
+        warnln("Tab {} cannot start: its lifecycle could not be marked loading: {}", id, updated.error());
+        return false;
+    }
+    return true;
 }
 
 void BrowserWindow::update_tab_lifecycle_from_view(Tab& tab)
@@ -5845,14 +5859,7 @@ void BrowserWindow::discard_tab(Tab& tab)
             other_tab->did_replace_tab(tab, *discarded_tab);
     }
 
-    // NB: The tab bar only hides a tab button that another takes the place of, and the old one refers to the old tab.
     uninitialize_tab(&tab);
-    auto* tab_bar = m_tabs_container->tab_bar();
-    if (auto* close_button = tab_bar->tabButton(index, TAB_CLOSE_BUTTON_POSITION)) {
-        tab_bar->setTabButton(index, TAB_CLOSE_BUTTON_POSITION, nullptr);
-        close_button->deleteLater();
-    }
-
     m_tabs_container->replace_tab(index, discarded_tab);
     initialize_tab(discarded_tab);
     tab_title_changed(index, discarded_tab->title());
@@ -6705,11 +6712,6 @@ void BrowserWindow::update_menu_bar_visibility()
 
 void BrowserWindow::window_control_buttons_changed()
 {
-    // A menu bar measures its corner widgets only when they are set, shown or hidden.
-    if (m_menu_bar_window_controls) {
-        for (auto corner : { Qt::TopLeftCorner, Qt::TopRightCorner })
-            menuBar()->setCornerWidget(menuBar()->cornerWidget(corner), corner);
-    }
     m_tabs_container->window_control_buttons_changed();
 }
 
@@ -6810,27 +6812,27 @@ void BrowserWindow::update_audio_policy()
 void BrowserWindow::update_tab_audio_button(Tab& tab)
 {
     auto index = tab_index(&tab);
+    if (index < 0)
+        return;
     auto* tab_bar = m_tabs_container->tab_bar();
     auto shows_playing_audio = tab.is_loaded() && tab.view().tab_indicator_visible(WebView::TabIndicator::PlayingAudio);
 
+    auto* button = tab_bar->tab_audio_button(index);
     if (!tab.is_loaded() || (!shows_playing_audio && !tab.view().audio_policy_suppressed() && tab.view().page_mute_state() == Web::HTML::MuteState::Unmuted)) {
-        // The tab bar only hides the button it lets go of.
-        if (auto* button = tab_bar->tabButton(index, AUDIO_STATE_BUTTON_POSITION)) {
-            button->deleteLater();
-            tab_bar->setTabButton(index, AUDIO_STATE_BUTTON_POSITION, nullptr);
+        if (button) {
+            tab_bar->set_tab_audio_button(index, nullptr);
             m_tabs_container->update_tab_button_visibility();
         }
         return;
     }
 
-    auto* button = qobject_cast<TabBarButton*>(tab_bar->tabButton(index, AUDIO_STATE_BUTTON_POSITION));
     if (!button) {
         button = new TabBarButton(icon_for_page_mute_state(tab), TabBarButton::Role::Audio);
         button->setObjectName("LadybirdAudioState");
         connect(button, &QPushButton::clicked, this, [&tab]() {
             tab.view().toggle_page_mute_state();
         });
-        tab_bar->setTabButton(index, AUDIO_STATE_BUTTON_POSITION, button);
+        tab_bar->set_tab_audio_button(index, button);
         m_tabs_container->update_tab_button_visibility();
     }
     button->setIcon(icon_for_page_mute_state(tab));

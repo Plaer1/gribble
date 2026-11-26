@@ -14,6 +14,7 @@
 #include <LibWebView/WebUI/CustomizationUI.h>
 #include <LibWebView/WebUI/IdentityUI.h>
 #include <LibWebView/WebUI/ApplicationWebUI.h>
+#include <LibWebView/WebUI/CertificateUI.h>
 #include <LibWebView/WebUI/CrashReportsUI.h>
 #include <LibWebView/WebUI/DevToolsUI.h>
 #include <LibWebView/WebUI/SettingsUI.h>
@@ -23,6 +24,7 @@ namespace WebView {
 
 static constexpr auto s_pages = to_array<WebUI::Page>({
     { "about"sv, "About URLs"sv, WebUI::PageType::Dynamic },
+    { "certificate"sv, "Certificate Warning"sv, WebUI::PageType::Dynamic },
     { "blocking"sv, "Blocking"sv, WebUI::PageType::Static },
     { "customization"sv, "Customizations"sv, WebUI::PageType::Dynamic },
     { "identity"sv, "Identity"sv, WebUI::PageType::Dynamic },
@@ -106,6 +108,10 @@ ErrorOr<RefPtr<WebUI>> WebUI::create(WebContentClient& client, Web::PageId page_
         web_ui = TRY(create_web_ui<IdentityUI>(client, page_id, move(host)));
     else if (page->host == "about"sv)
         web_ui = TRY(create_web_ui<AboutUI>(client, page_id, move(host)));
+    else if (page->host == "certificate"sv)
+        web_ui = TRY(create_web_ui<CertificateUI>(client, page_id, move(host)));
+    else if (page->host == "crashes"sv)
+        web_ui = TRY(create_web_ui<CrashReportsUI>(client, page_id, move(host)));
     else if (page->host.is_one_of("settings"sv, "welcome"sv))
         web_ui = TRY(create_web_ui<SettingsUI>(client, page_id, move(host)));
     else if (page->host == "crashes"sv)

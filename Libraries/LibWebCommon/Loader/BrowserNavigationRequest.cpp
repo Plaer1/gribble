@@ -7,12 +7,12 @@
 #include <AK/Array.h>
 #include <AK/Checked.h>
 #include <AK/StringBuilder.h>
-#include <LibCrypto/Hash/Hash.h>
 #include <LibHTTP/Port.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Fetch/DocumentAccept.h>
 #include <LibWebCommon/Loader/IdentityClientHints.h>
+#include <LibWebCommon/RustFFI.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::Loader {
@@ -20,60 +20,6 @@ namespace Web::Loader {
 static constexpr size_t MAXIMUM_URL_BYTES = 16 * 1024;
 static constexpr size_t MAXIMUM_HEADERS = 256;
 static constexpr size_t MAXIMUM_HEADER_BYTES = 64 * 1024;
-static constexpr size_t MAXIMUM_ENCODED_FIELD_BYTES = NumericLimits<u32>::max();
-
-static void update_u8(Crypto::Hash::Hasher& hash, u8 value)
-{
-    hash.update(ReadonlyBytes { &value, sizeof(value) });
-}
-
-static void update_u32_le(Crypto::Hash::Hasher& hash, u32 value)
-{
-    Array<u8, 4> bytes { static_cast<u8>(value), static_cast<u8>(value >> 8), static_cast<u8>(value >> 16), static_cast<u8>(value >> 24) };
-    hash.update(ReadonlyBytes { bytes.data(), bytes.size() });
-}
-
-static void update_u64_le(Crypto::Hash::Hasher& hash, u64 value)
-{
-    Array<u8, 8> bytes {};
-    for (size_t i = 0; i < bytes.size(); ++i)
-        bytes[i] = static_cast<u8>(value >> (i * 8));
-    hash.update(ReadonlyBytes { bytes.data(), bytes.size() });
-}
-
-static ErrorOr<void> update_length(Crypto::Hash::Hasher& hash, size_t length)
-{
-    if (length > MAXIMUM_ENCODED_FIELD_BYTES)
-        return Error::from_string_literal("Request fingerprint field is too large");
-    update_u32_le(hash, static_cast<u32>(length));
-    return {};
-}
-
-static ErrorOr<void> update_string(Crypto::Hash::Hasher& hash, StringView value)
-{
-    TRY(update_length(hash, value.bytes().size()));
-    hash.update(value.bytes());
-    return {};
-}
-
-static ErrorOr<void> update_utf16_string(Crypto::Hash::Hasher& hash, Utf16String const& value)
-{
-    auto view = value.utf16_view();
-    TRY(update_length(hash, view.length_in_code_units()));
-    Array<u8, 256> buffer {};
-    size_t offset = 0;
-    while (offset < view.length_in_code_units()) {
-        auto units = min(buffer.size() / 2, view.length_in_code_units() - offset);
-        for (size_t i = 0; i < units; ++i) {
-            auto code_unit = view.code_unit_at(offset + i);
-            buffer[i * 2] = static_cast<u8>(code_unit);
-            buffer[i * 2 + 1] = static_cast<u8>(code_unit >> 8);
-        }
-        hash.update(ReadonlyBytes { buffer.data(), units * 2 });
-        offset += units;
-    }
-    return {};
-}
 
 static bool valid_cache_mode(HTTP::CacheMode mode)
 {
@@ -154,57 +100,56 @@ ErrorOr<String> browser_navigation_request_fingerprint(BrowserNavigationRequest 
 {
     TRY(validate_request(request));
 
-    Crypto::Hash::Hasher hash(Crypto::Hash::HashKind::SHA256);
-    // Versioned binary domain, fixed GET method and zero-length body.
-    static constexpr u8 prefix[] { 'L', 'B', 'N', 'R', 2, 0, 'G', 'E', 'T', 0 };
-    static constexpr u8 reload_prefix[] { 'L', 'B', 'N', 'R', 3, 0, 'G', 'E', 'T', 0 };
-    if (request.reload_navigation)
-        hash.update(ReadonlyBytes { reload_prefix, sizeof(reload_prefix) });
-    else
-        hash.update(ReadonlyBytes { prefix, sizeof(prefix) });
-    update_u64_le(hash, 0);
-
-    TRY(update_string(hash, request.url.serialize().bytes_as_string_view()));
-    update_u32_le(hash, static_cast<u32>(request.headers.size()));
+    // NB: The wire encoding lives in libwebcommon_rust; only the request-policy validation above stays here.
+    auto serialized_url = request.url.serialize();
+    Vector<FFI::FingerprintHeaderFFI> headers;
+    headers.ensure_capacity(request.headers.size());
     for (auto const& header : request.headers) {
-        auto name = header.name.view();
-        TRY(update_length(hash, name.bytes().size()));
-        Array<u8, 128> lowercase_buffer {};
-        size_t offset = 0;
-        while (offset < name.bytes().size()) {
-            auto count = min(lowercase_buffer.size(), name.bytes().size() - offset);
-            for (size_t i = 0; i < count; ++i) {
-                auto character = static_cast<u8>(name[offset + i]);
-                if (character >= 'A' && character <= 'Z')
-                    character += 'a' - 'A';
-                lowercase_buffer[i] = character;
-            }
-            hash.update(ReadonlyBytes { lowercase_buffer.data(), count });
-            offset += count;
-        }
-        TRY(update_string(hash, header.value.view()));
+        auto name = header.name.view().bytes();
+        auto value = header.value.view().bytes();
+        headers.unchecked_append(FFI::FingerprintHeaderFFI {
+            .name = AK::ReadonlySpan<u8> { name.data(), name.size() },
+            .value = AK::ReadonlySpan<u8> { value.data(), value.size() },
+        });
     }
-    update_u8(hash, static_cast<u8>(request.cache_mode));
-    if (request.reload_navigation) {
-        update_u8(hash, 1);
-        update_u8(hash, static_cast<u8>(*request.reloaded_document_same_site_status));
-    }
-    update_u8(hash, static_cast<u8>(request.include_credentials));
-    update_u8(hash, static_cast<u8>(request.same_site_context.status));
-    update_u8(hash, request.same_site_context.is_top_level_navigation ? 1 : 0);
-    update_u8(hash, request.same_site_context.is_safe_method ? 1 : 0);
-    TRY(update_utf16_string(hash, request.network_isolation_key.top_level_site));
-    // URL-bound HTTP(S) requests require a non-opaque frame site; retain an explicit presence bit in the wire digest.
-    update_u8(hash, request.network_isolation_key.frame_site.has_value() ? 1 : 0);
-    TRY(update_utf16_string(hash, *request.network_isolation_key.frame_site));
-    update_u8(hash, request.network_isolation_key.is_subframe_document ? 1 : 0);
-    update_u8(hash, request.network_isolation_key.is_cross_site_main_frame_navigation ? 1 : 0);
-    update_u8(hash, request.network_isolation_key.has_cross_site_ancestor ? 1 : 0);
 
-    auto digest = hash.finish();
+    auto site_code_units = [](Utf16String const& site) {
+        auto view = site.utf16_view();
+        Vector<u16> units;
+        units.ensure_capacity(view.length_in_code_units());
+        for (size_t i = 0; i < view.length_in_code_units(); ++i)
+            units.unchecked_append(view.code_unit_at(i));
+        return units;
+    };
+    auto top_level_site = site_code_units(request.network_isolation_key.top_level_site);
+    auto frame_site = site_code_units(*request.network_isolation_key.frame_site);
+
+    FFI::FingerprintInputFFI input {
+        .url = AK::ReadonlySpan<u8> { serialized_url.bytes().data(), serialized_url.bytes().size() },
+        .headers = headers.data(),
+        .header_count = headers.size(),
+        .cache_mode = static_cast<u8>(request.cache_mode),
+        .include_credentials = static_cast<u8>(request.include_credentials == HTTP::Cookie::IncludeCredentials::Yes),
+        .same_site_status = static_cast<u8>(request.same_site_context.status),
+        .is_top_level_navigation = static_cast<u8>(request.same_site_context.is_top_level_navigation),
+        .is_safe_method = static_cast<u8>(request.same_site_context.is_safe_method),
+        .reload_navigation = static_cast<u8>(request.reload_navigation),
+        .has_reloaded_status = static_cast<u8>(request.reloaded_document_same_site_status.has_value()),
+        .reloaded_document_same_site_status = static_cast<u8>(request.reloaded_document_same_site_status.value_or(HTTP::Cookie::SameSiteStatus::SameSite)),
+        .top_level_site = AK::ReadonlySpan<u16> { top_level_site.data(), top_level_site.size() },
+        .frame_site = AK::ReadonlySpan<u16> { frame_site.data(), frame_site.size() },
+        .is_subframe_document = static_cast<u8>(request.network_isolation_key.is_subframe_document),
+        .is_cross_site_main_frame_navigation = static_cast<u8>(request.network_isolation_key.is_cross_site_main_frame_navigation),
+        .has_cross_site_ancestor = static_cast<u8>(request.network_isolation_key.has_cross_site_ancestor),
+    };
+
+    u8 digest[32];
+    if (!FFI::browser_navigation_fingerprint(&input, digest))
+        return Error::from_string_literal("Request fingerprint field is too large");
+
     static constexpr char hex[] = "0123456789abcdef";
-    StringBuilder builder(digest.size * 2);
-    for (auto byte : digest.bytes()) {
+    StringBuilder builder(sizeof(digest) * 2);
+    for (auto byte : digest) {
         TRY(builder.try_append(hex[byte >> 4]));
         TRY(builder.try_append(hex[byte & 0x0f]));
     }

@@ -6,6 +6,7 @@
         <file alias="Icons/ladybird-private.png">../Icons/gribble-private.png</file>
         <file alias="Icons/gribble-glasses.png">../Icons/gribble-glasses.png</file>
         <file alias="Icons/gribble-aviators.svg">../Icons/gribble-aviators.svg</file>
+        <file alias="Icons/gribble-aviators.png">../Icons/gribble-aviators.png</file>
         <file>OrcaScripts/Ladybird/__init__.py</file>
         <file>OrcaScripts/Ladybird/script.py</file>
         <file>OrcaScripts/Ladybird/script_utilities.py</file>

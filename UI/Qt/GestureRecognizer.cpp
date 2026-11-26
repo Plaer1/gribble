@@ -6,7 +6,6 @@
 
 #include <UI/Qt/GestureRecognizer.h>
 
-#include <AK/Math.h>
 #include <AK/StdLibExtras.h>
 #include <AK/StringBuilder.h>
 #include <LibWebCommon/Interaction/GestureConfiguration.h>
@@ -67,36 +66,17 @@ bool GestureRecognizer::point_is_finite(QPointF point) const
     return std::isfinite(point.x()) && std::isfinite(point.y());
 }
 
-GestureRecognizer::Direction GestureRecognizer::classify_direction(long double dx, long double dy) const
-{
-    auto angle = std::atan2(dy, dx) * 180.0L / 3.14159265358979323846L;
-    if (angle < 0)
-        angle += 360.0L;
-    auto nearest = static_cast<int>(std::floor((angle + 45.0L) / 90.0L)) % 4;
-    auto direction = static_cast<Direction>(nearest);
-    if (m_last_direction.has_value()) {
-        auto current = static_cast<int>(m_last_direction.value());
-        auto angular_distance = std::abs(angle - current * 90.0L);
-        angular_distance = min(angular_distance, 360.0L - angular_distance);
-        if (angular_distance <= 55.0L)
-            direction = m_last_direction.value();
-    }
-    return direction;
-}
-
 void GestureRecognizer::add_motion(QPointF point)
 {
     if (!m_segment_anchor.has_value()) {
         m_segment_anchor = point;
         return;
     }
-    auto dx = static_cast<long double>(point.x()) - static_cast<long double>(m_segment_anchor->x());
-    auto dy = static_cast<long double>(point.y()) - static_cast<long double>(m_segment_anchor->y());
-    auto distance = std::hypot(dx, dy);
-    if (distance < static_cast<long double>(m_configuration.threshold))
+    auto direction = Web::Interaction::gesture_motion_direction(m_segment_anchor->x(), m_segment_anchor->y(),
+        point.x(), point.y(), m_configuration.threshold, m_last_direction.value_or(Direction::BelowThreshold));
+    if (direction == Direction::BelowThreshold)
         return;
     m_traveled = true;
-    auto direction = classify_direction(dx, dy);
     if (!m_last_direction.has_value() || m_last_direction.value() != direction) {
         if (m_directions.size() == Web::Interaction::MAX_GESTURE_STROKE_SEQUENCE_LENGTH) {
             m_invalid_sequence = true;
@@ -127,6 +107,8 @@ String GestureRecognizer::recorded_sequence() const
         case Direction::Up:
             builder.append('U');
             break;
+        case Direction::BelowThreshold:
+            VERIFY_NOT_REACHED();
         }
     }
     return MUST(builder.to_string());

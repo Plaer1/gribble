@@ -24,8 +24,8 @@ ErrorOr<void> apply_sandbox(StringView mach_server_name)
 {
     TRY(Sandbox::configure_runtime());
     return Sandbox::apply_macos_sandbox({
-        .mach_server_name = mach_server_name,
         .network_access = Sandbox::NetworkAccess::Denied,
+        .mach_server_name = mach_server_name,
     });
 }
 

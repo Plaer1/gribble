@@ -2,6 +2,8 @@ import { BACKGROUND_EFFECT_CONTROLS, getBackgroundControls, normalizeBackgroundC
 
 const showMenuBar = document.querySelector("#show-menu-bar");
 const showMenuBarGroup = document.querySelector("#show-menu-bar-group");
+const windowDecorations = document.querySelector("#use-client-side-window-decorations");
+const windowDecorationsGroup = document.querySelector("#window-decorations-group");
 const showBookmarksBar = document.querySelector("#show-bookmarks-bar");
 const bookmarksBarOnlyOnNewTab = document.querySelector("#bookmarks-bar-only-on-new-tab");
 const interfaceTheme = document.querySelector("#interface-theme");
@@ -32,6 +34,8 @@ const newTabBackgroundControlsEmpty = document.querySelector("#new-tab-backgroun
 const newTabBackgroundResetControls = document.querySelector("#new-tab-background-reset-controls");
 const DEFAULT_NEW_TAB_BACKGROUND = Object.freeze({ baseColor: "", enabled: false, pattern: "clanker-emoji-drift", color: "", intensity: 0.65, size: 2.3, controls: {} });
 const SUPPORTED_NEW_TAB_PATTERNS = new Set(["none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-gem-drift", "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-blueprint", "synapse", "rain", "constellations", "perlin-flow", "petals", "sparkles", "embers"]);
+
+const WINDOW_DECORATIONS_VARIABLE = "ui.window.use_client_side_decorations";
 
 function segmentedValue(control) {
     return control.querySelector("input:checked")?.value;
@@ -349,6 +353,14 @@ newTabBackgroundAdvancedControls.addEventListener("toggle", () => {
 });
 
 const loadSettings = settings => {
+    const windowDecorationsVariable = settings.configVariableDefinitions?.find(
+        variable => variable.name === WINDOW_DECORATIONS_VARIABLE
+    );
+    if (windowDecorationsVariable) {
+        windowDecorations.checked = windowDecorationsVariable.value;
+        windowDecorationsGroup.classList.remove("hidden");
+    }
+
     if (!Object.hasOwn(settings, "appearance")) {
         return;
     }
@@ -453,6 +465,13 @@ function flushChromeRoundnessSave() {
 showMenuBar.addEventListener("change", () => {
     APPEARANCE.showMenuBar = showMenuBar.checked;
     saveAppearance();
+});
+
+windowDecorations.addEventListener("change", () => {
+    ladybird.sendMessage("setConfigVariable", {
+        name: WINDOW_DECORATIONS_VARIABLE,
+        value: windowDecorations.checked,
+    });
 });
 
 showBookmarksBar.addEventListener("change", () => {

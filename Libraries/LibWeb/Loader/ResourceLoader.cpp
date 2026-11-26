@@ -30,6 +30,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
+#include <LibWebCommon/Appearance/EmojiPack.h>
 #include <LibWebCommon/Fetch/Infrastructure/DataURL.h>
 #include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
@@ -205,6 +206,11 @@ void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const&
     // FIXME: We could put this request in a queue until the client connection is re-established.
     if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
         request_client->ensure_connection(url, RequestServer::CacheLevel::CreateConnection);
+}
+
+String network_error_description(Requests::NetworkError network_error)
+{
+    return MUST(String::formatted("Request finished with error: {}", Requests::network_error_to_string(network_error)));
 }
 
 static ByteString sanitized_url_for_logging(URL::URL const& url)
@@ -458,7 +464,38 @@ void ResourceLoader::handle_resource_load_request(LoadRequest const& request, Re
 {
     auto const& url = request.url().value();
 
-    auto resource = Core::Resource::load_from_uri(url.serialize());
+    auto serialized_url = url.serialize();
+    auto path = serialized_url.bytes_as_string_view();
+    constexpr auto emoji_pack_uri = "resource://ladybird/about-pages/newtab/emoji-assets/notomoji.pack"sv;
+    if (path.ends_with("/notomoji.pack"sv, CaseSensitivity::CaseInsensitive) || path.ends_with("\\notomoji.pack"sv, CaseSensitivity::CaseInsensitive)) {
+        on_error(ByteString("Only individual emoji images are available"sv));
+        return;
+    }
+    constexpr auto emoji_prefix = "resource://ladybird/about-pages/newtab/emoji-assets/pack/"sv;
+    if (path.length() > emoji_prefix.length() + 5 && path.starts_with(emoji_prefix) && path.ends_with(".webp"sv)) {
+        auto seed = path.substring_view(emoji_prefix.length(), path.length() - emoji_prefix.length() - 5).to_number<u32>();
+        // Browser resources are immutable for the life of the WebContent process. Reuse the mapping, including a
+        // missing pack result, across particles and browser pages on the same event loop.
+        static thread_local NeverDestroyed<RefPtr<Core::Resource>> pack { [emoji_pack_uri]() -> RefPtr<Core::Resource> {
+            auto resource = Core::Resource::load_from_uri(emoji_pack_uri);
+            if (resource.is_error() || !resource.value()->is_file())
+                return {};
+            return resource.release_value();
+        }() };
+        auto image = seed.has_value() && pack->ptr() ? Appearance::emoji_pack_image((*pack)->data(), *seed) : ReadonlyBytes {};
+        if (image.is_empty()) {
+            on_error(ByteString("Emoji artwork unavailable"sv));
+            return;
+        }
+        FileLoadResult load_result {
+            .data = image,
+            .response_headers = HTTP::HeaderList::create({ { "Content-Type"sv, "image/webp"sv } }),
+        };
+        on_resource(load_result);
+        return;
+    }
+
+    auto resource = Core::Resource::load_from_uri(serialized_url);
     if (resource.is_error()) {
         on_error(ByteString::formatted("{}", resource.error()));
         return;
@@ -734,9 +771,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(LoadRequest& 
             log_success(request);
             on_complete->function()(true, timing_info, {}, network_request_end);
         } else {
-            auto error_description = MUST(String::formatted(
-                "Request finished with error: {}",
-                network_error_to_string(*network_error)));
+            auto error_description = network_error_description(*network_error);
             log_failure(request, error_description);
             on_complete->function()(false, timing_info, error_description, network_request_end);
         }

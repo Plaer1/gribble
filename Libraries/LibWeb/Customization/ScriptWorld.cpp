@@ -10,6 +10,7 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonParser.h>
 #include <AK/JsonValue.h>
+#include <AK/NeverDestroyed.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
@@ -60,8 +61,8 @@ static constexpr size_t maximum_gm_requires = 256;
 // world that becomes unreachable without an explicit detach cannot be resurrected by a message.
 static HashMap<String, GC::Weak<ScriptWorld>>& gm_worlds()
 {
-    static HashMap<String, GC::Weak<ScriptWorld>> worlds;
-    return worlds;
+    static NeverDestroyed<HashMap<String, GC::Weak<ScriptWorld>>> worlds;
+    return *worlds;
 }
 
 static u64 next_gm_request_id()

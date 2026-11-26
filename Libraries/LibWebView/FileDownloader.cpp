@@ -23,6 +23,7 @@
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
+#include <LibWebCommon/Downloads/DownloadPlanner.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
@@ -826,11 +827,8 @@ bool FileDownloader::validate_range_response(u64 download_id, size_t segment_ind
     // Never trust the offsets the server reports over the ones we asked for - we always write where we meant to. All
     // we do here is confirm that what is about to arrive is what we asked for.
     auto values = content_range.get<HTTP::HeaderList::ContentRangeValues>();
-    if (values.first_byte_pos != segment.next_offset || values.last_byte_pos > segment.end_offset) {
-        abandon_segmentation(download_id);
-        return false;
-    }
-    if (values.complete_length.has_value() && download->total_size.has_value() && *values.complete_length != *download->total_size) {
+    if (!Web::Downloads::range_matches(segment.next_offset, segment.end_offset, values.first_byte_pos, values.last_byte_pos,
+            download->total_size.value_or(0), values.complete_length.value_or(0), download->total_size.has_value() && values.complete_length.has_value())) {
         abandon_segmentation(download_id);
         return false;
     }
@@ -1160,11 +1158,8 @@ bool FileDownloader::retry_segment_request(u64 download_id, size_t segment_index
     if (++segment.retry_count > maximum_retries)
         return false;
 
-    if (delay.is_zero() && active->request_context.has_value() && active->request_context->retry_delay_ms > 0) {
-        auto exponent = min(static_cast<u8>(segment.retry_count - 1), static_cast<u8>(5));
-        auto backoff_ms = static_cast<u64>(active->request_context->retry_delay_ms) * (1u << exponent);
-        delay = AK::Duration::from_milliseconds(static_cast<i64>(min<u64>(backoff_ms, 60'000)));
-    }
+    if (delay.is_zero() && active->request_context.has_value())
+        delay = AK::Duration::from_milliseconds(Web::Downloads::retry_backoff_ms(active->request_context->retry_delay_ms, segment.retry_count - 1));
 
     stop_segment_request(*active, segment_index);
 
@@ -1216,9 +1211,7 @@ void FileDownloader::handle_rate_limited_segment(u64 download_id, size_t segment
         auto base_delay_ms = active->request_context.has_value() && active->request_context->retry_delay_ms > 0
             ? active->request_context->retry_delay_ms
             : 1000u;
-        auto exponent = min(active->segments[segment_index].retry_count, static_cast<u8>(5));
-        auto backoff_ms = static_cast<u64>(base_delay_ms) * (1u << exponent);
-        return AK::Duration::from_milliseconds(static_cast<i64>(min<u64>(backoff_ms, 60'000)));
+        return AK::Duration::from_milliseconds(Web::Downloads::retry_backoff_ms(base_delay_ms, active->segments[segment_index].retry_count));
     });
     delay = min(delay, maximum_retry_delay);
 

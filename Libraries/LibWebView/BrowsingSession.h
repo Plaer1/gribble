@@ -9,12 +9,14 @@
 #include <AK/ByteString.h>
 #include <AK/Error.h>
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
@@ -128,6 +130,24 @@ public:
     Identity::IdentityService* identity_service_if_initialized() { return m_identity_service.ptr(); }
     void set_identity_service(NonnullOwnPtr<Identity::IdentityService>);
     OwnPtr<PermissionManager> permission_manager;
+
+    struct CertificateException {
+        ByteString host;
+        u16 port { 0 };
+        ByteString fingerprint;
+
+        bool operator==(CertificateException const&) const = default;
+    };
+
+    // Keep recent rejections until their warnings arrive, so users can only trust certificates actually presented.
+    struct RejectedCertificate {
+        CertificateException certificate;
+        MonotonicTime rejected_at;
+    };
+    HashMap<ByteString, Vector<RejectedCertificate>> rejected_self_signed_certificates;
+
+    // Every RequestServer of the session accepts these, including those launched after the user trusted them.
+    Vector<CertificateException> trusted_certificates;
 
 private:
     explicit BrowsingSession(IsPrivate, u64 session_id);

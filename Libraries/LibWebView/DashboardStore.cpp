@@ -4,39 +4,21 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/CharacterTypes.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonParser.h>
-#include <AK/HashTable.h>
-#include <cmath>
 #include <AK/NumericLimits.h>
 #include <AK/StdLibExtras.h>
 #include <LibDatabase/ResultRow.h>
-#include <LibURL/Parser.h>
+#include <LibWebCommon/Appearance/DashboardSettings.h>
 #include <LibWebView/DashboardStore.h>
 
 namespace WebView {
 
 static constexpr size_t MAX_DASHBOARD_JSON_BYTES = 64 * 1024;
-static constexpr size_t MAX_DASHBOARD_NOTES_BYTES = 16 * 1024;
-static constexpr size_t MAX_FAVORITES_FOLDER_ID_BYTES = 128;
-static constexpr size_t MAX_DASHBOARD_FAVORITES = 512;
-static constexpr size_t MAX_DASHBOARD_FAVORITE_ID_BYTES = 64;
-static constexpr size_t MAX_DASHBOARD_FAVORITE_TITLE_BYTES = 256;
-static constexpr size_t MAX_DASHBOARD_FAVORITE_URL_BYTES = 4096;
 static constexpr size_t MAX_DASHBOARD_REVISION_BYTES = 20;
 static constexpr u32 DASHBOARD_SCHEMA_VERSION = 3;
 static constexpr u32 VERSION_TWO_DASHBOARD_SCHEMA_VERSION = 2;
 static constexpr u32 LEGACY_DASHBOARD_SCHEMA_VERSION = 1;
-static constexpr Array<StringView, 7> DASHBOARD_WIDGET_KINDS {
-    "favorites"sv,
-    "resources"sv,
-    "clock"sv,
-    "notes"sv,
-    "blocking"sv,
-    "stacks"sv,
-    "weather"sv,
-};
 
 static Error invalid_dashboard()
 {
@@ -83,152 +65,11 @@ JsonObject DashboardStore::defaults()
     return settings;
 }
 
-static ErrorOr<void> validate_dashboard(JsonValue const& value)
+static ErrorOr<void> validate_dashboard(String const& serialized)
 {
-    if (!value.is_object())
-        return invalid_dashboard();
-    auto const& object = value.as_object();
-    if (object.size() != 8 || object.get_integer<u32>("version"sv).value_or(0) != DASHBOARD_SCHEMA_VERSION)
-        return invalid_dashboard();
-
-    auto notes = object.get_string("notes"sv);
-    if (!notes.has_value() || notes->bytes().size() > MAX_DASHBOARD_NOTES_BYTES)
-        return invalid_dashboard();
-
-    auto folder = object.get("favoritesFolderId"sv);
-    if (!folder.has_value())
-        return invalid_dashboard();
-    if (!folder->is_null()) {
-        if (!folder->is_string() || folder->as_string().is_empty() || folder->as_string().bytes().size() > MAX_FAVORITES_FOLDER_ID_BYTES)
-            return invalid_dashboard();
-    }
-
-    auto favorites_source = object.get_string("favoritesSource"sv);
-    auto favorites = object.get_array("favorites"sv);
-    if (!favorites_source.has_value() || !favorites_source->is_one_of("favorites"sv, "bookmarks"sv)
-        || !favorites.has_value() || favorites->size() > MAX_DASHBOARD_FAVORITES)
-        return invalid_dashboard();
-    HashTable<String> favorite_ids;
-    for (auto const& item : favorites->values()) {
-        if (!item.is_object())
-            return invalid_dashboard();
-        auto const& favorite = item.as_object();
-        auto id = favorite.get_string("id"sv);
-        auto title = favorite.get_string("title"sv);
-        auto url = favorite.get_string("url"sv);
-        if (favorite.size() != 3 || !id.has_value() || id->is_empty() || id->bytes().size() > MAX_DASHBOARD_FAVORITE_ID_BYTES
-            || !title.has_value() || title->is_empty() || title->bytes().size() > MAX_DASHBOARD_FAVORITE_TITLE_BYTES
-            || !url.has_value() || url->is_empty() || url->bytes().size() > MAX_DASHBOARD_FAVORITE_URL_BYTES
-            || favorite_ids.set(*id) != HashSetResult::InsertedNewEntry)
-            return invalid_dashboard();
-        auto parsed_url = URL::Parser::basic_parse(*url);
-        if (!parsed_url.has_value() || !parsed_url->scheme().is_one_of("http"sv, "https"sv, "about"sv)
-            || (parsed_url->scheme().is_one_of("http"sv, "https"sv) && !parsed_url->host().has_value()))
-            return invalid_dashboard();
-    }
-
-    auto widgets = object.get_array("widgets"sv);
-    if (!widgets.has_value() || widgets->size() != DASHBOARD_WIDGET_KINDS.size())
-        return invalid_dashboard();
-
-    HashTable<String> kinds;
-    for (auto const& item : widgets->values()) {
-        if (!item.is_object())
-            return invalid_dashboard();
-        auto const& widget = item.as_object();
-        if (widget.size() != 3)
-            return invalid_dashboard();
-        auto kind = widget.get_string("kind"sv);
-        auto enabled = widget.get_bool("enabled"sv);
-        auto width = widget.get_integer<u8>("width"sv);
-        if (!kind.has_value() || !enabled.has_value() || !width.has_value() || (*width != 1 && *width != 2))
-            return invalid_dashboard();
-        bool known_kind = false;
-        for (auto known : DASHBOARD_WIDGET_KINDS) {
-            if (*kind == known) {
-                known_kind = true;
-                break;
-            }
-        }
-        if (!known_kind || kinds.set(*kind) != HashSetResult::InsertedNewEntry)
-            return invalid_dashboard();
-    }
-    if (kinds.size() != DASHBOARD_WIDGET_KINDS.size())
-        return invalid_dashboard();
-
-    auto weather = object.get_object("weather"sv);
-    if (!weather.has_value() || weather->size() != 2)
-        return invalid_dashboard();
-    auto unit = weather->get_string("temperatureUnit"sv);
-    auto location = weather->get("location"sv);
-    if (!unit.has_value() || !unit->is_one_of("celsius"sv, "fahrenheit"sv) || !location.has_value())
-        return invalid_dashboard();
-    if (!location->is_null()) {
-        if (!location->is_object())
-            return invalid_dashboard();
-        auto const& place = location->as_object();
-        auto name = place.get_string("name"sv);
-        auto latitude = place.get_double_with_precision_loss("latitude"sv);
-        auto longitude = place.get_double_with_precision_loss("longitude"sv);
-        if (place.size() < 3 || place.size() > 7 || !name.has_value() || name->is_empty() || name->bytes().size() > 160
-            || !latitude.has_value() || !longitude.has_value() || !std::isfinite(*latitude) || !std::isfinite(*longitude)
-            || *latitude < -90 || *latitude > 90 || *longitude < -180 || *longitude > 180)
-            return invalid_dashboard();
-        for (auto key : { "id"sv, "admin1"sv, "country"sv, "countryCode"sv }) {
-            if (auto field = place.get(key); field.has_value()) {
-                auto maximum = key == "id"sv ? 128u : 96u;
-                if (!field->is_string() || field->as_string().is_empty() || field->as_string().bytes().size() > maximum)
-                    return invalid_dashboard();
-            }
-        }
-        auto id_field = place.get("id"sv);
-        auto admin_field = place.get("admin1"sv);
-        auto country_field = place.get("country"sv);
-        auto country_code_field = place.get("countryCode"sv);
-        if (static_cast<size_t>((id_field.has_value() ? 1 : 0) + (admin_field.has_value() ? 1 : 0) + (country_field.has_value() ? 1 : 0) + (country_code_field.has_value() ? 1 : 0) + 3) != place.size())
-            return invalid_dashboard();
-    }
-
-    auto effects = object.get_object("effects"sv);
-    if (!effects.has_value() || effects->size() != 5)
-        return invalid_dashboard();
-    auto enabled = effects->get_bool("enabled"sv);
-    auto pattern = effects->get_string("pattern"sv);
-    auto color = effects->get_string("color"sv);
-    auto intensity = effects->get_double_with_precision_loss("intensity"sv);
-    auto size = effects->get_double_with_precision_loss("size"sv);
-    static constexpr Array<StringView, 18> patterns {
-        "none"sv, "dots"sv, "clanker-routefield"sv, "clanker-kene-weave"sv, "clanker-lcars"sv,
-        "clanker-gem-drift"sv, "clanker-emoji-drift"sv, "clanker-matrix-rain"sv, "clanker-emoji-rain"sv,
-        "clanker-sweep"sv, "clanker-blueprint"sv, "synapse"sv, "rain"sv, "constellations"sv,
-        "perlin-flow"sv, "petals"sv, "sparkles"sv, "embers"sv,
-    };
-    if (!enabled.has_value() || !pattern.has_value() || !patterns.contains_slow(*pattern) || !color.has_value()
-        || (!color->is_empty() && (color->bytes().size() != 7 || color->bytes()[0] != '#' || !all_of(color->bytes().slice(1), [](u8 ch) { return is_ascii_hex_digit(ch); })))
-        || !intensity.has_value() || !std::isfinite(*intensity) || *intensity < 0 || *intensity > 1
-        || !size.has_value() || !std::isfinite(*size) || *size < 0.25 || *size > 3)
-        return invalid_dashboard();
-
-    auto serialized = value.serialized();
-    if (serialized.bytes().size() > MAX_DASHBOARD_JSON_BYTES)
+    if (!Web::Appearance::dashboard_settings_valid(serialized.bytes()))
         return invalid_dashboard();
     return {};
-}
-
-static ErrorOr<void> validate_version_two_dashboard(JsonValue const& value)
-{
-    if (!value.is_object())
-        return invalid_dashboard();
-    auto const& object = value.as_object();
-    if (object.size() != 6 || object.get_integer<u32>("version"sv).value_or(0) != VERSION_TWO_DASHBOARD_SCHEMA_VERSION)
-        return invalid_dashboard();
-
-    auto normalized = object;
-    normalized.set("version"sv, DASHBOARD_SCHEMA_VERSION);
-    auto folder = normalized.get("favoritesFolderId"sv);
-    normalized.set("favoritesSource"sv, folder.has_value() && !folder->is_null() ? "bookmarks"sv : "favorites"sv);
-    normalized.set("favorites"sv, JsonArray {});
-    return validate_dashboard(JsonValue(move(normalized)));
 }
 
 static ErrorOr<JsonObject> normalize_dashboard(JsonValue const& value)
@@ -238,7 +79,7 @@ static ErrorOr<JsonObject> normalize_dashboard(JsonValue const& value)
     auto const& object = value.as_object();
     auto version = object.get_integer<u32>("version"sv).value_or(0);
     if (version == DASHBOARD_SCHEMA_VERSION) {
-        TRY(validate_dashboard(value));
+        TRY(validate_dashboard(value.serialized()));
         return object;
     }
 
@@ -277,16 +118,15 @@ static ErrorOr<JsonObject> normalize_dashboard(JsonValue const& value)
         upgraded.set("version"sv, VERSION_TWO_DASHBOARD_SCHEMA_VERSION);
         upgraded.set("weather"sv, move(weather));
         upgraded.set("effects"sv, move(effects));
-    } else if (version != VERSION_TWO_DASHBOARD_SCHEMA_VERSION) {
+    } else if (version != VERSION_TWO_DASHBOARD_SCHEMA_VERSION || object.size() != 6) {
         return invalid_dashboard();
     }
 
-    TRY(validate_version_two_dashboard(JsonValue(upgraded)));
     auto folder = upgraded.get("favoritesFolderId"sv);
     upgraded.set("favoritesSource"sv, folder.has_value() && !folder->is_null() ? "bookmarks"sv : "favorites"sv);
     upgraded.set("favorites"sv, JsonArray {});
     upgraded.set("version"sv, DASHBOARD_SCHEMA_VERSION);
-    TRY(validate_dashboard(JsonValue(upgraded)));
+    TRY(validate_dashboard(JsonValue(upgraded).serialized()));
     return upgraded;
 }
 
@@ -392,10 +232,8 @@ ErrorOr<u64> DashboardStore::current_revision()
 
 static ErrorOr<DashboardStore::UpdateResult> update_dashboard(DashboardStore& store, Database::Database& database, Database::StatementID statement_id, JsonValue const& value, u64 expected_revision)
 {
-    TRY(validate_dashboard(value));
     auto serialized = value.serialized();
-    if (serialized.bytes().size() > MAX_DASHBOARD_JSON_BYTES)
-        return invalid_dashboard();
+    TRY(validate_dashboard(serialized));
 
     if (expected_revision == NumericLimits<u64>::max())
         return Error::from_string_literal("Dashboard revision limit reached");

@@ -253,6 +253,23 @@ ErrorOr<void> HibernationJournal::migrate_schema(Database::Database& database)
                 );
             )SQL"sv,
         },
+        {
+            .version = 2,
+            .sql = R"SQL(
+                -- The journal uses the same history codec as the browser's session store.
+                ALTER TABLE SessionEntries ADD COLUMN local_file_root_path TEXT;
+                ALTER TABLE SessionEntries ADD COLUMN local_file_root_scope INTEGER;
+            )SQL"sv,
+        },
+        {
+            .version = 3,
+            .sql = R"SQL(
+                ALTER TABLE SessionEntries ADD COLUMN held_local_file_content INTEGER NOT NULL DEFAULT 0;
+                UPDATE SessionEntries SET held_local_file_content = 1 WHERE local_file_root_path IS NOT NULL;
+                ALTER TABLE SessionEntries DROP COLUMN local_file_root_scope;
+                ALTER TABLE SessionEntries DROP COLUMN local_file_root_path;
+            )SQL"sv,
+        },
     });
     auto outcome = TRY(database.migrate("HibernationJournal"sv, migrations));
     if (outcome != Database::MigrationOutcome::Success)

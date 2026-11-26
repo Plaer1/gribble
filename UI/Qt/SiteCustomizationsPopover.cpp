@@ -6,8 +6,6 @@
 
 #include <AK/StringView.h>
 #include <AK/LexicalPath.h>
-#include <QGraphicsOpacityEffect>
-#include <QVariantAnimation>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/SiteCustomizationsPopover.h>
@@ -283,8 +281,8 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     m_styles_tab_button->setObjectName("LadybirdSiteCustomizationTab");
     m_scripts_tab_button->setAccessibleName(QStringLiteral("Show scripts tab"));
     m_styles_tab_button->setAccessibleName(QStringLiteral("Show user CSS tab"));
-    QObject::connect(m_scripts_tab_button, &QPushButton::clicked, this, [this] { m_active_tab_is_styles = false; set_layout_mode(m_columns_layout, false); });
-    QObject::connect(m_styles_tab_button, &QPushButton::clicked, this, [this] { m_active_tab_is_styles = true; set_layout_mode(m_columns_layout, false); });
+    QObject::connect(m_scripts_tab_button, &QPushButton::clicked, this, [this] { select_section(false); });
+    QObject::connect(m_styles_tab_button, &QPushButton::clicked, this, [this] { select_section(true); });
     tabs_layout->addWidget(m_scripts_tab_button);
     tabs_layout->addWidget(m_styles_tab_button);
     tabs_layout->addStretch(1);
@@ -771,23 +769,12 @@ void SiteCustomizationsPopover::update_chrome_style(QPalette const& palette)
     fit_to_page();
 }
 
-void SiteCustomizationsPopover::emphasize_section(bool styles)
+void SiteCustomizationsPopover::select_section(bool styles)
 {
-    auto* section = styles ? m_styles_section : m_scripts_section;
-    if (!section)
+    if (m_active_tab_is_styles == styles)
         return;
-    auto* effect = new QGraphicsOpacityEffect(section);
-    section->setGraphicsEffect(effect);
-    auto* pulse = new QVariantAnimation(effect);
-    pulse->setDuration(520);
-    pulse->setStartValue(1.0);
-    pulse->setKeyValueAt(0.5, 0.55);
-    pulse->setEndValue(1.0);
-    QObject::connect(pulse, &QVariantAnimation::finished, section, [section, pulse] {
-        section->setGraphicsEffect(nullptr);
-        pulse->deleteLater();
-    });
-    pulse->start();
+    m_active_tab_is_styles = styles;
+    set_layout_mode(m_columns_layout, false);
 }
 
 }

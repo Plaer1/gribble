@@ -11,8 +11,6 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
-#include <QStyle>
-#include <QStyleOptionToolButton>
 
 namespace Ladybird {
 
@@ -23,9 +21,14 @@ SiteCustomizationsButton::SiteCustomizationsButton(QWidget* parent)
     setAutoRaise(true);
     setCursor(Qt::PointingHandCursor);
     setFocusPolicy(Qt::StrongFocus);
-    // About as wide as the glyph's interior square (18px ink) plus breathing room.
-    setFixedSize(20, 30);
+    setFixedSize(24, 24);
     setAccessibleName("Scripts and user CSS for this site");
+    connect(this, &QToolButton::clicked, this, [this] {
+        auto section = m_clicked_section;
+        m_clicked_section = Section::Scripts;
+        if (on_section_clicked)
+            on_section_clicked(section);
+    });
     update_accessible_description();
 }
 
@@ -68,71 +71,41 @@ static QString badge_text(u32 count)
 
 void SiteCustomizationsButton::paintEvent(QPaintEvent*)
 {
-    QStyleOptionToolButton option;
-    initStyleOption(&option);
-    auto chrome_palette = Theme::chrome_palette(*this);
-    auto const& colors = Theme::chrome(chrome_palette);
-    option.palette = chrome_palette;
+    auto const& colors = Theme::chrome(*this);
     QPainter painter(this);
-    style()->drawPrimitive(QStyle::PE_PanelButtonTool, &option, &painter, this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    // The glyph is painted in its historical 38-wide coordinate space and
-    // centered in the compact button here, so the paint geometry below is
-    // unchanged. Badges use real button coordinates and stay at the corners.
-    painter.save();
-    painter.translate((width() - glyph_paint_width) / 2.0, 0);
+    auto tile = QRectF(rect()).adjusted(1, 1, -1, -1);
+    auto corner_radius = Theme::chrome_roundness() * 5.0 / 100.0;
+    if (underMouse() || isDown() || (hasFocus() && testAttribute(Qt::WA_KeyboardFocusChange))) {
+        painter.setPen(hasFocus() && testAttribute(Qt::WA_KeyboardFocusChange) ? QPen(Theme::focus_edge()) : QPen(Qt::NoPen));
+        painter.setBrush(underMouse() || isDown() ? QBrush(colors.hover) : QBrush(Qt::NoBrush));
+        painter.drawRoundedRect(tile, corner_radius, corner_radius);
+    }
 
     auto script_active = m_site_supported && m_executed_scripts > 0;
     auto style_active = m_site_supported && m_active_styles > 0;
     auto script_ink = script_active ? colors.icon : colors.disabled;
     auto style_ink = style_active ? colors.icon : colors.disabled;
 
-    // A small split document: code brackets occupy the upper-left side, while the CSS hash sits
-    // on the lower-right side. The diagonal keeps the two activity states visually independent.
-    QPainterPath left_clip;
-    left_clip.moveTo(7, 5);
-    left_clip.lineTo(30, 5);
-    left_clip.lineTo(7, 28);
-    left_clip.closeSubpath();
-    QPainterPath right_clip;
-    right_clip.moveTo(30, 5);
-    right_clip.lineTo(30, 28);
-    right_clip.lineTo(7, 28);
-    right_clip.closeSubpath();
+    // Draw the two symbols separately so the dividing line never clips either one.
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(m_site_supported ? colors.muted : colors.disabled, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawRoundedRect(QRectF(3.5, 3.5, 17, 17), 2.5, 2.5);
+    painter.drawLine(QPointF(4.5, 19.5), QPointF(19.5, 4.5));
 
-    auto draw_document = [&](QColor ink, QPainterPath const& clip) {
-        painter.save();
-        painter.setClipPath(clip);
-        painter.setPen(QPen(ink, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.setBrush(Qt::NoBrush);
-        painter.drawRoundedRect(QRectF(9, 6, 18, 19), 2, 2);
-        painter.drawLine(QPointF(21, 6), QPointF(27, 12));
-        painter.drawLine(QPointF(21, 6), QPointF(21, 12));
-        painter.drawLine(QPointF(21, 12), QPointF(27, 12));
-        painter.restore();
-    };
-    draw_document(script_ink, left_clip);
-    draw_document(style_ink, right_clip);
+    painter.setPen(QPen(script_ink, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    QPainterPath code;
+    code.moveTo(10, 7);
+    code.lineTo(7.5, 9.5);
+    code.lineTo(10, 12);
+    painter.drawPath(code);
 
-    painter.save();
-    painter.setClipPath(left_clip);
-    painter.setPen(QPen(script_ink, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    painter.drawLine(QPointF(15, 13), QPointF(12, 16));
-    painter.drawLine(QPointF(12, 16), QPointF(15, 19));
-    painter.drawLine(QPointF(18, 13), QPointF(21, 16));
-    painter.drawLine(QPointF(21, 16), QPointF(18, 19));
-    painter.restore();
-
-    painter.save();
-    painter.setClipPath(right_clip);
-    painter.setPen(QPen(style_ink, 1.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    painter.drawLine(QPointF(23, 15), QPointF(20, 22));
-    painter.drawLine(QPointF(27, 15), QPointF(24, 22));
-    painter.drawLine(QPointF(20, 18), QPointF(27, 18));
-    painter.drawLine(QPointF(19, 21), QPointF(26, 21));
-    painter.restore();
-    painter.restore();
+    painter.setPen(QPen(style_ink, 1.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawLine(QPointF(14.5, 13), QPointF(13, 18));
+    painter.drawLine(QPointF(17.5, 13), QPointF(16, 18));
+    painter.drawLine(QPointF(12.5, 14.5), QPointF(18, 14.5));
+    painter.drawLine(QPointF(12, 16.5), QPointF(17.5, 16.5));
 
     auto script_badge = script_active ? Theme::accent_fill() : colors.toolbar;
     auto style_badge = style_active ? Theme::accent_fill() : colors.toolbar;
@@ -156,33 +129,17 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     };
     auto script_text = badge(m_executed_scripts);
     auto style_text = badge(m_active_styles);
-    // Compact corner badges overlapping the glyph corners (like notification
-    // dots); sized to the compact button rather than the old 38px one.
     auto badge_width = [](QString const& text) { return text.size() > 1 ? 13.0 : 10.0; };
     if (m_site_supported && !script_text.isEmpty())
-        draw_badge(QRectF(1, 2, badge_width(script_text), 9), script_text, script_badge, script_active ? QColor(Qt::white) : colors.icon);
+        draw_badge(QRectF(0.5, 0.5, badge_width(script_text), 8), script_text, script_badge, script_active ? QColor(Qt::white) : colors.icon);
     if (m_site_supported && !style_text.isEmpty())
-        draw_badge(QRectF(width() - badge_width(style_text) - 1, height() - 11, badge_width(style_text), 9), style_text, style_badge, style_active ? QColor(Qt::white) : colors.icon);
-
-    if (hasFocus()) {
-        QStyleOptionFocusRect focus;
-        focus.initFrom(this);
-        focus.rect = rect().adjusted(2, 2, -2, -2);
-        focus.backgroundColor = colors.field;
-        style()->drawPrimitive(QStyle::PE_FrameFocusRect, &focus, &painter, this);
-    }
+        draw_badge(QRectF(width() - badge_width(style_text) - 0.5, height() - 8.5, badge_width(style_text), 8), style_text, style_badge, style_active ? QColor(Qt::white) : colors.icon);
 }
 
 void SiteCustomizationsButton::mouseReleaseEvent(QMouseEvent* event)
 {
-    if (event->button() == Qt::LeftButton && rect().contains(event->pos()) && on_section_clicked) {
-        // The glyph is split along x + y = 35 in its paint coordinate space:
-        // the upper-left triangle is the Scripts half, the lower-right the
-        // Styles half.
-        auto glyph_x = event->position().x() - (width() - glyph_paint_width) / 2.0;
-        on_section_clicked(glyph_x + event->position().y() < 35.0 ? Section::Scripts : Section::Styles);
-        return;
-    }
+    if (event->button() == Qt::LeftButton && isDown() && hitButton(event->pos()))
+        m_clicked_section = event->position().x() + event->position().y() < width() ? Section::Scripts : Section::Styles;
     QToolButton::mouseReleaseEvent(event);
 }
 

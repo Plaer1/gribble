@@ -69,17 +69,11 @@ public:
     Configuration const& configuration() const { return m_configuration; }
 
 private:
-    enum class Direction : u8 {
-        Right,
-        Down,
-        Left,
-        Up,
-    };
+    using Direction = Web::Interaction::GestureMotionDirection;
 
     bool advance_clock(u64, Result&);
     bool point_is_finite(QPointF) const;
     void add_motion(QPointF);
-    Direction classify_direction(long double dx, long double dy) const;
     String recorded_sequence() const;
     Optional<String> find_command(Trigger, StringView, bool over_link) const;
     void reset_gesture();

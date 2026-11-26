@@ -52,7 +52,13 @@ static qreal mark_width(WebView::IsPrivate is_private)
 // QIcon's SVG engine render the aviator artwork crisply at any scale.
 static void paint_gribble_glasses(QPainter& painter, QRectF const& rect)
 {
-    static QIcon const aviators { ":/Icons/gribble-aviators.svg" };
+    static QIcon const aviators = [] {
+        QIcon icon { ":/Icons/gribble-aviators.svg" };
+        if (!icon.isNull())
+            return icon;
+        // Some standalone Qt distributions omit the SVG engine plugin.
+        return QIcon { ":/Icons/gribble-aviators.png" };
+    }();
     painter.save();
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     aviators.paint(&painter, rect.toRect(), Qt::AlignCenter);

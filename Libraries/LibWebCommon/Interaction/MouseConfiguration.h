@@ -13,6 +13,8 @@
 
 namespace Web::Interaction {
 
+WEBCOMMON_API void radial_for_each_lattice_cell(i32 ring, void* context, void (*visit)(void*, i32, i32));
+
 enum class MouseInteractionMode : u8 {
     Native,
     Gestures,

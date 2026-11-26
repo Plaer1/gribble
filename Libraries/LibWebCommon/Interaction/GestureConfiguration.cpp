@@ -10,10 +10,16 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/StdLibExtras.h>
+#include <LibWebCommon/RustFFI.h>
 
 #include <cmath>
 
 namespace Web::Interaction {
+
+GestureMotionDirection gesture_motion_direction(double start_x, double start_y, double end_x, double end_y, double threshold, GestureMotionDirection previous)
+{
+    return static_cast<GestureMotionDirection>(FFI::gesture_motion_direction(start_x, start_y, end_x, end_y, threshold, to_underlying(previous)));
+}
 
 static constexpr size_t MAX_CONFIG_BYTES = 64 * 1024;
 static constexpr size_t MAX_BINDINGS = 256;

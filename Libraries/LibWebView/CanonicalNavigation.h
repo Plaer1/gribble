@@ -79,7 +79,6 @@ public:
         RefPtr<CanonicalSessionHistoryEntry> history_entry {};
         bool is_native_url_navigation { false };
         RefPtr<WebContentPage> source_page {};
-        LocalFileAccess local_file_access {};
     };
     static NonnullRefPtr<CanonicalNavigation> create(Start start)
     {
@@ -102,8 +101,6 @@ public:
     BlobURLHandle blob_url;
     // The page hosting the source document, as checked when another page requested the navigation.
     RefPtr<WebContentPage> source_page {};
-    // Kept for a retry, which reads only what this navigation could.
-    LocalFileAccess local_file_access;
 
     RefPtr<WebContentPage> worker() const;
     RefPtr<WebContentPage> host() const;
@@ -123,7 +120,6 @@ private:
         , history_entry(move(start.history_entry))
         , is_native_url_navigation(start.is_native_url_navigation)
         , source_page(move(start.source_page))
-        , local_file_access(move(start.local_file_access))
     {
     }
 };

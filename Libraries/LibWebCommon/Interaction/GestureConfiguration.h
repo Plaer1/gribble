@@ -13,6 +13,16 @@
 
 namespace Web::Interaction {
 
+enum class GestureMotionDirection : u8 {
+    Right,
+    Down,
+    Left,
+    Up,
+    BelowThreshold,
+};
+
+WEBCOMMON_API GestureMotionDirection gesture_motion_direction(double start_x, double start_y, double end_x, double end_y, double threshold, GestureMotionDirection previous);
+
 enum class GestureTrigger : u8 {
     Stroke,
     Rocker,

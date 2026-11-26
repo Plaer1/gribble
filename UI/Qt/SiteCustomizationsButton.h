@@ -37,10 +37,7 @@ private:
     virtual void mouseReleaseEvent(QMouseEvent*) override;
     void update_accessible_description();
 
-    // The glyph is painted in a 38-wide coordinate space and centered at run
-    // time; this is the left inset of its ink in that space.
-    static constexpr qreal glyph_paint_width = 36;
-
+    Section m_clicked_section { Section::Scripts };
     u32 m_executed_scripts { 0 };
     u32 m_active_styles { 0 };
     bool m_site_supported { false };

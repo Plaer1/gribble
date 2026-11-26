@@ -74,7 +74,6 @@ set(SOURCES
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
     LingeringIndicator.cpp
-    LocalFileRoot.cpp
     MediaSessionCoordinator.cpp
     NavigationLoader.cpp
     Omnibox.cpp
@@ -145,6 +144,7 @@ set(SOURCES
     WebUI/IdentityUI.cpp
     WebUI/SettingsUI.cpp
     WebUI/ApplicationWebUI.cpp
+    WebUI/CertificateUI.cpp
     WebUI/CrashReportsUI.cpp
     WebUI/SupportUI.cpp
     WebWorkerClient.cpp

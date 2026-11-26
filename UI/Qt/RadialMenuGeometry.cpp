@@ -197,41 +197,41 @@ static RadialLayoutGeometry calculate_flow_layout(QRectF available_geometry, QPo
     auto display_diagonal = std::hypot(available_geometry.width(), available_geometry.height());
     auto smallest_stride = std::min(horizontal_spacing, vertical_spacing);
     auto maximum_lattice_ring = std::clamp(static_cast<int>(std::ceil(display_diagonal / smallest_stride)) + 3, 8, 128);
+    auto rotation = (options.clockwise ? 1.0 : -1.0) * options.start_angle * pi / 180.0;
+    auto rotation_cosine = std::cos(rotation);
+    auto rotation_sine = std::sin(rotation);
     for (int ring = 1; ring <= maximum_lattice_ring && packed_slots.size() < static_cast<qsizetype>(requested_page_capacity); ++ring) {
         QVector<FlowCandidate> ring_candidates;
-        for (int q = -ring; q <= ring; ++q) {
-            for (int r = -ring; r <= ring; ++r) {
-                if (std::max({ std::abs(q), std::abs(r), std::abs(q + r) }) != ring)
-                    continue;
-
-                // Visible captions need unrotated horizontal rows with enough room for both text and node targets.
-                // With labels hidden, rotate the hex lattice itself to honor startAngle geometrically.
-                auto x = horizontal_spacing * (q + r / 2.0);
-                auto y = vertical_spacing * r;
-                if (!options.show_labels) {
-                    auto rotation = (options.clockwise ? 1.0 : -1.0) * options.start_angle * pi / 180.0;
-                    auto rotated_x = x * std::cos(rotation) - y * std::sin(rotation);
-                    auto rotated_y = x * std::sin(rotation) + y * std::cos(rotation);
-                    x = rotated_x;
-                    y = rotated_y;
-                }
-                auto candidate_center = center + QPointF(x, y);
-                auto offset = candidate_center - center;
-                auto distance = std::hypot(offset.x(), offset.y());
-                if (distance < minimum_center_distance)
-                    continue;
-
-                QRectF target_rect(candidate_center.x() - node_size / 2.0, candidate_center.y() - node_size / 2.0, node_size, node_size);
-                auto caption = caption_rect(target_rect, label_width, options);
-                if (!available_geometry.contains(target_rect) || (options.show_labels && !available_geometry.contains(caption)))
-                    continue;
-                if (options.show_labels && label_width > 0 && caption.adjusted(-4, -4, 4, 4).intersects(center_rect))
-                    continue;
-
-                auto angle = std::atan2(offset.y(), offset.x()) * 180.0 / pi;
-                ring_candidates.append({ candidate_center, target_rect, caption, distance, angle });
+        auto add_candidate = [&](i32 q, i32 r) {
+            // Visible captions need unrotated horizontal rows with enough room for both text and node targets.
+            // With labels hidden, rotate the hex lattice itself to honor startAngle geometrically.
+            auto x = horizontal_spacing * (q + r / 2.0);
+            auto y = vertical_spacing * r;
+            if (!options.show_labels) {
+                auto rotated_x = x * rotation_cosine - y * rotation_sine;
+                auto rotated_y = x * rotation_sine + y * rotation_cosine;
+                x = rotated_x;
+                y = rotated_y;
             }
-        }
+            auto candidate_center = center + QPointF(x, y);
+            auto offset = candidate_center - center;
+            auto distance = std::hypot(offset.x(), offset.y());
+            if (distance < minimum_center_distance)
+                return;
+
+            QRectF target_rect(candidate_center.x() - node_size / 2.0, candidate_center.y() - node_size / 2.0, node_size, node_size);
+            auto caption = caption_rect(target_rect, label_width, options);
+            if (!available_geometry.contains(target_rect) || (options.show_labels && !available_geometry.contains(caption)))
+                return;
+            if (options.show_labels && label_width > 0 && caption.adjusted(-4, -4, 4, 4).intersects(center_rect))
+                return;
+
+            auto angle = std::atan2(offset.y(), offset.x()) * 180.0 / pi;
+            ring_candidates.append({ candidate_center, target_rect, caption, distance, angle });
+        };
+        Web::Interaction::radial_for_each_lattice_cell(ring, &add_candidate, [](void* context, i32 q, i32 r) {
+            (*static_cast<decltype(add_candidate)*>(context))(q, r);
+        });
 
         std::stable_sort(ring_candidates.begin(), ring_candidates.end(), [&](auto const& a, auto const& b) {
             auto a_angle = angular_progress(a.angle, preferred_angle, options.clockwise);

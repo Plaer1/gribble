@@ -35,7 +35,7 @@ public:
     void update_chrome_style(QPalette const&);
     // Briefly pulses the Scripts or Styles column so a half-click on the split
     // icon visibly opens the matching side.
-    void emphasize_section(bool styles);
+    void select_section(bool styles);
 
     Function<void(u64 offset)> on_request_page;
     // `enabled` is positive UI state; Tab performs the backend's disabled = !enabled mapping.

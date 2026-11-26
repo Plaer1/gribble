@@ -226,6 +226,7 @@ public:
     enum class PageCardSlot : u8 {
         RestoreSession,
         Update,
+        RebuildNeeded,
     };
     void show_page_card(PageCardSlot, QString const& title, QString const& text, Vector<PageCard::Button>);
     void reposition_page_cards();
@@ -515,9 +516,8 @@ private:
     QEvent* m_replayed_chrome_context_event { nullptr };
     QPointer<RadialMenuWidget> m_active_chrome_radial_popup;
     QPointer<QWidget> m_suppressed_context_source;
-    Array<QPointer<PageCard>, 2> m_page_cards;
+    Array<QPointer<PageCard>, 3> m_page_cards;
     QPointer<WebContentView> m_page_cards_view;
-    QWidget* m_menu_bar_window_controls { nullptr };
 
     bool handle_chrome_radial_input(QObject*, QEvent*);
     void dispatch_chrome_radial_press(bool radial);

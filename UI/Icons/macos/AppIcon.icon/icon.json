@@ -24,14 +24,6 @@
           "image-name-specializations" : [
             {
               "value" : "gribble.png"
-            },
-            {
-              "appearance" : "dark",
-              "value" : "gribble-dark.png"
-            },
-            {
-              "appearance" : "tinted",
-              "value" : "gribble-mono.png"
             }
           ],
           "name" : "Mark"

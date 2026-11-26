@@ -232,11 +232,11 @@ static int horizontal_tab_height(QWidget const& widget)
 {
     return max(ChromeStyle::density_metric(HORIZONTAL_TAB_HEIGHT, 30), QFontMetrics(widget.font()).height() + 8);
 }
+static constexpr int HORIZONTAL_TAB_TOP_INSET = 1;
 // NB: This is where the 12 px traffic lights are centered, at their inset from the window's top.
 static constexpr int HORIZONTAL_WINDOW_ITEM_CENTER = 18;
-// NB: The tab row starts below the top of the strip, so a window control as tall as this, at the top of the row, is
-//     centered on the window items' line.
-static constexpr int HORIZONTAL_WINDOW_CONTROL_HEIGHT = 2 * (HORIZONTAL_WINDOW_ITEM_CENTER - (HORIZONTAL_TAB_STRIP_HEIGHT - HORIZONTAL_TAB_HEIGHT));
+// The window controls sit at the bottom of the strip, centered on the window items' line.
+static constexpr int HORIZONTAL_WINDOW_CONTROL_HEIGHT = 2 * (HORIZONTAL_TAB_STRIP_HEIGHT - HORIZONTAL_WINDOW_ITEM_CENTER);
 // The first item on the strip is as far from the window's edge as the traffic lights are from its corner on macOS.
 static constexpr int HORIZONTAL_TAB_STRIP_LEADING_MARGIN = use_native_macos_window_controls() ? NATIVE_MACOS_WINDOW_CONTROLS_INSET : 13;
 // The window controls run to the window's edge.
@@ -351,7 +351,6 @@ static constexpr qreal HORIZONTAL_TAB_SEPARATOR_WIDTH = 1;
 static constexpr qreal HORIZONTAL_TAB_SEPARATOR_HEIGHT = 16;
 static constexpr int TAB_CONTENT_HORIZONTAL_INSET = 8;
 static constexpr int VERTICAL_TABS_HOVER_COLLAPSE_POLL_INTERVAL_MS = 250;
-static constexpr int TAB_PREVIEW_HOVER_DELAY_MS = 350;
 static constexpr int TAB_PREVIEW_THUMBNAIL_WIDTH = 320;
 static constexpr int TAB_PREVIEW_THUMBNAIL_HEIGHT = 180;
 // NB: The shadow falls downward, so it needs less room above the card.
@@ -735,7 +734,14 @@ private:
     {
         if (objectName() != "LadybirdNewTabButton")
             return QRectF(rect());
-        return { (width() - HORIZONTAL_NEW_TAB_BUTTON_FILL_SIZE) / 2.0, (height() - HORIZONTAL_NEW_TAB_BUTTON_FILL_SIZE) / 2.0, HORIZONTAL_NEW_TAB_BUTTON_FILL_SIZE, HORIZONTAL_NEW_TAB_BUTTON_FILL_SIZE };
+        // Center the fill in the bottom square of the hit area.
+        auto nominal_rect = QRectF(
+            (width() - HORIZONTAL_NEW_TAB_BUTTON_HIT_SIZE) / 2.0,
+            height() - HORIZONTAL_NEW_TAB_BUTTON_HIT_SIZE,
+            HORIZONTAL_NEW_TAB_BUTTON_HIT_SIZE,
+            HORIZONTAL_NEW_TAB_BUTTON_HIT_SIZE);
+        auto fill_inset = (HORIZONTAL_NEW_TAB_BUTTON_HIT_SIZE - HORIZONTAL_NEW_TAB_BUTTON_FILL_SIZE) / 2.0;
+        return nominal_rect.adjusted(fill_inset, fill_inset, -fill_inset, -fill_inset);
     }
 
     virtual void paintEvent(QPaintEvent* event) override
@@ -1274,6 +1280,9 @@ void TabBar::lock_tab_widths()
 
 void TabBar::refresh_tab_layout()
 {
+    if (m_tab_widget && m_tab_widget->tab_updates_deferred())
+        return;
+
     // NB: Qt lays the tabs out only as the bar resizes, but their size can change while the bar's does not, such as when
     //     the sidebar collapses to the width its tab bar had in the open layout.
     QResizeEvent resize_event(size(), size());
@@ -1328,7 +1337,7 @@ QSize TabBar::minimumSizeHint() const
 
 QSize TabBar::tabSizeHint(int index) const
 {
-    auto hint = QTabBar::tabSizeHint(index);
+    QSize hint;
 
     if (tab_layout() != TabLayout::Horizontal) {
         hint.setWidth(vertical_tab_width(m_available_width, tab_layout()));
@@ -1360,6 +1369,8 @@ QSize TabBar::tabSizeHint(int index) const
         width = max(HORIZONTAL_TAB_FAVICON_CLOSE_MIN_WIDTH, width);
 
         hint.setWidth(width + end_room);
+    } else {
+        hint = QTabBar::tabSizeHint(index);
     }
 
     hint.setHeight(tab_height);
@@ -1406,7 +1417,7 @@ void TabBar::tabRemoved(int index)
 void TabBar::tabLayoutChange()
 {
     QTabBar::tabLayoutChange();
-    if ((m_tab_widget && m_tab_widget->m_deferred_tab_insert_batch_is_active) || m_is_finishing_deferred_tab_insert_batch)
+    if ((m_tab_widget && (m_tab_widget->m_deferred_tab_insert_batch_is_active || m_tab_widget->tab_updates_deferred())) || m_is_finishing_deferred_tab_insert_batch)
         return;
     update_after_tab_layout_change();
 }
@@ -1485,6 +1496,10 @@ void TabBar::paintEvent(QPaintEvent*)
     QHash<QString, QStaticText> title_texts;
     HashTable<Tab const*> tabs_with_cut_titles;
     auto title_line_height = QFontMetricsF(title_font).height();
+
+    // In an inactive window, the tabs' titles drop to the muted color.
+    auto const& chrome = Theme::chrome(*this);
+    auto tab_text_color = ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Inactive ? chrome.muted : chrome.text;
 
     if (auto rect = closing_tab_rect(); !rect.isEmpty()) {
         painter.save();
@@ -1699,7 +1714,7 @@ void TabBar::paintEvent(QPaintEvent*)
                 tabs_with_cut_titles.set(tab);
 
             // The speaker and the microphone take the favicon's place on a pinned tile.
-            if (is_pinned_tile && (tabButton(index, QTabBar::LeftSide) || microphone_indicator(index)))
+            if (is_pinned_tile && (tab_audio_button(index) || microphone_indicator(index)))
                 continue;
 
             auto icon_center = shape_rect.center();
@@ -1724,13 +1739,13 @@ void TabBar::paintEvent(QPaintEvent*)
             ? shape_rect.toAlignedRect().adjusted(VERTICAL_TAB_CONTENT_LEADING_INSET, 0, -TAB_CONTENT_HORIZONTAL_INSET, 0)
             : horizontal_tab_contents_rect(index, layout_rect).toAlignedRect();
         // The microphone and the speaker sit after the title, with the close button.
-        for (auto* indicator : { static_cast<QWidget*>(microphone_indicator(index)), tabButton(index, QTabBar::LeftSide) }) {
+        for (auto* indicator : { static_cast<QWidget*>(microphone_indicator(index)), static_cast<QWidget*>(tab_audio_button(index)) }) {
             if (indicator && indicator->isVisible())
                 contents_rect.setRight(min(contents_rect.right(), indicator->geometry().left() - TAB_CONTENT_BUTTON_GAP));
         }
         // NB: A horizontal tab keeps its close button's slot whether the button shows or not, so that the title ends at
         //     the same place either way.
-        if (auto* right_button = tabButton(index, QTabBar::RightSide)) {
+        if (auto* right_button = tab_close_button(index)) {
             auto keeps_slot = !is_vertical && horizontal_tab_has_room_for_favicon_before(right_button->x(), contents_rect.left());
             if (right_button->isVisible() || keeps_slot)
                 contents_rect.setRight(min(contents_rect.right(), right_button->geometry().left() - TAB_CONTENT_BUTTON_GAP));
@@ -1739,7 +1754,7 @@ void TabBar::paintEvent(QPaintEvent*)
         // An audio indicator that took the favicon's place covers it (see update_tab_button_geometry()), as on a pinned
         // tile, rather than the favicon showing under it.
         auto favicon_covered_by_indicator = [&](QRect const& icon_rect) {
-            for (auto* indicator : { static_cast<QWidget*>(microphone_indicator(index)), tabButton(index, QTabBar::LeftSide) }) {
+            for (auto* indicator : { static_cast<QWidget*>(microphone_indicator(index)), static_cast<QWidget*>(tab_audio_button(index)) }) {
                 if (indicator && indicator->isVisible() && indicator->geometry().intersects(icon_rect))
                     return true;
             }
@@ -1750,9 +1765,9 @@ void TabBar::paintEvent(QPaintEvent*)
             // A tab too narrow for its title has it cut entirely.
             if (auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr; tab && !tabText(index).isEmpty())
                 tabs_with_cut_titles.set(tab);
-            auto* close_button = tabButton(index, QTabBar::RightSide);
+            auto* close_button = tab_close_button(index);
             auto close_button_replaces_favicon = close_button && close_button->isVisible()
-                && horizontal_tab_close_button_replaces_favicon(horizontal_tab_contents_rect(index, layout_rect), *close_button, is_selected, tabButton(index, QTabBar::LeftSide) || microphone_indicator(index));
+                && horizontal_tab_close_button_replaces_favicon(horizontal_tab_contents_rect(index, layout_rect), *close_button, is_selected, tab_audio_button(index) || microphone_indicator(index));
             // NB: A tab too narrow for its favicon next to its mute button shows the mute button alone, rather than
             //     drawing the favicon over it.
             if (contents_rect.width() < TAB_ICON_SIZE && !close_button_replaces_favicon)
@@ -1787,23 +1802,6 @@ void TabBar::paintEvent(QPaintEvent*)
         contents_rect.setLeft(icon_rect.right() + HORIZONTAL_TAB_CONTENT_GAP);
 
         auto title = tabText(index);
-        // In an inactive window, the tabs' titles drop to the muted color.
-        // NB: An unselected horizontal tab's title can be quieter than the muted color already, as in dark windows. It
-        //     takes the quieter of the two, so that it never grows louder as its window becomes inactive.
-        auto const& chrome = Theme::chrome(*this);
-        auto is_inactive = ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Inactive;
-        auto quieter_on_strip = [&](QColor const& a, QColor const& b) {
-            auto strip_lightness = chrome.strip.lightnessF();
-            return abs(a.lightnessF() - strip_lightness) <= abs(b.lightnessF() - strip_lightness) ? a : b;
-        };
-        auto unselected_text_color = is_vertical
-            ? (is_inactive ? chrome.muted : chrome.row_title)
-            : (is_inactive ? quieter_on_strip(chrome.tab_title, chrome.muted) : chrome.tab_title);
-        auto selected_text_color = is_inactive ? Theme::chrome(*this).muted : Theme::chrome(*this).text;
-        auto tab_text_color = ChromeStyle::mix(unselected_text_color, selected_text_color, selection);
-
-        // NB: A title keeps its weight whether its tab is selected or not, so nothing reflows as only its color
-        //     cross-fades.
         auto paint_title = [&] {
             painter.setFont(title_font);
 
@@ -1969,7 +1967,7 @@ bool TabBar::eventFilter(QObject* watched, QEvent* event)
     //     indicator keeps its tab hovered like the buttons do.
     auto hovered_tab_for_button = [this](QObject* button) {
         for (int index = 0; index < count(); ++index) {
-            if (tabButton(index, QTabBar::LeftSide) == button || tabButton(index, QTabBar::RightSide) == button || microphone_indicator(index) == button)
+            if (tab_audio_button(index) == button || tab_close_button(index) == button || microphone_indicator(index) == button)
                 return index;
         }
         return -1;
@@ -2487,7 +2485,7 @@ QRect TabBar::animated_tab_rect(int index, QRect const& target) const
         return target;
 
     // NB: The start is where the tab was in the tab bar, before any scrolling.
-    auto from = start->translated(-m_scroll_offset, 0);
+    auto from = start->translated(-m_scroll_offset, 0).adjusted(0, HORIZONTAL_TAB_TOP_INSET, 0, 0);
     auto p = m_layout_animation_progress;
     auto mix = [p](int a, int b) { return qRound(a + ((b - a) * p)); };
     return { mix(from.left(), target.left()), mix(from.top(), target.top()), mix(from.width(), target.width()), mix(from.height(), target.height()) };
@@ -3001,6 +2999,9 @@ qreal TabBar::loading_ring_opacity(int index) const
 // The ring only needs repainting while a tab is loading and the tab bar can be seen.
 void TabBar::update_loading_ring_animation()
 {
+    if (m_tab_widget && m_tab_widget->tab_updates_deferred())
+        return;
+
     auto any_tab_loading = false;
     for (int index = 0; index < count() && !any_tab_loading; ++index) {
         if (!visual_tab_rect(index).intersects(rect()))
@@ -3032,8 +3033,48 @@ void TabBar::set_load_progress_mode(WebView::TabLoadProgressMode mode)
     update_loading_ring_animation();
 }
 
+TabBarButton* TabBar::tab_close_button(int index) const
+{
+    return tabData(index).value<TabButtons>().close;
+}
+
+void TabBar::set_tab_close_button(int index, TabBarButton* button)
+{
+    set_tab_button(index, &TabButtons::close, button);
+}
+
+TabBarButton* TabBar::tab_audio_button(int index) const
+{
+    return tabData(index).value<TabButtons>().audio;
+}
+
+void TabBar::set_tab_audio_button(int index, TabBarButton* button)
+{
+    set_tab_button(index, &TabButtons::audio, button);
+}
+
+void TabBar::set_tab_button(int index, TabBarButton* TabButtons::* member, TabBarButton* button)
+{
+    auto buttons = tabData(index).value<TabButtons>();
+    auto*& slot = buttons.*member;
+    if (slot) {
+        slot->hide();
+        slot->deleteLater();
+    }
+    if (button) {
+        button->setParent(this);
+        button->lower();
+    }
+    // NB: Qt elides each tab's title to position registered buttons. We position these buttons ourselves.
+    slot = button;
+    setTabData(index, QVariant::fromValue(buttons));
+}
+
 void TabBar::update_microphone_indicators()
 {
+    if (m_tab_widget && m_tab_widget->tab_updates_deferred())
+        return;
+
     HashTable<Tab const*> capturing_tabs;
     for (int index = 0; index < count(); ++index) {
         if (auto* tab = m_tab_widget ? m_tab_widget->tab(index) : nullptr; tab && tab->is_loaded() && tab->view().tab_indicator_visible(WebView::TabIndicator::UsingMicrophone))
@@ -3305,7 +3346,7 @@ bool TabBar::pinned_tabs_are_tiles() const
 QRect TabBar::visual_tab_rect(int index) const
 {
     if (tab_layout() == TabLayout::Horizontal)
-        return tabRect(index).translated(-m_scroll_offset, 0);
+        return tabRect(index).translated(-m_scroll_offset, 0).adjusted(0, HORIZONTAL_TAB_TOP_INSET, 0, 0);
 
     if (index < 0 || index >= count())
         return {};
@@ -3466,6 +3507,9 @@ void TabBar::set_hovered_tab_index(int index)
 
 void TabBar::update_tab_button_geometry()
 {
+    if (m_tab_widget && m_tab_widget->tab_updates_deferred())
+        return;
+
     auto prepare_button = [&](QWidget* button, TabBarButton::Placement placement) {
         if (!button)
             return;
@@ -3513,7 +3557,7 @@ void TabBar::update_tab_button_geometry()
             auto is_dragged = index == dragged_index;
             auto tab_rect = shifted_tab_rect(index);
             auto shape_rect = horizontal_tab_card_shape_rect(QRectF(tab_rect), horizontal_tab_end_room(index));
-            auto* left_button = tabButton(index, QTabBar::LeftSide);
+            QWidget* left_button = tab_audio_button(index);
             prepare_button(left_button, TabBarButton::Placement::Tab);
             auto* microphone = microphone_indicator(index);
             prepare_button(microphone, TabBarButton::Placement::Tab);
@@ -3536,7 +3580,7 @@ void TabBar::update_tab_button_geometry()
 
             // The close button ends the tab's content, and shows on every tab, so nothing on a tab changes as it is
             // hovered.
-            auto* close_button = tabButton(index, QTabBar::RightSide);
+            auto* close_button = tab_close_button(index);
             prepare_button(close_button, TabBarButton::Placement::Tab);
             auto trailing_edge = qRound(content_rect.right());
             if (close_button) {
@@ -3555,14 +3599,10 @@ void TabBar::update_tab_button_geometry()
                 //     than fading out over the favicon.
                 if (!show_close_button && !has_room && close_button->isVisible())
                     close_button->hide();
-                if (auto* tab_bar_button = qobject_cast<TabBarButton*>(close_button)) {
-                    tab_bar_button->set_tab_emphasized(is_selected || index == m_hovered_tab_index);
-                    // NB: A close button that takes the favicon's place shows at once, rather than fading in where the
-                    //     favicon has already gone.
-                    tab_bar_button->set_revealed(show_close_button, replaces_favicon ? TabBarButton::Reveal::AtOnce : TabBarButton::Reveal::Fade);
-                } else if (close_button->isVisible() != show_close_button) {
-                    close_button->setVisible(show_close_button);
-                }
+                close_button->set_tab_emphasized(is_selected || index == m_hovered_tab_index);
+                // NB: A close button that takes the favicon's place shows at once, rather than fading in where the
+                //     favicon has already gone.
+                close_button->set_revealed(show_close_button, replaces_favicon ? TabBarButton::Reveal::AtOnce : TabBarButton::Reveal::Fade);
                 if (has_room)
                     trailing_edge = close_button_position.x() - HORIZONTAL_TAB_CLOSE_BUTTON_GAP;
             }
@@ -3639,8 +3679,8 @@ void TabBar::update_tab_button_geometry()
         // before the close button while it shows, and in its place otherwise. The microphone sits before the speaker
         // while it shows, and in the speaker's place otherwise.
         // NB: A QRect's right() is its last column, one short of its right edge.
-        auto* close_button = tabButton(index, QTabBar::RightSide);
-        auto* speaker = tabButton(index, QTabBar::LeftSide);
+        auto* close_button = tab_close_button(index);
+        auto* speaker = tab_audio_button(index);
         auto end_radius = shape_rect.height() / 2;
         auto x = shape_rect.right() + 1 - end_radius - (button_size.width() / 2);
         if (button != close_button && close_button && close_button->isVisible())
@@ -3690,7 +3730,7 @@ void TabBar::update_tab_button_geometry()
         // microphone on its bottom left corner.
         auto icon_center = QRectF(shape_rect).center();
         QPoint icon_top_left { qRound(icon_center.x()) - (TAB_ICON_SIZE / 2), qRound(icon_center.y()) - (TAB_ICON_SIZE / 2) };
-        auto is_close_button = button == tabButton(index, QTabBar::RightSide);
+        auto is_close_button = button == tab_close_button(index);
         auto badge_center = icon_top_left + QPoint(TAB_ICON_SIZE, TAB_ICON_SIZE) + RAIL_BADGE_CORNER_OUTSET;
         if (is_close_button)
             badge_center = icon_top_left - RAIL_BADGE_CORNER_OUTSET;
@@ -3723,13 +3763,13 @@ void TabBar::update_tab_button_geometry()
         if (!tab_rect.isValid())
             continue;
 
-        auto* close_button = tabButton(index, QTabBar::RightSide);
-        auto* speaker = tabButton(index, QTabBar::LeftSide);
+        auto* close_button = tab_close_button(index);
+        QWidget* speaker = tab_audio_button(index);
         auto* microphone = microphone_indicator(index);
 
         // An unpinned tab scrolled under the pinned tabs keeps its buttons out of sight.
         if (region.count > 0 && !region.scrolls && index >= region.count && tab_rect.top() < region.height) {
-            for (auto* button : { close_button, speaker, static_cast<QWidget*>(microphone) }) {
+            for (auto* button : { static_cast<QWidget*>(close_button), speaker, static_cast<QWidget*>(microphone) }) {
                 if (button && button->isVisible())
                     button->setVisible(false);
             }
@@ -3796,7 +3836,6 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_tab_bar->setDocumentMode(true);
     m_tab_bar->setElideMode(Qt::TextElideMode::ElideRight);
     m_tab_bar->setMovable(false);
-    m_tab_bar->setTabsClosable(true);
     m_tab_bar->setExpanding(false);
     m_tab_bar->setUsesScrollButtons(false);
     m_tab_bar->setDrawBase(false);
@@ -4142,6 +4181,7 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
     m_stack_model_observer_id = observer_id;
     m_stack_window_id = window_id;
     m_tab_stack_strip = new TabStackStrip(model, window_id, this);
+    m_tab_stack_strip->primary_strip().installEventFilter(this);
     m_tab_stack_strip->apply_chrome_palette(tab_stack_strip_palette(Theme::chrome_palette(*this)));
 
     // This model-backed window displays TabStackStrip instead of QTabBar. Keep native close controls on the
@@ -4254,6 +4294,23 @@ void TabWidget::cancel_close_tab_chrome_transition()
 void TabWidget::add_tab(Tab* widget, QString const& label)
 {
     insert_tab(m_tab_bar->count(), widget, label);
+}
+
+ScopeGuard<Function<void()>> TabWidget::defer_tab_updates()
+{
+    VERIFY(!m_tab_updates_deferred);
+    m_tab_updates_deferred = true;
+    auto layout_was_enabled = m_stacked_widget->layout()->isEnabled();
+    m_stacked_widget->layout()->setEnabled(false);
+    return ScopeGuard<Function<void()>> { [this, layout_was_enabled] {
+        m_stacked_widget->layout()->setEnabled(layout_was_enabled);
+        m_tab_updates_deferred = false;
+        update_tab_button_visibility();
+        update_tab_layout();
+        place_toolbar_over_page_column();
+        m_tab_bar->update_microphone_indicators();
+        m_tab_bar->update_loading_ring_animation();
+    } };
 }
 
 // Sizing the hidden page's view alone doesn't hold: The page itself still has its placeholder geometry, and the next
@@ -4438,6 +4495,8 @@ void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
 
     m_stacked_widget->insertWidget(index, widget);
     m_tab_bar->insertTab(index, label);
+    if (!m_tab_updates_deferred)
+        place_toolbar_over_page_column();
 
     if (!defer_chrome_update) {
         place_toolbar_over_page_column();
@@ -4697,6 +4756,8 @@ Tab* TabWidget::take_tab(int index)
     disconnect(as<Tab>(widget), &Tab::loaded, this, nullptr);
     m_toolbar->release_location_edit(*as<Tab>(widget));
 
+    m_tab_bar->set_tab_close_button(index, nullptr);
+    m_tab_bar->set_tab_audio_button(index, nullptr);
     m_tab_bar->removeTab(index);
 
     if (m_tab_bar->count() > 0 && m_tab_bar->currentIndex() >= 0)
@@ -5445,8 +5506,10 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
 {
     if (handle_tile_drag_event(watched, event))
         return true;
-    if (watched == m_tab_bar && (event->type() == QEvent::Move || event->type() == QEvent::Resize))
-        place_horizontal_new_tab_button();
+    if (event->type() == QEvent::Move || event->type() == QEvent::Resize) {
+        if (watched == m_tab_bar || (m_tab_stack_strip && watched == &m_tab_stack_strip->primary_strip()))
+            place_horizontal_new_tab_button();
+    }
 
     if (watched == m_vertical_tab_bar_column && event->type() == QEvent::Resize)
         place_sidebar_toggle_in_corner();
@@ -5482,6 +5545,10 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
 
     if (watched == window() && event->type() == QEvent::Leave)
         defer_update_vertical_tabs_hover_expanded();
+
+    // The window's top margin can change without moving the tab bar within the strip.
+    if (event->type() == QEvent::ContentsRectChange && watched == window() && m_new_tab_button)
+        place_horizontal_new_tab_button();
 
     if (event->type() == QEvent::Resize) {
         if (auto* current = as_if<Tab>(m_stacked_widget->currentWidget()); current && current->is_loaded() && watched == &current->view())
@@ -6107,7 +6174,8 @@ void TabWidget::set_tab_text(int index, QString const& text)
 
 void TabWidget::set_tab_icon(int index, QIcon const& icon)
 {
-    m_tab_bar->setTabIcon(index, icon);
+    if (m_tab_bar->tabIcon(index).cacheKey() != icon.cacheKey())
+        m_tab_bar->setTabIcon(index, icon);
     update_all_tabs_entries_soon();
 }
 
@@ -6757,6 +6825,8 @@ void TabWidget::update_vertical_tabs_button_layout()
 
 void TabWidget::update_tab_layout()
 {
+    if (m_tab_updates_deferred)
+        return;
     if (m_tab_count_for_strip_visibility != m_tab_bar->count()) {
         auto toolbar_was_in_sidebar = toolbar_is_in_sidebar();
         update_tab_chrome_visibility();
@@ -6832,9 +6902,12 @@ void TabWidget::update_tab_layout()
 
 void TabWidget::update_tab_button_visibility()
 {
+    if (m_tab_updates_deferred)
+        return;
+
     if (m_tab_bar->tab_layout() == TabLayout::VerticalCollapsed) {
         for (int index = 0; index < m_tab_bar->count(); ++index) {
-            if (auto* button = m_tab_bar->tabButton(index, QTabBar::RightSide))
+            if (auto* button = m_tab_bar->tab_close_button(index))
                 button->hide();
         }
 
@@ -6843,9 +6916,9 @@ void TabWidget::update_tab_button_visibility()
     }
 
     for (int index = 0; index < m_tab_bar->count(); ++index) {
-        if (auto* button = m_tab_bar->tabButton(index, QTabBar::LeftSide))
+        if (auto* button = m_tab_bar->tab_audio_button(index))
             button->setVisible(true);
-        if (auto* button = m_tab_bar->tabButton(index, QTabBar::RightSide))
+        if (auto* button = m_tab_bar->tab_close_button(index))
             button->setVisible(true);
     }
 
@@ -6878,10 +6951,14 @@ void TabWidget::update_tab_chrome_visibility()
     m_vertical_tab_bar_column->setVisible(show_vertical_sidebar_chrome);
     update_vertical_tabs_content_separator();
 
-    auto show_window_controls = m_window_controls_visible
-        && m_tab_bar_visible
-        && !m_primary_strip_row_transition_active
-        && ((show_tab_strips && is_horizontal && !m_horizontal_tabs_at_bottom && tabs_are_on_top()) || (!use_native_macos_window_controls() && toolbar_is_in_sidebar()));
+    // AppKit keeps the traffic lights in place as the top tab row slides in or out. Keep the row's spacer
+    // visible throughout that animation so the tabs never move underneath the native buttons.
+    auto show_top_row_controls = is_horizontal && !m_horizontal_tabs_at_bottom && tabs_are_on_top()
+        && (use_native_macos_window_controls()
+                ? show_top_row || m_primary_strip_row_transition_active
+                : show_top_row && !m_primary_strip_row_transition_active);
+    auto show_window_controls = m_window_controls_visible && m_tab_bar_visible
+        && (show_top_row_controls || (!use_native_macos_window_controls() && !m_primary_strip_row_transition_active && toolbar_is_in_sidebar()));
     if (m_window_controls_reveal) {
         // In unified mode the open sidebar's top row hosts these controls; ordinary vertical layouts reveal them over the page.
         if (show_window_controls && !is_horizontal && !toolbar_is_in_sidebar()) {

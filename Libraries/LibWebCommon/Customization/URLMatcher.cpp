@@ -12,6 +12,7 @@
 #include <LibURL/Host.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Customization/URLMatcher.h>
+#include <LibWebCommon/RustFFI.h>
 
 namespace Web::Customization {
 
@@ -36,13 +37,6 @@ static bool is_supported_url(URL::URL const& url)
     return is_supported_scheme(url.scheme());
 }
 
-static u8 ascii_lowercase(u8 character)
-{
-    if (character >= 'A' && character <= 'Z')
-        return character - 'A' + 'a';
-    return character;
-}
-
 struct EvaluationBudget {
     size_t remaining { MAX_COMPARISON_BUDGET };
 
@@ -57,42 +51,10 @@ struct EvaluationBudget {
 
 static ErrorOr<bool> glob_matches(StringView pattern, StringView input, bool ignore_ascii_case, EvaluationBudget& budget)
 {
-    if (pattern == "*"sv)
-        return true;
-    size_t pattern_index = 0;
-    size_t input_index = 0;
-    Optional<size_t> last_star_index;
-    size_t last_star_input_index = 0;
-
-    auto equal = [&](char left, char right) {
-        auto left_byte = static_cast<u8>(left);
-        auto right_byte = static_cast<u8>(right);
-        return ignore_ascii_case ? ascii_lowercase(left_byte) == ascii_lowercase(right_byte) : left_byte == right_byte;
-    };
-
-    while (input_index < input.length()) {
-        TRY(budget.consume());
-        if (pattern_index < pattern.length() && pattern[pattern_index] == '*') {
-            last_star_index = pattern_index++;
-            last_star_input_index = input_index;
-            continue;
-        }
-        if (pattern_index < pattern.length() && equal(pattern[pattern_index], input[input_index])) {
-            ++pattern_index;
-            ++input_index;
-            continue;
-        }
-        if (last_star_index.has_value()) {
-            pattern_index = *last_star_index + 1;
-            input_index = ++last_star_input_index;
-            continue;
-        }
-        return false;
-    }
-
-    while (pattern_index < pattern.length() && pattern[pattern_index] == '*')
-        ++pattern_index;
-    return pattern_index == pattern.length();
+    auto result = FFI::customization_glob_matches(pattern.bytes(), input.bytes(), ignore_ascii_case, &budget.remaining);
+    if (result < 0)
+        return Error::from_string_literal("URL matcher comparison budget exceeded");
+    return result == 1;
 }
 
 enum class SchemeKind : u8 {
