@@ -10,6 +10,7 @@
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/Customization/UserCSSMetadata.h>
 #include <LibWebView/Export.h>
 
 namespace WebView::Customization {
@@ -87,6 +88,7 @@ struct WEBVIEW_API Metadata {
 
 struct WEBVIEW_API ParseResult {
     Optional<Metadata> metadata;
+    Optional<Web::Customization::SourceRange> metadata_comment_range;
     Vector<Directive> raw_directives;
     Vector<Diagnostic> diagnostics;
 

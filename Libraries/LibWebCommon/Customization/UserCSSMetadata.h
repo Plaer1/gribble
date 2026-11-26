@@ -109,5 +109,6 @@ struct WEBCOMMON_API UserCSSMetadataParseResult {
 // Parses only the bounded UserCSS metadata comment. Source bytes outside the returned metadata
 // comment range remain owned by the caller and are never rewritten by this parser.
 WEBCOMMON_API UserCSSMetadataParseResult parse_usercss_metadata(StringView source);
+WEBCOMMON_API bool is_complete_usercss_metadata_comment(StringView source);
 
 }

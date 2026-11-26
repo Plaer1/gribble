@@ -11,6 +11,34 @@
 using namespace Web::Customization;
 
 static constexpr auto valid_prefix = "body { color: black; }\n/* ==UserStyle==\n"sv;
+
+TEST_CASE(accepts_line_commented_userstyle_with_exact_bounds)
+{
+    constexpr auto source = "\xef\xbb\xbf  // ==UserStyle==\r\n"
+                            "  // @name Alternate header\r\n"
+                            "  // @namespace example.test\r\n"
+                            "  // @version 1\r\n"
+                            "  // @var select vibe \"Vibe\" [\r\n"
+                            "  // \"soft*\",\r\n"
+                            "  // \"loud\"\r\n"
+                            "  // ]\r\n"
+                            "  // ==/UserStyle==\r\n"
+                            "body { color: red; }"sv;
+    auto result = parse_usercss_metadata(source);
+    EXPECT(result.is_valid());
+    EXPECT_EQ(result.metadata->name.value(), "Alternate header"_string);
+    EXPECT_EQ(result.metadata->variables.size(), 1u);
+    auto range = result.metadata->metadata_comment_range;
+    EXPECT_EQ(range.start, 5u);
+    EXPECT(source.substring_view(range.end).starts_with("\nbody"sv));
+    EXPECT(is_complete_usercss_metadata_comment(source.substring_view(range.start, range.end - range.start)));
+}
+
+TEST_CASE(rejects_line_comment_headers_that_contain_css_or_duplicate_headers)
+{
+    EXPECT(!parse_usercss_metadata("// ==UserStyle==\nbody { color: red; }\n// ==/UserStyle=="sv).is_valid());
+    EXPECT(!parse_usercss_metadata("// ==UserStyle==\n// ==/UserStyle==\n/* ==UserStyle==\n==/UserStyle== */"sv).is_valid());
+}
 static constexpr auto valid_suffix = "\n==/UserStyle== */\n@-moz-document domain(\"example.test\") { a { color: red } }"sv;
 
 TEST_CASE(parses_required_metadata_preprocessor_and_safe_urls)

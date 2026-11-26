@@ -114,6 +114,19 @@ TEST_CASE(metadata_range_must_be_the_real_complete_userstyle_comment_and_is_excl
     EXPECT(rejected.sections().is_empty());
 }
 
+TEST_CASE(line_comment_metadata_is_excluded_before_parsing_css_sections)
+{
+    constexpr auto source = "// ==UserStyle==\n// @name Scoped\n// @namespace test\n// @version 1\n"
+                            "// @description A closing brace } belongs to this comment.\n// ==/UserStyle==\n"
+                            "@-moz-document domain(example.test) { p { color: red; } }"sv;
+    auto metadata = parse_usercss_metadata(source);
+    VERIFY(metadata.is_valid());
+    auto sections = parse_sections(source, metadata.metadata->metadata_comment_range);
+    VERIFY(sections.is_valid());
+    EXPECT_EQ(sections.sections().size(), 1u);
+    EXPECT(section_source(sections, 0).contains("color: red"sv));
+}
+
 TEST_CASE(regex_conditions_compile_once_and_use_full_url_ecmascript_matching)
 {
     auto sections = parse_sections(R"CSS(@-moz-document regexp("https://regex\\.example/path/[0-9]+") { p {} })CSS"sv);

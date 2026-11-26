@@ -202,6 +202,29 @@ TEST_CASE(rejects_invalid_directive_keys_but_retains_well_formed_unknown_keys)
     EXPECT_EQ(valid_unknown.metadata->unknown_directives[0].name, "vendor:ja"_string);
 }
 
+TEST_CASE(accepts_block_commented_userscript_with_exact_bounds_and_line_numbers)
+{
+    constexpr auto header = "/**\r\n * ==UserScript==\r\n * @name Block header\r\n"
+                            " * @match https://example.test/*\r\n * @grant none\r\n"
+                            " * ==/UserScript==\r\n */"sv;
+    auto source = MUST(String::formatted("\xef\xbb\xbf{}\nconsole.log('script body')", header));
+    auto result = parse_userscript_metadata(source);
+    EXPECT(result.is_valid());
+    EXPECT_EQ(result.metadata->name.value(), "Block header"_string);
+    EXPECT_EQ(result.metadata->matches[0], "https://example.test/*"_string);
+    EXPECT(result.metadata->grants_none);
+    EXPECT_EQ(result.raw_directives[0].line, 3u);
+    auto range = result.metadata_comment_range.value();
+    EXPECT_EQ(source.bytes_as_string_view().substring_view(range.start, range.end - range.start), header);
+}
+
+TEST_CASE(rejects_early_block_terminators_and_line_markers_in_ordinary_comments)
+{
+    EXPECT(!parse_userscript_metadata("/* ==UserScript==\n@name Broken */\n// ==/UserScript==\n"sv).is_valid());
+    EXPECT(!parse_userscript_metadata("/* Documentation\n// ==UserScript==\n// @name Fake\n// ==/UserScript==\n*/"sv).is_valid());
+    EXPECT(!parse_userscript_metadata("/* ==UserScript==\n@name Broken\n==/UserScript==\n@grant none\n*/"sv).is_valid());
+}
+
 TEST_CASE(enforces_source_and_metadata_size_limits_without_discarding_received_directives)
 {
     constexpr auto header = "// ==UserScript==\n// @name retained\n// ==/UserScript==\n"sv;

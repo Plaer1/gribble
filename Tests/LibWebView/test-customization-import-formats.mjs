@@ -141,6 +141,25 @@ assert.equal(vmResult.records.find(record => record.source.includes("VM no metad
 assert.ok(vmResult.warnings.some(value => value.includes("global settings")));
 assert.ok(vmResult.warnings.some(value => value.includes("Supplemental archive files")));
 
+const blockVMSource = `/* ==UserScript==
+ * @name Block header
+ * @namespace vm.fixture
+ * @require https://example.test/dependency.js
+ * ==/UserScript==
+ */
+void 0;
+`;
+const blockVM = await parseCustomizationImport("violentmonkey.zip", zip([
+    ["Block header.user.js", blockVMSource],
+    ["violentmonkey", {
+        scripts: { "Block header": { config: { enabled: 1 }, custom: {} } },
+        values: { "vm.fixture-0aBlock-20header-0a": { count: "n7" } },
+    }],
+]));
+assert.equal(blockVM.records[0].enabled, false);
+assert.ok(blockVM.records[0].importWarnings.some(value => value.includes("External @require")));
+assert.equal(JSON.parse(blockVM.records[0].values.count), 7);
+
 const tmResult = await parseCustomizationImport("tm.zip", zip([
     ["TM demo.user.js", source("TM demo", "tm.fixture")],
     ["TM demo.options.json", { meta: { file_url: "https://example.test/tm.user.js" }, settings: { enabled: false, position: 12 }, options: { override: {} } }],

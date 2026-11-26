@@ -129,6 +129,8 @@ public:
         size_t parentheses_depth = 0;
 
         while (m_position < m_source.length() && m_data.valid) {
+            if (skip_metadata_comment())
+                continue;
             auto ch = static_cast<u8>(m_source[m_position]);
             if (ch == '/' && starts_with(m_position, "/*"sv)) {
                 if (!consume_comment())
@@ -203,6 +205,15 @@ public:
     }
 
 private:
+    bool skip_metadata_comment()
+    {
+        if (!m_metadata_range.has_value() || m_position != m_metadata_range->start)
+            return false;
+        while (m_position < m_metadata_range->end)
+            advance();
+        return true;
+    }
+
     struct BodyRange {
         size_t start { 0 };
         size_t end { 0 };
@@ -604,6 +615,8 @@ private:
         size_t depth = 1;
         size_t parentheses_depth = 0;
         while (m_position < m_source.length()) {
+            if (skip_metadata_comment())
+                continue;
             auto ch = static_cast<u8>(m_source[m_position]);
             if (ch == '/' && starts_with(m_position, "/*"sv)) {
                 if (!consume_comment())
@@ -677,22 +690,7 @@ static bool is_valid_metadata_range(StringView source, ReadonlyBytes source_byte
         return false;
     if (!is_utf8_boundary(source_bytes, range.start) || !is_utf8_boundary(source_bytes, range.end))
         return false;
-    auto range_view = source.substring_view(range.start, range.end - range.start);
-    if (!range_view.starts_with("/*"sv) || !range_view.ends_with("*/"sv))
-        return false;
-    auto closing_comment = range_view.find("*/"sv, 2);
-    if (!closing_comment.has_value() || *closing_comment != range_view.length() - 2)
-        return false;
-    size_t marker_start = 2;
-    if (marker_start < range_view.length() && range_view[marker_start] == '!')
-        ++marker_start;
-    while (marker_start < range_view.length() && is_whitespace(static_cast<u8>(range_view[marker_start])))
-        ++marker_start;
-    constexpr auto open_marker = "==UserStyle=="sv;
-    if (marker_start + open_marker.length() > range_view.length() || !ascii_equal_ignoring_case(range_view.substring_view(marker_start, open_marker.length()), open_marker))
-        return false;
-    auto end_marker = range_view.find("==/UserStyle=="sv, marker_start + open_marker.length());
-    return end_marker.has_value() && *end_marker < *closing_comment;
+    return is_complete_usercss_metadata_comment(source.substring_view(range.start, range.end - range.start));
 }
 
 static bool compile_section_regexes(ParsedData& data)
@@ -740,7 +738,7 @@ ErrorOr<UserCSSSectionSet> UserCSSSectionSet::parse(String source, Optional<Sour
     auto source_view = impl->data.source.bytes_as_string_view();
     auto source_bytes = impl->data.source.bytes();
     if (metadata_range.has_value() && !is_valid_metadata_range(source_view, source_bytes, *metadata_range)) {
-        add_error(impl->data, "invalid-metadata-range"sv, "Metadata range must identify one complete UserStyle CSS comment"sv, line_at(source_view, min(metadata_range->start, source_view.length())), metadata_range->start);
+        add_error(impl->data, "invalid-metadata-range"sv, "Metadata range must identify one complete UserStyle metadata comment"sv, line_at(source_view, min(metadata_range->start, source_view.length())), metadata_range->start);
         return UserCSSSectionSet(move(impl));
     }
 

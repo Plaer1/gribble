@@ -21,6 +21,8 @@ static constexpr size_t MAX_VARIABLES = 256;
 static constexpr size_t MAX_OPTIONS_PER_VARIABLE = 128;
 static constexpr size_t MAX_TEXT_BYTES = 8192;
 static constexpr size_t MAX_VALUE_SCAN_BYTES = 32 * 1024;
+static constexpr auto OPEN_MARKER = "==UserStyle=="sv;
+static constexpr auto CLOSE_MARKER = "==/UserStyle=="sv;
 
 static bool ascii_equal_ignoring_case(StringView a, StringView b)
 {
@@ -48,9 +50,17 @@ static Optional<size_t> find_ascii_ignoring_case(StringView text, StringView nee
 
 static Optional<size_t> find_css_comment_start(StringView source, size_t start)
 {
+    if (start == 0 && source.starts_with("\xef\xbb\xbf"sv))
+        start = 3;
+    bool at_line_start = start == 0 || (start == 3 && source.starts_with("\xef\xbb\xbf"sv));
     Optional<char> quote;
     for (size_t i = start; i + 1 < source.length(); ++i) {
         auto ch = source[i];
+        auto was_at_line_start = at_line_start;
+        if (ch == '\n')
+            at_line_start = true;
+        else if (!is_ascii_space(ch))
+            at_line_start = false;
         if (quote.has_value()) {
             if (ch == '\\') {
                 ++i;
@@ -70,6 +80,11 @@ static Optional<size_t> find_css_comment_start(StringView source, size_t start)
         }
         if (ch == '/' && source[i + 1] == '*')
             return i;
+        if (was_at_line_start && ch == '/' && source[i + 1] == '/') {
+            auto line_end = source.find('\n', i + 2).value_or(source.length());
+            if (ascii_equal_ignoring_case(source.substring_view(i + 2, line_end - i - 2).trim_whitespace(), OPEN_MARKER))
+                return i;
+        }
     }
     return {};
 }
@@ -79,10 +94,9 @@ static bool marker_follows_comment_open(StringView source, size_t comment_open, 
     auto cursor = comment_open + 2;
     if (cursor < source.length() && source[cursor] == '!')
         ++cursor;
-    while (cursor < source.length() && is_ascii_space(source[cursor]))
+    while (cursor < source.length() && (is_ascii_space(source[cursor]) || source[cursor] == '*'))
         ++cursor;
-    constexpr auto marker = "==UserStyle=="sv;
-    if (cursor + marker.length() > source.length() || !ascii_equal_ignoring_case(source.substring_view(cursor, marker.length()), marker))
+    if (cursor + OPEN_MARKER.length() > source.length() || !ascii_equal_ignoring_case(source.substring_view(cursor, OPEN_MARKER.length()), OPEN_MARKER))
         return false;
     marker_start = cursor;
     return true;
@@ -190,22 +204,54 @@ static size_t line_number_at(StringView source, size_t offset)
 
 struct CommentBounds {
     size_t comment_start { 0 };
-    size_t marker_start { 0 };
     size_t content_start { 0 };
     size_t end_marker_start { 0 };
     size_t comment_end { 0 };
+    bool uses_line_comments { false };
 };
+
+static Optional<CommentBounds> find_line_metadata_comment(StringView source, size_t comment_open, UserCSSMetadataParseResult& result)
+{
+    auto first_line_end = source.find('\n', comment_open).value_or(source.length());
+    for (auto start = first_line_end + 1; start < source.length();) {
+        auto end = source.find('\n', start).value_or(source.length());
+        auto line = source.substring_view(start, end - start).trim_whitespace();
+        if (!line.is_empty()) {
+            if (!line.starts_with("//"sv))
+                break;
+            auto text = line.substring_view(2).trim_whitespace();
+            if (ascii_equal_ignoring_case(text, OPEN_MARKER)) {
+                add_error(result, "duplicate-metadata-block"sv, "Only one UserCSS metadata block is supported"sv, line_number_at(source, start), start);
+                return {};
+            }
+            if (ascii_equal_ignoring_case(text, CLOSE_MARKER))
+                return CommentBounds { comment_open, first_line_end, start, end, true };
+        }
+        start = end + 1;
+    }
+    add_error(result, "missing-end-marker"sv, "UserCSS metadata is missing ==/UserStyle=="sv, line_number_at(source, comment_open), comment_open);
+    return {};
+}
 
 static Optional<CommentBounds> find_metadata_comment(StringView source, UserCSSMetadataParseResult& result)
 {
-    constexpr auto open_marker = "==UserStyle=="sv;
-    constexpr auto close_marker = "==/UserStyle=="sv;
     size_t search = 0;
     Optional<CommentBounds> found;
     while (true) {
         auto comment_open = find_css_comment_start(source, search);
         if (!comment_open.has_value())
             break;
+        if (source[*comment_open + 1] == '/') {
+            if (found.has_value()) {
+                add_error(result, "duplicate-metadata-block"sv, "Only one UserCSS metadata block is supported"sv, line_number_at(source, *comment_open), *comment_open);
+                return {};
+            }
+            found = find_line_metadata_comment(source, *comment_open, result);
+            if (!found.has_value())
+                return {};
+            search = found->comment_end;
+            continue;
+        }
         auto comment_close = source.find("*/"sv, *comment_open + 2);
         if (!comment_close.has_value()) {
             add_error(result, "unterminated-comment"sv, "Unterminated CSS comment"sv, 1, *comment_open);
@@ -213,7 +259,7 @@ static Optional<CommentBounds> find_metadata_comment(StringView source, UserCSSM
         }
         size_t open_start = 0;
         if (marker_follows_comment_open(source, *comment_open, open_start)) {
-            auto close_absolute = find_ascii_ignoring_case(source, close_marker, open_start + open_marker.length());
+            auto close_absolute = find_ascii_ignoring_case(source, CLOSE_MARKER, open_start + OPEN_MARKER.length());
             if (!close_absolute.has_value() || *close_absolute >= *comment_close) {
                 add_error(result, "missing-end-marker"sv, "UserCSS metadata is missing ==/UserStyle=="sv, 1, open_start);
                 return {};
@@ -224,8 +270,7 @@ static Optional<CommentBounds> find_metadata_comment(StringView source, UserCSSM
             }
             found = CommentBounds {
                 .comment_start = *comment_open,
-                .marker_start = open_start,
-                .content_start = open_start + open_marker.length(),
+                .content_start = open_start + OPEN_MARKER.length(),
                 .end_marker_start = *close_absolute,
                 .comment_end = *comment_close + 2,
             };
@@ -237,9 +282,20 @@ static Optional<CommentBounds> find_metadata_comment(StringView source, UserCSSM
     return found;
 }
 
-static StringView strip_comment_prefix(StringView line)
+bool is_complete_usercss_metadata_comment(StringView source)
+{
+    if (source.length() > MAX_METADATA_BYTES)
+        return false;
+    UserCSSMetadataParseResult result;
+    auto bounds = find_metadata_comment(source, result);
+    return bounds.has_value() && bounds->comment_start == 0 && bounds->comment_end == source.length();
+}
+
+static StringView strip_comment_prefix(StringView line, CommentBounds const& bounds)
 {
     line = line.trim_whitespace(TrimMode::Left);
+    if (bounds.uses_line_comments)
+        return line.starts_with("//"sv) ? line.substring_view(2).trim_whitespace(TrimMode::Left) : StringView {};
     if (line.starts_with('*')) {
         line = line.substring_view(1).trim_whitespace(TrimMode::Left);
         if (line.starts_with('/'))
@@ -263,7 +319,7 @@ static Vector<DirectiveLine> extract_directives(StringView source, CommentBounds
         auto newline = source.find('\n', position);
         auto line_end = min(newline.value_or(bounds.end_marker_start), bounds.end_marker_start);
         auto full_line = source.substring_view(line_start, line_end - line_start);
-        auto content = strip_comment_prefix(full_line);
+        auto content = strip_comment_prefix(full_line, bounds);
         if (content.starts_with('@')) {
             auto directive_line = line_number;
             if (directives.size() >= MAX_DIRECTIVES) {
@@ -322,7 +378,7 @@ static Vector<DirectiveLine> extract_directives(StringView source, CommentBounds
                             break;
                         auto next_start = *next_newline + 1;
                         auto next_end = min(source.find('\n', next_start).value_or(bounds.end_marker_start), bounds.end_marker_start);
-                        auto next_line = strip_comment_prefix(source.substring_view(next_start, next_end - next_start));
+                        auto next_line = strip_comment_prefix(source.substring_view(next_start, next_end - next_start), bounds);
                         multiline_value.append('\n');
                         multiline_value.append(next_line);
                         account(next_line);

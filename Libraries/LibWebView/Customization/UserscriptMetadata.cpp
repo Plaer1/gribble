@@ -11,8 +11,8 @@
 
 namespace WebView::Customization {
 
-static constexpr auto START_MARKER = "// ==UserScript=="sv;
-static constexpr auto END_MARKER = "// ==/UserScript=="sv;
+static constexpr auto START_MARKER = "==UserScript=="sv;
+static constexpr auto END_MARKER = "==/UserScript=="sv;
 static constexpr size_t MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 static constexpr size_t MAX_METADATA_BLOCK_BYTES = 256 * 1024;
 static constexpr size_t MAX_DIRECTIVES = 4096;
@@ -358,18 +358,24 @@ ParseResult parse_userscript_metadata(StringView source, Optional<URL::URL> base
         add_diagnostic(result, DiagnosticSeverity::Error, "source-too-large"sv, "Userscript source exceeds the 16 MiB parsing limit"sv, 0);
         source = source.substring_view(0, MAX_SOURCE_BYTES);
     }
-    if (source.starts_with("\xEF\xBB\xBF"sv))
-        source = source.substring_view(3);
-
     Metadata metadata;
     bool found_start = false;
     bool found_end = false;
     bool inside_block = false;
+    bool uses_block_comment = false;
+    Optional<size_t> block_comment_end;
     bool metadata_limit_hit = false;
     size_t metadata_bytes = 0;
     size_t directive_count = 0;
     size_t line_number = 0;
-    size_t position = 0;
+    size_t position = source.starts_with("\xEF\xBB\xBF"sv) ? 3 : 0;
+    size_t comment_start = 0;
+    auto comment_body = [](StringView line, bool block_comment) {
+        auto trimmed = line.trim_whitespace();
+        if (block_comment)
+            return trimmed.starts_with('*') ? trimmed.substring_view(1).trim_whitespace() : trimmed;
+        return trimmed.starts_with("//"sv) ? trimmed.substring_view(2).trim_whitespace() : StringView {};
+    };
     while (position <= source.length()) {
         auto newline = source.find('\n', position);
         auto line_end = newline.value_or(source.length());
@@ -377,9 +383,48 @@ ParseResult parse_userscript_metadata(StringView source, Optional<URL::URL> base
         auto next_position = newline.has_value() ? line_end + 1 : source.length() + 1;
         auto bytes_on_line = line_end - position + (newline.has_value() ? 1 : 0);
         ++line_number;
-        auto trimmed = line.trim_whitespace();
+        auto text = comment_body(line, uses_block_comment);
         if (!inside_block) {
-            if (trimmed == START_MARKER) {
+            auto trimmed = line.trim_whitespace(TrimMode::Left);
+            if (trimmed.starts_with("/*"sv)) {
+                auto opener = position + static_cast<size_t>(trimmed.characters_without_null_termination() - line.characters_without_null_termination());
+                auto close = source.find("*/"sv, opener + 2);
+                auto body = source.substring_view(opener + 2, close.value_or(source.length()) - opener - 2);
+                // Ordinary block comments, including documentation comments, cannot hide a second line-comment header.
+                size_t marker = 0;
+                if (body.starts_with('!'))
+                    ++marker;
+                while (marker < body.length() && (is_ascii_space(body[marker]) || body[marker] == '*'))
+                    ++marker;
+                if (body.substring_view(marker).starts_with(START_MARKER)) {
+                    auto marker_end = opener + 2 + marker + START_MARKER.length();
+                    auto marker_line_end = source.find('\n', marker_end).value_or(source.length());
+                    auto tail_end = min(marker_line_end, close.value_or(source.length()));
+                    if (source.substring_view(marker_end, tail_end - marker_end).trim_whitespace().is_empty()) {
+                        uses_block_comment = true;
+                        block_comment_end = close;
+                        text = START_MARKER;
+                        next_position = marker_line_end + 1;
+                        bytes_on_line = next_position - position;
+                        for (size_t offset = position; offset < marker_line_end; ++offset) {
+                            if (source[offset] == '\n')
+                                ++line_number;
+                        }
+                    }
+                }
+                if (!uses_block_comment) {
+                    if (!close.has_value())
+                        break;
+                    auto after_comment_line = source.find('\n', *close + 2).value_or(source.length());
+                    for (size_t offset = position; offset < after_comment_line; ++offset) {
+                        if (source[offset] == '\n')
+                            ++line_number;
+                    }
+                    position = after_comment_line + 1;
+                    continue;
+                }
+            }
+            if (text == START_MARKER) {
                 if (found_start) {
                     add_diagnostic(result, DiagnosticSeverity::Error, "duplicate-block"sv, "Multiple ==UserScript== blocks are not accepted"sv, line_number);
                     position = next_position;
@@ -387,19 +432,26 @@ ParseResult parse_userscript_metadata(StringView source, Optional<URL::URL> base
                 }
                 found_start = true;
                 inside_block = true;
+                comment_start = position;
                 metadata_bytes = bytes_on_line;
                 if (metadata_bytes > MAX_METADATA_BLOCK_BYTES) {
                     add_diagnostic(result, DiagnosticSeverity::Error, "metadata-too-large"sv, "Userscript metadata block exceeds the 256 KiB limit"sv, line_number);
                     metadata_limit_hit = true;
                     break;
                 }
-            } else if (trimmed == END_MARKER && !found_end) {
+            } else if (text == END_MARKER && !found_end) {
                 add_diagnostic(result, DiagnosticSeverity::Error, "unexpected-end"sv, "Found ==/UserScript== without an open metadata block"sv, line_number);
             }
             position = next_position;
             continue;
         }
 
+        if (block_comment_end.has_value() && *block_comment_end <= line_end) {
+            if (*block_comment_end < position)
+                break;
+            text = comment_body(source.substring_view(position, *block_comment_end - position), true);
+            bytes_on_line = *block_comment_end + 2 - position;
+        }
         if (bytes_on_line > MAX_METADATA_BLOCK_BYTES - metadata_bytes) {
             add_diagnostic(result, DiagnosticSeverity::Error, "metadata-too-large"sv, "Userscript metadata block exceeds the 256 KiB limit"sv, line_number);
             metadata_limit_hit = true;
@@ -407,22 +459,35 @@ ParseResult parse_userscript_metadata(StringView source, Optional<URL::URL> base
         }
         metadata_bytes += bytes_on_line;
 
-        if (trimmed == END_MARKER) {
+        if (text == END_MARKER) {
+            auto end = line_end;
+            if (uses_block_comment) {
+                if (!block_comment_end.has_value())
+                    break;
+                if (*block_comment_end > line_end && !source.substring_view(line_end, *block_comment_end - line_end).trim_whitespace().is_empty()) {
+                    add_diagnostic(result, DiagnosticSeverity::Error, "unexpected-end"sv, "Only whitespace may follow ==/UserScript== inside the metadata comment"sv, line_number);
+                    break;
+                }
+                end = *block_comment_end + 2;
+                if (end - comment_start > MAX_METADATA_BLOCK_BYTES) {
+                    add_diagnostic(result, DiagnosticSeverity::Error, "metadata-too-large"sv, "Userscript metadata block exceeds the 256 KiB limit"sv, line_number);
+                    metadata_limit_hit = true;
+                    break;
+                }
+            }
             found_end = true;
             inside_block = false;
+            result.metadata_comment_range = Web::Customization::SourceRange { comment_start, end };
             break; // A userscript body may contain marker-like text; only the first block is metadata.
         }
-        if (trimmed == START_MARKER) {
+        if (text == START_MARKER || (uses_block_comment && comment_body(line, false) == START_MARKER)) {
             add_diagnostic(result, DiagnosticSeverity::Error, "duplicate-block"sv, "Nested ==UserScript== blocks are not accepted"sv, line_number);
             position = next_position;
             continue;
         }
-        if (!trimmed.starts_with("//"sv)) {
-            position = next_position;
-            continue;
-        }
-        auto comment_body = trimmed.substring_view(2).trim_whitespace();
-        if (!comment_body.starts_with('@')) {
+        if (block_comment_end.has_value() && *block_comment_end <= line_end)
+            break;
+        if (!text.starts_with('@')) {
             position = next_position;
             continue;
         }
@@ -432,12 +497,12 @@ ParseResult parse_userscript_metadata(StringView source, Optional<URL::URL> base
             break;
         }
         ++directive_count;
-        if (String::from_utf8(comment_body).is_error()) {
+        if (String::from_utf8(text).is_error()) {
             add_diagnostic(result, DiagnosticSeverity::Error, "invalid-utf8"sv, "Metadata directive is not valid UTF-8"sv, line_number);
             position = next_position;
             continue;
         }
-        auto directive_body = comment_body.substring_view(1);
+        auto directive_body = text.substring_view(1);
         auto separator = directive_body.find_any_of(" \t"sv);
         auto directive_name = separator.has_value() ? directive_body.substring_view(0, *separator) : directive_body;
         auto directive_value = separator.has_value() ? directive_body.substring_view(*separator).trim_whitespace() : StringView {};

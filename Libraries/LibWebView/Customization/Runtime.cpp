@@ -780,17 +780,6 @@ void Runtime::prune_registry_if_needed()
     }
 }
 
-static String metadata_block_text(StringView source)
-{
-    auto start = source.find("==UserScript=="sv);
-    auto end = source.find("==/UserScript=="sv);
-    if (!start.has_value() || !end.has_value() || *end < *start)
-        return {};
-    auto line_start = source.substring_view(0, *start).find_last('\n').map([](auto index) { return index + 1; }).value_or(0);
-    auto line_end = source.find('\n', *end).value_or(source.length());
-    return MUST(String::from_utf8(source.substring_view(line_start, line_end - line_start)));
-}
-
 static StringView run_at_name(RunAt run_at)
 {
     switch (run_at) {
@@ -1037,7 +1026,8 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
                 dependency_urls.append(resource.url.serialize());
 
             size_t script_dependency_encoded_bytes = 0;
-            auto script_metadata_text = metadata_block_text(installation.source);
+            auto const& metadata_range = parsed.metadata_comment_range.value();
+            auto script_metadata_text = MUST(String::from_utf8(installation.source.bytes_as_string_view().substring_view(metadata_range.start, metadata_range.end - metadata_range.start)));
             Optional<size_t> script_gm_payload_estimate;
             auto dependency_snapshot = store.cached_dependencies_for_snapshot(dependency_urls, [&](ReadonlySpan<size_t> body_sizes) -> ErrorOr<bool> {
                 Vector<DependencySnapshotEntrySize> dependency_sizes;

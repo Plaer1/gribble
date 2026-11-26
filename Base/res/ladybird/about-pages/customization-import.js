@@ -66,16 +66,33 @@ function serializedValues(value, label) {
     return result;
 }
 
+function userscriptHeader(source) {
+    const line = source.match(/^[\t ]*\/\/[\t ]*==UserScript==([\s\S]*?)^[\t ]*\/\/[\t ]*==\/UserScript==/m);
+    const open = /^[\t ]*\/\*!?[\s*]*==UserScript==[\t ]*\r?$/m.exec(source);
+    if (open && (!line || open.index < line.index)) {
+        const start = open.index + open[0].length;
+        const close = source.indexOf("*/", start);
+        if (close !== -1) {
+            const body = source.slice(start, close);
+            const end = /(?:^|\n)[\t ]*\*?[\t ]*==\/UserScript==\s*$/.exec(body);
+            if (end)
+                return body.slice(0, end.index).replace(/^[\t ]*\*?[\t ]*/gm, "");
+        }
+    }
+    return line?.[1]?.replace(/^[\t ]*\/\/[\t ]*/gm, "") || "";
+}
+
 function vmNameUri(source) {
-    const header = source.match(/^[\t ]*\/\/\s*==UserScript==([\s\S]*?)^[\t ]*\/\/\s*==\/UserScript==/m)?.[1] || "";
-    const readDirective = name => header.match(new RegExp(`^[\\t ]*\\/\\/\\s*@${name}\\s+(.+?)\\s*$`, "mi"))?.[1]?.trim() || "";
+    const header = userscriptHeader(source);
+    const readDirective = name => header.match(new RegExp(`^@${name}[\\t ]+(.+?)\\s*$`, "mi"))?.[1]?.trim() || "";
     const raw = `${readDirective("namespace")}\n${readDirective("name")}\n`;
     return raw.replace(/[-\\/:*?"<>|%\s]/g, character => `-${character.charCodeAt(0).toString(16).padStart(2, "0")}`);
 }
 
 function sourceWarnings(source) {
     const warnings = [];
-    if (/^[\t ]*\/\/\s*@(require|resource)\s+/mi.test(source))
+    if (/^@(require|resource)[\t ]+/mi.test(userscriptHeader(source))
+        || /^[\t ]*\/\/\s*@(require|resource)\s+/mi.test(source))
         warnings.push("External @require/@resource files are not imported; the script is disabled until you review this dependency warning.");
     return warnings;
 }
