@@ -197,7 +197,7 @@ static ErrorOr<void> set_tab_pin_and_root_order(WebView::TabModel& model, WebVie
     }
     return {};
 }
-static constexpr auto TAB_CLOSE_BUTTON_POSITION = QTabBar::RightSide;
+
 #if defined(AK_OS_MACOS)
 // NB: AppKit puts the traffic lights 10 px in, so they move this far to sit NATIVE_MACOS_WINDOW_CONTROLS_INSET in.
 static constexpr int NATIVE_WINDOW_CONTROL_X_OFFSET = NATIVE_MACOS_WINDOW_CONTROLS_INSET - 10;
