@@ -11,6 +11,9 @@ const tabThumbnails = document.querySelector("#show-tab-thumbnails");
 const tabThumbnailHeight = document.querySelector("#tab-thumbnail-height");
 const showUnreadIndicators = document.querySelector("#show-unread-indicators");
 const unreadIndicatorStylePreview = document.querySelector("#unread-indicator-style-preview");
+const limitTabWidth = document.querySelector("#limit-tab-width");
+const maximumTabWidth = document.querySelector("#maximum-tab-width");
+const maximumTabWidthRange = document.querySelector("#maximum-tab-width-range");
 const tabBehaviorControls = [
     ["show-tab-close-button", "showTabCloseButton", "checked"],
     ["tab-inline-address-editing", "inlineAddressEditing", "checked"],
@@ -20,6 +23,9 @@ const tabBehaviorControls = [
     ["remove-tab-spacing-maximized", "removeTabSpacingMaximized", "checked"],
     ["tab-overflow-mode", "tabOverflowMode", "value"],
     ["active-tab-minimum-width", "activeTabMinimumWidth", "value"],
+    ["horizontal-tab-alignment", "horizontalTabAlignment", "value"],
+    ["limit-tab-width", "limitTabWidth", "checked"],
+    ["maximum-tab-width", "maximumTabWidth", "value"],
     ["compact-tab-style", "compactTabStyle", "checked"],
     ["stacking-enabled", "stackingEnabled", "checked"],
     ["stacking-drop-delay", "stackingDropDelayMs", "value"],
@@ -114,6 +120,8 @@ const loadSettings = settings => {
         if (control) control[property] = property === "checked" ? !!TAB_SETTINGS[key] : String(TAB_SETTINGS[key] ?? control.value);
     }
     syncPairedSetting("active-tab-minimum-width", "active-tab-minimum-width-range");
+    syncPairedSetting("maximum-tab-width", "maximum-tab-width-range");
+    updateTabWidthControls();
     syncPairedSetting("stacking-drop-delay", "stacking-drop-delay-range");
     tabThumbnailHeight.disabled = !tabThumbnails.checked;
     updateUnreadIndicatorPreview();
@@ -134,13 +142,19 @@ function saveTabSettings() {
     ladybird.sendMessage("setTabSettings", TAB_SETTINGS);
 }
 
+function updateTabWidthControls() {
+    maximumTabWidth.disabled = maximumTabWidthRange.disabled = !limitTabWidth.checked;
+}
+
+limitTabWidth.addEventListener("change", updateTabWidthControls);
+
 function syncPairedSetting(numberId, rangeId) {
     const number = document.querySelector(`#${numberId}`);
     const range = document.querySelector(`#${rangeId}`);
     if (number && range) range.value = number.value;
 }
 
-for (const [numberId, rangeId] of [["active-tab-minimum-width", "active-tab-minimum-width-range"], ["stacking-drop-delay", "stacking-drop-delay-range"]]) {
+for (const [numberId, rangeId] of [["active-tab-minimum-width", "active-tab-minimum-width-range"], ["maximum-tab-width", "maximum-tab-width-range"], ["stacking-drop-delay", "stacking-drop-delay-range"]]) {
     const number = document.querySelector(`#${numberId}`);
     const range = document.querySelector(`#${rangeId}`);
     if (!number || !range) continue;
@@ -159,6 +173,11 @@ for (const [id, key, property] of tabBehaviorControls) {
             const value = Number(control.value);
             if (id === "active-tab-minimum-width" && (!Number.isInteger(value) || value < 60 || value > 480)) {
                 control.setCustomValidity("Enter a whole number from 60 to 480 pixels.");
+                control.reportValidity();
+                return;
+            }
+            if (id === "maximum-tab-width" && (!Number.isInteger(value) || value < 72 || value > 1200)) {
+                control.setCustomValidity("Enter a whole number from 72 to 1200 pixels.");
                 control.reportValidity();
                 return;
             }
@@ -183,7 +202,7 @@ for (const [id, key, property] of tabBehaviorControls) {
                 return;
             }
             control.setCustomValidity("");
-            TAB_SETTINGS[key] = ["activeTabMinimumWidth", "stackingDropDelayMs", "confirmCloseTabThreshold", "inactiveTabDays", "tabThumbnailHeight"].includes(key) ? value : control.value;
+            TAB_SETTINGS[key] = ["activeTabMinimumWidth", "maximumTabWidth", "stackingDropDelayMs", "confirmCloseTabThreshold", "inactiveTabDays", "tabThumbnailHeight"].includes(key) ? value : control.value;
         }
         saveTabSettings();
     });

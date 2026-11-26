@@ -452,6 +452,10 @@ void TabStripView::set_presentation_options(PresentationOptions options)
 {
     options.active_tab_minimum_width = clamp(options.active_tab_minimum_width, 60, 480);
     options.preferred_horizontal_item_width = max(36, options.preferred_horizontal_item_width);
+    if (options.maximum_horizontal_item_width.has_value()) {
+        options.maximum_horizontal_item_width = max(72, options.maximum_horizontal_item_width.value());
+        options.preferred_horizontal_item_width = min(options.preferred_horizontal_item_width, options.maximum_horizontal_item_width.value());
+    }
     options.vertical_item_height = clamp(options.vertical_item_height, 24, 96);
     options.horizontal_row_height = clamp(options.horizontal_row_height, 24, 96);
     options.tab_thumbnail_height = clamp(options.tab_thumbnail_height, 24, 48);
@@ -468,6 +472,9 @@ void TabStripView::set_presentation_options(PresentationOptions options)
         && m_presentation_options.compact_tab_style == options.compact_tab_style
         && m_presentation_options.compact_tab_titles == options.compact_tab_titles
         && m_presentation_options.preferred_horizontal_item_width == options.preferred_horizontal_item_width
+        && m_presentation_options.maximum_horizontal_item_width == options.maximum_horizontal_item_width
+        && m_presentation_options.expand_horizontal_items == options.expand_horizontal_items
+        && m_presentation_options.horizontal_alignment == options.horizontal_alignment
         && m_presentation_options.vertical_item_height == options.vertical_item_height
         && m_presentation_options.horizontal_row_height == options.horizontal_row_height
         && m_presentation_options.align_next_close_button == options.align_next_close_button
@@ -958,6 +965,7 @@ void TabStripView::clear_close_alignment_state()
 {
     m_close_alignment_transient_offset = 0;
     m_close_alignment_frozen_base_extent.clear();
+    m_close_alignment_frozen_offset = 0;
     m_close_alignment_frozen_target_extent.clear();
     m_close_alignment_removed_index.clear();
     m_close_alignment_target_start.clear();
@@ -1199,18 +1207,27 @@ size_t TabStripView::horizontal_item_extent() const
 {
     if (m_close_alignment_geometry_frozen && m_close_alignment_frozen_base_extent.has_value())
         return m_close_alignment_frozen_base_extent.value();
-    auto preferred = static_cast<size_t>(max(36, m_presentation_options.preferred_horizontal_item_width));
-    if (m_presentation_options.overflow_mode == OverflowMode::FixedWidthScroll || m_projection.is_empty())
-        return preferred;
-    auto available = static_cast<size_t>(max(0, viewport()->width()));
-    if (available == 0)
+    auto preferred = static_cast<size_t>(m_presentation_options.preferred_horizontal_item_width);
+    auto available = viewport_extent();
+    if (m_projection.is_empty() || available == 0)
         return preferred;
     auto fit_width = available / m_projection.size();
+    if (m_presentation_options.overflow_mode == OverflowMode::FixedWidthScroll)
+        return m_presentation_options.expand_horizontal_items ? max(preferred, fit_width) : preferred;
     constexpr size_t minimum_width_with_always_visible_close = 72;
     auto minimum_unselected_width = m_presentation_options.show_close_button && m_presentation_options.close_button_policy == CloseButtonPolicy::Always
         ? minimum_width_with_always_visible_close
         : 36;
-    return max(minimum_unselected_width, min(preferred, fit_width));
+    auto width = m_presentation_options.expand_horizontal_items ? fit_width : min(preferred, fit_width);
+    return max(minimum_unselected_width, width);
+}
+
+size_t TabStripView::active_horizontal_extent(size_t base) const
+{
+    auto minimum = m_presentation_options.active_tab_minimum_width;
+    if (m_presentation_options.maximum_horizontal_item_width.has_value())
+        minimum = min(minimum, m_presentation_options.maximum_horizontal_item_width.value());
+    return max(base, static_cast<size_t>(minimum));
 }
 
 Optional<size_t> TabStripView::projected_horizontal_index(Optional<WebView::ModelItemId> const& item) const
@@ -1252,15 +1269,34 @@ size_t TabStripView::horizontal_item_extent_at(size_t index) const
     if (m_close_alignment_geometry_frozen) {
         auto item = m_projection[index].id;
         if (m_close_alignment_preclose_selected == item || m_close_alignment_preclose_hovered == item)
-            return max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width));
+            return active_horizontal_extent(base);
         return base;
     }
     if (!horizontal_item_is_active(index))
         return base;
-    return max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width));
+    return active_horizontal_extent(base);
+}
+
+size_t TabStripView::horizontal_alignment_offset() const
+{
+    if (m_close_alignment_geometry_frozen)
+        return m_close_alignment_frozen_offset;
+    if (m_presentation_options.horizontal_alignment == WebView::HorizontalTabAlignment::Left)
+        return 0;
+    auto available = viewport_extent();
+    auto extent = projection_content_extent();
+    if (extent >= available)
+        return 0;
+    auto slack = available - extent;
+    return m_presentation_options.horizontal_alignment == WebView::HorizontalTabAlignment::Center ? slack / 2 : slack;
 }
 
 size_t TabStripView::horizontal_item_start(size_t index) const
+{
+    return unaligned_horizontal_item_start(index) + horizontal_alignment_offset();
+}
+
+size_t TabStripView::unaligned_horizontal_item_start(size_t index) const
 {
     auto base = horizontal_item_extent();
     auto start = index * base;
@@ -1271,7 +1307,7 @@ size_t TabStripView::horizontal_item_start(size_t index) const
             return;
         auto active_index = projected_horizontal_index(item);
         if (active_index.has_value() && active_index.value() < index)
-            start += max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width)) - base;
+            start += active_horizontal_extent(base) - base;
     };
     add_active_width(selected_for_geometry);
     if (projected_horizontal_index(hovered_for_geometry) != projected_horizontal_index(selected_for_geometry))
@@ -1345,11 +1381,14 @@ size_t TabStripView::projection_content_extent() const
 {
     if (m_axis != Axis::Horizontal)
         return m_projection.size() * static_cast<size_t>(m_presentation_options.vertical_item_height);
+    if (!m_close_alignment_geometry_frozen)
+        return unaligned_horizontal_item_start(m_projection.size());
+
     auto base = horizontal_item_extent();
     auto extent = m_projection.size() * base;
     for (size_t index = 0; index < m_projection.size(); ++index)
         extent += horizontal_item_extent_at(index) - base;
-    return extent;
+    return extent + m_close_alignment_frozen_offset;
 }
 
 size_t TabStripView::preferred_projection_content_extent() const
@@ -1357,13 +1396,13 @@ size_t TabStripView::preferred_projection_content_extent() const
     if (m_axis != Axis::Horizontal)
         return projection_content_extent();
 
-    auto base = static_cast<size_t>(max(36, m_presentation_options.preferred_horizontal_item_width));
+    auto base = static_cast<size_t>(m_presentation_options.preferred_horizontal_item_width);
     auto extent = m_projection.size() * base;
     auto add_active_extra = [&](Optional<WebView::ModelItemId> const& item) {
         auto active_index = projected_horizontal_index(item);
         if (!active_index.has_value())
             return;
-        auto active_width = max(base, static_cast<size_t>(m_presentation_options.active_tab_minimum_width));
+        auto active_width = active_horizontal_extent(base);
         extent += active_width - base;
     };
     add_active_extra(m_selected);
@@ -1837,8 +1876,24 @@ void TabStripView::set_trailing_action_button(QToolButton* button)
     update_trailing_action_button_geometry();
 }
 
+int TabStripView::visible_horizontal_content_end() const
+{
+    if (m_axis != Axis::Horizontal || m_projection.is_empty())
+        return 0;
+    auto last_index = m_projection.size() - 1;
+    auto logical_end = horizontal_item_start(last_index) + horizontal_item_extent_at(last_index);
+    auto bounded_end = static_cast<int>(min(logical_end, static_cast<size_t>(NumericLimits<int>::max())));
+    return clamp(bounded_end - horizontalScrollBar()->value() - m_close_alignment_transient_offset, 0, viewport()->width());
+}
+
 void TabStripView::update_trailing_action_button_geometry()
 {
+    auto content_end = visible_horizontal_content_end();
+    if (content_end != m_last_visible_horizontal_content_end) {
+        m_last_visible_horizontal_content_end = content_end;
+        if (m_on_horizontal_content_end_changed)
+            m_on_horizontal_content_end_changed();
+    }
     if (!m_trailing_action_button)
         return;
     auto* button = m_trailing_action_button.data();
@@ -1846,15 +1901,7 @@ void TabStripView::update_trailing_action_button_geometry()
     constexpr int gap_after_last_item = 7;
     auto viewport_geometry = viewport()->geometry();
     auto reserved_edge = viewport_geometry.right() + 1;
-    int content_end = 0;
-    if (m_axis == Axis::Horizontal && !m_projection.is_empty()) {
-        auto last_index = m_projection.size() - 1;
-        auto logical_end = horizontal_item_start(last_index) + horizontal_item_extent_at(last_index);
-        auto bounded_end = static_cast<int>(min(logical_end, static_cast<size_t>(NumericLimits<int>::max())));
-        content_end = max(0, bounded_end - horizontalScrollBar()->value());
-    }
-    auto visible_content_end = min(content_end, viewport_geometry.width());
-    auto x_after_content = viewport_geometry.left() + visible_content_end + gap_after_last_item;
+    auto x_after_content = viewport_geometry.left() + content_end + gap_after_last_item;
     auto x = min(x_after_content, reserved_edge);
     x = min(x, width() - frameWidth() - button->width());
     auto y = max(frameWidth(), (height() - button->height()) / 2);
@@ -2172,8 +2219,9 @@ void TabStripView::mouseReleaseEvent(QMouseEvent* event)
                         m_close_alignment_frozen_base_extent = horizontal_item_extent();
                     m_close_alignment_frozen_target_extent = horizontal_item_extent_at(index.value());
                     m_close_alignment_removed_index = index.value();
-                    m_close_alignment_target_start = horizontal_item_start(index.value());
+                    m_close_alignment_target_start = unaligned_horizontal_item_start(index.value());
                     if (!m_close_alignment_geometry_frozen) {
+                        m_close_alignment_frozen_offset = horizontal_alignment_offset();
                         m_close_alignment_preclose_selected = m_selected;
                         m_close_alignment_preclose_hovered = m_hovered;
                     }

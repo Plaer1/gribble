@@ -2295,6 +2295,18 @@
                             <div class="paired-setting-controls"><input id="active-tab-minimum-width-range" type="range" min="60" max="480" step="1" aria-label="Minimum active tab width slider" /><input id="active-tab-minimum-width" type="number" min="60" max="480" step="1" /></div>
                         </div>
                         <div class="card-group inline-container">
+                            <label for="horizontal-tab-alignment">Horizontal tab alignment</label>
+                            <select id="horizontal-tab-alignment"><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="limit-tab-width">Limit horizontal tab width<p class="description">Turn off to let tabs fill available space.</p></label>
+                            <input id="limit-tab-width" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="maximum-tab-width">Maximum tab width (px)</label>
+                            <div class="paired-setting-controls"><input id="maximum-tab-width-range" type="range" min="72" max="1200" step="1" aria-label="Maximum tab width slider" /><input id="maximum-tab-width" type="number" min="72" max="1200" step="1" /></div>
+                        </div>
+                        <div class="card-group inline-container">
                             <label for="compact-tab-style">Use compact tabs</label>
                             <input id="compact-tab-style" type="checkbox" switch />
                         </div>

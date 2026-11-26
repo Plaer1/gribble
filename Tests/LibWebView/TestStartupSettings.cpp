@@ -1193,6 +1193,35 @@ TEST_CASE(tab_state_settings_reject_unknown_enums_and_bound_inactive_age)
     EXPECT_EQ(parsed.inactive_tab_days, 3650);
 }
 
+TEST_CASE(horizontal_tab_layout_settings_are_bounded_and_persisted)
+{
+    JsonObject input;
+    input.set("limitTabWidth"sv, false);
+    input.set("maximumTabWidth"sv, 240);
+    input.set("horizontalTabAlignment"sv, "right"sv);
+    auto parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
+    EXPECT(!parsed.limit_tab_width);
+    EXPECT_EQ(parsed.maximum_tab_width, 240);
+    EXPECT_EQ(parsed.horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
+
+    remove_settings_file();
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        settings.set_tab_settings(parsed);
+    }
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT(!reloaded.tab_settings().limit_tab_width);
+    EXPECT_EQ(reloaded.tab_settings().maximum_tab_width, 240);
+    EXPECT_EQ(reloaded.tab_settings().horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
+    remove_settings_file();
+
+    input.set("maximumTabWidth"sv, 2000);
+    input.set("horizontalTabAlignment"sv, "invalid"sv);
+    parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
+    EXPECT_EQ(parsed.maximum_tab_width, 1200);
+    EXPECT_EQ(parsed.horizontal_tab_alignment, WebView::HorizontalTabAlignment::Left);
+}
+
 TEST_CASE(tab_audio_policy_suppression_respects_manual_mute_and_audibility)
 {
     WebView::TabSettings settings;

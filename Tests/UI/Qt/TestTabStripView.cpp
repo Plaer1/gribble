@@ -575,6 +575,65 @@ TEST_CASE(preferred_horizontal_extent_does_not_feedback_from_the_viewport)
     EXPECT_EQ(view.preferred_projection_content_extent(), preferred_extent);
 }
 
+TEST_CASE(horizontal_width_limit_and_alignment_share_paint_and_hit_geometry)
+{
+    using Ladybird::TabStripView;
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "One"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+        { .id = 2, .window_id = 1, .title = "Two"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+    }));
+
+    TabStripView view(model, 1);
+    view.set_projection(TabStripView::Axis::Horizontal, {}, false);
+    view.resize(800, 36);
+    view.show();
+    auto first = ModelItemId::tab(1);
+    view.set_selected(first);
+    QApplication::processEvents();
+
+    TabStripView::PresentationOptions options;
+    options.active_tab_minimum_width = 300;
+    options.maximum_horizontal_item_width = 120;
+    auto available = view.viewport()->width();
+    for (auto alignment : { HorizontalTabAlignment::Left, HorizontalTabAlignment::Center, HorizontalTabAlignment::Right }) {
+        options.horizontal_alignment = alignment;
+        view.set_presentation_options(options);
+        auto first_rect = view.item_rect_global(first);
+        ASSERT(first_rect.has_value());
+        auto slack = available - 240;
+        auto offset = alignment == HorizontalTabAlignment::Left ? 0 : alignment == HorizontalTabAlignment::Center ? slack / 2 : slack;
+
+        EXPECT_EQ(first_rect->width(), 120);
+        EXPECT_EQ(view.viewport()->mapFromGlobal(first_rect->topLeft()).x(), offset);
+        EXPECT_EQ(view.visible_horizontal_content_end(), offset + 240);
+        EXPECT_EQ(view.horizontalScrollBar()->maximum(), 0);
+        EXPECT(view.item_at_global(first_rect->center()) == Optional<ModelItemId> { first });
+        if (offset > 0)
+            EXPECT(!view.item_at_global(QPoint(first_rect->left() - 1, first_rect->center().y())).has_value());
+    }
+
+    options.active_tab_minimum_width = 60;
+    options.maximum_horizontal_item_width.clear();
+    options.expand_horizontal_items = true;
+    view.set_presentation_options(options);
+    auto expanded_rect = view.item_rect_global(first);
+    ASSERT(expanded_rect.has_value());
+    EXPECT_EQ(expanded_rect->width(), available / 2);
+    EXPECT_EQ(view.visible_horizontal_content_end(), available);
+
+    options.maximum_horizontal_item_width = 120;
+    options.expand_horizontal_items = false;
+    options.overflow_mode = TabStripView::OverflowMode::FixedWidthScroll;
+    view.set_presentation_options(options);
+    view.resize(200, 36);
+    QApplication::processEvents();
+    EXPECT(view.horizontalScrollBar()->maximum() > 0);
+    auto overflow_rect = view.item_rect_global(first);
+    ASSERT(overflow_rect.has_value());
+    EXPECT_EQ(view.viewport()->mapFromGlobal(overflow_rect->topLeft()).x(), 0);
+}
+
 TEST_CASE(close_alignment_keeps_next_close_target_under_pointer_without_overflow)
 {
     TabModel model;

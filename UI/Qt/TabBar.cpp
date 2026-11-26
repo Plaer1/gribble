@@ -4182,6 +4182,9 @@ ErrorOr<void> TabWidget::bind_stack_model(WebView::TabModel& model, WebView::Ses
     m_stack_window_id = window_id;
     m_tab_stack_strip = new TabStackStrip(model, window_id, this);
     m_tab_stack_strip->primary_strip().installEventFilter(this);
+    m_tab_stack_strip->primary_strip().set_on_horizontal_content_end_changed([this] {
+        place_horizontal_new_tab_button();
+    });
     m_tab_stack_strip->apply_chrome_palette(tab_stack_strip_palette(Theme::chrome_palette(*this)));
 
     // This model-backed window displays TabStackStrip instead of QTabBar. Keep native close controls on the
@@ -5015,6 +5018,9 @@ void TabWidget::set_tab_presentation_options(TabStripView::PresentationOptions o
         || previous.overflow_mode != options.overflow_mode
         || previous.active_tab_minimum_width != options.active_tab_minimum_width
         || previous.preferred_horizontal_item_width != options.preferred_horizontal_item_width
+        || previous.maximum_horizontal_item_width != options.maximum_horizontal_item_width
+        || previous.expand_horizontal_items != options.expand_horizontal_items
+        || previous.horizontal_alignment != options.horizontal_alignment
         || previous.vertical_item_height != options.vertical_item_height
         || previous.horizontal_row_height != options.horizontal_row_height;
     m_tab_stack_strip->set_presentation_options(options);
@@ -6088,17 +6094,19 @@ void TabWidget::rebuild_layout_for_horizontal_tabs()
 
 void TabWidget::place_horizontal_new_tab_button()
 {
-    if (m_tab_bar->tab_layout() != TabLayout::Horizontal)
+    if (!m_new_tab_button || !m_tab_bar_row || m_tab_bar->tab_layout() != TabLayout::Horizontal)
         return;
 
     // The button is centered on the middle of the tabs, like everything else on the strip.
     auto* horizontal_tabs_widget = m_tab_stack_strip ? static_cast<QWidget*>(&m_tab_stack_strip->primary_strip()) : static_cast<QWidget*>(m_tab_bar);
+    if (!m_tab_bar_row->isAncestorOf(horizontal_tabs_widget))
+        return;
     auto tab_bar_geometry = QRect(horizontal_tabs_widget->mapTo(m_tab_bar_row, QPoint {}), horizontal_tabs_widget->size());
     // NB: While tabs open and close, the button follows the end of the tabs, rather than the end of the tab bar. The bar
     //     already grows to hold tabs that end beyond where they settle (see update_tab_layout()).
     auto horizontal_end_offset = m_tab_stack_strip ? 0 : m_tab_bar->horizontal_tabs_end_offset();
-    auto x = m_tab_bar->tab_layout() == TabLayout::Horizontal && m_tab_stack_strip
-        ? tab_bar_geometry.left() + min(static_cast<int>(m_tab_stack_strip->primary_strip().preferred_projection_content_extent()), max(0, tab_bar_geometry.width() - HORIZONTAL_TAB_END_ROOM)) + HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_GAP
+    auto x = m_tab_stack_strip
+        ? m_tab_stack_strip->primary_strip().viewport()->mapTo(m_tab_bar_row, QPoint(m_tab_stack_strip->primary_strip().visible_horizontal_content_end(), 0)).x() + HORIZONTAL_NEW_TAB_BUTTON_GAP
         : tab_bar_geometry.right() + 1 - HORIZONTAL_TAB_END_ROOM + HORIZONTAL_NEW_TAB_BUTTON_GAP + min(0, horizontal_end_offset);
     // NB: The buttons are centered on the tabs' cards, which the strip's line runs through.
     auto tabs_height = m_tab_stack_strip ? m_tab_stack_strip->primary_strip().height() : horizontal_tab_height(*m_tab_bar);
@@ -6881,21 +6889,17 @@ void TabWidget::update_tab_layout()
 
     m_tab_bar->set_available_width(available_for_tabs);
 
-    auto tabs_width = m_tab_stack_strip
-        ? static_cast<int>(m_tab_stack_strip->primary_strip().preferred_projection_content_extent()) + (2 * HORIZONTAL_TAB_END_ROOM)
-        : (pinned_count * HORIZONTAL_PINNED_TAB_WIDTH) + ((m_tab_bar->count() - pinned_count) * HORIZONTAL_TAB_MAX_WIDTH) + (2 * HORIZONTAL_TAB_END_ROOM);
-    auto tab_bar_width = m_tab_stack_strip
-        ? max(0, available_for_tabs - new_tab_button_room)
-        : min(max(0, available_for_tabs), tabs_width + max(0, m_tab_bar->horizontal_tabs_end_offset()));
     if (m_tab_stack_strip) {
         m_tab_stack_strip->setMinimumWidth(0);
         m_tab_stack_strip->setMaximumWidth(QWIDGETSIZE_MAX);
         m_tab_stack_strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         // The virtual primary view also owns drop hit-testing in the row's unused trailing area.
         // Its paint/layout extent remains content-sized, so the new-tab button can follow the last card.
-        m_tab_stack_strip->set_primary_width(tab_bar_width);
+        m_tab_stack_strip->set_primary_width(max(0, available_for_tabs - new_tab_button_room));
     } else {
-        m_tab_bar->setFixedWidth(max(0, tab_bar_width));
+        auto tabs_width = (pinned_count * HORIZONTAL_PINNED_TAB_WIDTH) + ((m_tab_bar->count() - pinned_count) * HORIZONTAL_TAB_MAX_WIDTH) + (2 * HORIZONTAL_TAB_END_ROOM);
+        auto tab_bar_width = min(max(0, available_for_tabs), tabs_width + max(0, m_tab_bar->horizontal_tabs_end_offset()));
+        m_tab_bar->setFixedWidth(tab_bar_width);
     }
     place_horizontal_new_tab_button();
 }

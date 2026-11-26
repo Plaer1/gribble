@@ -9050,9 +9050,15 @@ void BrowserWindow::apply_tab_presentation_settings()
         ? TabStripView::OverflowMode::FixedWidthScroll
         : TabStripView::OverflowMode::ShrinkThenScroll;
     options.active_tab_minimum_width = settings.active_tab_minimum_width;
+    options.maximum_horizontal_item_width = settings.limit_tab_width ? Optional<int> { settings.maximum_tab_width } : Optional<int> {};
+    options.expand_horizontal_items = !settings.limit_tab_width;
+    options.horizontal_alignment = settings.horizontal_tab_alignment;
     options.compact_tab_style = settings.compact_tab_style;
     options.compact_tab_titles = ChromeStyle::compact_tab_titles_enabled();
-    options.preferred_horizontal_item_width = ChromeStyle::density_metric(settings.compact_tab_style ? 156 : 184, settings.compact_tab_style ? 140 : 164);
+    constexpr int default_tab_width = 184;
+    options.preferred_horizontal_item_width = ChromeStyle::density_metric(settings.compact_tab_style ? 156 : default_tab_width, settings.compact_tab_style ? 140 : 164);
+    if (settings.limit_tab_width)
+        options.preferred_horizontal_item_width = options.preferred_horizontal_item_width * settings.maximum_tab_width / default_tab_width;
     auto strip_font_height = QFontMetrics(m_tabs_container->font()).height();
     options.horizontal_row_height = max(ChromeStyle::density_metric(36, 32), strip_font_height + 8);
     options.vertical_item_height = max(ChromeStyle::density_metric(32, 28), strip_font_height + 8);

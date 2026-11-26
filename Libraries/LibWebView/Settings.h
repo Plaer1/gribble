@@ -163,6 +163,12 @@ enum class CloseTabActivationPolicy : u8 {
     LeftInTabOrder,
 };
 
+enum class HorizontalTabAlignment : u8 {
+    Left,
+    Center,
+    Right,
+};
+
 enum class TabOverflowMode : u8 {
     ShrinkThenScroll,
     FixedWidthScroll,
@@ -231,6 +237,9 @@ struct TabSettings {
     TabCloseButtonSide tab_close_button_side { TabCloseButtonSide::Right };
     TabOverflowMode tab_overflow_mode { TabOverflowMode::ShrinkThenScroll };
     u16 active_tab_minimum_width { 60 };
+    bool limit_tab_width { true };
+    u16 maximum_tab_width { 184 };
+    HorizontalTabAlignment horizontal_tab_alignment { HorizontalTabAlignment::Left };
     bool compact_tab_style { false };
     bool stacking_enabled { true };
     u16 stacking_drop_delay_ms { 450 };

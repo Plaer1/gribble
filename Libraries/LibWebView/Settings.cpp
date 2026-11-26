@@ -264,6 +264,9 @@ static constexpr auto TAB_CLOSE_BUTTON_POLICY_KEY = "tabCloseButtonPolicy"sv;
 static constexpr auto TAB_CLOSE_BUTTON_SIDE_KEY = "tabCloseButtonSide"sv;
 static constexpr auto TAB_OVERFLOW_MODE_KEY = "tabOverflowMode"sv;
 static constexpr auto ACTIVE_TAB_MINIMUM_WIDTH_KEY = "activeTabMinimumWidth"sv;
+static constexpr auto LIMIT_TAB_WIDTH_KEY = "limitTabWidth"sv;
+static constexpr auto MAXIMUM_TAB_WIDTH_KEY = "maximumTabWidth"sv;
+static constexpr auto HORIZONTAL_TAB_ALIGNMENT_KEY = "horizontalTabAlignment"sv;
 static constexpr auto COMPACT_TAB_STYLE_KEY = "compactTabStyle"sv;
 static constexpr auto STACKING_ENABLED_KEY = "stackingEnabled"sv;
 static constexpr auto STACKING_DROP_DELAY_MS_KEY = "stackingDropDelayMs"sv;
@@ -1008,6 +1011,30 @@ static constexpr StringView leaf_double_click_action_to_string(LeafDoubleClickAc
     VERIFY_NOT_REACHED();
 }
 
+static constexpr Optional<HorizontalTabAlignment> horizontal_tab_alignment_from_string(StringView value)
+{
+    if (value == "left"sv)
+        return HorizontalTabAlignment::Left;
+    if (value == "center"sv)
+        return HorizontalTabAlignment::Center;
+    if (value == "right"sv)
+        return HorizontalTabAlignment::Right;
+    return {};
+}
+
+static constexpr StringView horizontal_tab_alignment_to_string(HorizontalTabAlignment value)
+{
+    switch (value) {
+    case HorizontalTabAlignment::Left:
+        return "left"sv;
+    case HorizontalTabAlignment::Center:
+        return "center"sv;
+    case HorizontalTabAlignment::Right:
+        return "right"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static constexpr Optional<TabOverflowMode> tab_overflow_mode_from_string(StringView value)
 {
     if (value == "shrink-then-scroll"sv) return TabOverflowMode::ShrinkThenScroll;
@@ -1153,6 +1180,7 @@ static void normalize_tab_settings(TabSettings& tabs, TabSettings const& previou
     }
 
     tabs.active_tab_minimum_width = clamp(tabs.active_tab_minimum_width, static_cast<u16>(60), static_cast<u16>(480));
+    tabs.maximum_tab_width = clamp(tabs.maximum_tab_width, static_cast<u16>(72), static_cast<u16>(1200));
     tabs.stacking_drop_delay_ms = clamp(tabs.stacking_drop_delay_ms, static_cast<u16>(100), static_cast<u16>(2000));
     tabs.confirm_close_tab_threshold = clamp(tabs.confirm_close_tab_threshold, static_cast<u16>(1), static_cast<u16>(9999));
     if (tabs.everything_in_sidebar) {
@@ -2135,6 +2163,9 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(TAB_CLOSE_BUTTON_SIDE_KEY, tab_close_button_side_to_string(m_tab_settings.tab_close_button_side));
     tab_settings.set(TAB_OVERFLOW_MODE_KEY, tab_overflow_mode_to_string(m_tab_settings.tab_overflow_mode));
     tab_settings.set(ACTIVE_TAB_MINIMUM_WIDTH_KEY, m_tab_settings.active_tab_minimum_width);
+    tab_settings.set(LIMIT_TAB_WIDTH_KEY, m_tab_settings.limit_tab_width);
+    tab_settings.set(MAXIMUM_TAB_WIDTH_KEY, m_tab_settings.maximum_tab_width);
+    tab_settings.set(HORIZONTAL_TAB_ALIGNMENT_KEY, horizontal_tab_alignment_to_string(m_tab_settings.horizontal_tab_alignment));
     tab_settings.set(COMPACT_TAB_STYLE_KEY, m_tab_settings.compact_tab_style);
     tab_settings.set(STACKING_ENABLED_KEY, m_tab_settings.stacking_enabled);
     tab_settings.set(STACKING_DROP_DELAY_MS_KEY, m_tab_settings.stacking_drop_delay_ms);
@@ -2895,6 +2926,14 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
     }
     if (auto width = settings.as_object().get_integer<u16>(ACTIVE_TAB_MINIMUM_WIDTH_KEY); width.has_value())
         tab_settings.active_tab_minimum_width = clamp(*width, static_cast<u16>(60), static_cast<u16>(480));
+    if (auto enabled = settings.as_object().get_bool(LIMIT_TAB_WIDTH_KEY); enabled.has_value())
+        tab_settings.limit_tab_width = *enabled;
+    if (auto width = settings.as_object().get_integer<u16>(MAXIMUM_TAB_WIDTH_KEY); width.has_value())
+        tab_settings.maximum_tab_width = *width;
+    if (auto alignment = settings.as_object().get_string(HORIZONTAL_TAB_ALIGNMENT_KEY); alignment.has_value()) {
+        if (auto parsed = horizontal_tab_alignment_from_string(*alignment); parsed.has_value())
+            tab_settings.horizontal_tab_alignment = *parsed;
+    }
     if (auto compact = settings.as_object().get_bool(COMPACT_TAB_STYLE_KEY); compact.has_value())
         tab_settings.compact_tab_style = *compact;
     if (auto stacking = settings.as_object().get_bool(STACKING_ENABLED_KEY); stacking.has_value())

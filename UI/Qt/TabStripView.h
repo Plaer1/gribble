@@ -78,6 +78,9 @@ public:
         bool compact_tab_style { false };
         bool compact_tab_titles { false };
         int preferred_horizontal_item_width { 184 };
+        Optional<int> maximum_horizontal_item_width {};
+        bool expand_horizontal_items { false };
+        WebView::HorizontalTabAlignment horizontal_alignment { WebView::HorizontalTabAlignment::Left };
         int vertical_item_height { 32 };
         int horizontal_row_height { 36 };
         bool align_next_close_button { true };
@@ -170,6 +173,8 @@ public:
     size_t projection_content_extent() const;
     // Width the projection would request before viewport fitting; used by its owner to avoid a self-limiting viewport.
     size_t preferred_projection_content_extent() const;
+    int visible_horizontal_content_end() const;
+    void set_on_horizontal_content_end_changed(GeometryChangeCallback callback) { m_on_horizontal_content_end_changed = AK::move(callback); }
     void set_horizontal_tabs_at_bottom(bool value)
     {
         m_horizontal_tabs_at_bottom = value;
@@ -288,6 +293,9 @@ private:
     void discard_close_alignment();
     void align_next_close_target(QPoint global_position);
     size_t horizontal_item_extent() const;
+    size_t active_horizontal_extent(size_t base) const;
+    size_t horizontal_alignment_offset() const;
+    size_t unaligned_horizontal_item_start(size_t index) const;
     size_t horizontal_item_extent_at(size_t index) const;
     size_t horizontal_item_start(size_t index) const;
     bool horizontal_item_is_active(size_t index) const;
@@ -322,6 +330,7 @@ private:
     Optional<int> m_close_alignment_original_scroll_value;
     int m_close_alignment_transient_offset { 0 };
     Optional<size_t> m_close_alignment_frozen_base_extent;
+    size_t m_close_alignment_frozen_offset { 0 };
     Optional<size_t> m_close_alignment_frozen_target_extent;
     Optional<size_t> m_close_alignment_removed_index;
     Optional<size_t> m_close_alignment_target_start;
@@ -351,6 +360,8 @@ private:
     DoubleClickCallback m_on_leaf_double_clicked;
     PlainLeafClickCallback m_on_plain_leaf_clicked;
     GeometryChangeCallback m_on_geometry_changed;
+    GeometryChangeCallback m_on_horizontal_content_end_changed;
+    int m_last_visible_horizontal_content_end { 0 };
     ContextCallback m_on_context_requested;
     ReorderCallback m_on_reorder_requested;
     ItemCallback m_on_close_requested;
