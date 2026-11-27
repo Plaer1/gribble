@@ -1196,7 +1196,6 @@ TEST_CASE(tab_state_settings_reject_unknown_enums_and_bound_inactive_age)
 TEST_CASE(horizontal_tab_layout_settings_are_bounded_and_persisted)
 {
     JsonObject input;
-    input.set("limitTabWidth"sv, false);
     input.set("maximumTabWidth"sv, 240);
     input.set("horizontalTabAlignment"sv, "right"sv);
     auto parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
@@ -1204,13 +1203,17 @@ TEST_CASE(horizontal_tab_layout_settings_are_bounded_and_persisted)
     EXPECT_EQ(parsed.maximum_tab_width, 240);
     EXPECT_EQ(parsed.horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
 
+    input.set("limitTabWidth"sv, true);
+    parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
+    EXPECT(parsed.limit_tab_width);
+
     remove_settings_file();
     {
         auto settings = WebView::Settings::create(settings_path());
         settings.set_tab_settings(parsed);
     }
     auto reloaded = WebView::Settings::create(settings_path());
-    EXPECT(!reloaded.tab_settings().limit_tab_width);
+    EXPECT(reloaded.tab_settings().limit_tab_width);
     EXPECT_EQ(reloaded.tab_settings().maximum_tab_width, 240);
     EXPECT_EQ(reloaded.tab_settings().horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
     remove_settings_file();

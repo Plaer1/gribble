@@ -237,7 +237,7 @@ struct TabSettings {
     TabCloseButtonSide tab_close_button_side { TabCloseButtonSide::Right };
     TabOverflowMode tab_overflow_mode { TabOverflowMode::ShrinkThenScroll };
     u16 active_tab_minimum_width { 60 };
-    bool limit_tab_width { true };
+    bool limit_tab_width { false };
     u16 maximum_tab_width { 184 };
     HorizontalTabAlignment horizontal_tab_alignment { HorizontalTabAlignment::Left };
     bool compact_tab_style { false };
