@@ -426,6 +426,7 @@ function updateAccount(state, reloadView = true) {
     const available = Boolean(account.authenticated || account.fixture);
     const canSignIn = account.available === true && !available;
     const restoring = account.state === "restoring";
+    const signingIn = account.state === "signingIn";
     byId("sign-in-panel").hidden = !canSignIn;
     byId("disconnect").hidden = !account.authenticated || account.fixture;
     byId("settings-sign-in").hidden = available || account.available !== true || account.fixture;
@@ -436,6 +437,12 @@ function updateAccount(state, reloadView = true) {
     byId("sign-in").textContent = restoring ? "Restoring…" : account.busy ? "Signing in…" : actionLabel;
     byId("settings-sign-in").textContent = restoring ? "Restoring…" : account.busy ? "Signing in…" : actionLabel;
     byId("settings-sign-in").disabled = !canSignIn || restoring || Boolean(account.busy);
+    for (const id of ["sign-in-external", "settings-sign-in-external"]) {
+        byId(id).hidden = !canSignIn || signingIn;
+        byId(id).disabled = Boolean(account.busy);
+    }
+    for (const id of ["cancel-sign-in", "settings-cancel-sign-in"])
+        byId(id).hidden = !signingIn;
     byId("sign-in-panel").setAttribute("aria-busy", restoring || account.busy ? "true" : "false");
     byId("save-connection").disabled = account.available !== true || restoring || Boolean(account.busy);
     if (typeof state.clientId === "string" && document.activeElement !== byId("client-id"))
@@ -452,8 +459,8 @@ function updateAccount(state, reloadView = true) {
     if (document.activeElement !== byId("protect-secret"))
         byId("protect-secret").checked = state.protectClientSecret !== false;
 
-    const signInMessage = restoring ? "Checking your saved session…" : account.busy
-        ? "Complete sign-in in the TIDAL tab."
+    const signInMessage = restoring ? "Checking your saved session…" : signingIn
+        ? account.signInInDefaultBrowser ? "Complete sign-in in your default browser." : "Complete sign-in in the TIDAL tab."
         : "Sign in to search the catalog and use your library.";
     const accountMessage = account.message || (account.fixture ? "Local music fixture" : available
         ? account.remembered ? "Connected to TIDAL. Sign-in is saved." : "Connected to TIDAL."
@@ -548,12 +555,12 @@ function sanitizePasted(field) {
 sanitizePasted(byId("client-id"));
 sanitizePasted(byId("client-secret"));
 sanitizePasted(byId("redirect-uri"));
-async function startSignIn(statusId, button) {
-    const retryRestore = account.canRetryRestore === true;
+async function startSignIn(statusId, button, defaultBrowser = false) {
+    const retryRestore = !defaultBrowser && account.canRetryRestore === true;
     button.disabled = true;
     setStatus(statusId, retryRestore ? "Checking your saved session…" : "Opening TIDAL sign-in…");
     try {
-        updateAccount(await request(retryRestore ? "retryRestore" : "signIn"));
+        updateAccount(await request(retryRestore ? "retryRestore" : "signIn", { defaultBrowser }));
     } catch (error) {
         setStatus(statusId, error.message, true);
     } finally {
@@ -562,6 +569,20 @@ async function startSignIn(statusId, button) {
 }
 byId("sign-in").addEventListener("click", () => startSignIn("sign-in-status", byId("sign-in")));
 byId("settings-sign-in").addEventListener("click", () => startSignIn("account-status", byId("settings-sign-in")));
+for (const [signInId, cancelId, statusId] of [
+    ["sign-in-external", "cancel-sign-in", "sign-in-status"],
+    ["settings-sign-in-external", "settings-cancel-sign-in", "account-status"],
+]) {
+    const externalButton = byId(signInId);
+    externalButton.addEventListener("click", () => startSignIn(statusId, externalButton, true));
+    byId(cancelId).addEventListener("click", async () => {
+        try {
+            updateAccount(await request("cancelSignIn"));
+        } catch (error) {
+            setStatus(statusId, error.message, true);
+        }
+    });
+}
 byId("disconnect").addEventListener("click", async () => {
     try {
         updateAccount(await request("disconnect"));

@@ -9,6 +9,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <QApplication>
 #include <QCoreApplication>
+#include <QDesktopServices>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
@@ -108,6 +109,8 @@ public:
 
         connect(&m_provider, &TidalProvider::accountChanged, this, [this](QJsonObject status) {
             auto const state = status.value(u"state"_s).toString();
+            if (state != u"signingIn")
+                m_sign_in_owner.clear();
             if (state != u"ready" && state != u"refreshing") {
                 stop();
                 cancel_requests();
@@ -118,6 +121,11 @@ public:
             if (url.scheme() != u"https" || url.host() != u"login.tidal.com" || !url.userInfo().isEmpty()
                 || url.port(443) != 443 || url.path() != u"/authorize")
                 return;
+            if (m_sign_in_in_default_browser) {
+                if (!QDesktopServices::openUrl(url))
+                    m_provider.cancelSignIn(u"Could not open the default browser. Try signing in inside Gribble."_s);
+                return;
+            }
             if (auto destination = from_qurl(url); destination.has_value() && m_sign_in_owner) {
                 if (auto* view = m_sign_in_owner->owner_view())
                     view->open_url_in_new_tab(*destination, Web::HTML::ActivateTab::Yes);
@@ -191,6 +199,8 @@ public:
         account.insert(u"enabled"_s, TidalRoute::enabled());
         account.insert(u"authenticated"_s, state == u"ready" || state == u"refreshing");
         account.insert(u"busy"_s, state == u"signingIn" || state == u"refreshing" || state == u"restoring");
+        if (state == u"signingIn")
+            account.insert(u"signInInDefaultBrowser"_s, m_sign_in_in_default_browser);
         account.insert(u"visualizationEnabled"_s, m_visualization_enabled);
         account.insert(u"clientId"_s, m_config.clientId);
         account.insert(u"redirectUri"_s, m_config.redirectUri.toString());
@@ -327,15 +337,19 @@ public:
             return;
         }
 
-        if (action == u"signIn" || action == u"disconnect" || action == u"retryRestore") {
+        if (action == u"signIn" || action == u"cancelSignIn" || action == u"disconnect" || action == u"retryRestore") {
             if (!page.consume_user_activation()) {
                 reject(u"activationRequired"_s, u"Start account changes directly on the TIDAL page."_s);
                 return;
             }
             if (action == u"signIn") {
-                if (m_provider.accountStatus().value(u"state"_s).toString() != u"signingIn")
+                if (m_provider.accountStatus().value(u"state"_s).toString() != u"signingIn") {
                     m_sign_in_owner = &page;
-                m_provider.signIn();
+                    m_sign_in_in_default_browser = args.value(u"defaultBrowser"_s).toBool();
+                    m_provider.signIn();
+                }
+            } else if (action == u"cancelSignIn") {
+                m_provider.cancelSignIn();
             } else if (action == u"retryRestore") {
                 m_provider.restoreRememberedAccount(true);
             } else {
@@ -586,6 +600,7 @@ private:
     QHash<quint64, Request> m_requests;
     QPointer<TidalPage> m_owner;
     QPointer<TidalPage> m_sign_in_owner;
+    bool m_sign_in_in_default_browser { false };
     QString m_track_id;
     QString m_playback_error;
     quint64 m_next_request { 0 };

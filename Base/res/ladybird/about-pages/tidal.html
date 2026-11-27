@@ -44,6 +44,8 @@ SPDX-License-Identifier: BSD-2-Clause
                     <p id="account-status" role="status">Checking the connection…</p>
                     <div class="connection-options">
                         <button id="settings-sign-in" type="button" class="primary">Sign in with TIDAL</button>
+                        <button id="settings-sign-in-external" type="button" hidden>Use default browser</button>
+                        <button id="settings-cancel-sign-in" type="button" hidden>Cancel sign-in</button>
                         <button id="disconnect" type="button" hidden>Sign out</button>
                     </div>
                     <p class="settings-note">Sign-in uses the OAuth PKCE flow. Gribble never sees your TIDAL password.</p>
@@ -109,7 +111,11 @@ SPDX-License-Identifier: BSD-2-Clause
                             <h2 id="sign-in-title">Connect your TIDAL account</h2>
                             <p id="sign-in-status" role="status">Sign in to search the catalog and use your library.</p>
                         </div>
-                        <button id="sign-in" type="button" class="primary" disabled>Sign in with TIDAL</button>
+                        <div class="connection-options">
+                            <button id="sign-in" type="button" class="primary" disabled>Sign in with TIDAL</button>
+                            <button id="sign-in-external" type="button" hidden>Use default browser</button>
+                            <button id="cancel-sign-in" type="button" hidden>Cancel sign-in</button>
+                        </div>
                     </section>
                     <p id="account-notice" class="account-notice" role="status" hidden></p>
                     <div id="view-provenance" class="view-provenance" hidden>

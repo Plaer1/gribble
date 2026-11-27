@@ -249,12 +249,12 @@ void TidalProvider::disconnectAccount()
     }
 }
 
-void TidalProvider::cancelSignIn()
+void TidalProvider::cancelSignIn(QString message)
 {
     if (m_state != u"signingIn")
         return;
     clearSession();
-    setState(u"signedOut"_s);
+    setState(u"signedOut"_s, std::move(message));
 }
 
 QString TidalProvider::disconnectMarker() const

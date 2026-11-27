@@ -53,7 +53,7 @@ public:
     void restoreRememberedAccount(bool retry = false);
     void retryAccountContext();
     void signIn();
-    void cancelSignIn();
+    void cancelSignIn(QString message = {});
     void disconnectAccount();
     QJsonObject accountStatus() const;
     void request(quint64 id, QString const& operation, QJsonObject const& args);
