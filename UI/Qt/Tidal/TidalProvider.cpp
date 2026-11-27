@@ -185,6 +185,8 @@ QJsonObject TidalProvider::accountStatus() const
         { u"state"_s, m_state },
         { u"fixture"_s, m_config.fixtureMode },
         { u"message"_s, m_message },
+        { u"deviceSignIn"_s, m_deviceAuthorization.has_value() },
+        { u"deviceUserCode"_s, m_deviceAuthorization ? m_deviceAuthorization->userCode : QString {} },
         { u"remembered"_s, m_remembered },
         { u"canRetryRestore"_s, m_canRetryRestore },
         { u"accountContext"_s, !m_accountId.isEmpty() || m_config.fixtureMode ? u"ready"_s : m_accountLoading ? u"loading"_s : m_accountError.isEmpty() ? u"unknown"_s : u"unavailable"_s },
@@ -205,6 +207,7 @@ QJsonObject TidalProvider::accountStatus() const
 void TidalProvider::clearSession()
 {
     ++m_generation;
+    m_deviceAuthorization.reset();
     if (m_callbackServer) {
         m_callbackServer->close();
         m_callbackServer->deleteLater();
@@ -382,16 +385,24 @@ void TidalProvider::forgetRememberedAccount()
     });
 }
 
-void TidalProvider::signIn()
+bool TidalProvider::beginSignIn()
 {
-    if (m_config.fixtureMode || m_state == u"signingIn" || m_state == u"restoring" || m_state == u"ready")
-        return;
+    if (m_config.fixtureMode || m_state == u"signingIn" || m_state == u"restoring" || m_state == u"ready" || m_state == u"refreshing")
+        return false;
     if (m_config.clientId.isEmpty() || !valid_redirect(m_config.redirectUri) || m_config.scopes.isEmpty()) {
         setState(u"unconfigured"_s, u"Configure Gribble’s registered TIDAL app first."_s);
-        return;
+        return false;
     }
 
     clearSession();
+    return true;
+}
+
+void TidalProvider::signIn()
+{
+    if (!beginSignIn())
+        return;
+
     auto* server = new QTcpServer(this);
     server->setMaxPendingConnections(8);
     if (!server->listen(QHostAddress::LocalHost, static_cast<quint16>(m_config.redirectUri.port()))) {
@@ -505,6 +516,126 @@ void TidalProvider::signIn()
     setState(u"signingIn"_s);
     Q_EMIT authorizationRequested(url);
 }
+void TidalProvider::signInWithCode()
+{
+    if (!beginSignIn())
+        return;
+
+    auto const generation = m_generation;
+    m_deviceAuthorization.emplace();
+    setState(u"signingIn"_s);
+    QList<QPair<QString, QString>> fields {
+        { u"client_id"_s, m_config.clientId },
+        { u"scope"_s, m_config.scopes.join(u' ') },
+    };
+    if (!m_config.clientSecret.isEmpty())
+        fields.append({ u"client_secret"_s, m_config.clientSecret });
+
+    m_authReply = send(QUrl(u"https://auth.tidal.com/v1/oauth2/device_authorization"_s), "POST", form_encode(fields), false,
+        [this, generation](int status, QByteArray bytes) {
+            if (m_generation != generation || !m_deviceAuthorization)
+                return;
+            m_authReply.clear();
+            if (status != 200) {
+                auto message = status == 400 || status == 401 || status == 403
+                    ? u"TIDAL did not issue a login code to this app registration. Try browser sign-in."_s
+                    : u"Gribble could not request a TIDAL login code."_s;
+                cancelSignIn(std::move(message));
+                return;
+            }
+
+            auto const json = QJsonDocument::fromJson(bytes).object();
+            auto const device_code = json.value(u"device_code"_s).toString();
+            auto const user_code = json.value(u"user_code"_s).toString();
+            auto const expires = json.value(u"expires_in"_s).toInt();
+            auto const interval_value = json.value(u"interval"_s);
+            auto const interval = interval_value.isUndefined() ? 5 : interval_value.toInt();
+            static QRegularExpression const user_code_pattern(u"\\A[A-Za-z0-9-]{1,32}\\z"_s);
+            if (!valid_refresh_token(device_code.toUtf8()) || !user_code_pattern.match(user_code).hasMatch()
+                || expires <= 0 || expires > 3600 || interval <= 0 || interval > 3600) {
+                cancelSignIn(u"TIDAL returned an invalid login code response."_s);
+                return;
+            }
+
+            *m_deviceAuthorization = DeviceAuthorization {
+                .code = device_code,
+                .userCode = user_code,
+                .expiry = QDeadlineTimer(expires * 1000, Qt::PreciseTimer),
+                .intervalSeconds = interval,
+            };
+            Q_EMIT accountChanged(accountStatus());
+            scheduleDeviceTokenPoll();
+        });
+}
+
+void TidalProvider::scheduleDeviceTokenPoll()
+{
+    if (!m_deviceAuthorization)
+        return;
+    auto const generation = m_generation;
+    auto const remaining = m_deviceAuthorization->expiry.remainingTime();
+    if (remaining <= 0) {
+        cancelSignIn(u"The TIDAL login code expired."_s);
+        return;
+    }
+
+    auto const until_next_poll = qMax(static_cast<qint64>(m_deviceAuthorization->intervalSeconds) * 1000, m_rateLimit.remainingTime());
+    QTimer::singleShot(static_cast<int>(qMin(remaining, until_next_poll)), Qt::PreciseTimer, this, [this, generation] {
+        if (m_generation == generation && m_deviceAuthorization)
+            pollDeviceToken();
+    });
+}
+
+void TidalProvider::pollDeviceToken()
+{
+    if (!m_deviceAuthorization)
+        return;
+    if (m_deviceAuthorization->expiry.hasExpired()) {
+        cancelSignIn(u"The TIDAL login code expired."_s);
+        return;
+    }
+    auto const generation = m_generation;
+    QList<QPair<QString, QString>> fields {
+        { u"grant_type"_s, u"urn:ietf:params:oauth:grant-type:device_code"_s },
+        { u"client_id"_s, m_config.clientId },
+        { u"device_code"_s, m_deviceAuthorization->code },
+        { u"scope"_s, m_config.scopes.join(u' ') },
+    };
+    if (!m_config.clientSecret.isEmpty())
+        fields.append({ u"client_secret"_s, m_config.clientSecret });
+    m_authReply = send(QUrl(u"https://auth.tidal.com/v1/oauth2/token"_s), "POST", form_encode(fields), false,
+        [this, generation](int status, QByteArray bytes) {
+            if (m_generation != generation || !m_deviceAuthorization)
+                return;
+            m_authReply.clear();
+            if (m_deviceAuthorization->expiry.hasExpired()) {
+                cancelSignIn(u"The TIDAL login code expired."_s);
+                return;
+            }
+            if (status == 200) {
+                m_deviceAuthorization.reset();
+                finishTokenRequest(status, bytes, false, false);
+                return;
+            }
+
+            auto const error = QJsonDocument::fromJson(bytes).object().value(u"error"_s).toString();
+            if (status == 400 && error == u"slow_down")
+                m_deviceAuthorization->intervalSeconds += 5;
+            else if (status == 0)
+                m_deviceAuthorization->intervalSeconds = qMin(3600, m_deviceAuthorization->intervalSeconds * 2);
+            else if (status != 429 && (status != 400 || error != u"authorization_pending")) {
+                if (error == u"expired_token")
+                    cancelSignIn(u"The TIDAL login code expired."_s);
+                else if (error == u"access_denied")
+                    cancelSignIn(u"TIDAL sign-in was declined."_s);
+                else
+                    cancelSignIn(u"TIDAL could not complete login-code sign-in. Try browser sign-in."_s);
+                return;
+            }
+            scheduleDeviceTokenPoll();
+        });
+}
+
 QNetworkReply* TidalProvider::send(QUrl const& url, QByteArray const& method, QByteArray const& body, bool authenticated, NetworkResult done)
 {
     // This wrapper is for the existing OAuth token exchange and shared OpenAPI writes.
@@ -590,55 +721,60 @@ void TidalProvider::requestTokens(QByteArray const& body, bool refresh)
         if (m_generation != generation)
             return;
         m_authReply.clear();
-        auto json = QJsonDocument::fromJson(bytes).object();
-        auto token = json.value(u"access_token"_s).toString().toLatin1();
-        auto type = json.value(u"token_type"_s).toString();
-        int expires = json.value(u"expires_in"_s).toInt();
-        auto new_refresh = json.value(u"refresh_token"_s).toString().toUtf8();
-        static QRegularExpression const bearer(u"^[A-Za-z0-9._~+/-]+=*$"_s);
-        if (status != 200 || expires <= 0 || type.compare(u"Bearer"_s, Qt::CaseInsensitive)
-            || token.size() > 16384 || !bearer.match(QString::fromLatin1(token)).hasMatch()) {
-            bool invalid_grant = refresh && (status == 400 || status == 401) && json.value(u"error"_s).toString() == u"invalid_grant";
-            auto pending = m_pending.keys();
-            clearSession();
-            if (invalid_grant) {
-                m_remembered = false;
-                setState(u"error"_s, u"The saved TIDAL sign-in expired. Sign in again."_s);
-                forgetRememberedAccount();
-            } else if (refresh && (restoring || m_remembered)) {
-                m_canRetryRestore = m_remembered;
-                setState(u"error"_s, u"TIDAL could not renew your saved sign-in. Try again."_s);
-            } else {
-                setState(u"error"_s, u"TIDAL did not complete authorization. Sign in again."_s);
-            }
-            for (auto id : pending)
-                Q_EMIT requestFinished(id, failure(u"authRequired"_s, m_message));
-            return;
-        }
-        auto const old_scopes = m_scopes;
-        bool rotated = valid_refresh_token(new_refresh) && new_refresh != m_refreshToken;
-        m_accessToken = std::move(token);
-        if (rotated)
-            m_refreshToken = std::move(new_refresh);
-        if (json.value(u"scope"_s).isString())
-            readGrantedScopes(json.value(u"scope"_s).toString().split(u' ', Qt::SkipEmptyParts));
-        else if (!refresh && !json.contains(u"scope"_s))
-            readGrantedScopes(m_config.scopes);
-        m_expiry = QDeadlineTimer(static_cast<qint64>(expires) * 1000);
-        m_canRetryRestore = false;
-        if (!refresh || rotated)
-            m_remembered = false;
-        setState(u"ready"_s, m_refreshToken.isEmpty() ? u"Signed in for this session. TIDAL did not issue a reusable sign-in."_s : QString {});
-        if (rotated || old_scopes != m_scopes || !m_remembered)
-            saveRememberedAccount();
-        for (auto id : m_pending.keys()) {
-            auto it = m_pending.find(id);
-            if (it != m_pending.end() && it->waitingForRefresh) {
-                it->waitingForRefresh = false;
-                issue(id);
-            }
-        }
+        finishTokenRequest(status, bytes, refresh, restoring);
     });
+}
+
+void TidalProvider::finishTokenRequest(int status, QByteArray const& bytes, bool refresh, bool restoring)
+{
+    auto json = QJsonDocument::fromJson(bytes).object();
+    auto token = json.value(u"access_token"_s).toString().toLatin1();
+    auto type = json.value(u"token_type"_s).toString();
+    int expires = json.value(u"expires_in"_s).toInt();
+    auto new_refresh = json.value(u"refresh_token"_s).toString().toUtf8();
+    static QRegularExpression const bearer(u"^[A-Za-z0-9._~+/-]+=*$"_s);
+    if (status != 200 || expires <= 0 || type.compare(u"Bearer"_s, Qt::CaseInsensitive)
+        || token.size() > 16384 || !bearer.match(QString::fromLatin1(token)).hasMatch()) {
+        bool invalid_grant = refresh && (status == 400 || status == 401) && json.value(u"error"_s).toString() == u"invalid_grant";
+        auto pending = m_pending.keys();
+        clearSession();
+        if (invalid_grant) {
+            m_remembered = false;
+            setState(u"error"_s, u"The saved TIDAL sign-in expired. Sign in again."_s);
+            forgetRememberedAccount();
+        } else if (refresh && (restoring || m_remembered)) {
+            m_canRetryRestore = m_remembered;
+            setState(u"error"_s, u"TIDAL could not renew your saved sign-in. Try again."_s);
+        } else {
+            setState(u"error"_s, u"TIDAL did not complete authorization. Sign in again."_s);
+        }
+        for (auto id : pending)
+            Q_EMIT requestFinished(id, failure(u"authRequired"_s, m_message));
+        return;
+    }
+    auto const old_scopes = m_scopes;
+    bool rotated = valid_refresh_token(new_refresh) && new_refresh != m_refreshToken;
+    m_accessToken = std::move(token);
+    if (rotated)
+        m_refreshToken = std::move(new_refresh);
+    if (json.value(u"scope"_s).isString())
+        readGrantedScopes(json.value(u"scope"_s).toString().split(u' ', Qt::SkipEmptyParts));
+    else if (!refresh && !json.contains(u"scope"_s))
+        readGrantedScopes(m_config.scopes);
+    m_expiry = QDeadlineTimer(static_cast<qint64>(expires) * 1000);
+    m_canRetryRestore = false;
+    if (!refresh || rotated)
+        m_remembered = false;
+    setState(u"ready"_s, m_refreshToken.isEmpty() ? u"Signed in for this session. TIDAL did not issue a reusable sign-in."_s : QString {});
+    if (rotated || old_scopes != m_scopes || !m_remembered)
+        saveRememberedAccount();
+    for (auto id : m_pending.keys()) {
+        auto it = m_pending.find(id);
+        if (it != m_pending.end() && it->waitingForRefresh) {
+            it->waitingForRefresh = false;
+            issue(id);
+        }
+    }
 }
 
 static QString account_id(QJsonValue const& value)

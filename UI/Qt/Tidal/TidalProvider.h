@@ -17,6 +17,7 @@
 #include <QUrl>
 #include <UI/Qt/Tidal/TidalAccountStore.h>
 #include <functional>
+#include <optional>
 
 class QNetworkReply;
 class QTcpServer;
@@ -53,6 +54,7 @@ public:
     void restoreRememberedAccount(bool retry = false);
     void retryAccountContext();
     void signIn();
+    void signInWithCode();
     void cancelSignIn(QString message = {});
     void disconnectAccount();
     QJsonObject accountStatus() const;
@@ -84,7 +86,11 @@ private:
     QNetworkReply* send(QUrl const&, QByteArray const& method, QByteArray const& body, bool authenticated, NetworkResult);
     QNetworkReply* sendApi(ApiHost, QString const& path, QUrlQuery const&, QByteArray const& method, QByteArray const& body, QByteArray const& version, QByteArray const& contentType, ApiResult);
     QNetworkReply* sendWire(QUrl const&, QByteArray const& method, QByteArray const& body, bool authenticated, QByteArray const& accept, QByteArray const& contentType, QByteArray const& version, ApiResult);
+    bool beginSignIn();
+    void scheduleDeviceTokenPoll();
+    void pollDeviceToken();
     void requestTokens(QByteArray const&, bool refresh);
+    void finishTokenRequest(int status, QByteArray const&, bool refresh, bool restoring);
     void refreshAccessToken();
     void startUnauthorizedRefresh();
     bool canRetryUnauthorized(int status, QJsonObject const&, quint64 tokenRevision) const;
@@ -119,6 +125,14 @@ private:
     // State retained by the superseded Qt TIDAL sources; not part of the current provider design.
     QHash<QString, QString> m_searchIds;
     QSet<QString> m_createdPlaylists;
+    struct DeviceAuthorization {
+        QString code;
+        QString userCode;
+        QDeadlineTimer expiry;
+        int intervalSeconds { 5 };
+    };
+
+    std::optional<DeviceAuthorization> m_deviceAuthorization;
     QPointer<QTcpServer> m_callbackServer;
     QPointer<QNetworkReply> m_authReply;
     QPointer<QNetworkReply> m_accountReply;

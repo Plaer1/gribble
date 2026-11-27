@@ -45,10 +45,13 @@ SPDX-License-Identifier: BSD-2-Clause
                     <div class="connection-options">
                         <button id="settings-sign-in" type="button" class="primary">Sign in with TIDAL</button>
                         <button id="settings-sign-in-external" type="button" hidden>Use default browser</button>
+                        <button id="settings-sign-in-code" type="button" hidden>Get login code</button>
                         <button id="settings-cancel-sign-in" type="button" hidden>Cancel sign-in</button>
                         <button id="disconnect" type="button" hidden>Sign out</button>
                     </div>
-                    <p class="settings-note">Sign-in uses the OAuth PKCE flow. Gribble never sees your TIDAL password.</p>
+                    <p id="settings-device-code" class="settings-note" hidden>
+                        Enter <code></code> at <a href="https://link.tidal.com/" target="_blank" rel="noopener">link.tidal.com</a>.
+                    </p>
                 </div>
                 <form id="connection-form" class="settings-block settings-form">
                     <h3>App registration</h3>
@@ -114,8 +117,12 @@ SPDX-License-Identifier: BSD-2-Clause
                         <div class="connection-options">
                             <button id="sign-in" type="button" class="primary" disabled>Sign in with TIDAL</button>
                             <button id="sign-in-external" type="button" hidden>Use default browser</button>
+                            <button id="sign-in-code" type="button" hidden>Get login code</button>
                             <button id="cancel-sign-in" type="button" hidden>Cancel sign-in</button>
                         </div>
+                        <p id="device-code" class="settings-note" hidden>
+                            Enter <code></code> at <a href="https://link.tidal.com/" target="_blank" rel="noopener">link.tidal.com</a>.
+                        </p>
                     </section>
                     <p id="account-notice" class="account-notice" role="status" hidden></p>
                     <div id="view-provenance" class="view-provenance" hidden>

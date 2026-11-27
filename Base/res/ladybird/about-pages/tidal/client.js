@@ -437,12 +437,18 @@ function updateAccount(state, reloadView = true) {
     byId("sign-in").textContent = restoring ? "Restoring…" : account.busy ? "Signing in…" : actionLabel;
     byId("settings-sign-in").textContent = restoring ? "Restoring…" : account.busy ? "Signing in…" : actionLabel;
     byId("settings-sign-in").disabled = !canSignIn || restoring || Boolean(account.busy);
-    for (const id of ["sign-in-external", "settings-sign-in-external"]) {
+    for (const id of ["sign-in-external", "settings-sign-in-external", "sign-in-code", "settings-sign-in-code"]) {
         byId(id).hidden = !canSignIn || signingIn;
         byId(id).disabled = Boolean(account.busy);
     }
     for (const id of ["cancel-sign-in", "settings-cancel-sign-in"])
         byId(id).hidden = !signingIn;
+    const userCode = signingIn && account.deviceSignIn ? account.deviceUserCode : "";
+    for (const id of ["device-code", "settings-device-code"]) {
+        const instructions = byId(id);
+        instructions.hidden = !userCode;
+        instructions.querySelector("code").textContent = userCode || "";
+    }
     byId("sign-in-panel").setAttribute("aria-busy", restoring || account.busy ? "true" : "false");
     byId("save-connection").disabled = account.available !== true || restoring || Boolean(account.busy);
     if (typeof state.clientId === "string" && document.activeElement !== byId("client-id"))
@@ -459,9 +465,13 @@ function updateAccount(state, reloadView = true) {
     if (document.activeElement !== byId("protect-secret"))
         byId("protect-secret").checked = state.protectClientSecret !== false;
 
-    const signInMessage = restoring ? "Checking your saved session…" : signingIn
-        ? account.signInInDefaultBrowser ? "Complete sign-in in your default browser." : "Complete sign-in in the TIDAL tab."
-        : "Sign in to search the catalog and use your library.";
+    let signInMessage = "Sign in to search the catalog and use your library.";
+    if (restoring)
+        signInMessage = "Checking your saved session…";
+    else if (signingIn && account.deviceSignIn)
+        signInMessage = userCode ? "Waiting for you to link Gribble to TIDAL." : "Requesting a login code…";
+    else if (signingIn)
+        signInMessage = account.signInInDefaultBrowser ? "Complete sign-in in your default browser." : "Complete sign-in in the TIDAL tab.";
     const accountMessage = account.message || (account.fixture ? "Local music fixture" : available
         ? account.remembered ? "Connected to TIDAL. Sign-in is saved." : "Connected to TIDAL."
         : restoring || account.busy ? signInMessage : "TIDAL is disconnected.");
@@ -555,12 +565,13 @@ function sanitizePasted(field) {
 sanitizePasted(byId("client-id"));
 sanitizePasted(byId("client-secret"));
 sanitizePasted(byId("redirect-uri"));
-async function startSignIn(statusId, button, defaultBrowser = false) {
-    const retryRestore = !defaultBrowser && account.canRetryRestore === true;
+async function startSignIn(statusId, button, method = "gribble") {
+    const retryRestore = method === "gribble" && account.canRetryRestore === true;
+    const action = retryRestore ? "retryRestore" : method === "code" ? "signInWithCode" : "signIn";
     button.disabled = true;
-    setStatus(statusId, retryRestore ? "Checking your saved session…" : "Opening TIDAL sign-in…");
+    setStatus(statusId, retryRestore ? "Checking your saved session…" : method === "code" ? "Requesting a login code…" : "Opening TIDAL sign-in…");
     try {
-        updateAccount(await request(retryRestore ? "retryRestore" : "signIn", { defaultBrowser }));
+        updateAccount(await request(action, { defaultBrowser: method === "external" }));
     } catch (error) {
         setStatus(statusId, error.message, true);
     } finally {
@@ -569,12 +580,14 @@ async function startSignIn(statusId, button, defaultBrowser = false) {
 }
 byId("sign-in").addEventListener("click", () => startSignIn("sign-in-status", byId("sign-in")));
 byId("settings-sign-in").addEventListener("click", () => startSignIn("account-status", byId("settings-sign-in")));
-for (const [signInId, cancelId, statusId] of [
-    ["sign-in-external", "cancel-sign-in", "sign-in-status"],
-    ["settings-sign-in-external", "settings-cancel-sign-in", "account-status"],
+for (const [externalId, codeId, cancelId, statusId] of [
+    ["sign-in-external", "sign-in-code", "cancel-sign-in", "sign-in-status"],
+    ["settings-sign-in-external", "settings-sign-in-code", "settings-cancel-sign-in", "account-status"],
 ]) {
-    const externalButton = byId(signInId);
-    externalButton.addEventListener("click", () => startSignIn(statusId, externalButton, true));
+    const externalButton = byId(externalId);
+    externalButton.addEventListener("click", () => startSignIn(statusId, externalButton, "external"));
+    const codeButton = byId(codeId);
+    codeButton.addEventListener("click", () => startSignIn(statusId, codeButton, "code"));
     byId(cancelId).addEventListener("click", async () => {
         try {
             updateAccount(await request("cancelSignIn"));

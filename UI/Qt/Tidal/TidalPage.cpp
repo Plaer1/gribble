@@ -337,16 +337,19 @@ public:
             return;
         }
 
-        if (action == u"signIn" || action == u"cancelSignIn" || action == u"disconnect" || action == u"retryRestore") {
+        if (action == u"signIn" || action == u"signInWithCode" || action == u"cancelSignIn" || action == u"disconnect" || action == u"retryRestore") {
             if (!page.consume_user_activation()) {
                 reject(u"activationRequired"_s, u"Start account changes directly on the TIDAL page."_s);
                 return;
             }
-            if (action == u"signIn") {
+            if (action == u"signIn" || action == u"signInWithCode") {
                 if (m_provider.accountStatus().value(u"state"_s).toString() != u"signingIn") {
                     m_sign_in_owner = &page;
-                    m_sign_in_in_default_browser = args.value(u"defaultBrowser"_s).toBool();
-                    m_provider.signIn();
+                    m_sign_in_in_default_browser = action == u"signIn" && args.value(u"defaultBrowser"_s).toBool();
+                    if (action == u"signInWithCode")
+                        m_provider.signInWithCode();
+                    else
+                        m_provider.signIn();
                 }
             } else if (action == u"cancelSignIn") {
                 m_provider.cancelSignIn();
