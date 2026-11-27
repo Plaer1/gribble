@@ -57,6 +57,9 @@ Meta/CMake/vcpkg/user-variables.cmake
 # Ensure that all files in /Base can be tracked, even if they match one of the above rules
 !/Base/**
 
+# Locally generated optional runtime artwork, published separately.
+/Base/res/ladybird/about-pages/newtab/emoji-assets/notomoji.pack
+
 # Keep last to ensure .DS_Store is never tracked, even if otherwise allowed by any exception above.
 .DS_Store
 

@@ -41,17 +41,17 @@ JsonObject DashboardStore::defaults()
     add_widget("notes"sv, true, 2);
     add_widget("blocking"sv, true, 1);
     add_widget("stacks"sv, true, 1);
-    add_widget("weather"sv, false, 1);
+    add_widget("weather"sv, true, 1);
 
     JsonObject weather;
     weather.set("location"sv, JsonValue {});
     weather.set("temperatureUnit"sv, "celsius"sv);
     JsonObject effects;
-    effects.set("enabled"sv, false);
-    effects.set("pattern"sv, "none"sv);
+    effects.set("enabled"sv, true);
+    effects.set("pattern"sv, "clanker-emoji-drift"sv);
     effects.set("color"sv, ""sv);
     effects.set("intensity"sv, 0.65);
-    effects.set("size"sv, 1.0);
+    effects.set("size"sv, 2.3);
 
     JsonObject settings;
     settings.set("version"sv, DASHBOARD_SCHEMA_VERSION);

@@ -1169,7 +1169,6 @@ dashboardSearch.addEventListener("submit", event => {
     ladybird.sendMessage("searchDashboard", { query });
 });
 
-document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadDashboard"));
 document.addEventListener("WebUIMessage", event => {
     const { name, data } = event.detail;
     if (name === "dashboardLoaded") {
@@ -1298,3 +1297,15 @@ document.addEventListener("WebUIMessage", event => {
         setStatus(message);
     }
 });
+
+let dashboardRequested = false;
+function initializeDashboard() {
+    if (dashboardRequested || typeof globalThis.ladybird?.sendMessage !== "function")
+        return;
+    dashboardRequested = true;
+    document.removeEventListener("WebUILoaded", initializeDashboard);
+    ladybird.sendMessage("loadDashboard");
+}
+
+document.addEventListener("WebUILoaded", initializeDashboard);
+initializeDashboard();

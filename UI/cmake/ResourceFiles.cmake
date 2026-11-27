@@ -266,6 +266,12 @@ set(ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES
 )
 list(TRANSFORM ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/")
 
+option(GRIBBLE_INCLUDE_NOTOMOJI_PACK "Include the optional local Notomoji runtime pack when available" ON)
+set(NOTOMOJI_RUNTIME_PACK "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/emoji-assets/notomoji.pack")
+if (GRIBBLE_INCLUDE_NOTOMOJI_PACK AND EXISTS "${NOTOMOJI_RUNTIME_PACK}")
+    list(APPEND ABOUT_NEWTAB_EMOJI_ROOT_RESOURCES "${NOTOMOJI_RUNTIME_PACK}")
+endif()
+
 set(ABOUT_NEWTAB_EMOJI_STANDARD_RESOURCES
     emoji_u00a9.svg
     emoji_u1f197.svg

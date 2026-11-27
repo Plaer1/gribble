@@ -15,7 +15,7 @@ MAX_IMAGE_BYTES = 256 * 1024
 MAX_PAYLOAD_BYTES = 800 * 1024 * 1024
 
 
-def write_pack(database: Path, output: Path) -> int:
+def write_pack(database: Path, output: Path, *, open_clank: bool = False) -> int:
     if database.resolve() == output.resolve():
         raise ValueError("Input database and output resource must be distinct")
     temporary = None
@@ -23,7 +23,8 @@ def write_pack(database: Path, output: Path) -> int:
         with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as connection:
             connection.execute("PRAGMA trusted_schema=OFF")
             connection.execute("BEGIN")
-            image_count, = connection.execute("SELECT count(*) FROM image").fetchone()
+            source = "blobs WHERE format = 'webp' AND codec = 0" if open_clank else "image"
+            image_count, = connection.execute(f"SELECT count(*) FROM {source}").fetchone()
             if not 0 < image_count <= MAX_IMAGES:
                 raise ValueError(f"Invalid number of images: {image_count}")
 
@@ -34,7 +35,7 @@ def write_pack(database: Path, output: Path) -> int:
                 ends = bytearray()
                 payload_size = 0
                 rows = connection.execute(
-                    "SELECT CASE WHEN length(data) BETWEEN 12 AND ? THEN data END FROM image ORDER BY id",
+                    f"SELECT CASE WHEN length(data) BETWEEN 12 AND ? THEN data END FROM {source} ORDER BY id",
                     (MAX_IMAGE_BYTES,),
                 )
                 for data, in rows:
@@ -60,10 +61,11 @@ def write_pack(database: Path, output: Path) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("database", type=Path, help="Notomoji dist/kitchen.sqlite3")
+    parser.add_argument("database", type=Path, help="Notomoji dist/kitchen.sqlite3 or an Open Clank emoji pack")
+    parser.add_argument("--open-clank", action="store_true", help="Read raster blobs from an Open Clank runtime pack")
     parser.add_argument("output", type=Path, help="Output resource named notomoji.pack")
     arguments = parser.parse_args()
-    print(f"Wrote {write_pack(arguments.database, arguments.output)} images to {arguments.output}")
+    print(f"Wrote {write_pack(arguments.database, arguments.output, open_clank=arguments.open_clank)} images to {arguments.output}")
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ static String repeated_string(char ch, size_t length)
     return MUST(builder.to_string());
 }
 
-TEST_CASE(defaults_are_versioned_with_favorites_first_and_disabled_weather)
+TEST_CASE(defaults_are_versioned_with_favorites_clock_weather_and_emoji_drift)
 {
     auto defaults = DashboardStore::defaults();
     EXPECT_EQ(defaults.get_integer<u32>("version"sv).value_or(0), 3u);
@@ -55,8 +55,11 @@ TEST_CASE(defaults_are_versioned_with_favorites_first_and_disabled_weather)
     EXPECT_EQ(widgets->size(), 7u);
     EXPECT_EQ(widgets->at(0).as_object().get_string("kind"sv).value(), "favorites"_string);
     EXPECT_EQ(widgets->at(6).as_object().get_string("kind"sv).value(), "weather"_string);
-    EXPECT_EQ(widgets->at(6).as_object().get_bool("enabled"sv).value_or(true), false);
-    EXPECT_EQ(defaults.get_object("effects"sv)->get_bool("enabled"sv).value_or(true), false);
+    EXPECT(widgets->at(6).as_object().get_bool("enabled"sv).value_or(false));
+    auto effects = defaults.get_object("effects"sv);
+    ASSERT(effects.has_value());
+    EXPECT(effects->get_bool("enabled"sv).value_or(false));
+    EXPECT_EQ(effects->get_string("pattern"sv).value_or(String {}), "clanker-emoji-drift"_string);
 }
 
 TEST_CASE(weather_and_effect_settings_reject_out_of_range_values)
