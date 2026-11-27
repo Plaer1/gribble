@@ -652,7 +652,7 @@ TEST_CASE(active_title_expands_past_the_cap_and_tracks_title_changes)
     view.set_selected(first);
     QApplication::processEvents();
 
-    MUST(model.set_tab_metadata(1, "A longer active title needs room for all of its text"_string, strip_test_url()));
+    MUST(model.set_tab_metadata(1, "An active tab with a wider title"_string, strip_test_url()));
     TabModelDelta title_change;
     title_change.updated.append(first);
     view.refresh(title_change);
@@ -660,11 +660,19 @@ TEST_CASE(active_title_expands_past_the_cap_and_tracks_title_changes)
     auto first_rect = view.item_rect_global(first);
     auto second_rect = view.item_rect_global(second);
     ASSERT(first_rect.has_value() && second_rect.has_value());
-    auto label_width = view.fontMetrics().horizontalAdvance(QStringLiteral("A longer active title needs room for all of its text"));
+    auto label_width = view.fontMetrics().horizontalAdvance(QStringLiteral("An active tab with a wider title"));
     EXPECT(first_rect->width() >= label_width + 65);
     EXPECT_EQ(second_rect->width(), 120);
     EXPECT_EQ(second_rect->left(), first_rect->right() + 1);
     EXPECT(view.item_at_global(first_rect->center()) == Optional<ModelItemId> { first });
+
+    MUST(model.set_tab_metadata(1, "A site can append its brand, page number, promotional message, and a very long subtitle to the document title"_string, strip_test_url()));
+    view.refresh(title_change);
+    first_rect = view.item_rect_global(first);
+    second_rect = view.item_rect_global(second);
+    ASSERT(first_rect.has_value() && second_rect.has_value());
+    EXPECT_EQ(first_rect->width(), 300);
+    EXPECT_EQ(second_rect->left(), first_rect->right() + 1);
 
     view.resize(210, 36);
     QApplication::processEvents();

@@ -353,6 +353,7 @@ static void install_tab_strip_accessibility_factory()
 }
 
 static constexpr size_t PAINT_OVERSCAN_ITEMS = 2;
+static constexpr size_t MAX_ACTIVE_TAB_TITLE_WIDTH = 300;
 static constexpr size_t MAX_TREE_DEPTH = 64;
 
 static u64 accessible_key(WebView::ModelItemId item)
@@ -1485,7 +1486,7 @@ bool TabStripView::update_selected_title_width()
                 m_measured_title = AK::move(label);
             }
             if (!m_measured_title.isEmpty())
-                width = static_cast<size_t>(max(0, m_measured_title_advance)) + padding;
+                width = min(MAX_ACTIVE_TAB_TITLE_WIDTH, static_cast<size_t>(max(0, m_measured_title_advance)) + padding);
         }
     }
     if (m_selected_title_width == width)
