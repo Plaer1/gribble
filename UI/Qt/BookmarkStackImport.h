@@ -28,7 +28,7 @@ public:
 
     // Commits all native session rows and stack metadata before publishing one model delta. It
     // does not materialize hosts or activate the returned foreground candidate.
-    static ErrorOr<Result> import_folder(WebView::TabModel&, SessionStore&, WebView::SessionWindowId, BookmarkItem::Folder const&, BookmarkStackPlan::OpenMode, Function<bool()> should_cancel = {});
+    static ErrorOr<Result> import_folder(WebView::TabModel&, SessionStore&, WebView::SessionWindowId, BookmarkItem::Folder const&, BookmarkStackPlan::OpenMode, Function<bool()> should_cancel = {}, bool use_open_clank_colors = false);
 };
 
 }

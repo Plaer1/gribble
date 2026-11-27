@@ -38,6 +38,7 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/OpenClankAccents.h>
 #include <UI/Qt/CloseFade.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
@@ -1967,6 +1968,16 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
     return placement;
 }
 
+static bool use_open_clank_stack_colors()
+{
+    return Application::settings().appearance().color_theme == WebView::ColorTheme::OpenClank;
+}
+
+static String new_stack_color(WebView::StackId id)
+{
+    return use_open_clank_stack_colors() ? open_clank_stack_color(id.value) : String {};
+}
+
 void BrowserWindow::complete_tab_insertion_placement(TabInsertionPlacement& placement, WebView::SessionTabId new_tab_id)
 {
     if (!placement.create_stack_with_source.has_value())
@@ -1997,7 +2008,7 @@ void BrowserWindow::complete_tab_insertion_placement(TabInsertionPlacement& plac
     Vector<WebView::SessionTabId> stack_children;
     stack_children.append(source_id);
     stack_children.append(new_tab_id);
-    auto created = model.create_stack_with_tabs({ .id = stack_id.value(), .window_id = m_logical_window_id, .name = AK::move(stack_name) }, AK::move(stack_children));
+    auto created = model.create_stack_with_tabs({ .id = stack_id.value(), .window_id = m_logical_window_id, .name = AK::move(stack_name), .color = new_stack_color(stack_id.value()) }, AK::move(stack_children));
     if (created.is_error()) {
         dbgln("Unable to create the related stack: {}", created.error());
         statusBar()->showMessage("Could not place the new tab in a related stack", 6000);
@@ -2582,7 +2593,7 @@ ErrorOr<void> BrowserWindow::import_bookmark_folder_as_stack(String const& folde
     auto import_mode = mode == BookmarkStackPlan::OpenMode::Foreground
         ? BookmarkStackPlan::OpenMode::Foreground
         : BookmarkStackPlan::OpenMode::Background;
-    auto result = TRY(BookmarkStackImport::import_folder(session().tab_model(), session(), m_logical_window_id, folder->folder(), import_mode));
+    auto result = TRY(BookmarkStackImport::import_folder(session().tab_model(), session(), m_logical_window_id, folder->folder(), import_mode, {}, use_open_clank_stack_colors()));
     // The native TabWidget owns every tab page, including background imports. The model/store commit above is
     // authoritative; add lightweight deferred widgets only after that transaction succeeds. Batch only the per-widget
     // chrome work; every native tab widget still exists before the import returns.
@@ -3247,7 +3258,7 @@ void BrowserWindow::handle_tab_stack_drop_intent(TabStackDragIntent::DropIntent 
             report_rejected("No stack identifiers are available"sv);
             return;
         }
-        auto created = model.create_stack_with_dragged_tab({ .id = stack_id.value(), .window_id = m_logical_window_id, .parent_stack = target_record->parent_stack, .name = AK::move(name) }, intent.target.value, intent.source.value);
+        auto created = model.create_stack_with_dragged_tab({ .id = stack_id.value(), .window_id = m_logical_window_id, .parent_stack = target_record->parent_stack, .name = AK::move(name), .color = new_stack_color(stack_id.value()) }, intent.target.value, intent.source.value);
         if (created.is_error()) {
             statusBar()->showMessage(qformatted("Unable to group the tabs: {}", created.error()), 8000);
             return;
@@ -3319,7 +3330,7 @@ ErrorOr<WebView::StackId> BrowserWindow::create_nested_stack(WebView::StackId pa
     auto id = unused_stack_id();
     if (!id.has_value())
         return Error::from_string_literal("No stack identifiers are available");
-    TRY(m_session->tab_model().create_stack({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = parent, .name = AK::move(name) }));
+    TRY(m_session->tab_model().create_stack({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = parent, .name = AK::move(name), .color = new_stack_color(id.value()) }));
     persist_stack_mutation();
     return id.value();
 }
@@ -3339,7 +3350,7 @@ ErrorOr<WebView::StackId> BrowserWindow::create_stack_for_tab(WebView::SessionTa
     if (!id.has_value())
         return Error::from_string_literal("No stack identifiers are available");
 
-    auto created = m_session->tab_model().create_stack({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = record->parent_stack, .name = AK::move(name) });
+    auto created = m_session->tab_model().create_stack({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = record->parent_stack, .name = AK::move(name), .color = new_stack_color(id.value()) });
     if (created.is_error())
         return created.release_error();
     auto positioned = m_session->tab_model().reorder(WebView::ModelItemId::stack(id.value()), original_position.value());
@@ -3375,7 +3386,7 @@ ErrorOr<WebView::StackId> BrowserWindow::create_stack_from_tabs(Vector<WebView::
     auto id = unused_stack_id();
     if (!id.has_value())
         return Error::from_string_literal("No stack identifiers are available");
-    auto created = model.create_stack_with_tabs({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = parent, .name = AK::move(name) }, AK::move(tab_ids));
+    auto created = model.create_stack_with_tabs({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = parent, .name = AK::move(name), .color = new_stack_color(id.value()) }, AK::move(tab_ids));
     if (created.is_error())
         return created.release_error();
     persist_stack_mutation();
@@ -6292,7 +6303,7 @@ ErrorOr<WebView::StackId> BrowserWindow::wrap_stack_in_stack(WebView::StackId st
     if (!id.has_value())
         return Error::from_string_literal("No stack identifiers are available");
     auto parent = source->parent_stack;
-    TRY(model.create_stack({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = parent, .name = AK::move(name) }));
+    TRY(model.create_stack({ .id = id.value(), .window_id = m_logical_window_id, .parent_stack = parent, .name = AK::move(name), .color = new_stack_color(id.value()) }));
     auto moved_inside = model.move_items({ WebView::ModelItemId::stack(stack_id) }, m_logical_window_id, id.value(), 0);
     if (moved_inside.is_error()) {
         (void)model.ungroup_stack(id.value());
@@ -9065,7 +9076,6 @@ void BrowserWindow::apply_tab_presentation_settings()
     options.align_next_close_button = settings.align_next_close_button;
     options.remove_tab_spacing_when_maximized = settings.remove_tab_spacing_maximized && isMaximized();
     options.reduced_emojis = Application::settings().appearance().reduced_emojis;
-    options.tabs_on_top = settings.tabs_on_top;
     options.stacking_enabled = settings.stacking_enabled;
     options.stacking_drop_delay_ms = settings.stacking_drop_delay_ms;
     m_tabs_container->set_tab_presentation_options(options);

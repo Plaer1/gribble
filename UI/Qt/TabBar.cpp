@@ -4987,12 +4987,13 @@ void TabWidget::set_tabs_on_top(bool value)
     rebuild_layout();
 }
 
-void TabWidget::set_brand_band_below_tabs(bool)
+void TabWidget::set_brand_band_below_tabs(bool below_tabs)
 {
+    if (m_brand_band_below_tabs == below_tabs)
+        return;
+    m_brand_band_below_tabs = below_tabs;
     if (!m_close_tab_chrome_transition_active)
         cancel_close_tab_chrome_transition();
-    // Kept as a compatibility setter for persisted Appearance callers. The
-    // brand band now always follows the horizontal tab rows when they exist.
     update_brand_band_host();
 }
 
@@ -5012,6 +5013,7 @@ void TabWidget::set_tab_presentation_options(TabStripView::PresentationOptions o
 {
     if (!m_tab_stack_strip)
         return;
+    options.tabs_on_top = tabs_are_on_top();
     auto const& previous = m_tab_stack_strip->presentation_options();
     bool geometry_changed = previous.show_close_button != options.show_close_button
         || previous.close_button_policy != options.close_button_policy
@@ -6029,6 +6031,11 @@ void TabWidget::rebuild_layout()
 
 void TabWidget::rebuild_layout_for_horizontal_tabs()
 {
+    if (m_tab_stack_strip && m_tab_stack_strip->presentation_options().tabs_on_top != tabs_are_on_top()) {
+        auto options = m_tab_stack_strip->presentation_options();
+        options.tabs_on_top = tabs_are_on_top();
+        m_tab_stack_strip->set_presentation_options(options);
+    }
     auto tab_height = m_tab_stack_strip ? m_tab_stack_strip->primary_strip().height() : horizontal_tab_height(*m_tab_bar);
     auto row_height = max(ChromeStyle::density_metric(HORIZONTAL_TAB_STRIP_HEIGHT, 32), tab_height + 1);
     m_primary_strip_row_height = row_height;
@@ -7082,8 +7089,13 @@ void TabWidget::update_brand_band_host()
     }
 
     if (m_horizontal_tabs_at_bottom) {
-        // At the bottom of the window, the root and child rows follow the page; the band follows those rows.
-        m_toolbar->set_brand_band_host(m_main_layout);
+        auto first_strip_index = m_main_layout->indexOf(m_tab_stack_strip ? static_cast<QWidget*>(m_tab_stack_strip) : m_tab_bar_row);
+        m_toolbar->set_brand_band_host(m_main_layout, m_brand_band_below_tabs ? -1 : first_strip_index);
+        return;
+    }
+
+    if (!m_brand_band_below_tabs && !tabs_are_on_top()) {
+        m_toolbar->set_brand_band_host(nullptr);
         return;
     }
 

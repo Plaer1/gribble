@@ -232,6 +232,7 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
+    void changeEvent(QEvent*) override;
     void scrollContentsBy(int, int) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
@@ -293,7 +294,9 @@ private:
     void discard_close_alignment();
     void align_next_close_target(QPoint global_position);
     size_t horizontal_item_extent() const;
-    size_t active_horizontal_extent(size_t base) const;
+    size_t active_horizontal_extent(size_t base, bool selected) const;
+    QString label_for(ProjectionItem const&) const;
+    bool update_selected_title_width();
     size_t horizontal_alignment_offset() const;
     size_t unaligned_horizontal_item_start(size_t index) const;
     size_t horizontal_item_extent_at(size_t index) const;
@@ -331,6 +334,10 @@ private:
     int m_close_alignment_transient_offset { 0 };
     Optional<size_t> m_close_alignment_frozen_base_extent;
     size_t m_close_alignment_frozen_offset { 0 };
+    size_t m_close_alignment_frozen_title_width { 0 };
+    size_t m_selected_title_width { 0 };
+    QString m_measured_title;
+    int m_measured_title_advance { 0 };
     Optional<size_t> m_close_alignment_frozen_target_extent;
     Optional<size_t> m_close_alignment_removed_index;
     Optional<size_t> m_close_alignment_target_start;

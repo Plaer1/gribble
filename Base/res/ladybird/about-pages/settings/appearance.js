@@ -16,6 +16,7 @@ const browserUIDensity = document.querySelector("#browser-ui-density");
 const chromeRoundness = document.querySelector("#chrome-roundness");
 const chromeRoundnessRange = document.querySelector("#chrome-roundness-range");
 const lowMotion = document.querySelector("#low-motion");
+const brandBandBelowTabs = document.querySelector("#brand-band-below-tabs");
 const showStatusBar = document.querySelector("#show-status-bar");
 const compactTabTitles = document.querySelector("#compact-tab-titles");
 const newTabBackgroundBaseColor = document.querySelector("#new-tab-background-base-color");
@@ -406,6 +407,7 @@ const loadSettings = settings => {
     chromeRoundness.value = String(Number.isInteger(APPEARANCE.chromeRoundness) ? APPEARANCE.chromeRoundness : 50);
     chromeRoundnessRange.value = chromeRoundness.value;
     lowMotion.checked = APPEARANCE.lowMotion === true;
+    brandBandBelowTabs.checked = APPEARANCE.brandBandBelowTabs === true;
     showStatusBar.checked = APPEARANCE.showStatusBar === true;
     compactTabTitles.checked = !!APPEARANCE.compactTabTitles;
     const background = APPEARANCE.newTabBackground || DEFAULT_NEW_TAB_BACKGROUND;
@@ -544,6 +546,11 @@ chromeRoundness.addEventListener("change", () => {
 
 lowMotion.addEventListener("change", () => {
     APPEARANCE.lowMotion = lowMotion.checked;
+    saveAppearance();
+});
+
+brandBandBelowTabs.addEventListener("change", () => {
+    APPEARANCE.brandBandBelowTabs = brandBandBelowTabs.checked;
     saveAppearance();
 });
 

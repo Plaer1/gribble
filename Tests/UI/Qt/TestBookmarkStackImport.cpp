@@ -171,7 +171,7 @@ TEST_CASE(nested_import_preserves_existing_live_pinned_and_duplicate_metadata)
                                                 }),
         },
     };
-    auto result = MUST(BookmarkStackImport::import_folder(model, fixture.store(), fixture.window_id(), source, BookmarkStackPlan::OpenMode::Foreground));
+    auto result = MUST(BookmarkStackImport::import_folder(model, fixture.store(), fixture.window_id(), source, BookmarkStackPlan::OpenMode::Foreground, {}, true));
 
     EXPECT_EQ(observed_deltas, 1uz);
     EXPECT_EQ(result.root_stack_id, StackId { 2 });
@@ -179,6 +179,8 @@ TEST_CASE(nested_import_preserves_existing_live_pinned_and_duplicate_metadata)
     EXPECT_EQ(result.activation_candidate, result.created_tab_ids[0]);
     EXPECT_EQ(model.tab_count(), 4uz);
     EXPECT_EQ(model.stack_count(), 4uz);
+    EXPECT_EQ(model.stack(result.root_stack_id)->color, "#62c7e8"_string);
+    EXPECT(model.stack({ 1 })->color.is_empty());
     EXPECT_EQ(model.tab(existing_id)->lifecycle, TabLifecycle::Live);
     EXPECT(model.tab(existing_id)->pinned);
     EXPECT_EQ(model.active_tab(fixture.window_id()), existing_id);
@@ -203,6 +205,10 @@ TEST_CASE(nested_import_preserves_existing_live_pinned_and_duplicate_metadata)
     auto restored_snapshot = MUST(TabModelStackSnapshot::decode(snapshot->bytes_as_string_view()));
     EXPECT_EQ(restored_snapshot.tabs.size(), 4uz);
     EXPECT_EQ(restored_snapshot.stacks.size(), 3uz);
+    EXPECT_EQ(model.stack({ 3 })->color, "#a8de53"_string);
+    EXPECT_EQ(model.stack({ 4 })->color, "#ff776e"_string);
+    for (auto const& restored : restored_snapshot.stacks)
+        EXPECT_EQ(restored.color, model.stack(restored.id)->color);
 }
 
 TEST_CASE(three_thousand_tabs_publish_one_delta_without_activation)

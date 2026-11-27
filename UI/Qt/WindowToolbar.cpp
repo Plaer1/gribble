@@ -41,6 +41,7 @@
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WindowControlButton.h>
+#include <UI/Qt/OpenClankAccents.h>
 #include <UI/Qt/WindowToolbar.h>
 
 #include <QAction>
@@ -758,11 +759,11 @@ protected:
         auto boundary_2 = width() * 88 / 100;
         auto boundary_3 = width() * 92 / 100;
         auto boundary_4 = width() * 96 / 100;
-        painter.fillRect(QRect(0, 0, boundary_1, height()), QColor(246, 190, 72));
-        painter.fillRect(QRect(boundary_1, 0, boundary_2 - boundary_1, height()), QColor(98, 199, 232));
-        painter.fillRect(QRect(boundary_2, 0, boundary_3 - boundary_2, height()), QColor(168, 222, 83));
-        painter.fillRect(QRect(boundary_3, 0, boundary_4 - boundary_3, height()), QColor(255, 119, 110));
-        painter.fillRect(QRect(boundary_4, 0, width() - boundary_4, height()), QColor(237, 106, 176));
+        painter.fillRect(QRect(0, 0, boundary_1, height()), QColor::fromRgb(open_clank_accents[0]));
+        painter.fillRect(QRect(boundary_1, 0, boundary_2 - boundary_1, height()), QColor::fromRgb(open_clank_accents[1]));
+        painter.fillRect(QRect(boundary_2, 0, boundary_3 - boundary_2, height()), QColor::fromRgb(open_clank_accents[2]));
+        painter.fillRect(QRect(boundary_3, 0, boundary_4 - boundary_3, height()), QColor::fromRgb(open_clank_accents[3]));
+        painter.fillRect(QRect(boundary_4, 0, width() - boundary_4, height()), QColor::fromRgb(open_clank_accents[4]));
     }
 };
 static constexpr int PERFORMANCE_MONITOR_ROW_MARGIN = 2;
@@ -2428,9 +2429,9 @@ void WindowToolbar::set_brand_band_host(QBoxLayout* host, int index)
 {
     auto* target_layout = host ? host : m_toolbar_container_layout;
     if (m_brand_band_layout == target_layout) {
-        if (host && index >= 0) {
+        if (host) {
             auto current_index = target_layout->indexOf(m_brand_band);
-            auto target_index = index;
+            auto target_index = index < 0 ? target_layout->count() : index;
             if (current_index >= 0 && current_index < target_index)
                 --target_index;
             if (current_index != target_index) {

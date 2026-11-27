@@ -6,6 +6,7 @@
 
 #include <AK/HashMap.h>
 #include <UI/Qt/BookmarkStackImport.h>
+#include <UI/Qt/OpenClankAccents.h>
 #include <LibWebView/TabModelSnapshot.h>
 
 
@@ -37,7 +38,8 @@ static ErrorOr<Vector<Variant<TabModelStack, TabModelRecord>>> make_import_tree(
     BookmarkStackPlan::Plan const& plan,
     SessionWindowId window_id,
     Vector<StackId> const& stack_ids,
-    ReadonlySpan<SessionTabId> tab_ids)
+    ReadonlySpan<SessionTabId> tab_ids,
+    bool use_open_clank_colors)
 {
     Vector<Variant<TabModelStack, TabModelRecord>> items;
     items.ensure_capacity(plan.nodes.size());
@@ -61,6 +63,7 @@ static ErrorOr<Vector<Variant<TabModelStack, TabModelRecord>>> make_import_tree(
                 .window_id = window_id,
                 .parent_stack = parent_stack,
                 .name = node.title,
+                .color = use_open_clank_colors ? open_clank_stack_color(stack_id.value) : String {},
             });
             continue;
         }
@@ -205,7 +208,7 @@ static ErrorOr<TabModelSnapshot> append_typed_tree_to_snapshot(TabModelSnapshot 
     return snapshot;
 }
 
-ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel& model, SessionStore& store, SessionWindowId window_id, BookmarkItem::Folder const& folder, BookmarkStackPlan::OpenMode open_mode, Function<bool()> should_cancel)
+ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel& model, SessionStore& store, SessionWindowId window_id, BookmarkItem::Folder const& folder, BookmarkStackPlan::OpenMode open_mode, Function<bool()> should_cancel, bool use_open_clank_colors)
 {
     if (window_id <= 0)
         return invalid_import();
@@ -288,7 +291,7 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
                 return allocated_id_collision();
         }
 
-        auto candidate_tree = TRY(make_import_tree(plan, window_id, stack_ids, new_tab_ids));
+        auto candidate_tree = TRY(make_import_tree(plan, window_id, stack_ids, new_tab_ids, use_open_clank_colors));
         auto proposed_snapshot = TRY(append_typed_tree_to_snapshot(initial_snapshot, move(candidate_tree)));
         TRY(check_cancel_and_revision());
         for (auto tab_id : new_tab_ids) {
@@ -305,7 +308,7 @@ ErrorOr<BookmarkStackImport::Result> BookmarkStackImport::import_folder(TabModel
     // The callback's reentrancy guard only protects SessionStore. Cancellation callbacks are checked for model
     // mutations before the database commit; no event loop is yielded between commit and publication.
     VERIFY(model.revision() == initial_revision);
-    auto published_tree = MUST(make_import_tree(plan, window_id, stack_ids, ids));
+    auto published_tree = MUST(make_import_tree(plan, window_id, stack_ids, ids, use_open_clank_colors));
     MUST(model.insert_tree(move(published_tree)));
 
     Result result {

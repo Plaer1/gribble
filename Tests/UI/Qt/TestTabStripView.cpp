@@ -108,7 +108,8 @@ TEST_CASE(stack_colors_render_as_theme_safe_header_accents)
     view.set_horizontal_nesting(true);
     QApplication::processEvents();
     view.viewport()->render(&image);
-    EXPECT_EQ(image.pixelColor(20, 1), QColor("#12AB34"));
+    EXPECT_NE(image.pixelColor(20, 1), QColor("#12AB34"));
+    EXPECT_EQ(image.pixelColor(20, image.height() - 5), QColor("#12AB34"));
 
     auto options = view.presentation_options();
     options.tabs_on_top = true;
@@ -634,6 +635,50 @@ TEST_CASE(horizontal_width_limit_and_alignment_share_paint_and_hit_geometry)
     EXPECT_EQ(view.viewport()->mapFromGlobal(overflow_rect->topLeft()).x(), 0);
 }
 
+TEST_CASE(active_title_expands_past_the_cap_and_tracks_title_changes)
+{
+    using Ladybird::TabStripView;
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "One"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+        { .id = 2, .window_id = 1, .title = "Two"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live },
+    }));
+    TabStripView view(model, 1);
+    view.resize(700, 36);
+    view.set_presentation_options({ .maximum_horizontal_item_width = 120 });
+    view.show();
+    auto first = ModelItemId::tab(1);
+    auto second = ModelItemId::tab(2);
+    view.set_selected(first);
+    QApplication::processEvents();
+
+    MUST(model.set_tab_metadata(1, "A longer active title needs room for all of its text"_string, strip_test_url()));
+    TabModelDelta title_change;
+    title_change.updated.append(first);
+    view.refresh(title_change);
+
+    auto first_rect = view.item_rect_global(first);
+    auto second_rect = view.item_rect_global(second);
+    ASSERT(first_rect.has_value() && second_rect.has_value());
+    auto label_width = view.fontMetrics().horizontalAdvance(QStringLiteral("A longer active title needs room for all of its text"));
+    EXPECT(first_rect->width() >= label_width + 65);
+    EXPECT_EQ(second_rect->width(), 120);
+    EXPECT_EQ(second_rect->left(), first_rect->right() + 1);
+    EXPECT(view.item_at_global(first_rect->center()) == Optional<ModelItemId> { first });
+
+    view.resize(210, 36);
+    QApplication::processEvents();
+    first_rect = view.item_rect_global(first);
+    ASSERT(first_rect.has_value());
+    EXPECT_EQ(first_rect->width(), view.viewport()->width());
+    EXPECT(view.horizontalScrollBar()->maximum() > 0);
+
+    view.set_selected(second);
+    first_rect = view.item_rect_global(first);
+    ASSERT(first_rect.has_value());
+    EXPECT(first_rect->width() <= 120);
+}
+
 TEST_CASE(close_alignment_keeps_next_close_target_under_pointer_without_overflow)
 {
     TabModel model;
@@ -1021,7 +1066,7 @@ TEST_CASE(selected_stack_headers_use_subtle_surface_and_representative_favicon)
     }
 }
 
-TEST_CASE(selected_tab_edge_faces_address_row_when_tabs_are_below_it)
+TEST_CASE(tabs_below_toolbar_have_square_top_and_rounded_bottom_corners)
 {
     TabModel model;
     MUST(model.insert_tab({ .id = 1, .window_id = 1, .title = "Active"_string, .url = strip_test_url() }));
@@ -1046,7 +1091,8 @@ TEST_CASE(selected_tab_edge_faces_address_row_when_tabs_are_below_it)
     tabs_below.tabs_on_top = false;
     view.set_presentation_options(tabs_below);
     view.viewport()->render(&image);
-    EXPECT_EQ(image.pixelColor(edge_x, local.top() + 1), highlight);
+    EXPECT_EQ(image.pixelColor(local.left() + 2, local.top() + 1), highlight);
+    EXPECT_EQ(image.pixelColor(local.left() + 2, local.bottom() - 2), view.palette().color(QPalette::Base));
 
     tabs_below.tabs_on_top = true;
     view.set_presentation_options(tabs_below);
@@ -1070,7 +1116,7 @@ TEST_CASE(dense_inactive_and_selected_tabs_keep_titles_visible_with_favicons)
     options.close_button_policy = Ladybird::TabStripView::CloseButtonPolicy::SelectedOrHover;
     options.compact_tab_titles = false;
     view.set_presentation_options(options);
-    view.resize(120, 38);
+    view.resize(210, 38);
     QPixmap favicon(16, 16);
     favicon.fill(Qt::red);
     view.set_icon_provider([&](auto) { return QIcon(favicon); });
