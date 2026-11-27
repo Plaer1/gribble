@@ -451,9 +451,8 @@ private:
     {
         if (m_config.fixtureMode)
             return true;
-        // Empty id is a valid (cleared) state. Non-empty values must be
-        // well-formed. The secret is write-only: blank keeps the stored value,
-        // a value replaces it, and clear_secret removes it.
+        // A saved secret belongs to the app ID it was entered for. An empty
+        // field keeps the secret only when saving settings for the same app.
         auto const id = client_id.trimmed();
         if (!id.isEmpty() && !valid_client_id(id))
             return false;
@@ -463,11 +462,9 @@ private:
             return false;
         if (redirect_text.isEmpty())
             redirect_url = QUrl(QString::fromLatin1(default_redirect));
-        QString secret = m_config.clientSecret;
-        if (clear_secret)
-            secret = {};
-        else if (!client_secret.isEmpty())
-            secret = client_secret;
+        QString secret;
+        if (!clear_secret)
+            secret = client_secret.isEmpty() && id == m_config.clientId ? m_config.clientSecret : client_secret;
         // Store the secret lightly obfuscated when protection is on. Keeping a
         // legacy plaintext secret with protection on migrates it to obf1 here.
         auto const stored_secret = protect_secret ? TidalSecret::encode(secret) : secret;

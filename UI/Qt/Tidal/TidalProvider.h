@@ -128,6 +128,7 @@ private:
     struct DeviceAuthorization {
         QString code;
         QString userCode;
+        QUrl verificationUrl;
         QDeadlineTimer expiry;
         int intervalSeconds { 5 };
     };

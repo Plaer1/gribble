@@ -415,6 +415,10 @@ function toggleSettings(open) {
 
 byId("show-settings").addEventListener("click", () => toggleSettings(byId("settings").hidden));
 byId("close-settings").addEventListener("click", () => toggleSettings(false));
+byId("edit-app-id").addEventListener("click", () => {
+    toggleSettings(true);
+    byId("client-id").focus();
+});
 
 function updateAccount(state, reloadView = true) {
     if (!state)
@@ -427,9 +431,17 @@ function updateAccount(state, reloadView = true) {
     const canSignIn = account.available === true && !available;
     const restoring = account.state === "restoring";
     const signingIn = account.state === "signingIn";
+    const hasAppId = typeof account.clientId === "string" && account.clientId.length > 0;
+    const canStartSignIn = canSignIn && hasAppId;
+    const editAppId = byId("edit-app-id");
+    editAppId.hidden = !canSignIn || signingIn;
+    editAppId.disabled = restoring;
+    editAppId.textContent = hasAppId ? "Change app ID" : "Set app ID";
+    editAppId.classList.toggle("primary", !hasAppId);
     byId("sign-in-panel").hidden = !canSignIn;
     byId("disconnect").hidden = !account.authenticated || account.fixture;
-    byId("settings-sign-in").hidden = available || account.available !== true || account.fixture;
+    byId("settings-sign-in").hidden = !canStartSignIn;
+    byId("sign-in").hidden = !canStartSignIn;
     byId("sign-in-title").textContent = restoring ? "Restoring your TIDAL sign-in" : "Connect your TIDAL account";
     byId("sign-in").disabled = !canSignIn || restoring || Boolean(account.busy);
     const actionLabel = account.canRetryRestore === true ? "Retry saved sign-in" :
@@ -438,7 +450,7 @@ function updateAccount(state, reloadView = true) {
     byId("settings-sign-in").textContent = restoring ? "Restoring…" : account.busy ? "Signing in…" : actionLabel;
     byId("settings-sign-in").disabled = !canSignIn || restoring || Boolean(account.busy);
     for (const id of ["sign-in-external", "settings-sign-in-external", "sign-in-code", "settings-sign-in-code"]) {
-        byId(id).hidden = !canSignIn || signingIn;
+        byId(id).hidden = !canStartSignIn || signingIn;
         byId(id).disabled = Boolean(account.busy);
     }
     for (const id of ["cancel-sign-in", "settings-cancel-sign-in"])
@@ -448,6 +460,8 @@ function updateAccount(state, reloadView = true) {
         const instructions = byId(id);
         instructions.hidden = !userCode;
         instructions.querySelector("code").textContent = userCode || "";
+        instructions.querySelector("a").href = userCode && account.deviceVerificationUrl
+            ? account.deviceVerificationUrl : "https://link.tidal.com/";
     }
     byId("sign-in-panel").setAttribute("aria-busy", restoring || account.busy ? "true" : "false");
     byId("save-connection").disabled = account.available !== true || restoring || Boolean(account.busy);
@@ -465,7 +479,7 @@ function updateAccount(state, reloadView = true) {
     if (document.activeElement !== byId("protect-secret"))
         byId("protect-secret").checked = state.protectClientSecret !== false;
 
-    let signInMessage = "Sign in to search the catalog and use your library.";
+    let signInMessage = hasAppId ? "Sign in to search the catalog and use your library." : "Set your TIDAL app ID to sign in.";
     if (restoring)
         signInMessage = "Checking your saved session…";
     else if (signingIn && account.deviceSignIn)

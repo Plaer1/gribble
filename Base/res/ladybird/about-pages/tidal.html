@@ -39,6 +39,26 @@ SPDX-License-Identifier: BSD-2-Clause
                     <h2 id="settings-heading">TIDAL connection</h2>
                     <button id="close-settings" type="button">Done</button>
                 </div>
+                <form id="connection-form" class="settings-block settings-form">
+                    <h3>TIDAL app registration</h3>
+                    <label>App ID (Client ID) <input id="client-id" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Your developer.tidal.com client ID"></label>
+                    <p class="settings-note">Where do I get these? Create a desktop app at
+                        <a href="https://developer.tidal.com" target="_blank" rel="noopener">developer.tidal.com</a>
+                        and enter its Client ID. When you change the app ID, enter the new app’s secret if it requires one.</p>
+                    <label>Client secret <input id="client-secret" type="password" maxlength="256" autocomplete="off" spellcheck="false" placeholder="Optional — not stored"></label>
+                    <div id="secret-stored-row" class="secret-stored">
+                        <span id="secret-storage-status">Not stored</span>
+                        <button id="clear-secret" type="button" hidden>Clear secret</button>
+                    </div>
+                    <label class="check-label"><input id="protect-secret" type="checkbox" checked> Protect stored secret (light obfuscation)</label>
+                    <label>Registered redirect <input id="redirect-uri" type="url" maxlength="256" autocomplete="off" spellcheck="false"></label>
+                    <div class="connection-options">
+                        <button id="save-connection" type="submit">Save app settings</button>
+                        <button id="test-credentials" type="button">Test credentials</button>
+                    </div>
+                    <pre id="test-credentials-result" class="test-result" role="status" hidden></pre>
+                    <p class="settings-note">Use your own app registration from developer.tidal.com. Gribble bundles no third-party app credentials. The client secret is saved in Gribble’s profile settings on this device, lightly obfuscated (repeating XOR) so a casual grep of the file misses it — this is NOT encryption. Gribble sends it only to TIDAL’s authorization service.</p>
+                </form>
                 <div class="settings-block">
                     <h3>Connection</h3>
                     <p id="account-status" role="status">Checking the connection…</p>
@@ -53,26 +73,6 @@ SPDX-License-Identifier: BSD-2-Clause
                         Enter <code></code> at <a href="https://link.tidal.com/" target="_blank" rel="noopener">link.tidal.com</a>.
                     </p>
                 </div>
-                <form id="connection-form" class="settings-block settings-form">
-                    <h3>App registration</h3>
-                    <p class="settings-note">Where do I get these? Create a desktop app at
-                        <a href="https://developer.tidal.com" target="_blank" rel="noopener">developer.tidal.com</a>
-                        and use its Client ID (and Client secret if it is a confidential client).</p>
-                    <label>Client ID <input id="client-id" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Your developer.tidal.com client ID"></label>
-                    <label>Client secret <input id="client-secret" type="password" maxlength="256" autocomplete="off" spellcheck="false" placeholder="Optional — not stored"></label>
-                    <div id="secret-stored-row" class="secret-stored">
-                        <span id="secret-storage-status">Not stored</span>
-                        <button id="clear-secret" type="button" hidden>Clear secret</button>
-                    </div>
-                    <label class="check-label"><input id="protect-secret" type="checkbox" checked> Protect stored secret (light obfuscation)</label>
-                    <label>Registered redirect <input id="redirect-uri" type="url" maxlength="256" autocomplete="off" spellcheck="false"></label>
-                    <div class="connection-options">
-                        <button id="save-connection" type="submit">Save app settings</button>
-                        <button id="test-credentials" type="button">Test credentials</button>
-                    </div>
-                    <pre id="test-credentials-result" class="test-result" role="status" hidden></pre>
-                    <p class="settings-note">Use your own app registration from developer.tidal.com. Gribble bundles no third-party app credentials. The client secret is saved in Gribble’s profile settings on this device, lightly obfuscated (repeating XOR) so a casual grep of the file misses it — this is NOT encryption. It is sent only to TIDAL’s token endpoint.</p>
-                </form>
             </section>
             <main class="workspace" id="workspace">
                 <aside class="library-rail" aria-label="Music navigation">
@@ -118,6 +118,7 @@ SPDX-License-Identifier: BSD-2-Clause
                             <button id="sign-in" type="button" class="primary" disabled>Sign in with TIDAL</button>
                             <button id="sign-in-external" type="button" hidden>Use default browser</button>
                             <button id="sign-in-code" type="button" hidden>Get login code</button>
+                            <button id="edit-app-id" type="button" aria-controls="settings" hidden>Change app ID</button>
                             <button id="cancel-sign-in" type="button" hidden>Cancel sign-in</button>
                         </div>
                         <p id="device-code" class="settings-note" hidden>

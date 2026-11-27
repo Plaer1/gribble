@@ -187,6 +187,7 @@ QJsonObject TidalProvider::accountStatus() const
         { u"message"_s, m_message },
         { u"deviceSignIn"_s, m_deviceAuthorization.has_value() },
         { u"deviceUserCode"_s, m_deviceAuthorization ? m_deviceAuthorization->userCode : QString {} },
+        { u"deviceVerificationUrl"_s, m_deviceAuthorization ? m_deviceAuthorization->verificationUrl.toString(QUrl::FullyEncoded) : QString {} },
         { u"remembered"_s, m_remembered },
         { u"canRetryRestore"_s, m_canRetryRestore },
         { u"accountContext"_s, !m_accountId.isEmpty() || m_config.fixtureMode ? u"ready"_s : m_accountLoading ? u"loading"_s : m_accountError.isEmpty() ? u"unknown"_s : u"unavailable"_s },
@@ -516,6 +517,38 @@ void TidalProvider::signIn()
     setState(u"signingIn"_s);
     Q_EMIT authorizationRequested(url);
 }
+
+static QUrl parse_device_verification_url(QString const& value)
+{
+    if (value.isEmpty() || value.size() > 512)
+        return {};
+    QUrl url(value.startsWith(u"link.tidal.com") ? u"https://"_s + value : value, QUrl::StrictMode);
+    if (!url.isValid() || url.scheme() != u"https" || url.host() != u"link.tidal.com"
+        || !url.userInfo().isEmpty() || url.port() != -1 || url.hasFragment())
+        return {};
+    if (url.path().isEmpty())
+        url.setPath(u"/"_s);
+    return url;
+}
+
+static QUrl device_verification_url(QJsonObject const& response, QString const& user_code)
+{
+    auto base = parse_device_verification_url(response.value(u"verification_uri"_s).toString());
+    if (base.isEmpty() || base.hasQuery() || base.path() != u"/")
+        base = QUrl(u"https://link.tidal.com/"_s);
+
+    auto complete = parse_device_verification_url(response.value(u"verification_uri_complete"_s).toString());
+    if (!complete.isEmpty()) {
+        auto const query = QUrlQuery(complete).queryItems(QUrl::FullyDecoded);
+        if (complete.path() == base.path() && query.size() == 1 && query.first().second == user_code
+            && (query.first().first == u"code" || query.first().first == u"user_code"))
+            return complete;
+        if (!complete.hasQuery() && complete.path() == base.path() + user_code)
+            return complete;
+    }
+    return base;
+}
+
 void TidalProvider::signInWithCode()
 {
     if (!beginSignIn())
@@ -560,6 +593,7 @@ void TidalProvider::signInWithCode()
             *m_deviceAuthorization = DeviceAuthorization {
                 .code = device_code,
                 .userCode = user_code,
+                .verificationUrl = device_verification_url(json, user_code),
                 .expiry = QDeadlineTimer(expires * 1000, Qt::PreciseTimer),
                 .intervalSeconds = interval,
             };
