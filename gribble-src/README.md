@@ -1,10 +1,6 @@
 # Gribble
 
-Gribble is a browser fork built on the [Ladybird](https://ladybird.org) web engine.
-
-> [!IMPORTANT]
-> Gribble is in a pre-alpha state, and only suitable for use by developers
->
+Gribble is a fork of [Ladybird](https://ladybird.org). See the [project README](../README.md) for release downloads, Gribble features, and screenshots.
 
 ## Features
 
@@ -33,8 +29,6 @@ At the moment, many core library support components are inherited from SerenityO
 ## How do I build and run this?
 
 See the [build instructions](Documentation/BuildInstructionsLadybird.md) for information on how to build Gribble.
-
-Gribble runs on Linux, macOS, Windows (with WSL2), and many other \*Nixes.
 
 ## How do I read the documentation?
 
