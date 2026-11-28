@@ -23,11 +23,11 @@ jobs:
           type: 'lint'
 
       - name: Install the toolchain of the Rust GC lints
-        working-directory: Meta/RustLints
+        working-directory: ${{ env.LADYBIRD_SOURCE_DIR }}/Meta/RustLints
         run: rustup toolchain install
 
       - name: Lint
-        run: "${GITHUB_WORKSPACE}/Meta/lint-ci.sh"
+        run: "${LADYBIRD_SOURCE_DIR}/Meta/lint-ci.sh"
 
   lockfile:
     permissions:
@@ -64,12 +64,14 @@ jobs:
           type: 'lint'
 
       - name: Check Flap
+        working-directory: ${{ env.LADYBIRD_SOURCE_DIR }}
         run: |
           cargo fmt --manifest-path Libraries/LibJS/Flap/Cargo.toml -- --check
           cargo clippy --manifest-path Libraries/LibJS/Flap/Cargo.toml \
             --all-targets -- -D clippy::all
 
       - name: Generate and assemble the Flap interpreter
+        working-directory: ${{ env.LADYBIRD_SOURCE_DIR }}
         run: |
           cargo build --release --manifest-path Libraries/LibJS/Flap/Cargo.toml
           mkdir -p "${RUNNER_TEMP}/flap-smoke"

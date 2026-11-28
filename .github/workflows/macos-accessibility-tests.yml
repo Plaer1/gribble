@@ -356,7 +356,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           mkdir -p ax-diagnostics
-          Tests/LibWeb/AccessibilityBridgeMac/run_tests.sh
+          gribble-src/Tests/LibWeb/AccessibilityBridgeMac/run_tests.sh
         env:
           LADYBIRD_AX_STARTUP_TIMEOUT: 20
 
@@ -383,7 +383,7 @@ jobs:
             echo "no python3 with PyObjC on this runner; skipping the probe"
             exit 0
           fi
-          "${py}" Tests/LibWeb/AccessibilityBridgeMac/diagnose.py
+          "${py}" gribble-src/Tests/LibWeb/AccessibilityBridgeMac/diagnose.py
           # The probe shuts its own Ladybird down; this catches anything the test step or the probe left behind.
           pkill -9 -f "${RUNNER_TEMP}/ladybird-app-bundle/" 2>/dev/null || true
 

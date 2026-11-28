@@ -166,7 +166,7 @@ jobs:
         if: ${{ inputs.os_name == 'macOS' && inputs.build_preset == 'Sanitizer' }}
         working-directory: ${{ github.workspace }}
         run: |
-          "${{ env.pythonLocation }}/bin/python" Meta/package-macos-test-bundle.py \
+          "${{ env.pythonLocation }}/bin/python" "$LADYBIRD_SOURCE_DIR"/Meta/package-macos-test-bundle.py \
             --build-dir Build --install-dir Install --output ladybird-app-bundle.tar.gz
 
       - name: Upload the macOS app bundle
@@ -205,7 +205,7 @@ jobs:
         shell: bash
         run: |
           git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)"
-          "${{ env.pythonLocation }}/bin/python" Meta/check-test-flakiness.py \
+          "${{ env.pythonLocation }}/bin/python" "$LADYBIRD_SOURCE_DIR"/Meta/check-test-flakiness.py \
             --test-web-binary Build/bin/test-web \
             --base-ref HEAD^1 \
             --deadline-seconds 1200 \
@@ -220,6 +220,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         shell: bash
         run: |
+          cd "$LADYBIRD_SOURCE_DIR"
           for attempt in 1 2 3; do
             rm -rf Tests/LibWeb/WPT/wpt
             if timeout 180 Meta/WPT.sh update; then
@@ -237,6 +238,7 @@ jobs:
         run: |
           export ASAN_OPTIONS="log_path=\"${GITHUB_WORKSPACE}/Build/asan.log\""
           export UBSAN_OPTIONS="log_path=\"${GITHUB_WORKSPACE}/Build/ubsan.log\""
+          cd "$LADYBIRD_SOURCE_DIR"
           Meta/WPT.sh run --test-list Tests/LibWeb/WPT/ci-smoke-tests.txt
         env:
           BUILD_LADYBIRD: 'false'
@@ -251,7 +253,8 @@ jobs:
         run: |
           export ASAN_OPTIONS="log_path=\"${GITHUB_WORKSPACE}/Build/asan.log\""
           export UBSAN_OPTIONS="log_path=\"${GITHUB_WORKSPACE}/Build/ubsan.log\""
-          ctest --preset ${{ inputs.build_preset }} --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir Build --timeout 1800
+          cd "$LADYBIRD_SOURCE_DIR"
+          ctest --preset ${{ inputs.build_preset }} --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir "$GITHUB_WORKSPACE/Build" --timeout 1800
 
       - name: Test
         if: ${{ inputs.build_preset != 'Fuzzers' && inputs.build_preset != 'All_Debug' && inputs.build_preset != 'Sanitizer' }}

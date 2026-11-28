@@ -10,7 +10,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LADYBIRD_SOURCE_DIR: ${{ github.workspace }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
 
 jobs:
@@ -86,11 +85,12 @@ jobs:
           cp -R libjs-data/test262 libjs-data/wasm old-libjs-data
 
       - name: Warm up the Rust toolchain
+        working-directory: ${{ env.LADYBIRD_SOURCE_DIR }}
         run: rustup toolchain install
 
       - name: Build test262-runner, test-js, and test-wasm
         run: |
-          cmake --preset Release -B libjs-test262/Build \
+          cmake --preset Release -S "$LADYBIRD_SOURCE_DIR" -B libjs-test262/Build \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DLADYBIRD_BASELINE_CPU_TARGET=ON \
@@ -114,7 +114,7 @@ jobs:
         working-directory: libjs-test262
         run: |
           python3 run_all_and_update_results.py \
-            --serenity .. \
+            --serenity "$LADYBIRD_SOURCE_DIR" \
             --test262 ../test262 \
             --test262-parser-tests ../test262-parser-tests \
             --results-json ../libjs-data/test262/results.json \

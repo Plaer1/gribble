@@ -44,14 +44,19 @@ runs:
       id: 'workspace'
       shell: bash
       run: |
-        echo "LADYBIRD_SOURCE_DIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+        source_dir="${GITHUB_WORKSPACE}"
+        if [ -f "$source_dir/gribble-src/CMakeLists.txt" ]; then
+          source_dir="$source_dir/gribble-src"
+        fi
+        echo "LADYBIRD_SOURCE_DIR=$source_dir" >> "$GITHUB_ENV"
+        echo "LADYBIRD_MAIN_SOURCE_DIR=$source_dir" >> "$GITHUB_ENV"
         echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
         echo "ccache_path=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_OUTPUT"
         echo "SCCACHE_DIR=${GITHUB_WORKSPACE}/.sccache" >> "$GITHUB_ENV"
         echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
         echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
         echo "sccache_path=${GITHUB_WORKSPACE}/.sccache" >> "$GITHUB_OUTPUT"
-        echo "vcpkg_cache_path=${GITHUB_WORKSPACE}/Build/caches/vcpkg-binary-cache" >> "$GITHUB_OUTPUT"
+        echo "vcpkg_cache_path=${source_dir}/Build/caches/vcpkg-binary-cache" >> "$GITHUB_OUTPUT"
         echo "GIT_CONFIG_GLOBAL=${RUNNER_TEMP}/gitconfig" >> "$GITHUB_ENV"
         git config --file "${RUNNER_TEMP}/gitconfig" --add safe.directory "${GITHUB_WORKSPACE}"
         mkdir -p "${RUNNER_TEMP}/pip-cache"
@@ -62,14 +67,16 @@ runs:
       with:
         python-version: 3.12
         cache: ${{ inputs.use_caches == 'true' && 'pip' || '' }}
-        cache-dependency-path: requirements.txt
+        cache-dependency-path: |
+          requirements.txt
+          gribble-src/requirements.txt
 
     # Use the system interpreter in Linux job containers: actions/setup-python can
     # fail to find its tool-cache pip there.
     - name: 'Set up Python environment'
       shell: bash
       run: |
-        python_bin=$(python3 "${GITHUB_WORKSPACE}/Meta/Utils/python_environment.py" --print-bin | tr -d '\r')
+        python_bin=$(python3 "${LADYBIRD_SOURCE_DIR}/Meta/Utils/python_environment.py" --print-bin | tr -d '\r')
         echo "${python_bin}" >> "$GITHUB_PATH"
         echo "pythonLocation=$(dirname "${python_bin}")" >> "$GITHUB_ENV"
 
@@ -121,6 +128,7 @@ runs:
       if: ${{ inputs.os == 'macOS' || inputs.os == 'Windows' }}
       shell: bash
       run: |
+        cd "$LADYBIRD_SOURCE_DIR"
         if rustup toolchain install && cargo --version && rustc --version ; then
           exit 0
         fi
@@ -128,7 +136,7 @@ runs:
         # Some Blacksmith runner images boot with a partially installed toolchain. Either it has files rustup doesn't
         # know about, which rustup can't repair on its own and fails on with a "detected conflict" error, or it lacks
         # cargo or rustc although rustup reports the toolchain as installed. So wipe the toolchain and retry.
-        CHANNEL=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "${{ github.workspace }}/rust-toolchain.toml")
+        CHANNEL=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$LADYBIRD_SOURCE_DIR/rust-toolchain.toml")
         if [ -z "${CHANNEL}" ]; then
           echo "Could not determine the pinned Rust channel" >&2
           exit 1
@@ -220,7 +228,7 @@ runs:
         path: |
           ~/.cargo/registry
           /opt/cargo/registry
-        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Libraries/LibJS/Flap/Cargo.lock') }}
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Libraries/LibJS/Flap/Cargo.lock', 'gribble-src/Cargo.lock', 'gribble-src/Libraries/LibJS/Flap/Cargo.lock') }}
         restore-keys: |
           cargo-registry-${{ runner.os }}-
 
@@ -230,6 +238,7 @@ runs:
         # Fetch every crate in both lockfiles, so the registry cache saved after this step is complete no matter
         # which job saves it first, or which crates that job builds. Builds of older commits run this action from
         # master, so skip any manifest that the checkout doesn't have.
+        cd "$LADYBIRD_SOURCE_DIR"
         for manifest in Cargo.toml Libraries/LibJS/Flap/Cargo.toml; do
           if [ -f "${manifest}" ]; then
             cargo fetch --locked --manifest-path "${manifest}"
@@ -255,4 +264,4 @@ runs:
     - name: 'Install vcpkg'
       if: ${{ inputs.type == 'build' }}
       shell: bash
-      run: ./Meta/ladybird.py vcpkg --preset "${{ inputs.build_preset }}"
+      run: '"$LADYBIRD_SOURCE_DIR/Meta/ladybird.py" vcpkg --preset "${{ inputs.build_preset }}"'

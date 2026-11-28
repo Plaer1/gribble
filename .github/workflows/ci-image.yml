@@ -4,14 +4,14 @@ on:
   pull_request:
     paths:
       - '.github/workflows/ci-image.yml'
-      - 'Meta/Docker/ci/**'
-      - 'rust-toolchain.toml'
+      - 'gribble-src/Meta/Docker/ci/**'
+      - 'gribble-src/rust-toolchain.toml'
   push:
     branches: [master]
     paths:
       - '.github/workflows/ci-image.yml'
-      - 'Meta/Docker/ci/**'
-      - 'rust-toolchain.toml'
+      - 'gribble-src/Meta/Docker/ci/**'
+      - 'gribble-src/rust-toolchain.toml'
   workflow_dispatch:
   schedule:
     # Keep image build breakage visible before dependency changes block regular CI.
@@ -42,7 +42,7 @@ jobs:
         id: ci-image-version
         shell: bash
         run: |
-          ci_image_version="$(tr -d '[:space:]' < Meta/Docker/ci/VERSION)"
+          ci_image_version="$(tr -d '[:space:]' < gribble-src/Meta/Docker/ci/VERSION)"
           if ! [[ "${ci_image_version}" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "Invalid CI image version: ${ci_image_version}"
             exit 1
@@ -54,8 +54,8 @@ jobs:
         shell: bash
         run: |
           changed_files="$(git diff --name-only "${{ github.event.pull_request.base.sha }}...HEAD")"
-          if grep -Eqx 'Meta/Docker/ci/Dockerfile|Meta/Docker/ci/install-build-dependencies.sh|rust-toolchain.toml' <<< "${changed_files}" \
-            && ! grep -qx 'Meta/Docker/ci/VERSION' <<< "${changed_files}"; then
+          if grep -Eqx 'gribble-src/Meta/Docker/ci/Dockerfile|gribble-src/Meta/Docker/ci/install-build-dependencies.sh|gribble-src/rust-toolchain.toml' <<< "${changed_files}" \
+            && ! grep -qx 'gribble-src/Meta/Docker/ci/VERSION' <<< "${changed_files}"; then
             echo "Meta/Docker/ci/VERSION must change when CI image inputs change."
             exit 1
           fi
@@ -83,7 +83,7 @@ jobs:
 
       - name: Prepare Docker context
         shell: bash
-        run: cp rust-toolchain.toml Meta/Docker/ci/rust-toolchain.toml
+        run: cp gribble-src/rust-toolchain.toml gribble-src/Meta/Docker/ci/rust-toolchain.toml
 
       - name: Login to GitHub Container Registry
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -99,8 +99,8 @@ jobs:
       - name: Build and publish image
         uses: docker/build-push-action@v7.4.0
         with:
-          context: Meta/Docker/ci
-          file: Meta/Docker/ci/Dockerfile
+          context: gribble-src/Meta/Docker/ci
+          file: gribble-src/Meta/Docker/ci/Dockerfile
           platforms: ${{ matrix.platform }}
           push: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
           tags: |

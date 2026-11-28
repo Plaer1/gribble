@@ -192,6 +192,8 @@ pkg install autoconf-archive automake autoconf bash cmake ccache curl gmake gn l
 
 ## Build steps
 
+From the Git repository root, run `cd gribble-src` before following the build commands below.
+
 ### Using ladybird.py
 
 The simplest way to build and run ladybird is via the ladybird.py script:

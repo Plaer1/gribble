@@ -5,7 +5,6 @@ on:
     branches: [master]
 
 env:
-  LADYBIRD_SOURCE_DIR: ${{ github.workspace }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
 
 jobs:
@@ -105,7 +104,7 @@ jobs:
       - name: 'Create Build Environment'
         working-directory: ${{ github.workspace }}
         run: |
-          cmake --preset Distribution -B Build \
+          cmake --preset Distribution -S "$LADYBIRD_SOURCE_DIR" -B Build \
             -DPython3_EXECUTABLE=${{ env.pythonLocation }}/bin/python \
             -DCMAKE_C_COMPILER=${{ steps.build-parameters.outputs.host_cc }} \
             -DCMAKE_CXX_COMPILER=${{ steps.build-parameters.outputs.host_cxx }}

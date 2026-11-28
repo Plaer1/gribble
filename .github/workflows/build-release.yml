@@ -41,7 +41,9 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           name="ladybird${RELEASE_VERSION:+-${RELEASE_VERSION}}"
-          git archive --prefix= --add-virtual-file="${name}/REVISION:$(git rev-parse HEAD)" --prefix="${name}/" \
+          source_prefix=
+          if [ -f gribble-src/CMakeLists.txt ]; then source_prefix=gribble-src/; fi
+          git archive --prefix= --add-virtual-file="${name}/${source_prefix}REVISION:$(git rev-parse HEAD)" --prefix="${name}/" \
             --output="${name}-source.tar" HEAD
           xz -9 -T0 "${name}-source.tar"
 
@@ -143,10 +145,13 @@ jobs:
         run: |
           tar -xf ./*-source.tar.xz --strip-components=1
           rm ./*-source.tar.xz
+          source_dir=.
+          if [ -f gribble-src/CMakeLists.txt ]; then source_dir=gribble-src; fi
+          echo "RELEASE_SOURCE_DIR=$source_dir" >> "$GITHUB_ENV"
 
       - name: Install the build dependencies
         if: ${{ matrix.os_name == 'Linux' && !contains(matrix.container, 'ladybird-ci') }}
-        run: ./Meta/Docker/ci/install-build-dependencies.sh
+        run: '"$RELEASE_SOURCE_DIR/Meta/Docker/ci/install-build-dependencies.sh"'
 
       - name: Build
         uses: $/.github/actions/build
@@ -179,7 +184,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           ARCH: ${{ matrix.arch }}
-        run: ./Meta/package-appimage.sh Build "$RELEASE_VERSION" "$ARCH" Build/packages
+        run: '"$RELEASE_SOURCE_DIR/Meta/package-appimage.sh" Build "$RELEASE_VERSION" "$ARCH" Build/packages'
 
       # release-tools publishes the source archive of every LGPL port at the address that LICENSES.txt names.
       - name: Package the source code of the LGPL libraries
@@ -335,6 +340,9 @@ jobs:
         run: |
           tar -xf ./*-source.tar.xz --strip-components=1
           rm ./*-source.tar.xz
+          source_dir=.
+          if [ -f gribble-src/CMakeLists.txt ]; then source_dir=gribble-src; fi
+          echo "RELEASE_SOURCE_DIR=$source_dir" >> "$GITHUB_ENV"
 
       # The image bakes the SDK into a read-only layer, and the action always has flatpak-builder update it from
       # Flathub. An update renames the old deployment into /var/lib/flatpak/.removed, and overlayfs can't rename a
@@ -356,7 +364,7 @@ jobs:
           import json
           import os
 
-          path = "Meta/CMake/flatpak/org.ladybird.Ladybird.json"
+          path = os.path.join(os.environ["RELEASE_SOURCE_DIR"], "Meta/CMake/flatpak/org.ladybird.Ladybird.json")
           with open(path) as file:
               manifest = json.load(file)
           ladybird = next(module for module in manifest["modules"] if module["name"] == "Ladybird")
@@ -370,7 +378,7 @@ jobs:
         with:
           bundle: ${{ env.BUNDLE }}
           build-debug-bundle: true
-          manifest-path: Meta/CMake/flatpak/org.ladybird.Ladybird.json
+          manifest-path: ${{ env.RELEASE_SOURCE_DIR }}/Meta/CMake/flatpak/org.ladybird.Ladybird.json
           arch: ${{ matrix.arch }}
           cache: false
           upload-artifact: false
@@ -379,7 +387,7 @@ jobs:
       - name: Package the source code of the LGPL libraries
         if: ${{ inputs.version != '' }}
         run: |
-          python3 Meta/generate-licenses.py --flatpak-manifest Meta/CMake/flatpak/org.ladybird.Ladybird.json \
+          python3 "$RELEASE_SOURCE_DIR/Meta/generate-licenses.py" --flatpak-manifest "$RELEASE_SOURCE_DIR/Meta/CMake/flatpak/org.ladybird.Ladybird.json" \
             --third-party-sources "$THIRD_PARTY_SOURCES"
 
       - name: Attest

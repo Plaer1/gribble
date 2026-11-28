@@ -37,7 +37,7 @@
         }
     },
     // Use 'postCreateCommand' to run commands after the container is created.
-    "postCreateCommand": "pre-commit install; pre-commit install --hook-type commit-msg",
+    "postCreateCommand": "pre-commit install --config gribble-src/.pre-commit-config.yaml --hook-type pre-commit --hook-type commit-msg",
     // Configure tool-specific properties.
     "customizations": {
         "vscode": {

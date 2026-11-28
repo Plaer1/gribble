@@ -4,7 +4,7 @@ set -e
 
 if [ -z "$LADYBIRD_SOURCE_DIR" ]
 then
-    LADYBIRD_SOURCE_DIR="$(git rev-parse --show-toplevel)"
+    LADYBIRD_SOURCE_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
     echo "Ladybird root not set. This is fine! Other scripts may require you to set the environment variable first, e.g.:"
     echo "    export LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}"
 fi

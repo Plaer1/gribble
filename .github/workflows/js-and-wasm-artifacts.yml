@@ -11,7 +11,6 @@ on:
         type: string
 
 env:
-  LADYBIRD_SOURCE_DIR: ${{ github.workspace }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
 
 jobs:
@@ -80,7 +79,7 @@ jobs:
 
       - name: Create build directory Ubuntu
         run: |
-          cmake --preset Distribution \
+          cmake --preset Distribution -S "$LADYBIRD_SOURCE_DIR" -B Build/distribution \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DENABLE_GUI_TARGETS=OFF
@@ -92,7 +91,7 @@ jobs:
       #        See: https://github.com/microsoft/vcpkg/discussions/19454
       - name: Create build directory macOS
         run: |
-          cmake --preset Distribution \
+          cmake --preset Distribution -S "$LADYBIRD_SOURCE_DIR" -B Build/distribution \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="12.0" \
             -DENABLE_GUI_TARGETS=OFF
         if: ${{ matrix.os_name == 'macOS' }}
@@ -153,7 +152,7 @@ jobs:
           path="Build/distribution/ladybird-wasm-${{ matrix.package_type }}.tar.gz"
           if [ -f "${path}" ]; then
             tar -xvzf "${path}"
-            bin/wasm -e run_sanity_check -w "${GITHUB_WORKSPACE}/Libraries/LibWasm/Tests/CI/ci-sanity-check.wasm" > wasm-repl-out.txt
+            bin/wasm -e run_sanity_check -w "${LADYBIRD_SOURCE_DIR}/Libraries/LibWasm/Tests/CI/ci-sanity-check.wasm" > wasm-repl-out.txt
             if ! grep -q "Hello, World\!" wasm-repl-out.txt; then
               echo "Sanity check failed: Hello, World\! not found in output."
               exit 1
