@@ -1088,6 +1088,7 @@ void CanonicalTraversable::reconstruct_the_history_to_step(i32 step)
     }
     m_history_traversal_queue.append_session_history_traversal_steps([this, step, wake_restore = move(wake_restore)](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
         if (!m_session_history.used_steps().contains_slow(step)) {
+            warnln("History restore dead-ends: step {} is not among the used steps", step);
             if (wake_restore.has_value()) {
                 wake_restore->owner->cancel();
                 wake_restore->on_failed();
