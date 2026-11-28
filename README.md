@@ -30,7 +30,7 @@ Arrange widgets for notes, the clock, weather, and browser resources. Use your o
 
 View pages side by side, put background tabs to sleep, or restore windows and tabs from the previous session. Choose where tabs align and how wide they can grow.
 
-![Tabs and startup settings showing tab placement, alignment, and width](gribble-src/Documentation/Images/gribble-features/tab-settings.webp)
+![Tabs and startup settings with tab layout controls and the Emoji Drift background](gribble-src/Documentation/Images/gribble-features/tab-settings.webp)
 
 ### Site controls and content blocking
 
