@@ -84,10 +84,6 @@
 #include <UI/Qt/VersionPage.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
-#ifdef GRIBBLE_ENABLE_TIDAL
-#    include <UI/Qt/Tidal/TidalPage.h>
-#    include <UI/Qt/Tidal/TidalRoute.h>
-#endif
 
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/ApplicationIcon.h>
@@ -1369,12 +1365,6 @@ void Application::create_platform_actions()
     m_web_ui_pages->register_page("newtab"_string, "New Tab"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
         return make<NewTabPage>(web_ui_id, is_private, owner_view_id);
     });
-#ifdef GRIBBLE_ENABLE_TIDAL
-    TidalRoute::initialize(m_data_directory.view());
-    m_web_ui_pages->register_page("tidal"_string, "TIDAL Music"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
-        return make<TidalPage>(web_ui_id, is_private, owner_view_id);
-    });
-#endif
 
     m_open_task_manager_action = Action::create("Open Task Manager"sv, ActionID::OpenTaskManager, [this]() {
         show_process_manager();
