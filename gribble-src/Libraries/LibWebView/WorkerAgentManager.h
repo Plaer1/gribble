@@ -13,6 +13,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
@@ -40,6 +41,7 @@ public:
     static WorkerAgentManager& the();
 
     struct SharedWorkerKey {
+        IsPrivate is_private { IsPrivate::No };
         // NB: No owner finds a worker of another browsing session, as step 11.3 allows.
         u64 session_id { 0 };
         Web::StorageAPI::StorageKey storage_key;
@@ -50,6 +52,10 @@ public:
         //         whether its creator had a cross-site ancestor, so owners in different partitions never share one.
         Optional<Utf16String> top_level_site;
         bool has_cross_site_ancestor { false };
+
+        // AD-HOC: Owners presenting different identities never share one, so that a shared worker's navigator and
+        //         requests agree with every owner it has.
+        String identity {};
 
         bool operator==(SharedWorkerKey const&) const = default;
     };
@@ -70,6 +76,7 @@ public:
     void update_user_agent(String const&);
     void update_navigator_compatibility_mode(Web::NavigatorCompatibilityMode);
     void update_preferred_languages(Vector<String> const&);
+    void update_content_blocking_policy(bool enabled, Vector<String> const& disabled_sites, u8 protections);
     void notify_compositor_process_reconnected(u64 compositor_generation);
 
     void close_worker_agent(WebContentClient&, Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken);
@@ -90,6 +97,8 @@ public:
 
     // A process goes on without pages for as long as it runs a shared worker, as the worker's owners can be anywhere.
     bool hosts_shared_worker(WebContentClient const&) const;
+    // Hibernation requires that no worker connection remains hosted in the renderer.
+    bool hosts_worker_for_hibernation(WebContentClient const&) const;
 
     size_t client_count() const { return m_agents.size(); }
 
@@ -111,7 +120,9 @@ private:
     struct DedicatedWorkerOwner {
         IsPrivate is_private { IsPrivate::No };
         WebContentClient& process;
+        NonnullRefPtr<BrowsingSession> session;
         RequestServerSiteBindings const& request_server_site_bindings;
+        String document_identity;
         bool may_read_local_files { false };
         bool has_cross_site_ancestor { false };
     };
@@ -121,7 +132,7 @@ private:
     static bool page_environment_has_cross_site_ancestor(WebContentClient&, Web::PageId, CanonicalEnvironmentSettingsObject const&);
     bool has_reached_worker_limit(IsPrivate, CanonicalEnvironmentSettingsObject const& outside_settings) const;
     ErrorOr<NonnullRefPtr<WebWorkerClient>> create_worker_client(NonnullOwnPtr<IPC::Transport>, Web::HTML::WorkerAgentId, WebContentClient& host, RequestServerSiteBindings const& owner_request_server_site_bindings);
-    static void start_worker(WebWorkerClient&, Web::HTML::WorkerAgentStartRequest, CanonicalEnvironmentSettingsObject const& outside_settings, bool has_cross_site_ancestor, bool owner_may_read_local_files, bool has_process_to_itself);
+    static void start_worker(WebWorkerClient&, Web::HTML::WorkerAgentStartRequest, CanonicalEnvironmentSettingsObject const& outside_settings, String document_identity, bool has_cross_site_ancestor, bool owner_may_read_local_files, bool has_process_to_itself);
 
     void notify_worker_script_load_failure(Owner const&);
     void notify_worker_content_security_policy_violation(Owner const&, u64 policy_index, String const& effective_directive, URL::URL const& resource);
@@ -141,6 +152,7 @@ private:
         ExtendedLifetimeEnded,
         AgentTerminated,
     };
+    struct WorkerAgent;
     void remove_agent(Web::HTML::WorkerAgentId, AgentRemovalCause);
     void remove_owner(Web::HTML::WorkerAgentId, Owner const& identity);
 
@@ -185,7 +197,7 @@ template<>
 struct Traits<WebView::WorkerAgentManager::SharedWorkerKey> : public DefaultTraits<WebView::WorkerAgentManager::SharedWorkerKey> {
     static unsigned hash(WebView::WorkerAgentManager::SharedWorkerKey const& key)
     {
-        auto hash = pair_int_hash(pair_int_hash(pair_int_hash(Traits<Web::StorageAPI::StorageKey>::hash(key.storage_key), Traits<URL::URL>::hash(key.url)), key.name.hash()), u64_hash(key.session_id));
+        auto hash = pair_int_hash(pair_int_hash(pair_int_hash(pair_int_hash(pair_int_hash(Traits<Web::StorageAPI::StorageKey>::hash(key.storage_key), Traits<URL::URL>::hash(key.url)), key.name.hash()), static_cast<unsigned>(key.is_private)), u64_hash(key.session_id)), Traits<String>::hash(key.identity));
         if (key.top_level_site.has_value())
             hash = pair_int_hash(hash, key.top_level_site->hash());
         return pair_int_hash(hash, static_cast<unsigned>(key.has_cross_site_ancestor));

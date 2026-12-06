@@ -22,6 +22,7 @@
 #include <LibWebCommon/HTML/XFrameOptions.h>
 #include <LibWebCommon/MimeSniff/Resource.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -30,6 +31,7 @@
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/HelperProcess.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/RequestServerManager.h>
@@ -719,8 +721,9 @@ void NavigationLoader::set_response_body_callbacks(Requests::Request& request)
         });
 }
 
-void NavigationLoader::move_response_body_to(RequestServerSiteBindings const& host_bindings, Function<void(bool)> completion_steps)
+void NavigationLoader::move_response_body_to(WebContentClient& host_client, Function<void(bool)> completion_steps)
 {
+    NonnullRefPtr protector { *this };
     VERIFY(!m_completion_steps);
     m_completion_steps = move(completion_steps);
 
@@ -738,7 +741,8 @@ void NavigationLoader::move_response_body_to(RequestServerSiteBindings const& ho
         client_id = host_bindings.client_id();
     }
     auto request_server_or_null = client_id.has_value() ? RequestServerManager::the().instance_for_client(*client_id) : nullptr;
-    if (!request_server_or_null) {
+    auto* source_session = m_source_session.ptr();
+    if (!request_server_or_null || !source_session || &request_server_or_null->session() != source_session) {
         did_acquire(false);
         return;
     }
@@ -982,6 +986,12 @@ void NavigationLoader::did_acquire(bool succeeded)
 
 void NavigationLoader::release_response_body()
 {
+    if (m_response_is_browser_owned && !m_response_body_was_handed_off) {
+        if (m_browser_owned_navigation)
+            m_browser_owned_navigation->cancel();
+        m_response_body_request = nullptr;
+        return;
+    }
     if (!m_response_body_request)
         return;
 

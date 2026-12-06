@@ -22,6 +22,7 @@
 #include <LibWebCommon/WebDriver/Response.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>

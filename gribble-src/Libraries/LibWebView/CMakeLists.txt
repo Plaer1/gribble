@@ -25,6 +25,11 @@ set(SOURCES
     BrowserProcess.cpp
     CompositorClient.cpp
     CompositorPresentationClient.cpp
+    ContentBlockingCatalog.cpp
+    ContentBlockingLog.cpp
+    ContentBlocking/PickedFilter.cpp
+    ContentBlocking/ResourcePack.cpp
+    ContentBlocking/ScriptletAdmission.cpp
     CookieJar.cpp
     CrashReport.cpp
     CrashReportDiagnostics.cpp
@@ -32,6 +37,19 @@ set(SOURCES
     CrashReportReview.cpp
     CrashReportStore.cpp
     CrashReportSubmission.cpp
+    Customization/ExecutionRegistry.cpp
+    Customization/DocumentScriptSnapshotIssueReport.cpp
+    Customization/DocumentScriptSnapshot.cpp
+    Customization/DependencyPlan.cpp
+    Customization/DependencyBatch.cpp
+    Customization/Manager.cpp
+    Customization/NetworkFetch.cpp
+    Customization/Runtime.cpp
+    Customization/Store.cpp
+    Customization/UserCSSCompilerDispatcher.cpp
+    Customization/ValueBroker.cpp
+    DashboardStore.cpp
+    Customization/UserscriptMetadata.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
     ExternalURLHandler.cpp
@@ -48,6 +66,17 @@ set(SOURCES
     HistoryStore.cpp
     HybridSession.cpp
     HSTSStore.cpp
+    Identity/Profile.cpp
+    Identity/Policy.cpp
+    Identity/GoogleConfiguration.cpp
+    Identity/GoogleConfigurationImport.cpp
+    Identity/RayConfigurationImport.cpp
+    Identity/NativeTemplate.cpp
+    Identity/NavigatorOverrides.cpp
+    Identity/PolicyConfigurationCodec.cpp
+    Identity/PolicyStore.cpp
+    Identity/DocumentIdentityResolver.cpp
+    Identity/Service.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
     LingeringIndicator.cpp
@@ -76,6 +105,16 @@ set(SOURCES
     TabDiscarder.cpp
     TabIndicators.cpp
     TabPerformanceStats.cpp
+    TabActivitySnapshot.cpp
+    TabCaptureReadiness.cpp
+    TabFormCaptureTicket.cpp
+    TabModel.cpp
+    TraversableCloseBarrier.cpp
+    TabHibernationPolicy.cpp
+    TabFormRestoreSnapshot.cpp
+    TabFormRestoreTargetMatcher.cpp
+    TabModelSnapshot.cpp
+    ViewportScrollCapture.cpp
     TabPerformanceMonitor.cpp
     ProcessMonitor.cpp
     Profile.cpp
@@ -114,11 +153,14 @@ set(SOURCES
     WebDriverBrowserConnection.cpp
     WebUI.cpp
     WebUI/AboutUI.cpp
+    WebUI/CustomizationUI.cpp
+    WebUI/DevToolsUI.cpp
+    WebUI/IdentityUI.cpp
+    WebUI/SettingsUI.cpp
     WebUI/ApplicationWebUI.cpp
     WebUI/CertificateUI.cpp
     WebUI/CrashReportsUI.cpp
     WebUI/SupportUI.cpp
-    WebUI/SettingsUI.cpp
     WebWorkerClient.cpp
     WorkerAgentManager.cpp
 )

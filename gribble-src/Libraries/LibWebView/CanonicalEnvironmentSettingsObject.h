@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <AK/Optional.h>
+#include <AK/String.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
@@ -30,6 +32,9 @@ public:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-creation-url
     virtual Optional<URL::URL> top_level_creation_url() const = 0;
+    virtual Optional<URL::URL> content_blocking_site_url() const { return top_level_creation_url(); }
+    // Browser-issued identity of the committed document that owns this environment, if one exists.
+    virtual Optional<String> document_identity() const { return {}; }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-origin
     virtual Optional<URL::Origin> top_level_origin() const = 0;
@@ -54,6 +59,7 @@ public:
     virtual URL::Origin const& origin() const override;
     virtual Optional<URL::URL> top_level_creation_url() const override { return m_top_level_creation_url; }
     virtual Optional<URL::Origin> top_level_origin() const override;
+    virtual Optional<String> document_identity() const override;
 
 private:
     CanonicalWindow& m_window;
@@ -63,10 +69,12 @@ private:
 // https://html.spec.whatwg.org/multipage/workers.html#script-settings-for-workers
 class WEBVIEW_API CanonicalWorkerEnvironmentSettingsObject final : public CanonicalEnvironmentSettingsObject {
 public:
-    CanonicalWorkerEnvironmentSettingsObject(URL::Origin, Optional<URL::Origin> top_level_origin, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id);
+    CanonicalWorkerEnvironmentSettingsObject(URL::Origin, Optional<URL::Origin> top_level_origin, Optional<URL::URL> content_blocking_site_url, Optional<String> document_identity, bool has_cross_site_ancestor, Web::HTML::EnvironmentId id);
 
     virtual URL::Origin const& origin() const override { return m_origin; }
     virtual Optional<URL::URL> top_level_creation_url() const override { return {}; }
+    virtual Optional<URL::URL> content_blocking_site_url() const override { return m_content_blocking_site_url; }
+    virtual Optional<String> document_identity() const override { return m_document_identity; }
     virtual Optional<URL::Origin> top_level_origin() const override { return m_top_level_origin; }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-has-cross-site-ancestor
@@ -75,6 +83,8 @@ public:
 private:
     URL::Origin m_origin;
     Optional<URL::Origin> m_top_level_origin;
+    Optional<URL::URL> m_content_blocking_site_url;
+    Optional<String> m_document_identity;
     bool m_has_cross_site_ancestor { false };
 };
 

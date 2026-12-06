@@ -120,6 +120,11 @@ public:
 
     NonnullRefPtr<PolicyContainer> policy_container() const;
 
+    // High-entropy UA-CH is a document policy feature. Dedicated workers
+    // inherit their owner's decision; shared workers require every registered
+    // owner to allow it. An empty owner set fails closed.
+    bool ch_ua_high_entropy_values_allowed() const;
+
     bool is_closing() const { return m_closing; }
 
     void terminate_a_worker();

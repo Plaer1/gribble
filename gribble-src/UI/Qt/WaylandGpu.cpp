@@ -27,8 +27,13 @@ struct DmaBufFeedback {
     Optional<dev_t> main_device;
     ReadonlyBytes format_table;
     Optional<dev_t> tranche_device;
-    Vector<u64> tranche_modifiers;
+    struct FormatModifier {
+        u32 format;
+        u64 modifier;
+    };
+    Vector<FormatModifier> tranche_modifiers;
     Vector<u64> xrgb8888_modifiers;
+    Vector<u64> argb8888_modifiers;
 };
 
 Optional<dev_t> device_from_array(wl_array const& array)
@@ -66,9 +71,10 @@ Optional<WaylandCompositorDevice> wayland_compositor_main_device()
         .tranche_done = [](void* data, zwp_linux_dmabuf_feedback_v1*) {
                 auto& feedback = *static_cast<DmaBufFeedback*>(data);
                 if (feedback.tranche_device.has_value() && feedback.tranche_device == feedback.main_device) {
-                    for (auto modifier : feedback.tranche_modifiers) {
-                        if (!feedback.xrgb8888_modifiers.contains_slow(modifier))
-                            feedback.xrgb8888_modifiers.append(modifier);
+                    for (auto [format, modifier] : feedback.tranche_modifiers) {
+                        auto& modifiers = format == DRM_FORMAT_ARGB8888 ? feedback.argb8888_modifiers : feedback.xrgb8888_modifiers;
+                        if (!modifiers.contains_slow(modifier))
+                            modifiers.append(modifier);
                     }
                 }
                 feedback.tranche_device.clear();
@@ -86,8 +92,8 @@ Optional<WaylandCompositorDevice> wayland_compositor_main_device()
                     u64 modifier;
                     memcpy(&format, feedback.format_table.data() + index * entry_size, sizeof(format));
                     memcpy(&modifier, feedback.format_table.data() + index * entry_size + 8, sizeof(modifier));
-                    if (format == DRM_FORMAT_XRGB8888)
-                        feedback.tranche_modifiers.append(modifier);
+                    if (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888)
+                        feedback.tranche_modifiers.append({ format, modifier });
                 } },
         .tranche_flags = [](void*, zwp_linux_dmabuf_feedback_v1*, uint32_t) { },
     };
@@ -102,7 +108,7 @@ Optional<WaylandCompositorDevice> wayland_compositor_main_device()
 
     if (!feedback.main_device.has_value())
         return {};
-    return WaylandCompositorDevice { .device = *feedback.main_device, .xrgb8888_modifiers = move(feedback.xrgb8888_modifiers) };
+    return WaylandCompositorDevice { .device = *feedback.main_device, .xrgb8888_modifiers = move(feedback.xrgb8888_modifiers), .argb8888_modifiers = move(feedback.argb8888_modifiers) };
 }
 
 Optional<u64> wayland_modifier_for_layout(u64 modifier, ReadonlySpan<u64> importable_modifiers)

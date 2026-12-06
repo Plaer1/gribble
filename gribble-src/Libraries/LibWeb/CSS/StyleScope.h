@@ -12,7 +12,10 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
+#include <AK/Span.h>
+#include <AK/String.h>
 #include <AK/Utf16FlyString.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
@@ -91,6 +94,13 @@ class StyleScope {
     AK_MAKE_NONMOVABLE(StyleScope);
 
 public:
+    struct CustomizationUserStyleSheetInput {
+        String installation_id;
+        u32 revision { 0 };
+        i64 order { 0 };
+        Utf16String css_text;
+    };
+
     explicit StyleScope(GC::Ref<DOM::Node>);
     ~StyleScope();
 
@@ -146,6 +156,22 @@ public:
     static WEB_API void release_shaped_texts();
     static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, bool include_mathml_and_svg_stylesheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
     void build_user_style_sheet_if_needed();
+
+    // Replace the complete per-document customization stylesheet set. All inputs are validated
+    // and parsed before the current set is changed. These sheets participate in the User origin
+    // after the existing page/blocker user sheet, and never enter the author stylesheet list.
+    // This foundation has no stylesheet base URL or resource fetch lifecycle. Callers must not use
+    // it for arbitrary installed CSS until a complete CSS-AST resource URL validator is connected;
+    // relative resource URLs are intentionally not resolved against the current document.
+    WEB_API ErrorOr<void> replace_customization_user_style_sheets(ReadonlySpan<CustomizationUserStyleSheetInput>);
+    // Remove only the reviewed revision. A stale revision does not remove a newer sheet.
+    WEB_API bool remove_customization_user_style_sheet(StringView installation_id, u32 expected_revision);
+
+    // Install or remove this document's independent native appearance stylesheet. The
+    // stylesheet is parsed in the ordinary document context; @import is rejected during
+    // syntax-only preflight so validation cannot start a fetch. Empty input removes only
+    // this feature's sheet and leaves page/UserCSS/customization sheets intact.
+    WEB_API ErrorOr<void> set_native_appearance_user_style_sheet(Utf16View css_text);
 
     void build_rule_cache_if_needed() const;
 
@@ -209,6 +235,13 @@ private:
     StyleSheetState* following_sheet(StyleSheetState&);
 
     Vector<NonnullRefPtr<StyleSheetState>> m_style_sheets;
+    struct CustomizationUserStyleSheet {
+        String installation_id;
+        u32 revision { 0 };
+        i64 order { 0 };
+        NonnullRefPtr<StyleSheetState> sheet;
+    };
+    Vector<CustomizationUserStyleSheet> m_customization_user_style_sheets;
     // https://www.w3.org/TR/cssom/#preferred-css-style-sheet-set-name
     Utf16String m_preferred_css_style_sheet_set_name;
     // https://www.w3.org/TR/cssom/#last-css-style-sheet-set-name

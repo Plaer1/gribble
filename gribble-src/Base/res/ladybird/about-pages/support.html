@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html data-layout-page="support" lang="en">
     <head>
         <meta charset="UTF-8" />
         <meta name="color-scheme" content="light dark" />
         <title>Support</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="icon" type="image/png" href="resource://ladybird/icons/gribble-aviators.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
         <style>
@@ -192,6 +192,7 @@
                 }
             }
         </style>
+    <link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
     </head>
     <body>
         <header>
@@ -389,7 +390,9 @@
                     list.append(termElement, descriptionElement);
                     return descriptionElement;
                 });
-                systemElement.append(heading, list);
+                const section = document.createElement("section");
+                section.append(heading, list);
+                systemElement.append(section);
                 return descriptionElements;
             }
 

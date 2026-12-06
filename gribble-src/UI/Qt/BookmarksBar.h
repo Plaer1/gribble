@@ -39,6 +39,9 @@ public:
     void update_chrome_style();
 
     void show_context_menu(QPoint, Optional<BookmarkItem const&>, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id);
+    // What the open context menu is about: the item it acts on and the folder it would drop into.
+    String const& selected_bookmark_menu_item_id() const { return m_selected_bookmark_menu_item_id; }
+    Optional<String> const& selected_bookmark_menu_target_folder_id() const { return m_selected_bookmark_menu_target_folder_id; }
 
     bool is_dragging_bookmark() const { return !m_dragged_item_id.isEmpty(); }
 

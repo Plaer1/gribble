@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "description": "Pinned source catalogs; source list contents retain their own upstream licenses. This manifest grants no scriptlet trust.",
+  "sources": [
+    {
+      "file": "brave-catalog.json",
+      "repository": "https://github.com/brave/adblock-resources.git",
+      "revision": "6da9b247c3368baa8b4f24cd02046e18702a6527",
+      "upstream_path": "filter_lists/list_catalog.json",
+      "sha256": "d822848060307363bc3e517d690e961f8c9e393e58e5a2989ecca39aee274fd0",
+      "license_file": "brave-adblock-resources-LICENSE.txt"
+    },
+    {
+      "file": "ublock-assets.json",
+      "repository": "https://github.com/gorhill/uBlock.git",
+      "revision": "aaefbdb76ed367da08d8aec193d6e8fa1b84485d",
+      "upstream_path": "assets/assets.json",
+      "sha256": "e994253fe9987f987149bec99bf366e1e3636f166e6acf444bfe0702fc15cfcc",
+      "license_file": "ublock-origin-LICENSE.txt"
+    }
+  ]
+}

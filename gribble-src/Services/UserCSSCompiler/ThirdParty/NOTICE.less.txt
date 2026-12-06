@@ -1,0 +1,14 @@
+Less.js 4.9.1
+
+The embedded browser UMD bundle (less.min.js) is Copyright (c) 2009-2026
+Alexis Sellier <self@cloudhead.net> and is distributed under the Apache License,
+Version 2.0. The complete license text is installed beside this notice as
+LICENSE.less-apache-2.0.txt.
+
+Upstream release: https://github.com/less/less.js/tree/v4.9.1
+Bundled artifact: https://github.com/less/less.js/blob/v4.9.1/dist/less.min.js
+SHA-256: 4283b275378371c38b8dc1cc1d2d683947b441aa875e1d9716e922e2cff34977
+
+The bundle ends with a sourceMappingURL comment naming less.min.js.map. This is
+an inert comment in the embedded LibJS source; the source map is not bundled or
+loaded by the compiler helper.

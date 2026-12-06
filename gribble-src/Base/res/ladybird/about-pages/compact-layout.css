@@ -1,0 +1,97 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+:root {
+    --page-columns: 1;
+    --page-gap: .55rem;
+    --page-grid: repeat(var(--page-columns), minmax(0, 1fr));
+}
+@media (min-width: 640px) { :root { --page-columns: 2; } }
+@media (min-width: 960px) { :root { --page-columns: 3; } }
+@media (min-width: 1360px) { :root { --page-columns: 4; } }
+
+[data-layout-page="settings"] body { display: block; }
+.settings-sidebar {
+    position: static; box-sizing: border-box; height: auto; padding: .6rem 1rem 0;
+    border: 0; border-bottom: 1px solid var(--separator); overflow: visible;
+}
+.settings-mast { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .5rem; }
+.settings-mast strong { font-size: 1.25rem; }
+.settings-mast .search-field { width: min(24rem, 55%); margin: 0; }
+.settings-sidebar .tab-bar { display: flex; flex-flow: row wrap; overflow: visible; gap: 2px; }
+.settings-sidebar .tab-button {
+    flex: none; width: auto; min-height: 30px; padding: .3rem .65rem; white-space: nowrap;
+    border-radius: var(--browser-ui-control-radius, 4px) var(--browser-ui-control-radius, 4px) 0 0;
+}
+.settings-sidebar .tab-button.active { box-shadow: inset 0 -3px var(--link, Highlight); }
+.settings-content { max-width: none; padding: .85rem 1rem; }
+.settings-content .tab-panel::before { font-size: 1.25rem; margin: 0 0 .6rem; }
+.category-index, #page-list, #welcome-form, #rows, .history-entry-list, #downloads-list, #reports {
+    display: grid; grid-template-columns: var(--page-grid); gap: var(--page-gap); align-items: start;
+}
+.category-index a, #page-list li {
+    box-sizing: border-box; padding: .7rem; min-width: 0; border: 1px solid var(--separator-soft, var(--border, GrayText));
+    border-radius: var(--browser-ui-card-radius, 6px); background: var(--surface, Canvas);
+}
+.category-index a { display: grid; grid-template-columns: 2.25rem 1fr; gap: .15rem .65rem; align-items: center; text-decoration: none; color: inherit; }
+.category-icon { width: 2.1rem; height: 2.1rem; grid-row: span 2; background-color: currentColor; mask-size: contain; mask-repeat: no-repeat; mask-position: center; }
+.category-index small, #page-list .page-title { color: var(--muted, var(--secondary-text-color)); }
+.category-index a:hover, .category-index a:focus-visible { border-color: var(--link, Highlight); background: var(--control-hover); }
+body.searching #tab-overview { display: none; }
+
+.settings-content .tab-panel > .card > .card-body:has(> .card-group),
+.settings-content #tab-appearance > .card .settings-group-grid,
+.settings-content #tab-tabs > .card:first-of-type .card-body,
+.settings-content .force-dark-controls-grid, .settings-content .mouse-fields,
+.settings-content .search-field-grid, #identity-controls .card-body:has(> .row) {
+    display: grid; grid-template-columns: var(--page-grid); gap: var(--page-gap); align-items: start;
+}
+.settings-content .card-body > :is(h3, h4, hr, .settings-group-heading, .description),
+.settings-content .card-body > details[open], .settings-content .card-body > .card-group:has(textarea),
+#identity-controls .card-body > :not(.row) { grid-column: 1 / -1; }
+/* Keep the named controls in their own cells even when helper text wraps. */
+#tab-appearance .settings-group-grid > .card-group,
+.settings-content #tab-tabs .card-body > .card-group { align-self: stretch; margin-top: 0; }
+.settings-content .paired-setting-controls { width: 100%; grid-template-columns: minmax(0, 1fr) 5.5rem; }
+#config-list { grid-column: 1 / -1; display: grid; grid-template-columns: var(--page-grid); gap: var(--page-gap); }
+.settings-content #config-list { padding: 0; background: none; border: 0; }
+.settings-content #config-list:empty { display: none; }
+.settings-content .config-row { overflow-wrap: anywhere; }
+.settings-content .blocking-panel .card-body:has(> .control-row),
+.settings-content #tab-privacy > .card-body:has(> .control-row) {
+    display: grid; grid-template-columns: var(--page-grid); gap: var(--page-gap);
+}
+.settings-content .blocking-panel .card-body > :not(.card-group) { grid-column: 1 / -1; }
+#tab-blocking .blocking-list-tools :is(input, select) { box-sizing: border-box; min-width: 0; width: 100%; }
+.settings-content .tab-panel .card-group { padding: .45rem .6rem; margin-block: 0; min-width: 0; }
+.settings-content .inline-container, #identity-controls .row { flex-wrap: wrap; gap: .35rem .55rem; }
+.settings-content .card-group :is(input, select, textarea), #identity-controls .row > * { box-sizing: border-box; max-width: 100%; }
+.settings-content .card-title { margin-block: .8rem .3rem; }
+.settings-content .description { margin-block: .2rem; }
+#page-list { padding: 0; }
+#page-list li { position: relative; }
+#page-list li a::after { content: ""; position: absolute; inset: 0; }
+#page-list .page-title { display: block; margin: .2rem 0 0; }
+:is([data-layout-page="about"],[data-layout-page="downloads"],[data-layout-page="history"],[data-layout-page="crashes"],[data-layout-page="support"],[data-layout-page="identity"],[data-layout-page="licenses"]) body {
+    box-sizing: border-box; width: 100%; max-width: none; padding: .8rem 1rem;
+}
+#rows > *, .history-entry-list > *, #downloads-list > *, #reports > * { min-width: 0; overflow-wrap: anywhere; }
+#downloads-list.hidden, #reports.hidden { display: none; }
+#welcome-form { max-width: none; padding: .8rem; }
+#welcome-form > :not(section) { grid-column: 1 / -1; }
+#welcome-form section { margin: 0; min-width: 0; }
+#welcome-form .tab-options { grid-template-columns: repeat(auto-fit,minmax(4rem,1fr)); }
+[data-layout-page="newtab"] main { width: calc(100% - 2rem); margin: 1rem auto; }
+#widget-grid { grid-template-columns: var(--page-grid); gap: var(--page-gap); }
+[data-layout-page="customization"] .panel, [data-layout-page="devtools"] .pane-title { padding: .5rem .65rem; }
+@media (min-width: 960px) {
+    #tab-mouse .mouse-mode-options, #tab-blocking .blocking-list-tools { display: grid; grid-template-columns: var(--page-grid); gap: var(--page-gap); }
+    #tab-search .search-engine-defaults { gap: var(--page-gap); }
+    [data-layout-page="version"] .details { max-width: none; width: min(100%, 58rem); }
+    [data-layout-page="version"] .details dl { grid-template-columns: repeat(3,minmax(0,1fr)); grid-template-rows: auto auto; grid-auto-flow: column; gap: .25rem 1rem; }
+    #licenses { display: grid; grid-template-columns: var(--page-grid); gap: var(--page-gap); align-items: start; }
+    #licenses > pre, #licenses details[open] { grid-column: 1 / -1; }
+    #licenses summary { padding: .45rem; cursor: pointer; }
+    #system section { min-width: 0; overflow-wrap: anywhere; }
+    [data-layout-page="certificate"] #warning:not([hidden]) { max-width: 78rem; display: grid; grid-template-columns: var(--page-grid); gap: .6rem 1rem; }
+    #warning header, #warning .buttons { grid-column: 1 / -1; }
+    [data-layout-page="support"] #system { display: grid; grid-template-columns: var(--page-grid); gap: .5rem; }
+}

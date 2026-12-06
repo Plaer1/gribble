@@ -74,9 +74,12 @@ public:
 
     // Ladybird extension for browser integration tests.
     virtual ResponsePromise crash_current_page(Parameters parameters, JsonValue payload) = 0;
+    virtual ResponsePromise hold_content_blocker_validation_for_testing(Parameters parameters, JsonValue payload) = 0;
+    virtual ResponsePromise content_blocker_validation_was_held_for_testing(Parameters parameters, JsonValue payload) = 0;
     virtual ResponsePromise load_url_from_ui(Parameters parameters, JsonValue payload) = 0;
     virtual ResponsePromise traverse_history_from_ui(Parameters parameters, JsonValue payload) = 0;
     virtual ResponsePromise get_session_history(Parameters parameters, JsonValue payload) = 0;
+    virtual ResponsePromise start_element_picker(Parameters parameters, JsonValue payload) = 0;
 
     // 12. Elements, https://w3c.github.io/webdriver/#elements
     virtual ResponsePromise find_element(Parameters parameters, JsonValue payload) = 0;

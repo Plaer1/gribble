@@ -15,12 +15,14 @@
 #include <AK/kmalloc.h>
 #include <LibCompositing/Types.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
+#include <UI/Qt/GestureInputFilter.h>
 #include <UI/Qt/LocationEdit.h>
 #include <UI/Qt/PasskeyPopover.h>
 #include <UI/Qt/PermissionPromptPopover.h>
@@ -31,6 +33,7 @@
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QMenu>
+#include <QMetaObject>
 #include <QPointer>
 #include <QPushButton>
 #include <QToolButton>
@@ -48,6 +51,7 @@ namespace Ladybird {
 
 class BookmarkPopover;
 class BrowserWindow;
+class BrowserCommandDispatcher;
 enum class ChromeIcon;
 class JavaScriptDialog;
 class MessagePopover;
@@ -71,12 +75,13 @@ struct DeferredTab {
     QString title;
     QIcon favicon;
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
-    Optional<WebView::SessionHistorySnapshot> history;
-    Optional<u64> discarded_tab_state_id;
+    Optional<WebView::SessionHistorySnapshot> history {};
+    Optional<u64> discarded_tab_state_id {};
 };
 
 class Popover;
 class SiteSettingsPopover;
+class SiteCustomizationsPopover;
 class Tab final
     : public QWidget
     , public WebView::SettingsObserver {
@@ -85,7 +90,7 @@ class Tab final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {});
+    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {}, Optional<SessionTabId> session_tab_id = {});
     Tab(BrowserWindow* window, DeferredTab);
     virtual ~Tab() override;
 
@@ -101,14 +106,19 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
+    WebContentView& detach_view_for_tile(QWidget* parent);
+    void restore_view_from_tile();
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
+    void restore_native_session_history(Optional<WebView::SessionHistorySnapshot>, URL::URL const& fallback_url);
 
     URL::URL url() const;
 
     Optional<SessionTabId> session_tab_id() const;
     void set_session_tab_id(SessionTabId);
     void clear_session_tab_id();
+    WebView::SessionTabId logical_tab_id() const { return m_session_tab_id.value_or(0); }
+    void set_logical_tab_id(WebView::SessionTabId id) { m_session_tab_id = id; }
 
     // A page that has never had a real size must be sized while hidden, so that it doesn't load into Qt's placeholder
     // geometry. Once it has had one, it keeps its size while hidden and takes the window's when it is shown again.
@@ -125,7 +135,7 @@ public:
     void find_next();
 
     void request_close();
-    void request_window_close_preflight(Function<void(bool)> on_complete);
+    void request_window_close_preflight(Function<void(bool)> on_complete, bool allow_background_prompt = false);
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
 
@@ -139,11 +149,14 @@ public:
     // How far the favicon has shrunk to sit inside the loading ring: it shrinks as the tab starts loading, and grows back
     // as the ring fades out. The favicon of a tab that isn't loaded sits shrunk inside its dashed ring.
     qreal loading_favicon_shrink() const;
-    // A tab in the background whose title changes after it has loaded has news, until it is selected.
+    // A newly opened background tab or a background tab with a post-load title change has news until selected.
     bool needs_attention() const { return m_needs_attention; }
+    void mark_unread();
     void clear_attention() { m_needs_attention = false; }
     void set_needs_attention(bool needs_attention) { m_needs_attention = needs_attention; }
     QString title() const;
+    QString document_title() const { return m_title; }
+    void set_display_title_override(Optional<String>);
 
     QMenu* context_menu() const { return m_context_menu; }
 
@@ -166,18 +179,32 @@ public:
     // BrowserWindow pins and unpins tabs, since it keeps each window's pinned tabs at the start of its strip.
     void set_pinned(bool);
 
+    // Activity facts that protect a background page from hibernation. They are conservative: input typed into an
+    // editable field or a granted/pending permission holds until the next top-level navigation.
+    bool has_unsaved_user_input() const { return m_has_unsaved_user_input; }
+    bool has_capture_permission_activity() const { return m_permission_granted_for_document || m_permission_prompts.has_pending(); }
+    bool has_open_dialog() const;
+    void set_hibernation_fenced(bool);
+
+    void rewind_to_first_page_of_site();
+    void fast_forward_to_next_page();
+
     bool url_is_hidden() const { return m_location_edit->url_is_hidden(); }
     void set_url_is_hidden(bool url_is_hidden) { m_location_edit->set_url_is_hidden(url_is_hidden); }
 
 public:
-    void show_private_session_popover();
-    void show_bookmark_popover();
-    void close_popovers();
-
     enum class FocusRingTransition : u8 {
         FadeIn,
         Immediate,
     };
+    void show_private_session_popover();
+    void show_site_settings_popover(QWidget* anchor = nullptr);
+    void show_site_customizations_popover(QWidget* anchor = nullptr, bool emphasize_styles = false);
+    void update_site_customizations_activity_button();
+    void refresh_site_settings_popover();
+    void show_translation_menu();
+    void show_bookmark_popover();
+    void close_popovers();
 
 public slots:
     void focus_location_editor(FocusRingTransition = FocusRingTransition::FadeIn);
@@ -192,15 +219,18 @@ signals:
     void capture_in_use_changed();
     void loading_changed();
     void performance_stats_changed();
+    void content_blocking_changed();
     void loaded();
 
 private:
+    friend class BrowserCommandDispatcher;
+
     void create_tab_shell();
     void create_tab_context_menu();
     void initialize(Optional<u64> hub_view_id);
     FindInPageWidget& ensure_find_in_page();
 
-    void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
+    void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
     virtual void showEvent(QShowEvent*) override;
@@ -208,12 +238,13 @@ private:
     virtual bool eventFilter(QObject*, QEvent*) override;
 
     virtual void tab_settings_changed() override;
+    virtual void gesture_settings_changed() override;
+    virtual void mouse_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
-    void show_site_settings_popover();
-    void refresh_site_settings_popover();
-    void show_zoom_popover(QAction& zoom_level);
-    void show_translation_menu();
+    void show_content_blocking_popover();
+    void show_force_dark_popover();
+    void show_zoom_hud();
 
     void update_chrome_style();
     void update_tab_title();
@@ -233,8 +264,17 @@ private:
     QPointer<MessagePopover> m_private_session_popover;
     QPointer<PastePopover> m_paste_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
+    QPointer<SiteCustomizationsPopover> m_site_customizations_popover;
+    QPointer<QWidget> m_site_settings_popover_anchor;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
+    String m_site_settings_popover_url;
+    u64 m_site_customization_request_id { 0 };
+    u64 m_site_activity_revision { 0 };
+    u32 m_executed_script_count { 0 };
+    u32 m_active_style_count { 0 };
+    bool m_site_activity_complete { false };
+    String m_site_customizations_popover_url;
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
     QPointer<QMenu> m_translation_menu;
@@ -247,6 +287,7 @@ private:
     BrowserWindow* m_window { nullptr };
     QString m_title;
     Optional<QString> m_fixed_title;
+    Optional<String> m_display_title_override;
     Optional<u64> m_report_review_navigation_listener;
     bool m_has_loaded_report_review_page { false };
     HyperlinkLabel* m_hover_label { nullptr };
@@ -270,6 +311,14 @@ private:
     QMenu* m_context_menu { nullptr };
     QMenu* m_select_dropdown { nullptr };
 
+    QAction* m_navigate_back_action { nullptr };
+    QAction* m_navigate_forward_action { nullptr };
+    QAction* m_reload_action { nullptr };
+    QAction* m_reload_bypassing_cache_action { nullptr };
+    QAction* m_stop_action { nullptr };
+    GestureInputFilter* m_gesture_input_filter { nullptr };
+    QMetaObject::Connection m_radial_tab_change_connection;
+    Optional<URL::URL> m_gesture_hovered_link;
     QAction* m_pin_tab_action { nullptr };
     WebView::TabPerformanceStats m_performance_stats;
     Optional<Compositing::CompositorLayersDescription> m_compositor_layers;
@@ -280,10 +329,14 @@ private:
     QPointer<QDialog> m_date_picker_dialog;
     QPointer<QFileDialog> m_file_picker_dialog;
     QPointer<QMessageBox> m_external_url_confirmation_dialog;
+    bool m_has_unsaved_user_input { false };
+    bool m_permission_granted_for_document { false };
     PermissionPromptQueue m_permission_prompts;
     QPointer<PasskeyPopover> m_passkey_popover;
 
     bool m_suppress_javascript_dialogs_until_navigation { false };
+    u64 m_close_preflight_generation { 0 };
+    bool m_close_preflight_may_reveal_view { false };
     // The dialogs the current document has shown, and whether the user stopped it from showing more.
     u64 m_javascript_dialogs_shown_by_document { 0 };
     bool m_javascript_dialogs_blocked_for_document { false };
@@ -291,6 +344,7 @@ private:
     bool m_preserve_close_retry_state_on_dialog_dismissal { false };
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
+    bool m_hibernation_fenced { false };
 
     Optional<SessionTabId> m_session_tab_id;
     Optional<DeferredTab> m_deferred_tab;

@@ -17,6 +17,7 @@
 #include <LibDevTools/Actors/PageStyleActor.h>
 #include <LibDevTools/Actors/TabActor.h>
 #include <LibDevTools/Forward.h>
+#include <LibGfx/Rect.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Header.h>
 #include <LibRequests/CacheState.h>
@@ -111,6 +112,7 @@ public:
 
         Type type;
         Optional<Web::UniqueNodeID> node_id;
+        Optional<Gfx::IntRect> bounds {};
     };
 
     using OnNodePickerEvent = Function<void(NodePickerEvent)>;

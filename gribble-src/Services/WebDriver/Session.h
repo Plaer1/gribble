@@ -74,6 +74,7 @@ public:
     Web::WebDriver::SessionFlags session_flags() const { return m_session_flags; }
     String const& current_window_handle() const { return m_current_window_handle; }
     bool test_hooks_enabled() const { return m_options.enable_test_hooks; }
+    bool content_blocker_validator_test_hook_enabled() const { return m_options.enable_content_blocker_validator_test_hook; }
 
     bool has_window_handle(StringView handle) const { return m_windows.contains(handle); }
     using WindowHandleBecameAvailableCallbackID = u64;

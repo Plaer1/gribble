@@ -59,6 +59,10 @@ struct NavigationParams : GC::Cell {
     // A window environment reserved during the fetch takes over this target browsing context.
     GC::Ptr<BrowsingContext> reserved_environment_target_browsing_context;
 
+    // Browser-issued identity snapshot for the document being created. It is serialized as data and decoded by the
+    // committing process; navigation responses from the renderer are overwritten by NavigationLoader first.
+    Optional<String> document_identity;
+
     // null or an algorithm accepting a Document, once it has been created
     GC::Ptr<GC::Function<void(DOM::Document&)>> commit_early_hints { nullptr };
 

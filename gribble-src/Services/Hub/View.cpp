@@ -7,7 +7,14 @@
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/View.h>
+#include <LibWebView/Application.h>
+#include <LibWebView/CanonicalDocument.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/PageTranslation.h>
+#include <LibDevTools/DevToolsDelegate.h>
+
+#include <errno.h>
 
 namespace Hub {
 
@@ -99,6 +106,12 @@ View::View(InitialState initial_state)
     , m_system_theme(move(initial_state.system_theme))
     , m_screen_rects(move(initial_state.screen_rects))
     , m_websites_prefer_dark(initial_state.websites_prefer_dark)
+    , m_logical_tab_identity(move(initial_state.logical_tab_identity))
+    , m_logical_window_id(initial_state.logical_window_id)
+    , m_requires_logical_tab_identity_binding(initial_state.requires_logical_tab_identity_binding)
+    , m_tab_restore_disposition(initial_state.tab_restore_disposition)
+    , m_restore_failure_message(move(initial_state.restore_failure_message))
+    , m_initial_session_storage(move(initial_state.initial_session_storage))
     , m_is_tab(initial_state.is_tab)
 {
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
@@ -134,7 +147,171 @@ View::InitialState View::initial_state_for_related_view() const
         .owner_view_id = {},
         .websites_prefer_dark = m_websites_prefer_dark,
         .is_tab = true,
+        .logical_tab_identity = {},
+        .logical_window_id = {},
+        .restore_failure_message = {},
+        .initial_session_storage = {},
     };
+}
+
+bool View::bind_logical_tab_identity(WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId window_id, WebView::TabRestoreDisposition disposition, String restore_failure_message)
+{
+    if (!identity.is_valid() || window_id <= 0)
+        return false;
+    if (m_logical_tab_identity.has_value())
+        return *m_logical_tab_identity == identity && m_logical_window_id == window_id;
+    if (!m_requires_logical_tab_identity_binding || m_tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed)
+        return false;
+    m_logical_tab_identity = identity;
+    m_logical_window_id = window_id;
+    set_session_tab_id(identity.tab_id);
+    m_candidate_wake_retry_ready = false;
+    m_tab_restore_disposition = disposition;
+    m_restore_failure_message = move(restore_failure_message);
+    if (m_requires_logical_tab_identity_binding) {
+        m_requires_logical_tab_identity_binding = false;
+        if (m_tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed) {
+            m_navigation_waiting_for_logical_identity.clear();
+        } else if (m_navigation_waiting_for_logical_identity.has_value()) {
+            auto navigation = m_navigation_waiting_for_logical_identity.release_value();
+            resume_navigation_after_admission(move(navigation), m_waiting_navigation_is_native_url_navigation);
+        }
+    }
+    push_state_to_ui();
+    return true;
+}
+
+bool View::update_logical_tab_window(WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id)
+{
+    if (!identity.is_valid() || expected_window_id <= 0 || new_window_id <= 0 || !m_logical_tab_identity.has_value() || *m_logical_tab_identity != identity)
+        return false;
+    if (m_logical_window_id == new_window_id)
+        return true;
+    if (m_logical_window_id != expected_window_id)
+        return false;
+    m_logical_window_id = new_window_id;
+    push_state_to_ui();
+    return true;
+}
+
+void View::set_tab_restore_disposition(WebView::TabRestoreDisposition disposition, String restore_failure_message)
+{
+    m_tab_restore_disposition = disposition;
+    m_restore_failure_message = move(restore_failure_message);
+    push_state_to_ui();
+}
+
+void View::start_native_node_picker(u64 generation)
+{
+    cancel_native_node_capture(m_native_node_capture_generation);
+    if (generation == 0)
+        return;
+
+    m_native_node_capture_generation = generation;
+    start_node_picker([this, generation](DevTools::DevToolsDelegate::NodePickerEvent event) {
+        if (generation != m_native_node_capture_generation)
+            return;
+        if (event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Hovered
+            || event.type == DevTools::DevToolsDelegate::NodePickerEvent::Type::Previewed) {
+            if (event.node_id.has_value())
+                highlight_dom_node(*event.node_id, {});
+            else
+                clear_highlighted_dom_node();
+            return;
+        }
+        if (auto* ui = ConnectionFromUI::the()) {
+            auto selected_node_id = event.node_id.map([](auto node_id) { return static_cast<u64>(node_id.value()); });
+            ui->async_view_native_node_picker_result(view_id(), generation, move(selected_node_id), event.bounds);
+        }
+    });
+    push_state_to_ui();
+}
+
+void View::stop_native_node_picker(u64 generation)
+{
+    if (generation == 0 || generation != m_native_node_capture_generation)
+        return;
+    stop_node_picker();
+    push_state_to_ui();
+}
+
+void View::cancel_native_node_capture(u64 generation)
+{
+    if (generation == 0 || generation != m_native_node_capture_generation)
+        return;
+    m_native_node_capture_generation = 0;
+    stop_node_picker();
+    push_state_to_ui();
+}
+
+void View::capture_native_node_screenshot(u64 generation, Web::UniqueNodeID node_id)
+{
+    if (generation == 0 || generation != m_native_node_capture_generation || node_id == 0)
+        return;
+
+    // Remove the picker outline before capturing so the saved image is the page, not the UI highlight.
+    stop_node_picker();
+
+    auto weak_view = make_weak_ptr();
+    take_dom_node_screenshot(node_id)
+        ->when_resolved([weak_view, generation](LexicalPath const& path) {
+            auto* implementation = weak_view.ptr();
+            if (!implementation)
+                return;
+            auto& view = static_cast<View&>(*implementation);
+            if (generation != view.m_native_node_capture_generation)
+                return;
+            view.m_native_node_capture_generation = 0;
+            static_cast<WebView::Application&>(Application::the()).display_download_confirmation_dialog("Element screenshot"sv, path);
+            if (auto* ui = ConnectionFromUI::the())
+                ui->async_view_dom_node_screenshot_ready(view.view_id(), generation, path.string(), {});
+        })
+        .when_rejected([weak_view, generation](Error const& error) {
+            auto* implementation = weak_view.ptr();
+            if (!implementation)
+                return;
+            auto& view = static_cast<View&>(*implementation);
+            if (generation != view.m_native_node_capture_generation)
+                return;
+            view.m_native_node_capture_generation = 0;
+            if (auto* ui = ConnectionFromUI::the()) {
+                auto error_message = error.is_errno() && error.code() == ECANCELED ? String {} : MUST(String::formatted("{}", error));
+                ui->async_view_dom_node_screenshot_ready(view.view_id(), generation, {}, move(error_message));
+            }
+        });
+}
+
+void View::set_candidate_wake_retry_ready(bool ready)
+{
+    m_candidate_wake_retry_ready = ready;
+    push_state_to_ui();
+}
+
+void View::set_hibernation_status(Optional<u64> operation_nonce, HibernationStatus status, String message)
+{
+    if ((status == HibernationStatus::Idle) != !operation_nonce.has_value())
+        return;
+    if (operation_nonce.has_value() && *operation_nonce == 0)
+        return;
+    m_hibernation_operation_nonce = operation_nonce;
+    m_hibernation_status = status;
+    m_hibernation_status_message = move(message);
+    push_state_to_ui();
+}
+
+bool View::should_begin_navigation(Web::HTML::PreparedNavigationDescriptor& navigation, bool is_native_url_navigation)
+{
+    if (m_tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed)
+        return false;
+    if (!m_requires_logical_tab_identity_binding)
+        return true;
+
+    // These descriptors have not been dispatched or assigned a request yet. A later native
+    // navigation replaces the pending about:blank target just as it would supersede an unstarted
+    // navigation; retaining only one keeps the unbound window bounded and fail-closed.
+    m_navigation_waiting_for_logical_identity = move(navigation);
+    m_waiting_navigation_is_native_url_navigation = is_native_url_navigation;
+    return false;
 }
 
 Gfx::IntSize View::screen_size() const
@@ -196,6 +373,10 @@ void View::did_request_discard()
 
 void View::forward_callbacks_to_ui(bool is_tab)
 {
+    on_site_customizations_activity_changed = [this](u64 revision, URL::URL const& url, u32 scripts, u32 styles, bool complete) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_site_customizations_activity_changed(view_id(), revision, url, scripts, styles, complete);
+    };
     on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -212,6 +393,15 @@ void View::forward_callbacks_to_ui(bool is_tab)
 
     add_navigation_listener({
         .on_load_start = [this](URL::URL const& url) {
+            cancel_native_node_capture(m_native_node_capture_generation);
+            if (auto* manager = session().customization_manager_if_initialized()) {
+                if (auto* runtime = manager->runtime_if_exists())
+                    runtime->navigation_started_for_site_activity(view_id());
+                else
+                    publish_site_customization_activity(0, 0, false);
+            } else {
+                publish_site_customization_activity(0, 0, false);
+            }
             if (auto* ui = ConnectionFromUI::the()) {
                 push_state_to_ui();
                 ui->async_view_navigation_load_start(view_id(), url);
@@ -327,8 +517,14 @@ void View::forward_callbacks_to_ui(bool is_tab)
         };
 
         on_new_web_view = [this](Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, WebView::CanonicalTraversable& traversable) {
-            auto& view = Application::the().create_view(initial_state_for_related_view(), traversable);
-            if (auto* ui = ConnectionFromUI::the()) {
+            auto initial_state = initial_state_for_related_view();
+            auto* ui = ConnectionFromUI::the();
+            // In the browser, related views are adopted by the native UI as tabs. Hold their
+            // first real navigation until it binds the durable identity and window. Headless
+            // views have no UI adopter and retain the native non-tab path.
+            initial_state.requires_logical_tab_identity_binding = ui != nullptr;
+            auto& view = Application::the().create_view(move(initial_state), traversable);
+            if (ui) {
                 push_state_to_ui();
                 ui->async_view_open_new_view(view_id(), view.view_id(), view.current_state(), activate_tab, hints);
             }
@@ -419,6 +615,10 @@ void View::forward_callbacks_to_ui(bool is_tab)
     };
 
     on_url_change = [this](auto const&... arguments) {
+        if (auto* manager = session().customization_manager_if_initialized()) {
+            if (auto* runtime = manager->runtime_if_exists())
+                runtime->publish_site_activity_for_view(view_id());
+        }
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
             ui->async_view_url_change(view_id(), arguments...);
@@ -652,6 +852,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
+    on_audio_activity_change = [this] {
+        if (ConnectionFromUI::the())
+            push_state_to_ui();
+    };
+
     on_request_file_picker = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -763,7 +968,17 @@ ViewState View::current_state() const
         state.translation_prefers_higher_quality = Application::settings().translation_prefers_higher_quality();
     }
     state.input_method_state = input_method_state();
+    state.logical_tab_identity = m_logical_tab_identity;
+    state.logical_window_id = m_logical_window_id;
     state.page_mute_state = page_mute_state();
+    state.audio_policy_suppressed = audio_policy_suppressed();
+    state.plays_audio_indicator_active = is_playing_audio();
+    state.tab_restore_disposition = m_tab_restore_disposition;
+    state.restore_failure_message = m_restore_failure_message;
+    state.hibernation_operation_nonce = m_hibernation_operation_nonce;
+    state.hibernation_status = m_hibernation_status;
+    state.hibernation_status_message = m_hibernation_status_message;
+    state.candidate_wake_retry_ready = m_candidate_wake_retry_ready;
     state.plays_audio_indicator_visible = tab_indicator_visible(WebView::TabIndicator::PlayingAudio);
     state.uses_location_indicator_visible = tab_indicator_visible(WebView::TabIndicator::UsingLocation);
     state.uses_microphone_indicator_visible = tab_indicator_visible(WebView::TabIndicator::UsingMicrophone);
@@ -780,6 +995,13 @@ ViewState View::current_state() const
     state.can_redo = can_redo();
     state.permission_origin = permission_origin();
     if (has_traversable()) {
+        auto const& top = traversable();
+        auto const& hosted = top.hosted_state();
+        state.site_skin_active = !state.crash_overlay_active && top.active_document().host() && hosted.has_value()
+            && hosted->skinned_top_level_document_id == top.active_document().id();
+        state.site_skin_light = state.site_skin_active && hosted->site_skin_light;
+        state.uses_window_backdrop = !state.crash_overlay_active && top.active_document().host() && hosted.has_value()
+            && hosted->window_backdrop_document_id == top.active_document().id();
         state.content_blocking_snapshot = content_blocking_snapshot();
         state.site_permission_rows = site_permission_rows();
         state.can_view_source = can_view_source();
@@ -791,6 +1013,11 @@ ViewState View::current_state() const
 
 void View::push_state_to_ui()
 {
+    // During base teardown the derived members this serializes are already dead. The base destructor detaches
+    // callbacks, but a notification that slipped through must still not encode freed state.
+    if (is_tearing_down())
+        return;
+
     auto* ui = ConnectionFromUI::the();
     if (!ui || !has_traversable())
         return;

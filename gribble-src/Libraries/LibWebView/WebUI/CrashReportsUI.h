@@ -35,8 +35,8 @@ private:
     virtual void crash_reports_changed() override;
 
     void load_reports();
-    void send_reports(JsonValue const&);
     void delete_reports(JsonValue const&);
+    void copy_report(JsonValue const&);
     void show_report(JsonValue const&);
 
     HashMap<ByteString, ReportSummary> m_report_summaries;

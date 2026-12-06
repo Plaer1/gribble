@@ -1,6 +1,9 @@
 include(libweb_generators)
 
 set(SOURCES
+    Customization/ScriptWorld.cpp
+    Customization/DocumentScriptRuntime.cpp
+    Customization/DocumentUserStyles.cpp
     Animations/Animatable.cpp
     Animations/AnimationEffect.cpp
     Animations/NamedTimelines.cpp
@@ -26,6 +29,10 @@ set(SOURCES
     Compositor/CompositorHost.cpp
     Compositor/NavigablePresenter.cpp
     Compositor/RenderClock.cpp
+    ContentBlocking/CosmeticScripts.cpp
+    ContentBlocking/DocumentCosmeticRuntime.cpp
+    ContentBlocking/PackagedScriptletCatalog.cpp
+    ContentBlocking/SelectorCandidate.cpp
     ContentSecurityPolicy/BlockingAlgorithms.cpp
     ContentSecurityPolicy/Directives/HTMLIntegration.cpp
     ContentSecurityPolicy/Directives/KeywordTrustedTypes.cpp
@@ -339,6 +346,7 @@ set(SOURCES
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
+    HTML/FormStateObservation.cpp
     HTML/HTMLInputElementDateTimeFields.cpp
     HTML/HTMLInsertion.cpp
     HTML/HTMLLinkElement.cpp
@@ -517,6 +525,7 @@ set(SOURCES
     Page/EventHandler.cpp
     Page/MiddleButtonScrollHandler.cpp
     Page/Page.cpp
+    Page/WebsiteBackground.cpp
     Page/PageCursor.cpp
     Page/PageHoverLink.cpp
     Page/RenderingStats.cpp

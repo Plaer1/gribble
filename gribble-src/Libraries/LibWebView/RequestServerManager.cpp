@@ -154,16 +154,17 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
     auto control_client = TRY(launch_request_server_process(instance.cache_path(), instance.site(), is_private, disk_cache_mode));
 
     auto weak_instance = instance.make_weak_ptr();
-    control_client->on_client_disconnected = [weak_instance](int client_id) {
-        if (auto instance = weak_instance.strong_ref())
+    auto weak_control_client = control_client->make_weak_ptr<Requests::RequestControlClient>();
+    control_client->on_client_disconnected = [weak_instance, weak_control_client](int client_id) {
+        if (auto instance = weak_instance.strong_ref(); instance && weak_control_client.ptr() == instance->m_control_client.ptr())
             the().client_disconnected(*instance, client_id);
     };
-    control_client->on_request_server_died = [weak_instance] {
-        if (auto instance = weak_instance.strong_ref())
+    control_client->on_request_server_died = [weak_instance, weak_control_client] {
+        if (auto instance = weak_instance.strong_ref(); instance && weak_control_client.ptr() == instance->m_control_client.ptr())
             the().did_lose_process(*instance);
     };
-    control_client->on_disk_cache_size_changed = [weak_instance](u64 size) {
-        if (auto instance = weak_instance.strong_ref())
+    control_client->on_disk_cache_size_changed = [weak_instance, weak_control_client](u64 size) {
+        if (auto instance = weak_instance.strong_ref(); instance && weak_control_client.ptr() == instance->m_control_client.ptr())
             the().disk_cache_size_changed(*instance, size);
     };
     control_client->on_look_up_known_hsts_host = [weak_instance](int client_id, String const& host) {
@@ -184,10 +185,24 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
     instance.m_control_client = move(control_client);
     instance.m_ui_client = nullptr;
 
-    auto connection = TRY(connect_new_client(instance, instance.session(), RequestServer::SiteBinding::Unrestricted));
-    auto transport = TRY(connection.handle.create_transport());
-    auto ui_client = make_ref_counted<Requests::RequestClient>(move(transport));
-    instance.m_ui_client = move(ui_client);
+    auto request_server_is_private = instance.session().is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
+    bool connected = false;
+    for (size_t attempt = 0; attempt < 8; ++attempt) {
+        auto response = instance.control_client().send_sync_but_allow_failure<Messages::RequestServerControl::ConnectBrowserClient>(request_server_is_private);
+        if (!response || response->client_id() < 0)
+            return Error::from_string_literal("Failed to connect browser RequestClient to RequestServer");
+        auto client_id = response->client_id();
+        if (Application::the().session_for_request_server_client(client_id))
+            continue;
+
+        Application::the().did_connect_request_server_client(client_id, instance.session(), RequestServer::SiteBinding::Unrestricted);
+        auto transport = TRY(response->take_handle().create_transport());
+        instance.m_ui_client = make_ref_counted<Requests::RequestClient>(move(transport), client_id);
+        connected = true;
+        break;
+    }
+    if (!connected)
+        return Error::from_string_literal("RequestServer keeps handing out browser client IDs that are in use");
 
     return {};
 }
@@ -240,6 +255,12 @@ void RequestServerManager::retire_without_delay_once_disconnected(int client_id)
 
 void RequestServerManager::client_disconnected(RequestServerInstance& instance, int client_id)
 {
+    // A server may report an ID that collided globally and was deliberately never registered to this instance.
+    // Ignore it rather than allowing a rejected connection to erase another instance's browser-side mapping.
+    bool is_current_ui_client = instance.m_ui_client && instance.m_ui_client->request_server_client_id() == client_id;
+    if (!instance.m_client_ids.contains(client_id) && !is_current_ui_client)
+        return;
+
     Application::the().did_disconnect_request_server_client(client_id);
     instance.m_client_ids.remove(client_id);
     instance.m_navigation_clients.remove(client_id);

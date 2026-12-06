@@ -8,6 +8,7 @@
 //! schemes the pages that draw it asked for, until what it shows changes.
 
 use crate::css::css_pixels::CssPixels;
+use crate::painting::force_dark::NativeAppearanceTheme;
 use crate::painting::host::FfiVectorImageRenderRequest;
 use crate::painting::vector_image_records::VectorImageRecords;
 use crate::render_state::DocumentHost;

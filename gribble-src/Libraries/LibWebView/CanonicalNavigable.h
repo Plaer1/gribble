@@ -52,6 +52,11 @@ class WEBVIEW_API CanonicalNavigable
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    enum class NativeURLNavigation : u8 {
+        No,
+        Yes,
+    };
+
     // The active document's load, tracked from the document's activation until WebContent reports that
     // the load finished, failed, or was canceled. Kept apart from the ongoing navigation because the two
     // overlap: a newer navigation can be admitted, and a traversal can run, while the active document's
@@ -225,11 +230,17 @@ public:
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-current-history-entry
     RefPtr<CanonicalSessionHistoryEntry> const& current_session_history_entry() const { return m_current_session_history_entry; }
-    void set_current_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry) { m_current_session_history_entry = move(entry); }
+    void set_current_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry)
+    {
+        m_current_session_history_entry = move(entry);
+    }
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-active-history-entry
     RefPtr<CanonicalSessionHistoryEntry> const& active_session_history_entry() const { return m_active_session_history_entry; }
-    void set_active_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry) { m_active_session_history_entry = move(entry); }
+    void set_active_session_history_entry(RefPtr<CanonicalSessionHistoryEntry> entry)
+    {
+        m_active_session_history_entry = move(entry);
+    }
 
     bool current_session_history_entry_is(CanonicalSessionHistoryEntry const&) const;
     bool active_document_is(CanonicalSessionHistoryEntry const&) const;

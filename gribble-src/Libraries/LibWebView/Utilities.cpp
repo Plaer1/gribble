@@ -18,6 +18,7 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Utilities.h>
 
+
 #if defined(AK_OS_WINDOWS)
 #    include <AK/Windows.h>
 #endif
@@ -97,11 +98,16 @@ ErrorOr<JsonObject> read_json_file(ByteString const& path)
 
 ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
 {
+    if (path.is_empty())
+        return Error::from_string_literal("Cannot write JSON to an empty path");
+
     auto directory = LexicalPath { path }.parent();
     TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
 
     auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write));
-    TRY(file->write_until_depleted(value.serialized()));
+
+    auto serialized = value.serialized();
+    TRY(file->write_until_depleted(serialized));
 
     return {};
 }

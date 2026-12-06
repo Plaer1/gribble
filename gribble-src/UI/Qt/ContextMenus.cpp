@@ -4,13 +4,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibGfx/Bitmap.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/URL.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ContextMenus.h>
+#include <UI/Qt/BrowserCommandDispatcher.h>
+#include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/DownloadPickerDialog.h>
+#include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Tab.h>
@@ -23,6 +29,11 @@ namespace Ladybird {
 using WebView::ContextMenuKind;
 using WebView::ContextMenuMediaAction;
 using WebView::ContextMenuRequest;
+
+static void show_search_error(StringView message)
+{
+    QMessageBox::warning(QApplication::activeWindow(), QStringLiteral("Image search"), qstring_from_ak_string(MUST(String::from_utf8(message))));
+}
 
 // NB: A shown menu can outlive its view, so its actions find the view again when the user picks them.
 template<typename Callback>
@@ -150,8 +161,13 @@ static void add_look_up_action(QMenu& menu, u64 view_id, ContextMenuRequest cons
 
 static void add_search_action(QMenu& menu, u64 view_id, Optional<String> const& selected_text)
 {
-    auto const& search_engine = Application::settings().search_engine_settings().engine;
-    if (!search_engine.has_value() || !selected_text.has_value())
+    if (!selected_text.has_value())
+        return;
+    auto resolved = Application::settings().resolve_search_query(source_view.is_private(), selected_text->bytes_as_string_view());
+    if (!resolved.has_value())
+        return;
+    auto navigation = WebView::prepare_search_navigation(resolved->engine, resolved->query);
+    if (navigation.is_error())
         return;
 
     auto url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(*selected_text));
@@ -268,6 +284,7 @@ static QMenu& create_link_context_menu(WebContentView& view, ContextMenuRequest 
     auto* menu = new QMenu("Link Context Menu", &view);
     add_link_actions(*menu, view, *request.link_navigation);
     add_copy_link_to_highlight_action(*menu, view, request);
+    add_content_blocking_actions(*menu, view);
     add_inspect_element_action(*menu, view.view_id(), request);
     return *menu;
 }
@@ -378,27 +395,39 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
 
 QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
 {
-    switch (request.kind) {
-    case ContextMenuKind::Page:
-        if (request.selected_text.has_value()) {
-            if (auto url = WebView::url_from_text(*request.selected_text); url.has_value())
-                return create_selected_text_link_context_menu(view, request, *url);
+    if (auto* content_view = content_view_for(view); content_view && content_view->has_box_selection())
+        return create_box_selection_context_menu(view, content_view->box_selection_rect());
+
+    auto menu = [&]() -> NonnullRefPtr<Menu> {
+        switch (request.kind) {
+        case ContextMenuKind::Page:
+            if (request.selected_text.has_value()) {
+                if (auto url = WebView::url_from_text(*request.selected_text); url.has_value())
+                    return create_selected_text_link_context_menu(view, request, *url);
+            }
+            return create_page_context_menu(view, request);
+        case ContextMenuKind::Link:
+            if (request.link_navigation.has_value())
+                return create_link_context_menu(view, request);
+            break;
+        case ContextMenuKind::Image:
+            if (request.navigation.has_value())
+                return create_image_context_menu(view, request);
+            break;
+        case ContextMenuKind::Media:
+            if (request.media.has_value())
+                return create_media_context_menu(view, request);
+            break;
         }
         return create_page_context_menu(view, request);
-    case ContextMenuKind::Link:
-        if (request.link_navigation.has_value())
-            return create_link_context_menu(view, request);
-        break;
-    case ContextMenuKind::Image:
-        if (request.navigation.has_value())
-            return create_image_context_menu(view, request);
-        break;
-    case ContextMenuKind::Media:
-        if (request.media.has_value())
-            return create_media_context_menu(view, request);
-        break;
-    }
-    return create_page_context_menu(view, request);
+    }();
+
+    auto page_url = view.url();
+    menu->add_separator();
+    menu->add_action(Action::create("Copy Page URL"sv, ActionID::CopyPageURL, [page_url = move(page_url)] {
+        copy_text(WebView::url_text_to_copy(page_url));
+    }));
+    return menu;
 }
 
 }

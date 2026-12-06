@@ -22,7 +22,7 @@ namespace Web::CSS {
 
 WEB_API void serialize_an_identifier(StringBuilder&, Utf16View ident);
 WEB_API void serialize_an_identifier(Utf16StringBuilder&, Utf16View ident);
-void serialize_a_string(StringBuilder&, Utf16View string);
+WEB_API void serialize_a_string(StringBuilder&, Utf16View string);
 void serialize_a_string(Utf16StringBuilder&, Utf16View string);
 WEB_API void serialize_a_url(StringBuilder&, Utf16View url);
 void serialize_a_url(Utf16StringBuilder&, Utf16View url);

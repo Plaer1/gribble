@@ -10,6 +10,7 @@
 #include <AK/Optional.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
+#include <LibWebView/ScreenshotFormat.h>
 
 #include <QDeadlineTimer>
 #include <QImage>
@@ -17,10 +18,13 @@
 #include <QRect>
 #include <QWidget>
 
+class QLabel;
 class QPushButton;
 class QTimer;
 
 namespace Ladybird {
+
+class BuddyWidget;
 
 class ScreenshotSelectionOverlay final : public QWidget {
 public:
@@ -33,7 +37,11 @@ public:
         SaveScreenshot,
     };
 
+    using Format = WebView::ScreenshotFormat;
+
     ScreenshotSelectionOverlay(QImage frame, QWidget* parent, Purpose = Purpose::ReportIssue);
+
+    Format format() const { return m_format; }
 
     void select(QRect);
     void use_whole_frame();
@@ -41,15 +49,22 @@ public:
     void skip();
     void dismiss();
 
+    bool selecting_elements() const { return m_selecting_elements; }
     bool reveals_page() const { return m_reveals_page; }
     void page_did_scroll();
     void page_did_paint();
+    void toggle_selected_element(u64 node_id, QRect bounds);
 
     Function<void()> on_close;
     Function<void(QImage)> on_finished;
-    Function<void()> on_full_page_requested;
-    // The frame can arrive later, when the process that holds it sends it.
+    Function<void(QImage, Format)> on_raster_requested;
+    Function<void(Format)> on_full_page_requested;
+    Function<void(Format, bool full_page, Optional<QRect> region, QSize frame_size, Vector<QRect> clip)> on_vector_requested;
+    // The frame is requested asynchronously from the renderer, which owns the current snapshot.
     Function<void(Function<void(QImage)>)> on_request_page_frame;
+    Function<void()> on_element_requested;
+    Function<void(bool)> on_element_selection_changed;
+    Function<void(QPointF)> on_element_pick_requested;
     Function<void()> on_page_visibility_change;
 
 protected:
@@ -68,6 +83,12 @@ private:
     void cover_page();
     void once_page_is_covered(Function<void()>);
     QRect selection() const;
+    QRect buddy_rect() const;
+    void sync_buddy();
+    bool request_vector_capture(bool full_page, Optional<QRect> region = {}, Vector<QRect> clip = {});
+    QRect rect_in_frame(QRect) const;
+    void set_element_selection(bool);
+    void clear_selection();
     void finish(QImage);
     void update_chrome_style();
 
@@ -81,11 +102,22 @@ private:
     QDeadlineTimer m_follow_frames_until;
     Optional<QPoint> m_drag_start;
     QPoint m_drag_end;
+    QRect m_staged_selection;
+    bool m_selecting_elements { false };
+    struct SelectedElement {
+        u64 node_id;
+        QRect bounds;
+    };
+    Vector<SelectedElement> m_selected_elements;
+    QLabel* m_instructions_label { nullptr };
     QWidget* m_instructions { nullptr };
     Optional<QPoint> m_instructions_position;
     Optional<QPoint> m_instructions_grab_offset;
     Vector<QPushButton*> m_buttons;
     QPushButton* m_close_button { nullptr };
+    QPushButton* m_save_selection_button { nullptr };
+    Format m_format { Format::PNG };
+    BuddyWidget* m_buddy { nullptr };
 };
 
 }

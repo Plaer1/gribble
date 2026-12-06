@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
@@ -28,7 +29,10 @@
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FileFilter.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 #include <LibWebCommon/PixelUnits.h>
@@ -37,6 +41,7 @@
 #include <LibWebCommon/WebDriver/Response.h>
 #include <LibWebCommon/WebDriver/UserPrompt.h>
 #include <LibWebCommon/WebView/ConsoleOutputBuffer.h>
+#include <LibWebCommon/WebView/BrowserUIPresentation.h>
 #include <LibWebCommon/WebView/Geolocation.h>
 #include <LibWebCommon/WebView/Mutation.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
@@ -72,7 +77,14 @@ public:
     void webdriver_bidi_event(Web::HTML::CrossProcessId navigable_id, String const& name, JsonValue params);
     void webdriver_bidi_navigation_event(Web::HTML::CrossProcessId navigable_id, StringView name, Optional<Utf16String> const& navigation_id, URL::URL const&);
     void set_webdriver_session_config(Web::WebDriver::UserPromptHandler, Web::WebDriver::PageLoadStrategy, bool strict_file_interactability, JsonValue const& timeouts);
+    ErrorOr<void> hold_content_blocker_validation_for_testing();
+    ErrorOr<bool> content_blocker_validation_was_held_for_testing() const;
     ErrorOr<void> connect_to_web_ui(IPC::TransportHandle);
+    WebView::BrowserUIPresentation const& browser_ui_presentation() const { return m_browser_ui_presentation; }
+    void set_browser_ui_document_presentation(Web::HTML::CrossProcessId, bool);
+    void update_browser_ui_document_presentation(Web::DOM::Document&);
+    void set_window_backdrop_supported(bool);
+    void set_browser_ui_presentation(WebView::BrowserUIPresentation presentation);
 
     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override;
     virtual void did_handle_input_event(Web::PageId page_id, Web::InputEvent const&) override;
@@ -124,6 +136,14 @@ public:
     void select_dropdown_closed(Optional<u32> const& selected_item_id);
 
     void set_has_devtools_client(bool);
+    struct HibernationCapture {
+        bool captured { false };
+        Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state;
+        Web::HTML::FormStructureObservation::ActivityPageReply activity;
+        Web::HTML::FormStructureObservation::FormStatePageReply form_state;
+    };
+    HibernationCapture capture_hibernation_state(i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity const& entry_identity);
     static void update_keeps_long_stack_traces();
     bool has_devtools_client() const { return m_has_devtools_client; }
     virtual bool has_active_devtools_client() const override { return has_devtools_client(); }
@@ -159,6 +179,7 @@ public:
     virtual Web::Compositor::CompositorHost const* compositor_host() const override;
 
     void queue_screenshot_task(Optional<Web::UniqueNodeID> node_id);
+    void queue_svg_screenshot_task(bool full_page, bool include_document, Vector<Gfx::IntRect> selection);
     void send_current_needs_beforeunload_check();
     void set_ongoing_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id);
     void navigate_to_a_fragment(Web::HTML::CrossProcessId navigable_id, URL::URL const&, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement, Utf16String navigation_id);
@@ -175,6 +196,11 @@ public:
     void populate_navigation(Web::HTML::NavigationPopulation);
     void clear_pending_dom_mutations();
     void did_delete_all_cookies(u64 request_id);
+    void set_content_blocking_log_capture(bool enabled, u64 epoch);
+    void set_content_blocking_statistics_epoch(u64 epoch);
+    void acknowledge_content_blocking_log_batch(u64 epoch, u64 batch_id);
+    // Shows the element picker (or the zapper) on the top-level document; a picked rule is sent to the browser.
+    ErrorOr<void> start_content_blocker_element_picker(u8 picker_mode);
 
     enum class AccessibilityUpdateDelay {
         AdaptToPublishCost,
@@ -190,6 +216,14 @@ private:
         WebView::Mutation mutation;
     };
 
+    RefPtr<Web::Customization::PreparedUserStyleSet> m_customization_user_styles;
+    Optional<String> m_customization_user_styles_wire;
+    bool m_customization_user_styles_update_pending { false };
+
+    void report_document_script_snapshot_issues(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, ReadonlySpan<Web::Customization::WireDocumentScriptSnapshotIssue>, bool snapshot_was_discarded = false);
+    void remove_pending_document_script_snapshot(Web::HTML::CrossProcessId document_id);
+    void remove_pending_document_script_snapshots_for_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
+    void report_document_user_style_activity(Web::DOM::Document&, Vector<Web::Customization::AppliedUserStyle>);
     PageClient(PageHost&, Web::PageId id, Optional<Web::HTML::CrossProcessId>);
 
     virtual void visit_edges(JS::Cell::Visitor&) override;
@@ -314,6 +348,7 @@ private:
     virtual void page_did_expire_cookies_with_time_offset(AK::Duration) override;
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<Web::WebIDL::Promise>) override;
     virtual void page_did_lose_request_server_connection(Optional<Utf16String> const& top_level_site) override;
+    virtual Web::Loader::BrowserNavigationResult page_request_browser_navigation(Web::Loader::BrowserNavigationCorrelation const&, String const& fingerprint) override;
     virtual void page_did_simulate_worker_request_server_connection_loss() override;
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) override;
     virtual void page_did_request_clear_storage_for_testing(Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentSettingsObject const&) override;
@@ -446,6 +481,12 @@ private:
     virtual void reset_gamepad_access_for_testing() override;
     virtual Web::PageClient::StartedWorkerAgent start_worker_agent(Web::HTML::WorkerAgentStartRequest&&) override;
     virtual RefPtr<Web::HTML::DedicatedWorkerThreadLink> start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&&) override;
+
+public:
+    // The identity the browser's identity policy gives this page's documents under the given top-level URL.
+    RefPtr<Web::Identity::SharedDocumentIdentity const> resolve_identity(URL::URL const& top_level_url);
+
+private:
     virtual void close_worker_agent(Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken) override;
     virtual void page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node const& target, Web::DOM::NodeList& added_nodes, Web::DOM::NodeList& removed_nodes, GC::Ptr<Web::DOM::Node> previous_sibling, GC::Ptr<Web::DOM::Node> next_sibling, Optional<Utf16FlyString> const& attribute_name) override;
     virtual void flush_pending_dom_mutations() override;
@@ -453,6 +494,7 @@ private:
     virtual void page_did_take_screenshot(Gfx::ShareableBitmap const& screenshot) override;
     virtual void received_message_from_web_ui(Utf16String const& name, JsonValue data) override;
     virtual void page_did_block_resource(URL::URL const&, StringView kind) override;
+    virtual void page_did_capture_content_blocking_decision(WebCommon::ContentBlockingLogAction action, WebCommon::ContentBlockingLogRequestType request_type, u64 generation, URL::URL const& destination, URL::URL const& source, Optional<StringView> attribution) override;
     virtual void page_did_start_network_request(u64 request_id, URL::URL const&, ByteString const&, Vector<HTTP::Header> const&, ReadonlyBytes, Optional<String>, String const& referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::Request::Priority) override;
     virtual void page_did_receive_network_response_headers(u64 request_id, u32 status_code, Optional<String>, Vector<HTTP::Header> const&, Requests::CacheState) override;
     virtual void page_did_receive_network_response_body(u64 request_id, ReadonlyBytes) override;
@@ -461,12 +503,34 @@ private:
     virtual void page_did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage const&) override;
 
     void setup_palette();
+    void update_page_default_scrollbar_style();
     ConnectionFromClient& client() const;
     void send_dom_mutation(Web::DOM::Node const& target, WebView::Mutation mutation);
     Optional<u64> prepare_text_fragment_generation(GC::Ptr<Web::DOM::Range>);
+    void flush_content_blocking_log_batch();
+    void schedule_content_blocking_log_flush();
+    void record_content_blocking_log_drop();
+    void flush_reported_content_blocking_count();
+    void schedule_reported_content_blocking_count();
 
     PageHost& m_owner;
     GC::Ref<Web::Page> m_page;
+    WebView::BrowserUIPresentation m_browser_ui_presentation;
+    Optional<Utf16String> m_page_user_style_before_open_clank_scrollbars;
+    Optional<Utf16String> m_page_user_style_with_open_clank_scrollbars;
+    Optional<Web::HTML::CrossProcessId> m_browser_ui_document_id;
+    bool m_is_browser_ui_document { false };
+    RefPtr<Core::Timer> m_content_blocking_log_flush_timer;
+    RefPtr<Core::Timer> m_reported_content_blocking_count_timer;
+    Vector<JsonValue> m_content_blocking_log_pending_events;
+    WebCommon::ContentBlockingLogBatchBudget m_content_blocking_log_batch_budget;
+    u64 m_content_blocking_log_capture_epoch { 0 };
+    u64 m_content_blocking_log_next_batch_id { 1 };
+    WebCommon::ContentBlockingLogBatchAcknowledgement m_content_blocking_log_batch_acknowledgement;
+    bool m_content_blocking_log_capture_enabled { false };
+    u64 m_content_blocking_statistics_epoch { 0 };
+    u64 m_reported_blocked_decision_count { 0 };
+    u64 m_last_sent_reported_blocked_decision_count { 0 };
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
     Vector<Web::DevicePixelRect> m_all_screen_rects { Web::DevicePixelRect {} };
     Vector<Web::DevicePixelRect> m_all_available_screen_rects { Web::DevicePixelRect {} };
@@ -522,6 +586,7 @@ private:
     Optional<double> m_last_rendered_display_tick;
     Web::HTML::EventLoop::RenderingOpportunitySource m_granted_rendering_opportunity_source { Web::HTML::EventLoop::RenderingOpportunitySource::LocalTimer };
     Queue<PendingDOMMutation> m_pending_dom_mutations;
+    Web::Customization::PendingDocumentScriptSnapshotCache m_pending_document_script_snapshots;
     Optional<Web::HTML::CrossProcessId> m_pending_root_navigable_id;
 
     RefPtr<Core::Timer> m_accessibility_update_timer;

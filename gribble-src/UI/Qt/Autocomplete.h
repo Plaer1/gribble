@@ -41,6 +41,7 @@ public:
 
     // The suggestions are listed at the end of the host's layout. Without a host, there are none to see.
     void set_host(QWidget* host);
+    void set_maximum_list_height(int);
 
     void show_with_suggestions(Vector<WebView::AutocompleteSuggestion>, Optional<size_t> selected_suggestion_index);
     void set_selected_suggestion(Optional<size_t> suggestion_index);
@@ -66,6 +67,7 @@ private:
     QPointer<QListView> m_list_view;
     AutocompleteModel* m_model { nullptr };
     AutocompleteDelegate* m_delegate { nullptr };
+    int m_maximum_list_height { -1 };
     bool m_is_updating_chrome_style { false };
     bool m_has_pending_chrome_style_update { false };
 };

@@ -81,6 +81,7 @@ impl VectorImageRenderRequest {
     }
 
     pub(crate) fn to_ffi(self) -> FfiVectorImageRenderRequest {
+        let appearance_theme = self.appearance_theme.unwrap_or_default();
         let (owner, is_replaced_content, list, computed_index) = match self.source {
             VectorImageSource::Layer {
                 owner,

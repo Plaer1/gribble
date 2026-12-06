@@ -12,6 +12,9 @@
 #include <LibHTTP/Forward.h>
 #include <LibURL/Forward.h>
 #include <LibWebCommon/Export.h>
+#include <LibHTTP/HeaderList.h>
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 
 namespace Web {
 
@@ -26,5 +29,17 @@ WEBCOMMON_API ByteString numbered_download_filename(ByteString const& filename, 
 WEBCOMMON_API ByteString suggested_download_filename(URL::URL const&, HTTP::HeaderList const&, Optional<ByteString> const& proposed_filename, Optional<URL::Origin> const& interface_origin);
 
 WEBCOMMON_API Optional<u64> response_content_length(HTTP::HeaderList const&);
+
+}
+
+namespace Web::HTML {
+
+struct ContentDispositionInfo {
+    bool is_attachment { false };
+    Optional<ByteString> filename;
+};
+
+WEBCOMMON_API ContentDispositionInfo parse_content_disposition(HTTP::HeaderList const&);
+WEBCOMMON_API ByteString suggested_download_filename(URL::URL const&, HTTP::HeaderList const&, Optional<ByteString> const&, Optional<URL::Origin> const&);
 
 }

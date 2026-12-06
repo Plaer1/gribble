@@ -632,6 +632,7 @@ scalar_accessors! {
     misc_layout: {
         appearance: u8 => appearance,
         native_appearance_disabled: bool => native_appearance_disabled,
+        native_appearance_ignore_image_analysis: bool => native_appearance_ignore_image_analysis,
         user_agent_margin_sides: u8 => user_agent_margin_sides,
         column_fill: u8 => column_fill,
         column_span: u8 => column_span,
@@ -1036,6 +1037,11 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn image_rendering(self) -> u8 {
         self.inherited_ui().image_rendering
+    }
+
+    #[inline]
+    pub(crate) fn color_scheme_only(self) -> bool {
+        self.inherited_ui().color_scheme_only
     }
 
     #[inline]

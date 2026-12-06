@@ -445,6 +445,19 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(Bro
     return client;
 }
 
+ErrorOr<NonnullRefPtr<UserCSSCompiler::Client>> launch_user_css_compiler_process(UserCSSCompiler::CompilerKind kind)
+{
+#if !defined(AK_OS_LINUX)
+    (void)kind;
+    return Error::from_string_literal("Preprocessing is currently available only in the measured Linux helper");
+#else
+    Vector<ByteString> arguments;
+    if (kind != UserCSSCompiler::CompilerKind::Less)
+        arguments.append(ByteString::formatted("--compiler-kind={}"sv, UserCSSCompiler::compiler_kind_name(kind)));
+    return launch_server_process<UserCSSCompiler::Client>("UserCSSCompiler"sv, move(arguments), IsPrivate::No, kind);
+#endif
+}
+
 ErrorOr<NonnullRefPtr<ImageDecoderControlClient>> launch_image_decoder_process(u64 owner_child_id, IsPrivate is_private, Optional<Utf16String> const& site)
 {
     return launch_server_process_for<ImageDecoderControlClient>(owner_child_id, is_private, "ladybird-image"sv, {}, ImageDecoder::sandbox_policy(), site);

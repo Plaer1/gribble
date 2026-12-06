@@ -39,6 +39,7 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Internals/Internals.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -294,6 +295,13 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     Web::HTML::Window::set_enable_test_mode(enable_test_mode);
     Web::HTML::Window::set_internals_object_exposed(expose_internals_object);
     Web::HTML::WindowOrWorkerGlobalScopeMixin::set_experimental_interfaces_exposed(expose_experimental_interfaces);
+
+    // A page's identity comes from the browser, which resolves it from the user's identity policy.
+    Web::Identity::set_identity_resolver([](Web::Page& page, URL::URL const& top_level_url) -> RefPtr<Web::Identity::SharedDocumentIdentity const> {
+        if (auto* page_client = dynamic_cast<WebContent::PageClient*>(&page.client()))
+            return page_client->resolve_identity(top_level_url);
+        return nullptr;
+    });
 
     Web::Bindings::set_collect_garbage_on_every_allocation_in_new_agents(collect_garbage_on_every_allocation);
     Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);

@@ -1,0 +1,79 @@
+/* B11: scoped layout for the existing native blocking controls. */
+#tab-blocking {
+    font-family: var(--browser-ui-font-family, system-ui, sans-serif);
+    font-size: var(--browser-ui-font-size, 1rem);
+}
+#tab-blocking input,
+#tab-blocking select,
+#tab-blocking textarea,
+#tab-blocking button { font: inherit; }
+#tab-blocking .blocking-settings-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .4rem;
+    margin: 0 0 1rem;
+    padding: .2rem;
+    border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+#tab-blocking .blocking-settings-nav button {
+    border: 0;
+    border-radius: .55rem .55rem 0 0;
+    padding: .55rem .8rem;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+}
+#tab-blocking .blocking-settings-nav button[aria-selected="true"] {
+    background: color-mix(in srgb, currentColor 9%, transparent);
+    box-shadow: inset 0 -2px currentColor;
+}
+#tab-blocking .blocking-settings-nav button:focus-visible,
+#tab-blocking .blocking-list-tools :focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+}
+#tab-blocking .blocking-panel { min-width: 0; }
+#tab-blocking .blocking-panel[hidden] { display: none; }
+#tab-blocking .blocking-panel > h2 {
+    margin: .2rem 0 .8rem;
+    font: 650 1.25rem/1.3 var(--browser-ui-font-family, system-ui, sans-serif);
+}
+#tab-blocking .blocking-panel-intro {
+    max-width: 72ch;
+    color: color-mix(in srgb, currentColor 72%, transparent);
+}
+#tab-blocking .blocking-list-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .65rem;
+    margin: .7rem 0;
+}
+#tab-blocking .blocking-list-tools label { display: grid; gap: .25rem; }
+#tab-blocking .blocking-list-tools input,
+#tab-blocking .blocking-list-tools select {
+    min-width: min(18rem, 78vw);
+    max-width: 100%;
+    font: inherit;
+}
+#tab-blocking #content-blocker-lists,
+#tab-blocking #language-content-blocker-lists {
+    max-height: min(36rem, 65vh);
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+#tab-blocking .filter-list-row { min-width: 0; }
+#tab-blocking .filter-list-row .item-name { min-width: 0; }
+#tab-blocking .filter-list-row .description { overflow-wrap: anywhere; }
+#tab-blocking .blocking-empty-state {
+    margin: .5rem 0;
+    padding: .9rem 1rem;
+    border: 1px dashed color-mix(in srgb, currentColor 28%, transparent);
+    border-radius: .7rem;
+    color: color-mix(in srgb, currentColor 72%, transparent);
+}
+@media (max-width: 48rem) {
+    #tab-blocking .blocking-settings-nav button { flex: 1 1 7.5rem; }
+    #tab-blocking .blocking-list-tools > * { flex: 1 1 100%; }
+}

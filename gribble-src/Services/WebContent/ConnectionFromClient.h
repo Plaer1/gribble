@@ -37,6 +37,7 @@
 #include <LibWebCommon/Gamepad/GamepadStateBuffer.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebCommon/Page/EventResult.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
@@ -46,6 +47,7 @@
 #include <LibWebCommon/WebView/Debugger.h>
 #include <LibWebCommon/WebView/Geolocation.h>
 #include <LibWebCommon/WebView/PageInfo.h>
+#include <LibWebCommon/WebView/BrowserUIPresentation.h>
 #include <WebContent/Forward.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentConsoleClient.h>
@@ -69,6 +71,7 @@ public:
     void request_file(Web::PageId page_id, Web::FileRequest);
     void request_file_for_webdriver(Web::PageId page_id, u64 command_id, Web::FileRequest);
 
+    WebView::BrowserUIPresentation const& browser_ui_presentation() const { return m_browser_ui_presentation; }
     PageHost& page_host() { return *m_page_host; }
     PageHost const& page_host() const { return *m_page_host; }
     Web::Compositor::CompositorConnection* compositor_process_connection() const;
@@ -85,6 +88,8 @@ public:
 
     // Null outside test mode: the UI process connects the test endpoint only when it runs tests.
     TestConnection* test_connection();
+    ErrorOr<void> hold_content_blocker_validation_for_testing();
+    ErrorOr<bool> content_blocker_validation_was_held_for_testing();
 
     Queue<Web::QueuedInputEvent>& input_event_queue() { return m_input_event_queue; }
     void update_input_method_state(Web::PageId page_id);
@@ -111,6 +116,8 @@ private:
     virtual void content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState) override;
     virtual void close_server() override;
+    virtual void request_storage_write_drain(u64 operation_nonce) override;
+    virtual void prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce, Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) override;
     virtual void start_worker_thread(IPC::TransportHandle worker_transport, Web::HTML::AgentType agent_type) override;
     virtual Messages::WebContentServer::GetWindowHandleResponse get_window_handle(Web::PageId page_id) override;
     virtual void set_window_handle(Web::PageId page_id, String handle) override;
@@ -258,13 +265,19 @@ private:
     virtual void clone_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void remove_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
 
-    virtual void set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) override;
-    virtual void set_content_blockers(Core::AnonymousBuffer patterns) override;
+    virtual void set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites, u8 protections, bool log_enabled, u64 log_capture_epoch, u64 statistics_epoch) override;
+    virtual void acknowledge_content_blocking_log_batch(Web::PageId page_id, u64 log_capture_epoch, u64 batch_id) override;
+    virtual void start_content_blocker_element_picker(Web::PageId page_id, u8 picker_mode) override;
+    virtual void set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, bool debug_attribution, u8 active_tag_mask) override;
+    virtual void validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, u8 active_tag_mask) override;
 
     virtual void set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) override;
     virtual void set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) override;
+    virtual void set_force_dark_options(Web::PageId page_id, JsonValue options, Core::AnonymousBuffer compatibility_bundle) override;
+    virtual void set_site_element_styles(Web::PageId page_id, String css) override;
     virtual void set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) override;
     virtual void set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme) override;
+    virtual void set_window_backdrop_supported(Web::PageId page_id, bool supported) override;
     virtual void set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast) override;
     virtual void set_preferred_motion(Web::PageId page_id, Web::CSS::PreferredMotion) override;
     virtual void set_preferred_languages(Web::PageId page_id, Vector<String>) override;
@@ -338,10 +351,12 @@ private:
 
     virtual void take_document_screenshot(Web::PageId page_id) override;
     virtual void take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id) override;
+    virtual void prepare_svg_screenshot(Web::PageId page_id, bool full_page, bool include_document, Vector<Gfx::IntRect> selection) override;
 
     virtual void request_internal_page_info(Web::PageId page_id, WebView::PageInfoType) override;
     virtual void describe_owners_of_visual_context_nodes(Web::PageId page_id, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices) override;
 
+    virtual void collect_download_candidates(Web::PageId page_id, u64 request_id, bool selection_only, bool text_links) override;
     virtual void get_selected_text(Web::PageId page_id, u64 request_id) override;
     virtual void generate_text_fragment_url(Web::PageId page_id, u64 request_id, u64 generation_id) override;
     virtual void get_selected_text_for_lookup(Web::PageId page_id, u64 request_id) override;
@@ -364,6 +379,8 @@ private:
 
     virtual void system_time_zone_changed() override;
     virtual void set_system_font_family(String family) override;
+    virtual void set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme, Optional<String> browser_background_json, u8 chrome_roundness, bool low_motion) override;
+    virtual void set_browser_ui_document_presentation(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_browser_ui_document) override;
 
     virtual void set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer) override;
     virtual void gamepad_connected(Web::Gamepad::GamepadDescription description) override;
@@ -398,8 +415,12 @@ private:
     RefPtr<TestConnection> m_test_connection;
     RefPtr<Web::Compositor::CompositorConnection> m_compositor_connection;
     NonnullOwnPtr<PageHost> m_page_host;
+    WebView::BrowserUIPresentation m_browser_ui_presentation;
     OwnPtr<DevToolsDebugger> m_devtools_debugger;
 
+    bool m_did_notify_started_using_gamepads { false };
+    u64 m_last_content_blocker_snapshot_request_id { 0 };
+    u64 m_content_blocker_snapshot_revision { 0 };
     HashMap<int, Web::FileRequest> m_requested_files {};
     int last_id { 0 };
 
@@ -409,6 +430,22 @@ private:
 
     Queue<Web::QueuedInputEvent> m_input_event_queue;
     bool m_enable_test_mode { false };
+    bool m_hold_content_blocker_validation_for_testing { false };
+    bool m_content_blocker_validation_was_held_for_testing { false };
+
+    struct HibernationPreparationBinding {
+        Web::PageId page_id;
+        i64 session_window_id { 0 };
+        i64 session_tab_id { 0 };
+        u64 host_generation { 0 };
+        u64 operation_nonce { 0 };
+        Web::HTML::CrossProcessId traversable_id;
+        Web::HTML::CrossProcessId document_id;
+        Web::HTML::SessionHistoryEntryIdentity entry_identity;
+    };
+    bool m_hibernation_prepare_attempted { false };
+    u64 m_last_hibernation_prepare_nonce { 0 };
+    Optional<HibernationPreparationBinding> m_hibernation_preparation;
 };
 
 }

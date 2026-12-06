@@ -37,6 +37,53 @@ TEST_CASE(top_level_documents_inherit_every_feature)
     auto policy = create_a_permissions_policy_for_a_navigable({}, origin);
     EXPECT(is_enabled(policy, PolicyControlledFeature::Microphone, origin));
     EXPECT(is_enabled(policy, PolicyControlledFeature::Fullscreen, origin));
+    EXPECT(is_enabled(policy, PolicyControlledFeature::ChUaHighEntropyValues, origin));
+}
+
+TEST_CASE(ua_ch_high_entropy_values_is_registered_with_wildcard_default)
+{
+    EXPECT(policy_controlled_feature_from_token("ch-ua-high-entropy-values"sv) == PolicyControlledFeature::ChUaHighEntropyValues);
+    EXPECT(policy_controlled_feature_token(PolicyControlledFeature::ChUaHighEntropyValues) == "ch-ua-high-entropy-values"sv);
+    EXPECT(default_allowlist(PolicyControlledFeature::ChUaHighEntropyValues) == DefaultAllowlist::Star);
+}
+
+TEST_CASE(ua_ch_high_entropy_values_header_restriction_is_not_overridden_by_frame_allow)
+{
+    auto top_origin = origin_of("https://top.example/"sv);
+    auto child_origin = origin_of("https://child.example/"sv);
+    auto top_headers = HTTP::HeaderList::create();
+    top_headers->append(HTTP::Header::isomorphic_encode("Permissions-Policy"sv, "ch-ua-high-entropy-values=self"sv));
+    auto top_policy = create_a_permissions_policy_for_a_navigable_from_response({}, top_origin, top_headers);
+
+    auto not_delegated = policy_for_child(top_policy, top_origin, ""sv, child_origin);
+    EXPECT(!is_enabled(not_delegated, PolicyControlledFeature::ChUaHighEntropyValues, child_origin));
+
+    // The parent's response policy restricts the feature to itself. An iframe allow
+    // attribute cannot expand a restriction imposed by the embedding document's header.
+    auto child_with_allow = policy_for_child(top_policy, top_origin, "ch-ua-high-entropy-values"sv, child_origin);
+    EXPECT(!is_enabled(child_with_allow, PolicyControlledFeature::ChUaHighEntropyValues, child_origin));
+
+    auto denied_headers = HTTP::HeaderList::create();
+    denied_headers->append(HTTP::Header::isomorphic_encode("Permissions-Policy"sv, "ch-ua-high-entropy-values=()"sv));
+    auto denied = create_a_permissions_policy_for_a_navigable_from_response({}, top_origin, denied_headers);
+    EXPECT(!is_enabled(denied, PolicyControlledFeature::ChUaHighEntropyValues, top_origin));
+}
+
+TEST_CASE(ua_ch_high_entropy_values_star_default_and_explicit_child_origin_allow)
+{
+    auto top_origin = origin_of("https://top.example/"sv);
+    auto child_origin = origin_of("https://child.example/"sv);
+
+    auto default_policy = create_a_permissions_policy_for_a_navigable({}, top_origin);
+    auto default_cross_origin_child = policy_for_child(default_policy, top_origin, ""sv, child_origin);
+    EXPECT(is_enabled(default_cross_origin_child, PolicyControlledFeature::ChUaHighEntropyValues, child_origin));
+
+    auto headers = HTTP::HeaderList::create();
+    headers->append(HTTP::Header::isomorphic_encode("Permissions-Policy"sv,
+        "ch-ua-high-entropy-values=(\"https://top.example\" \"https://child.example\")"sv));
+    auto parent_policy = create_a_permissions_policy_for_a_navigable_from_response({}, top_origin, headers);
+    auto child_with_allow = policy_for_child(parent_policy, top_origin, "ch-ua-high-entropy-values"sv, child_origin);
+    EXPECT(is_enabled(child_with_allow, PolicyControlledFeature::ChUaHighEntropyValues, child_origin));
 }
 
 TEST_CASE(self_default_features_are_withheld_from_cross_origin_frames)

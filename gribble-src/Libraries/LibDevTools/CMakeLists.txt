@@ -39,19 +39,9 @@ set(SOURCES
     Actors/WatcherActor.cpp
     Connection.cpp
     DevToolsServer.cpp
-    FirefoxClient.cpp
     IndexedDBSerialization.cpp
     StorageHelpers.cpp
 )
 
-if (APPLE)
-    list(APPEND SOURCES LaunchApplicationMacOS.mm)
-    set_source_files_properties(LaunchApplicationMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-endif()
-
 ladybird_lib(LibDevTools devtools EXPLICIT_SYMBOL_EXPORT)
 target_link_libraries(LibDevTools PRIVATE LibCore LibFileSystem LibHTTP LibTextCodec LibURL LibWebCommon)
-
-if (APPLE)
-    target_link_libraries(LibDevTools PRIVATE "-framework AppKit")
-endif()

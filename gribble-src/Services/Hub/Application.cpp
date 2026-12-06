@@ -9,10 +9,20 @@
 #include <AK/Queue.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
+#include <Hub/HibernationJournal.h>
 #include <Hub/Proxies.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/EventLoop.h>
+#include <LibFileSystem/FileSystem.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <Hub/DownloadCenter.h>
+#include <LibCore/StandardPaths.h>
 #include <LibIPC/Decoder.h>
+#include <LibWebCommon/Loader/DownloadFilename.h>
+#include <LibWebView/Identity/Service.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
@@ -22,6 +32,306 @@ namespace Hub {
 Application::Application(ApplicationHost* host)
     : m_host(host)
 {
+}
+
+Application::~Application()
+{
+    if (m_hibernation_coordinator)
+        m_hibernation_coordinator->shutdown();
+    // Keep the Hub override and exact expected-exit registry alive while ProcessManager tears down its children.
+    if (m_hibernation_coordinator)
+        WebView::Application::process_manager().remove_all_processes();
+    // Session destruction callbacks target this registry. Clear them before the derived registry is destroyed; the
+    // base WebView::Application releases its browsing sessions after this destructor body.
+    for (auto& [_, state] : m_hibernation_journals) {
+        if (auto session = state.session.strong_ref())
+            session->on_destroy = {};
+    }
+}
+
+ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
+{
+    TRY(WebView::Application::initialize(arguments));
+    if (should_exit_after_profile_coordination())
+        return {};
+
+    m_hibernation_coordinator = HibernationCoordinator::create(*this);
+
+    auto& process_manager = WebView::Application::process_manager();
+    auto prior_state_observer = move(process_manager.on_process_state_observed);
+    process_manager.on_process_state_observed = [this, prior = move(prior_state_observer)](WebView::ProcessManager::ProcessStateObservation const& observation) mutable {
+        if (prior)
+            prior(observation);
+        if (m_hibernation_coordinator)
+            m_hibernation_coordinator->process_state_observed(observation);
+    };
+    auto prior_lost_observer = move(process_manager.on_process_observation_lost);
+    process_manager.on_process_observation_lost = [this, prior = move(prior_lost_observer)](WebView::ChildIdentity child, int error_code) mutable {
+        if (prior)
+            prior(child, error_code);
+        if (m_hibernation_coordinator)
+            m_hibernation_coordinator->process_observation_lost(child, error_code);
+    };
+    return {};
+}
+
+void Application::process_did_exit(WebView::Process&& process, Optional<int> exit_status)
+{
+    WebView::ChildIdentity child { process.child_id(), process.pid() };
+    if (m_hibernation_coordinator)
+        m_hibernation_coordinator->process_exited(child, exit_status);
+    WebView::Application::process_did_exit(move(process), exit_status);
+}
+
+bool Application::is_expected_hibernation_process_release(WebView::ChildIdentity child) const
+{
+    auto expected = m_expected_hibernation_source_exits.get(child.child_id);
+    return expected.has_value() && expected->birth.child_id == child.child_id && expected->birth.pid == child.pid;
+}
+
+bool Application::is_expected_hibernation_process_exit(WebView::ChildIdentity child)
+{
+    if (!is_expected_hibernation_process_release(child))
+        return false;
+    m_expected_hibernation_source_exits.remove(child.child_id);
+    return true;
+}
+
+View* Application::find_view(u64 view_id)
+{
+    return m_views.get(view_id).value_or(nullptr);
+}
+
+View const* Application::find_view(u64 view_id) const
+{
+    return m_views.get(view_id).value_or(nullptr);
+}
+
+HibernationCoordinator& Application::hibernation_coordinator()
+{
+    VERIFY(m_hibernation_coordinator);
+    return *m_hibernation_coordinator;
+}
+
+ErrorOr<u64> Application::begin_hibernation(u64 view_id, Function<void(HibernationCoordinator::Result)> on_complete)
+{
+    if (!m_hibernation_coordinator)
+        return Error::from_string_literal("Hub hibernation is not initialized");
+    return m_hibernation_coordinator->begin(view_id, move(on_complete));
+}
+
+void Application::fast_forward_view(u64 view_id)
+{
+    auto* view = find_view(view_id);
+    if (!view || !view->has_traversable())
+        return;
+    auto page = view->traversable().display_page();
+    if (!page || !page->is_open() || !page->client().is_open())
+        return;
+
+    auto const state = view->current_state();
+    if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+        || state.candidate_wake_retry_ready
+        || state.hibernation_status != HibernationStatus::Idle
+        || (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view_id)))
+        return;
+
+    // Follow the page's own rel=next link, or go forward when there is none.
+    // The fixed script runs only in this exact view's page and accepts only its own HTTP(S) link.
+    view->run_javascript(R"~~~(
+(() => {
+    const next = document.querySelector("link[rel~=next][href], a[rel~=next][href]");
+    if (next && /^https?:/.test(next.href)) {
+        location.href = next.href;
+        return;
+    }
+    history.forward();
+})();
+)~~~"_string);
+}
+
+void Application::start_element_picker(u64 view_id, u8 picker_mode)
+{
+    auto* view = find_view(view_id);
+    if (!view || !view->has_traversable())
+        return;
+    auto page = view->traversable().display_page();
+    if (!page || !page->is_open() || !page->client().is_open())
+        return;
+
+    auto const state = view->current_state();
+    if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+        || state.candidate_wake_retry_ready
+        || state.hibernation_status != HibernationStatus::Idle
+        || (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view_id)))
+        return;
+
+    view->start_content_blocker_element_picker(picker_mode);
+}
+
+MenuCommandList Application::menu_commands(u64 view_id)
+{
+    MenuCommandList result;
+    auto* view = find_view(view_id);
+    if (!view)
+        return result;
+    auto* manager = view->session().customization_manager_if_initialized();
+    if (!manager)
+        return result;
+
+    size_t omitted_count = 0;
+    auto commands = manager->runtime(view->session()).menu_commands_for_page(view->page(), &omitted_count);
+    result.rows.ensure_capacity(commands.size());
+    for (auto& command : commands) {
+        result.rows.append({
+            .token = move(command.token),
+            .command_id = move(command.command_id),
+            .script_name = move(command.script_name),
+            .name = move(command.name),
+        });
+    }
+    result.omitted_count = static_cast<u64>(omitted_count);
+    return result;
+}
+
+MenuCommandInvokeResult Application::invoke_menu_command(u64 view_id, String token, String command_id)
+{
+    auto failure = [](StringView message) {
+        return MenuCommandInvokeResult { false, MUST(String::from_utf8(message)) };
+    };
+    if (token.is_empty() || token.bytes().size() > 256 || command_id.is_empty() || command_id.bytes().size() > 4096)
+        return failure("The menu command identifier is invalid"sv);
+
+    auto* view = find_view(view_id);
+    if (!view)
+        return failure("The command's originating page is no longer available"sv);
+    auto* manager = view->session().customization_manager_if_initialized();
+    if (!manager)
+        return failure("No userscript menu commands are available for this page"sv);
+
+    auto& runtime = manager->runtime(view->session());
+    auto commands = runtime.menu_commands_for_page(view->page());
+    auto still_present = commands.find_if([&](auto const& command) {
+        return command.token == token && command.command_id == command_id;
+    });
+    if (still_present == commands.end())
+        return failure("The menu command is no longer registered for this page"sv);
+    auto invoked = runtime.invoke_menu_command(token, command_id);
+    if (invoked.is_error())
+        return failure(invoked.error().string_literal());
+    return { true, {} };
+}
+
+bool Application::identity_menu_is_available(View const& view) const
+{
+    auto const& state = view.current_state();
+    if (!view.logical_tab_identity().has_value() || !view.logical_tab_identity()->is_valid())
+        return false;
+    if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+        || state.candidate_wake_retry_ready
+        || state.hibernation_status != HibernationStatus::Idle
+        || (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view.view_id())))
+        return false;
+    auto* identity_service = view.session().identity_service_if_initialized();
+    return identity_service && identity_service->view_belongs_to_session(view.view_id(), view.session());
+}
+
+IdentityMenuState Application::identity_menu_state(u64 view_id) const
+{
+    IdentityMenuState result;
+    auto fail = [&](StringView message) {
+        result.error_message = MUST(String::from_utf8(message));
+        return result;
+    };
+
+    auto* view = find_view(view_id);
+    if (!view)
+        return fail("The tab is no longer available"sv);
+    if (!identity_menu_is_available(*view))
+        return fail("Identity settings are unavailable while this tab is restoring or changing state"sv);
+
+    auto* service = view->session().identity_service_if_initialized();
+    VERIFY(service);
+    result.revision = service->revision();
+    auto const& configuration = service->configuration();
+    result.profiles.ensure_capacity(configuration.profiles.size());
+    for (auto const& profile : configuration.profiles) {
+        result.profiles.append({
+            .id = profile.id,
+            .label = profile.label,
+            .group = profile.group,
+        });
+    }
+
+    auto override = service->tab_override(view_id);
+    if (!override.has_value()) {
+        result.follows_settings = true;
+        return result;
+    }
+
+    result.follows_settings = false;
+    if (override->action == WebView::IdentityPolicyAction::Native) {
+        result.native_override = true;
+        return result;
+    }
+    if (override->action != WebView::IdentityPolicyAction::Profile || !override->profile_id.has_value())
+        return fail("The tab's identity selection is invalid"sv);
+    auto profile_exists = configuration.profiles.first_matching([&](auto const& profile) { return profile.id == *override->profile_id; }).has_value();
+    if (!profile_exists)
+        return fail("The selected identity profile is no longer available"sv);
+    result.selected_profile_id = override->profile_id;
+    return result;
+}
+
+IdentityMenuApplyResult Application::apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id)
+{
+    auto failure = [](StringView message) {
+        return IdentityMenuApplyResult { false, MUST(String::from_utf8(message)) };
+    };
+    auto* view = find_view(view_id);
+    if (!view)
+        return failure("The tab is no longer available"sv);
+    if (!identity_menu_is_available(*view))
+        return failure("Identity settings are unavailable while this tab is restoring or changing state"sv);
+
+    auto* service = view->session().identity_service_if_initialized();
+    VERIFY(service);
+    auto* original_service = service;
+    auto original_identity = *view->logical_tab_identity();
+    if (service->revision() != expected_revision)
+        return failure("Identity settings changed; reopen the menu and try again"sv);
+
+    Optional<WebView::IdentityOverride> override;
+    if (!follow_settings) {
+        WebView::IdentityOverride selected;
+        if (!profile_id.has_value()) {
+            selected.action = WebView::IdentityPolicyAction::Native;
+        } else {
+            auto const& profiles = service->configuration().profiles;
+            if (!profiles.first_matching([&](auto const& profile) { return profile.id == *profile_id; }).has_value())
+                return failure("The selected identity profile is no longer available"sv);
+            selected.action = WebView::IdentityPolicyAction::Profile;
+            selected.profile_id = move(profile_id);
+        }
+        override = move(selected);
+    } else if (profile_id.has_value()) {
+        return failure("Follow settings cannot include a profile selection"sv);
+    }
+
+    auto applied = service->set_tab_override(view_id, move(override));
+    if (applied.is_error())
+        return failure(applied.error().string_literal());
+
+    // The identity service can notify listeners while applying the override. Reacquire the exact view and its
+    // session association before reloading so a stale menu action cannot affect a replacement view.
+    auto* current_view = find_view(view_id);
+    if (!current_view || !current_view->logical_tab_identity().has_value()
+        || *current_view->logical_tab_identity() != original_identity
+        || current_view->session().identity_service_if_initialized() != original_service
+        || !identity_menu_is_available(*current_view))
+        return { true, MUST(String::from_utf8("The selection was saved, but the tab changed before it could reload"sv)) };
+    current_view->reload(WebView::BypassCache::No);
+    return { true, {} };
 }
 
 void Application::create_platform_arguments(Core::ArgsParser& args_parser)
@@ -97,6 +407,41 @@ void Application::set_ui_info(Hub::UIInfo info)
 
 View& Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable& traversable)
 {
+    bool candidate_wake = false;
+    Optional<WebView::BrowsingSession&> wake_session;
+    if (initial_state.logical_tab_identity.has_value() != initial_state.logical_window_id.has_value()
+        || (initial_state.requires_logical_tab_identity_binding && initial_state.logical_tab_identity.has_value())
+        || (initial_state.logical_window_id.has_value() && *initial_state.logical_window_id <= 0)
+        || (initial_state.logical_tab_identity.has_value() && !initial_state.logical_tab_identity->is_valid())) {
+        initial_state.logical_tab_identity.clear();
+        initial_state.logical_window_id.clear();
+        initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+        initial_state.restore_failure_message = "This tab could not be attached to its native session identity."_string;
+    } else if (initial_state.logical_tab_identity.has_value()) {
+        auto session = WebView::Application::session_for_new_view(initial_state.is_private);
+        if (logical_tab_identity_is_bound(*initial_state.logical_tab_identity, *session)) {
+            initial_state.logical_tab_identity.clear();
+            initial_state.logical_window_id.clear();
+            initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+            initial_state.restore_failure_message = "This native tab identity is already attached to another live view."_string;
+        } else {
+            auto journal = hibernation_journal_for_session(*session);
+            if (journal.is_error()) {
+                initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+                initial_state.restore_failure_message = "This tab's saved recovery state could not be checked safely."_string;
+            } else {
+                auto candidate = journal.value()->load(*initial_state.logical_tab_identity);
+                if (candidate.is_error()) {
+                    initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+                    initial_state.restore_failure_message = "This tab's saved recovery state is damaged or does not match its native identity."_string;
+                } else if (candidate.value().has_value()) {
+                    candidate_wake = true;
+                    wake_session = *session;
+                }
+            }
+        }
+    }
+
     auto view = make<View>(move(initial_state));
     auto& view_reference = *view;
     m_views.set(view->view_id(), move(view));
@@ -262,6 +607,53 @@ void Application::did_get_download_path(u64 request_id, Optional<ByteString> pat
         (*promise)->reject(Error::from_errno(ECANCELED));
 }
 
+bool Application::enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination)
+{
+    // The Download Center queue accepts credential-free HTTP(S) items only.
+    if (url.scheme() != "http"sv && url.scheme() != "https"sv)
+        return false;
+    if (!url.host().has_value() || !url.username().is_empty() || !url.password().is_empty())
+        return false;
+
+    auto* view = find_view(source_view_id);
+    if (!view)
+        return false;
+
+    ByteString directory;
+    ByteString relative_path;
+    if (user_chosen_destination.has_value()) {
+        directory = user_chosen_destination->dirname();
+        relative_path = user_chosen_destination->basename();
+    } else {
+        directory = Core::StandardPaths::downloads_directory();
+        relative_path = Web::sanitize_suggested_download_filename(suggested_filename);
+    }
+    if (directory.is_empty() || relative_path.is_empty())
+        return false;
+
+    JsonObject item;
+    item.set("url"sv, url.serialize());
+    item.set("relativePath"sv, MUST(String::from_utf8(relative_path.view())));
+    JsonArray items;
+    items.must_append(move(item));
+
+    JsonObject request;
+    request.set("operation"sv, "enqueue"_string);
+    request.set("directory"sv, MUST(String::from_utf8(directory.view())));
+    request.set("items"sv, move(items));
+    // The easy path keeps vanilla naming behavior (unique names on collision); the save dialog's own
+    // replacement choice wins for a user-picked path it already confirmed.
+    if (user_chosen_destination.has_value() && FileSystem::exists(user_chosen_destination->string())) {
+        request.set("conflict"sv, "overwrite"_string);
+        request.set("confirmOverwrite"sv, true);
+    } else {
+        request.set("conflict"sv, "uniquify"_string);
+    }
+
+    auto result = DownloadCenter::the().request(request, *view);
+    return result.is_object() && result.as_object().get_bool("ok"sv).value_or(false);
+}
+
 void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const
 {
     if (auto* ui = ConnectionFromUI::the())
@@ -383,6 +775,8 @@ void Application::quit_for_signal()
 
 void Application::destroy_view(u64 view_id)
 {
+    if (m_hibernation_coordinator)
+        m_hibernation_coordinator->view_will_be_destroyed(view_id);
     m_views.remove(view_id);
 }
 
@@ -464,6 +858,15 @@ Optional<String> Application::ui_font_family() const
     if (auto const* info = ui_info())
         return info->ui_font_family;
     return WebView::Application::ui_font_family();
+}
+
+Vector<String> Application::available_ui_font_families() const
+{
+    if (m_host)
+        return m_host->available_ui_font_families();
+    if (auto const* info = ui_info())
+        return info->available_ui_font_families;
+    return WebView::Application::available_ui_font_families();
 }
 
 Web::CSS::PreferredColorScheme Application::interface_color_scheme() const

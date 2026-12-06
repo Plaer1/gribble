@@ -18,9 +18,11 @@
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Popover.h>
 
+class QCheckBox;
+class QComboBox;
 class QLabel;
+class QScrollArea;
 class QPushButton;
-class QToolButton;
 class QVBoxLayout;
 
 namespace Ladybird {
@@ -37,25 +39,29 @@ public:
         URL::Origin origin;
         String host_for_settings;
         bool is_private { false };
+        bool site_specific_settings_available { true };
+        bool is_browser_page { false };
+        String page_url;
         QIcon favicon;
         WebView::ContentBlockingSnapshot content_blocking;
         Vector<WebView::SitePermissionRow> permissions;
     };
     void set_site(Site);
-    // A page that is not from a website, such as about:blank or a file, has no settings, so the popover says so
-    // instead.
-    void set_page_without_site(QString const& title, QString const& explanation, QIcon const& favicon);
+    // Content blocking moved to the shield chip's popup.
     void set_content_blocking(WebView::ContentBlockingSnapshot const&);
+    bool site_specific_settings_available() const { return m_site_specific_settings_available; }
+    String const& site_origin_url() const { return m_origin; }
+    void set_page_without_site(QString const& title, QString const& explanation, QIcon const& favicon);
     void set_permissions(Vector<WebView::SitePermissionRow> const&);
     void update_chrome_style(QPalette const&);
 
-    Function<void(bool)> on_content_blocking_toggle;
     // Changes one of the site's permissions, to the decision given, or back to asking when there is none.
     Function<void(Web::Permissions::PermissionName, Optional<WebView::PermissionDecision>)> on_permission_change;
     Function<void()> on_reset_permissions;
     Function<void()> on_open_all_site_settings;
     Function<void()> on_report_broken_site;
     Function<void()> on_open_filter_lists;
+    Function<void()> on_open_site_customizations;
 
 private:
     virtual void content_settings_changed() override;
@@ -76,11 +82,11 @@ private:
     WebView::Settings& m_settings;
     String m_origin;
     String m_host;
+    String m_page_url;
     bool m_is_private { false };
-    QLabel* m_force_dark_icon { nullptr };
-    PopoverSwitch* m_force_dark_switch { nullptr };
+    bool m_site_specific_settings_available { true };
+    bool m_is_browser_page { false };
     QWidget* m_site_page { nullptr };
-    QWidget* m_blocked_page { nullptr };
     QWidget* m_no_site_page { nullptr };
     QLabel* m_no_site_favicon { nullptr };
     QLabel* m_no_site_title { nullptr };
@@ -88,20 +94,13 @@ private:
     QLabel* m_favicon { nullptr };
     QLabel* m_host_label { nullptr };
     QLabel* m_security_label { nullptr };
+    QScrollArea* m_site_page_scroll_area { nullptr };
     QWidget* m_permission_rows { nullptr };
     Vector<PermissionRow> m_permissions;
     bool m_has_decided_permissions { false };
     QLabel* m_autoplay_icon { nullptr };
     QPushButton* m_autoplay_button { nullptr };
     QPushButton* m_reset_permissions_link { nullptr };
-    QLabel* m_content_blocking_icon { nullptr };
-    PopoverSwitch* m_content_blocking_switch { nullptr };
-    QPushButton* m_blocked_row { nullptr };
-    QLabel* m_blocked_row_chevron { nullptr };
-    QToolButton* m_back_button { nullptr };
-    QLabel* m_blocked_count { nullptr };
-    QLabel* m_blocked_page_count { nullptr };
-    QVBoxLayout* m_blocked_list { nullptr };
 };
 
 }

@@ -36,6 +36,7 @@ public:
 
 private:
     WindowEnvironmentSettingsObject(Window&, NonnullOwnPtr<JS::ExecutionContext>);
+    static WindowEnvironmentSettingsObject* actual_window_environment(EnvironmentSettingsObject&);
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
 
@@ -43,6 +44,7 @@ private:
     Optional<u64> m_agent_cluster_id;
     bool m_agent_cluster_is_origin_keyed { true };
     CrossOriginIsolationMode m_agent_cluster_cross_origin_isolation_mode { CrossOriginIsolationMode::None };
+    u8 m_sensitive_activity_flags { 0 };
 };
 
 }

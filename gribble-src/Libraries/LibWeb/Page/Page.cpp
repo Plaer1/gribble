@@ -7,7 +7,13 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/Array.h>
+#include <AK/Base64.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonArray.h>
 #include <AK/SourceLocation.h>
+#include <AK/ScopeGuard.h>
+#include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/RecordStream.h>
 #include <LibCamera/CaptureStream.h>
@@ -16,12 +22,22 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/Color.h>
+#include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWeb/Bindings/CSS.h>
+#include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/CSS/Parser/Parser.h>
+#include <LibWeb/CSS/StyleScope.h>
+#include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/Compositor/CompositorHost.h>
+#include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Range.h>
@@ -30,13 +46,16 @@
 #include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
+#include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
@@ -45,6 +64,7 @@
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
+#include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -56,6 +76,8 @@
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/NotificationsAPI/Notification.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/WebsiteBackground.h>
+#include <LibWeb/Page/ScreenshotCaptureLimits.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -78,6 +100,109 @@ void web_webgl_restore_contexts_of_this_thread();
 }
 
 namespace Web {
+
+namespace {
+
+Optional<bool> detect_native_dark_theme(DOM::Document& document, JsonArray const& hints, bool system_dark, bool is_top_frame)
+{
+    bool has_applicable_hint = false;
+    size_t processed_hints = 0;
+    for (auto const& value : hints.values()) {
+        if (processed_hints++ >= 128)
+            break;
+        if (!value.is_object())
+            continue;
+        auto const& hint = value.as_object();
+        bool iframe_hint = hint.has("iframe"sv);
+        if (!is_top_frame && !iframe_hint)
+            continue;
+        if (hint.get_bool("noDarkTheme"sv).value_or(false))
+            return false;
+        if (hint.get_bool("systemTheme"sv).value_or(false) && system_dark)
+            return true;
+        auto target_selector = hint.get_string("target"sv);
+        auto matches = hint.get_array("match"sv);
+        if (!target_selector.has_value() || !matches.has_value() || target_selector->is_empty() || target_selector->bytes().size() > 4096 || matches->is_empty())
+            continue;
+        has_applicable_hint = true;
+        auto target_result = document.query_selector(Utf16String::from_utf8(target_selector->bytes_as_string_view()));
+        if (target_result.is_error())
+            continue;
+        auto target = target_result.release_value();
+        if (!target)
+            continue;
+        size_t processed_matches = 0;
+        for (auto const& match_value : matches->values()) {
+            if (processed_matches++ >= 128)
+                break;
+            if (!match_value.is_string() || match_value.as_string().is_empty() || match_value.as_string().bytes().size() > 4096)
+                continue;
+            auto matched = target->matches(Utf16String::from_utf8(match_value.as_string().bytes_as_string_view()));
+            if (!matched.is_error() && matched.release_value())
+                return true;
+        }
+    }
+    // A target/match hint is intentionally left pending when its target or authored class has not
+    // appeared yet. Document::update_style retries it on later authored style/mutation updates.
+    if (has_applicable_hint)
+        return {};
+
+    auto root = document.document_element();
+    if (!root)
+        return {};
+    auto meta_result = document.query_selector(Utf16String::from_utf8("meta[name=\"color-scheme\"]"sv));
+    if (!meta_result.is_error()) {
+        auto meta = meta_result.release_value();
+        if (meta) {
+            if (auto content = meta->get_attribute(Utf16FlyString::from_utf8("content"sv)); content.has_value()) {
+                auto value = Utf16View(*content).trim_ascii_whitespace();
+                if (value.equals_ignoring_ascii_case("dark"sv) || value.equals_ignoring_ascii_case("only dark"sv))
+                    return true;
+                if (value.equals_ignoring_ascii_case("light"sv) || value.equals_ignoring_ascii_case("only light"sv))
+                    return false;
+            }
+        }
+    }
+
+    if (root->has_class(Utf16FlyString::from_utf8("dark"sv)))
+        return true;
+    if (auto body = document.body(); body && body->has_class(Utf16FlyString::from_utf8("dark"sv)))
+        return true;
+    if (auto theme = root->get_attribute(Utf16FlyString::from_utf8("data-theme"sv)); theme.has_value() && Utf16View(*theme).equals_ignoring_ascii_case("dark"sv))
+        return true;
+
+
+
+    auto root_style = root->computed_style();
+    if (!root_style)
+        return {};
+    auto root_background = root_style->background_color();
+    auto body = document.body();
+    Gfx::Color body_background { Gfx::Color::Transparent };
+    if (body) {
+        auto body_style = body->computed_style();
+        if (body_style)
+            body_background = body_style->background_color();
+    }
+    auto text_color = root_style->color();
+    auto srgb_lightness = [](Gfx::Color color) {
+        return (0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue()) / 255.0;
+    };
+    auto luminance = [&](Gfx::Color color) {
+        double alpha = color.alpha() / 255.0;
+        return (1.0 - alpha) + alpha * srgb_lightness(color);
+    };
+    if (root_background.alpha() == 0 && body_background.alpha() == 0)
+        return Optional<bool> { srgb_lightness(text_color) > 0.5 };
+    auto root_luminance = luminance(root_background);
+    auto body_luminance = (1.0 - body_background.alpha() / 255.0) * root_luminance
+        + body_background.alpha() / 255.0 * srgb_lightness(body_background);
+    if (body_background.alpha() == 0)
+        body_luminance = root_luminance;
+    return Optional<bool> { body_luminance < 0.5 };
+}
+
+}
 
 GC_DEFINE_ALLOCATOR(Page);
 
@@ -167,6 +292,7 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_history_executor);
     visitor.visit(m_picture_in_picture_controller);
     visitor.visit(m_client);
+    visitor.visit(m_website_background);
     m_active_media_session_tracker->visit_edges(visitor);
     visitor.visit(m_window_rect_observer);
     visitor.visit(m_on_pending_dialog_closed);
@@ -264,6 +390,8 @@ void Page::system_focus_changed()
         if (auto focused_document = focused_navigable->active_document())
             HTML::dispatch_system_focus_events(*focused_document, client().has_focus());
     }
+    if (m_website_background)
+        m_website_background->focus_changed();
 }
 
 void Page::set_focused_navigable(HTML::Navigable& navigable)
@@ -317,9 +445,222 @@ void Page::navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigab
 
 void Page::queue_screenshot_task(Optional<UniqueNodeID> node_id)
 {
-    m_screenshot_tasks.enqueue({ node_id });
+    m_screenshot_tasks.enqueue(RasterScreenshotTask { .node_id = node_id });
     local_traversable()->set_needs_repaint();
     client().request_frame();
+}
+
+void Page::queue_svg_screenshot_task(bool full_page, bool include_document, Vector<Gfx::IntRect> selection)
+{
+    m_screenshot_tasks.enqueue(SVGScreenshotTask { .full_page = full_page, .include_document = include_document, .selection = move(selection) });
+    local_traversable()->set_needs_repaint();
+    client().request_frame();
+}
+
+static Gfx::DoubleRect archive_rect(CSSPixelRect rect)
+{
+    return { rect.x().to_double(), rect.y().to_double(), rect.width().to_double(), rect.height().to_double() };
+}
+
+static void append_escaped_archive_text(StringBuilder& out, StringView value)
+{
+    for (auto ch : value) {
+        switch (ch) {
+        case '&':
+            out.append("&amp;"sv);
+            break;
+        case '<':
+            out.append("&lt;"sv);
+            break;
+        case '"':
+            out.append("&quot;"sv);
+            break;
+        default:
+            out.append(ch);
+            break;
+        }
+    }
+}
+
+static bool archive_range_is_visible(DOM::Element& element, Gfx::DoubleRect rect, Layout::BegunRead const& read)
+{
+    if (rect.is_empty() || !element.check_visibility({ .check_opacity = true, .check_visibility_css = true }))
+        return false;
+    for (auto* ancestor = &element; ancestor; ancestor = ancestor->flat_tree_parent_element()) {
+        auto const* layout = ancestor->layout_node(read);
+        if (!layout)
+            continue;
+        if ((layout->overflow_x() != CSS::Overflow::Visible || layout->overflow_y() != CSS::Overflow::Visible)
+            && !archive_rect(ancestor->get_bounding_client_rect()).contains(rect))
+            return false;
+        auto style = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *ancestor });
+        auto legacy_clip = style->get_property_value(Utf16FlyString::from_utf8("clip"sv));
+        if (style->get_property_value(Utf16FlyString::from_utf8("clip-path"sv)) != u"none"sv
+            || style->get_property_value(Utf16FlyString::from_utf8("mask-image"sv)) != u"none"sv
+            || (!legacy_clip.is_empty() && legacy_clip != u"auto"sv))
+            return false;
+    }
+    return true;
+}
+
+static ErrorOr<String> archive_selection(DOM::Document& document, Vector<Gfx::DoubleRect> const& selection, Layout::BegunRead const& read, auto const& image_url)
+{
+    StringBuilder markup;
+    markup.append("<main>"sv);
+    auto contains = [&](Gfx::DoubleRect rect) {
+        return !rect.is_empty() && any_of(selection, [&](auto bounds) { return bounds.contains(rect); });
+    };
+
+    auto append_node = [&](auto const& visit, DOM::Node& node) -> void {
+        if (auto* text = as_if<DOM::Text>(node)) {
+            auto element = text->parent_element();
+            if (!element || text->data().is_empty())
+                return;
+            auto const* layout = element->layout_node(read);
+            if (!layout || layout->color().alpha() == 0)
+                return;
+            auto range = DOM::Range::create(*text, 0, *text, text->length());
+            auto rects = range->client_rects();
+            if (rects.is_empty())
+                return;
+            for (auto rect : rects) {
+                if (!contains(rect) || !archive_range_is_visible(*element, rect, read))
+                    return;
+            }
+            append_escaped_archive_text(markup, text->data().to_utf8());
+            return;
+        }
+
+        auto* element = as_if<HTML::HTMLElement>(node);
+        if (!element)
+            return;
+        auto tag = element->local_name().to_utf16_string().to_utf8();
+        if (tag.is_one_of("script"sv, "style"sv, "template"sv, "noscript"sv, "iframe"sv, "object"sv, "textarea"sv, "select"sv))
+            return;
+        if (auto const* image = as_if<HTML::HTMLImageElement>(*element)) {
+            auto bounds = archive_rect(image->get_bounding_client_rect());
+            if (!contains(bounds) || !archive_range_is_visible(*element, bounds, read))
+                return;
+            auto style = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *element });
+            if (style->get_property_value(Utf16FlyString::from_utf8("object-fit"sv)) != u"fill"sv)
+                return;
+            if (auto url = image_url(*image); url.has_value())
+                markup.appendff("<img src=\"{}\" width=\"{}\" height=\"{}\" alt=\"\">", url->to_utf8(), bounds.width(), bounds.height());
+            return;
+        }
+        if (!tag.is_one_of("p"sv, "strong"sv, "em"sv, "span"sv, "b"sv, "i"sv, "u"sv, "h1"sv, "h2"sv, "h3"sv, "div"sv, "section"sv, "article"sv, "main"sv, "ul"sv, "ol"sv, "li"sv, "blockquote"sv, "pre"sv, "code"sv))
+            tag = "div"_string;
+
+        auto start = markup.length();
+        markup.appendff("<{} style=\"", tag);
+        auto style = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *element });
+        for (auto property : { "color"sv, "background-color"sv, "font-size"sv, "font-weight"sv, "font-style"sv, "text-decoration-line"sv, "white-space"sv }) {
+            auto value = style->get_property_value(Utf16FlyString::from_utf8(property));
+            if (value.is_empty())
+                continue;
+            markup.appendff("{}:", property);
+            append_escaped_archive_text(markup, value.to_utf8());
+            markup.append(';');
+        }
+        markup.append("\">"sv);
+        auto start_children = markup.length();
+        element->for_each_child([&](auto& child) {
+            visit(visit, child);
+            return IterationDecision::Continue;
+        });
+        if (markup.length() == start_children)
+            markup.trim(markup.length() - start);
+        else
+            markup.appendff("</{}>", tag);
+    };
+
+    if (auto body = document.body())
+        append_node(append_node, *body);
+    markup.append("</main>"sv);
+    return markup.to_string();
+}
+
+static ErrorOr<Core::AnonymousBuffer> archive_document(DOM::Document& document, Vector<Gfx::DoubleRect> const& selection, Layout::BegunRead const& read)
+{
+    // Bound the renderer's snapshot and the buffer passed back to the UI.
+    constexpr size_t max_archive_document_bytes = 64 * MiB;
+    size_t embedded_bytes = 0;
+    bool exceeded_limit = false;
+    auto data_url = [&](StringView mime_type, ReadonlyBytes bytes) -> ErrorOr<Utf16String> {
+        if (bytes.size() > (max_archive_document_bytes - embedded_bytes) / 2) {
+            exceeded_limit = true;
+            return Error::from_string_literal("Archive document assets exceed the capture limit");
+        }
+        auto base64 = TRY(encode_base64(bytes));
+        embedded_bytes += base64.bytes().size();
+        auto url = TRY(String::formatted("data:{};base64,{}", mime_type, base64));
+        return Utf16String::from_utf8(url);
+    };
+    auto image_url = [&](HTML::HTMLImageElement const& image) -> Optional<Utf16String> {
+        auto decoded = image.decoded_image_data();
+        if (!decoded)
+            return {};
+        if (decoded->intrinsic_width().value_or(0) > 4096 || decoded->intrinsic_height().value_or(0) > 4096) {
+            exceeded_limit = true;
+            return {};
+        }
+        auto frame = decoded->current_frame();
+        if (!frame.has_value())
+            return {};
+        auto png = Gfx::PNGWriter::encode(*frame->bitmap_sharing_pixels());
+        if (png.is_error())
+            return {};
+        auto url = data_url("image/png"sv, png.value().bytes());
+        if (url.is_error())
+            return {};
+        return url.release_value();
+    };
+    auto const selection_marker = Utf16FlyString::from_utf8("data-gribble-box-selected"sv);
+    HTML::HTMLParser::OverrideSerializedAttributes archive_attributes = [&](DOM::Element const& element) {
+        HTML::HTMLParser::SerializedAttributeOverrides attributes;
+        if (element.has_attribute(selection_marker))
+            attributes.set(selection_marker, {});
+        if (element.local_name() == HTML::TagNames::meta && element.has_attribute(HTML::AttributeNames::http_equiv))
+            attributes.set(HTML::AttributeNames::http_equiv, {});
+        if (auto const* image = as_if<HTML::HTMLImageElement>(element)) {
+            if (auto url = image_url(*image); url.has_value()) {
+                attributes.set(HTML::AttributeNames::src, url.release_value());
+                attributes.set(HTML::AttributeNames::srcset, {});
+                attributes.set(HTML::AttributeNames::loading, {});
+            }
+        } else if (element.local_name() == HTML::TagNames::source && element.parent() && is<HTML::HTMLElement>(*element.parent()) && as<HTML::HTMLElement>(*element.parent()).local_name() == HTML::TagNames::picture) {
+            attributes.set(HTML::AttributeNames::srcset, {});
+        } else if (auto const* link = as_if<HTML::HTMLLinkElement>(element)) {
+            if (auto sheet = link->sheet(); sheet && !sheet->disabled()) {
+                if (auto source = sheet->source_text(); source.has_value()) {
+                    auto utf8 = source->to_utf8();
+                    auto url = data_url("text/css;charset=utf-8"sv, utf8.bytes());
+                    if (!url.is_error()) {
+                        attributes.set(HTML::AttributeNames::href, url.release_value());
+                        attributes.set(HTML::AttributeNames::integrity, {});
+                        attributes.set(HTML::AttributeNames::crossorigin, {});
+                    }
+                }
+            }
+        }
+        return attributes;
+    };
+
+    auto utf8 = TRY([&]() -> ErrorOr<String> {
+        if (!selection.is_empty())
+            return archive_selection(document, selection, read, image_url);
+        auto html = HTML::HTMLParser::serialize_html_fragment(document, HTML::HTMLParser::SerializableShadowRoots::Yes, {}, DOM::FragmentSerializationMode::Inner, &archive_attributes);
+        if (html.length_in_code_units() > max_archive_document_bytes)
+            return Error::from_string_literal("Archive document exceeds the capture limit");
+        return html.utf16_view().to_utf8();
+    }());
+    if (exceeded_limit)
+        return Error::from_string_literal("Archive document exceeds the capture limit");
+    if (utf8.is_empty() || utf8.bytes().size() > max_archive_document_bytes)
+        return Error::from_string_literal("Archive document is empty or exceeds the capture limit");
+    auto buffer = TRY(Core::AnonymousBuffer::create_with_size(utf8.bytes().size()));
+    utf8.bytes().copy_to({ buffer.data<u8>(), utf8.bytes().size() });
+    return buffer;
 }
 
 void Page::process_screenshot_requests()
@@ -331,9 +672,70 @@ void Page::process_screenshot_requests()
     auto navigable = local_traversable();
     while (!m_screenshot_tasks.is_empty()) {
         auto task = m_screenshot_tasks.dequeue();
-        if (task.node_id.has_value()) {
+        if (auto const* svg_task = task.get_pointer<SVGScreenshotTask>()) {
+            if (!navigable->active_document()) {
+                client.page_did_prepare_svg_screenshot({});
+                continue;
+            }
+            Layout::ForcedReadScope read { *navigable->active_document() };
+            navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+            auto const* layout_node = navigable->active_document()->layout_node(read);
+            if (!layout_node || !Painting::has_committed_box(*layout_node)) {
+                client.page_did_prepare_svg_screenshot({});
+                continue;
+            }
+
+            Gfx::IntRect capture_rect;
+            HTML::PaintConfig paint_config { .paint_overlay = true };
+            if (svg_task->full_page) {
+                auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
+                if (!scrollable_overflow_rect.has_value()) {
+                    client.page_did_prepare_svg_screenshot({});
+                    continue;
+                }
+                capture_rect = enclosing_device_rect(scrollable_overflow_rect.value()).to_type<int>();
+                paint_config.records_whole_document = true;
+                paint_config.canvas_fill_rect = capture_rect;
+            } else {
+                capture_rect = Gfx::IntRect { {}, navigable->viewport_size_in_device_pixels() };
+                paint_config.canvas_fill_rect = capture_rect;
+            }
+
+            if (capture_rect.is_empty()) {
+                client.page_did_prepare_svg_screenshot({});
+                continue;
+            }
+
+            Optional<Core::AnonymousBuffer> document_html;
+            if (svg_task->include_document) {
+                Vector<Gfx::DoubleRect> selection;
+                if (!svg_task->full_page) {
+                    for (auto rect : svg_task->selection) {
+                        rect.intersect(capture_rect);
+                        if (!rect.is_empty())
+                            selection.append(archive_rect(device_to_css_rect(rect.to_type<DevicePixels>())));
+                    }
+                    if (selection.is_empty()) {
+                        client.page_did_prepare_svg_screenshot({});
+                        continue;
+                    }
+                }
+                auto snapshot = archive_document(*navigable->active_document(), selection, read);
+                if (snapshot.is_error()) {
+                    client.page_did_prepare_svg_screenshot({});
+                    continue;
+                }
+                document_html = snapshot.release_value();
+            }
+            navigable->prepare_svg_screenshot(paint_config, [&client, capture_rect, document_html = move(document_html)](bool prepared) mutable {
+                client.page_did_prepare_svg_screenshot(prepared ? Optional<Gfx::IntRect> { capture_rect } : Optional<Gfx::IntRect> {}, move(document_html));
+            });
+            continue;
+        }
+        auto const& raster_task = task.get<RasterScreenshotTask>();
+        if (raster_task.node_id.has_value()) {
             auto const* layout_node = [&]() -> Layout::Node const* {
-                auto* dom_node = DOM::Node::from_unique_id(*task.node_id);
+                auto* dom_node = DOM::Node::from_unique_id(*raster_task.node_id);
                 if (!dom_node)
                     return nullptr;
                 // The screenshot reads the node's box as the page's own read of its document's render state.
@@ -345,42 +747,56 @@ void Page::process_screenshot_requests()
                 client.page_did_take_screenshot({});
                 continue;
             }
-            auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node));
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
+            // Node bounds are in document coordinates. Shift the screenshot's viewport transform to the node's
+            // border-box origin so the allocated image is exactly the selected box, even when the page is scrolled.
+            auto rect = ScreenshotCaptureLimits::checked_capture_rect(Painting::border_box_rect_of_fragments(*layout_node), client.device_pixels_per_css_pixel());
+            if (!rect.has_value()) {
+                client.page_did_take_screenshot({});
+                continue;
+            }
+            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
+            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect->size());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
             auto bitmap = bitmap_or_error.release_value();
-            HTML::PaintConfig paint_config { .canvas_fill_rect = rect.to_type<int>() };
+            HTML::PaintConfig paint_config { .canvas_fill_rect = rect.value() };
             navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            });
+            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
             auto const* layout_node = navigable->active_document()->layout_node(read);
             VERIFY(layout_node && Painting::has_committed_box(*layout_node));
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
-            auto rect = enclosing_device_rect(scrollable_overflow_rect.value());
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
+            auto rect = ScreenshotCaptureLimits::checked_capture_rect(scrollable_overflow_rect.value(), client.device_pixels_per_css_pixel());
+            if (!rect.has_value()) {
+                client.page_did_take_screenshot({});
+                continue;
+            }
+            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect->size());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
             auto bitmap = bitmap_or_error.release_value();
-            HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.to_type<int>() };
+            HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.value() };
+            // Scroll snapshots store the inverse of the CSS scroll offset as the compositor translation. Translate
+            // the document's scrollable-overflow origin to (0, 0) for this screenshot without changing live scroll.
+            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
             navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            });
+            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
         }
     }
 }
@@ -437,11 +853,14 @@ CSS::PreferredColorScheme Page::preferred_color_scheme() const
     if (m_preferred_color_scheme_override_for_testing.has_value())
         return *m_preferred_color_scheme_override_for_testing;
 
-    // Force-dark presents a dark preference, the way Android WebView's force-dark does (Chrome itself leaves the
-    // preference alone and darkens per element): a page that can style itself dark does, the color-scheme opt-out keeps
-    // the filter away from it, and only pages with no dark support get filtered.
-    if (has_local_traversable() ? local_traversable()->force_dark_enabled() : m_force_dark_for_local_roots)
+    if (m_native_appearance_policy_context.has_value()) {
+        if (m_native_appearance_preferred_color_scheme.has_value())
+            return *m_native_appearance_preferred_color_scheme;
+    } else if (has_local_traversable() ? local_traversable()->force_dark_enabled() : m_force_dark_for_local_roots) {
+        // Legacy force-dark presents a dark preference, the way Android WebView's force-dark does (Chrome itself leaves
+        // the preference alone and darkens per element).
         return CSS::PreferredColorScheme::Dark;
+    }
 
     auto preferred_color_scheme = m_client->preferred_color_scheme();
 
@@ -630,7 +1049,7 @@ bool Page::select_word_for_dictionary_lookup(DevicePixelPoint position)
     return navigable->local_root()->event_handler().select_word_for_dictionary_lookup(device_to_css_point(position));
 }
 
-UniqueNodeID Page::node_id_at_position(DevicePixelPoint position)
+UniqueNodeID Page::node_id_at_position(DevicePixelPoint position, Optional<Gfx::IntRect>* bounds)
 {
     // DevTools selects only elements, and its DOM tree leaves out whitespace-only text, so a hit on text resolves to
     // the element around it here.
@@ -639,6 +1058,21 @@ UniqueNodeID Page::node_id_at_position(DevicePixelPoint position)
         node = node->parent_or_shadow_host();
     if (!node)
         return 0;
+
+    if (bounds) {
+        // Each frame has its own viewport. Capture a nested frame as one visible element.
+        auto element = GC::Ptr { &static_cast<DOM::Element&>(*node) };
+        auto document = local_traversable()->active_document();
+        while (element && &element->document() != document.ptr()) {
+            auto navigable = element->document().navigable();
+            element = navigable ? navigable->container() : nullptr;
+        }
+        if (element) {
+            auto css_bounds = element->bounding_client_rect_assuming_layout_clean();
+            if (!css_bounds.is_empty())
+                *bounds = enclosing_device_rect(document->visual_viewport()->map_from_layout_viewport(css_bounds)).to_type<int>();
+        }
+    }
 
     return node->unique_id();
 }
@@ -921,6 +1355,589 @@ Vector<GC::Root<HTML::LocalNavigable>> Page::hosted_navigables() const
     return navigables;
 }
 
+void Page::set_native_appearance_policy(JsonObject context, String data_id)
+{
+    bool detector_inputs_changed = !m_native_appearance_policy_context.has_value() || m_native_appearance_data_id != data_id;
+    if (m_native_appearance_policy_context.has_value()) {
+        auto previous_system_dark = m_native_appearance_policy_context->get_bool("systemDark"sv);
+        auto next_system_dark = context.get_bool("systemDark"sv);
+        detector_inputs_changed |= previous_system_dark != next_system_dark;
+        auto previous_options = m_native_appearance_policy_context->get_object("options"sv);
+        auto next_options = context.get_object("options"sv);
+        auto keeps_native_dark = [](Optional<JsonObject const&> const& options) {
+            return options.has_value() && options->get_bool("detectDarkTheme"sv).value_or(false);
+        };
+        detector_inputs_changed |= keeps_native_dark(previous_options) != keeps_native_dark(next_options);
+        auto serialized_local_fixes = [](Optional<JsonObject const&> const& options) {
+            if (!options.has_value())
+                return String {};
+            auto local_fixes = options->get("localFixes"sv);
+            return local_fixes.has_value() ? local_fixes->serialized() : String {};
+        };
+        detector_inputs_changed |= serialized_local_fixes(previous_options) != serialized_local_fixes(next_options);
+    }
+    m_native_appearance_policy_context = move(context);
+    m_native_appearance_data_id = move(data_id);
+    if (detector_inputs_changed) {
+        for (auto const& navigable : hosted_navigables()) {
+            if (auto document = navigable->active_document()) {
+                document->set_native_appearance_detected_dark_theme({});
+                document->set_native_appearance_detector_pending(false);
+                document->set_native_appearance_detector_attempt_count(0);
+            }
+        }
+    }
+    for (auto const& navigable : hosted_navigables()) {
+        // The new policy fully replaces the legacy automatic filter on this page. Dynamic mode installs its own theme;
+        // stylesheet/filter engines must not inherit the legacy paint resolver.
+        navigable->set_force_dark_enabled(false);
+        update_native_appearance_for(*navigable);
+    }
+}
+
+void Page::set_native_appearance_preferred_color_scheme(Optional<CSS::PreferredColorScheme> scheme)
+{
+    if (m_native_appearance_preferred_color_scheme == scheme)
+        return;
+    m_native_appearance_preferred_color_scheme = scheme;
+    invalidate_style_for_preference_change();
+}
+
+void Page::clear_native_appearance_policy()
+{
+    m_native_appearance_policy_context = {};
+    set_native_appearance_preferred_color_scheme({});
+    m_native_appearance_data_id = {};
+    for (auto const& navigable : hosted_navigables()) {
+        if (auto document = navigable->active_document()) {
+            document->set_native_appearance_detected_dark_theme({});
+            document->set_native_appearance_detector_pending(false);
+            document->set_native_appearance_detector_attempt_count(0);
+        }
+        update_native_appearance_for(*navigable);
+    }
+}
+
+void Page::set_window_backdrop_supported(bool supported)
+{
+    if (m_window_backdrop_supported == supported)
+        return;
+    m_window_backdrop_supported = supported;
+    if (m_native_appearance_policy_context.has_value() && has_local_traversable())
+        update_native_appearance_for(*local_traversable());
+}
+
+bool Page::has_window_emoji_backdrop() const
+{
+    return m_window_backdrop_supported && m_website_background_preferences.has_value()
+        && m_website_background_preferences->get_string("pattern"sv).value_or(String {}) == "clanker-emoji-drift"sv;
+}
+
+bool Page::document_uses_window_backdrop(DOM::Document const& document) const
+{
+    // Decoded SVG images paint in a private document without a cross-process navigation ID.
+    return m_window_backdrop_document_id.has_value() && !document.is_decoded_svg() && *m_window_backdrop_document_id == document.id();
+}
+
+void Page::set_document_uses_window_backdrop(DOM::Document& document, bool enabled)
+{
+    auto navigable = document.navigable();
+    if (!navigable || !navigable->is_top_level_traversable() || navigable->active_document().ptr() != &document)
+        return;
+    if (document_uses_window_backdrop(document) == enabled)
+        return;
+    m_window_backdrop_document_id = enabled ? Optional<HTML::CrossProcessId> { document.id() } : Optional<HTML::CrossProcessId> {};
+    document.set_needs_to_record_display_list_keeping_hit_test_items_on_screen();
+    navigable->set_needs_repaint();
+    navigable->report_hosted_state();
+}
+
+void Page::set_website_background_preferences(Optional<String> configuration, bool low_motion)
+{
+    Optional<JsonObject> preferences;
+    if (configuration.has_value() && configuration->bytes().size() <= 16 * KiB) {
+        auto parsed = JsonValue::from_string(configuration->bytes_as_string_view());
+        if (!parsed.is_error() && parsed.value().is_object()) {
+            auto const& object = parsed.value().as_object();
+            auto pattern = object.get_string("pattern"sv);
+            if (object.get_bool("enabled"sv).value_or(false) && pattern.has_value() && *pattern != "none"sv)
+                preferences = object;
+        }
+    }
+    auto serialized = [](Optional<JsonObject> const& value) { return value.has_value() ? value->serialized() : String {}; };
+    if (serialized(m_website_background_preferences) == serialized(preferences) && m_website_background_low_motion == low_motion)
+        return;
+    m_website_background_preferences = move(preferences);
+    m_website_background_low_motion = low_motion;
+    if (m_native_appearance_policy_context.has_value() && has_local_traversable())
+        update_native_appearance_for(*local_traversable());
+}
+
+void Page::set_system_visibility_state(HTML::VisibilityState visibility_state)
+{
+    if (m_system_visibility_state == visibility_state)
+        return;
+    m_system_visibility_state = visibility_state;
+    update_website_background_activity();
+}
+
+void Page::update_website_background_activity()
+{
+    // Hidden tabs keep their appearance preferences, but don't hold effect canvases or decoded sprites.
+    if (!m_website_background_preferences.has_value() || !m_native_appearance_policy_context.has_value()
+        || !has_local_traversable())
+        return;
+
+    if (has_window_emoji_backdrop() || (m_system_visibility_state == HTML::VisibilityState::Hidden && !m_website_background))
+        return;
+
+    update_native_appearance_for(*local_traversable());
+}
+
+bool Page::update_website_background(DOM::Document& document, Gfx::Color fallback)
+{
+    if (!m_website_background_preferences.has_value() || m_system_visibility_state != HTML::VisibilityState::Visible
+        || !document.is_fully_active() || !document.is_html_document()
+        || !document.document_element() || document.readiness() != HTML::DocumentReadyState::Complete
+        || document.is_pdf_viewer_document() || !document.url().scheme().is_one_of("http"sv, "https"sv)) {
+        clear_website_background();
+        return false;
+    }
+
+    if (!m_website_background) {
+        auto background = WebsiteBackground::create(document);
+        if (background.is_error()) {
+            dbgln("Could not load website background: {}", background.error());
+            return false;
+        }
+        m_website_background = background.release_value();
+    }
+
+    auto preferences = *m_website_background_preferences;
+    if (preferences.get_string("baseColor"sv).value_or(String {}).is_empty())
+        preferences.set("baseColor"sv, fallback.to_string_without_alpha());
+    if (m_website_background->configure(preferences.serialized(), m_website_background_low_motion))
+        return true;
+    clear_website_background();
+    return false;
+}
+
+void Page::clear_website_background()
+{
+    if (m_website_background) {
+        auto background = GC::make_root(*m_website_background);
+        m_website_background = nullptr;
+        background->detach();
+    }
+}
+
+void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
+{
+    if (navigable.is_svg_page())
+        return;
+    auto document = navigable.active_document();
+    bool is_top_level = navigable.is_top_level_traversable();
+    if (is_top_level && m_website_background && &m_website_background->document() != document.ptr())
+        clear_website_background();
+    if (!document)
+        return;
+
+    // Activation already carries the hosted state. Also publish effective skin changes on a live
+    // document after stylesheet installation, removal, or rollback has finished.
+    auto previous_skin = document->applied_light_skin();
+    ScopeGuard report_skin_change = [&] {
+        if (is_top_level && navigable.active_document() == document && !document->native_appearance_detector_snapshot_in_progress() && previous_skin != document->applied_light_skin())
+            navigable.report_hosted_state();
+    };
+
+    bool is_preferred_scheme_owner = is_top_level;
+    if (!is_preferred_scheme_owner && !has_local_traversable()) {
+        auto roots = local_roots();
+        is_preferred_scheme_owner = !roots.is_empty() && roots[0].ptr() == &navigable;
+    }
+    auto clear_document_appearance = [&] {
+        document->set_applied_light_skin({});
+        if (is_top_level) {
+            clear_website_background();
+            // The browser UI presenter owns trusted about: documents independently.
+            if (document->url().scheme() != "about"sv)
+                set_document_uses_window_backdrop(*document, false);
+        }
+        if (is_preferred_scheme_owner)
+            set_native_appearance_preferred_color_scheme({});
+        document->set_native_appearance_svg_filters({});
+        if (!document->native_appearance_user_style_sheet_text().is_empty()) {
+            auto result = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
+            if (result.is_error())
+                dbgln("Failed to clear native appearance stylesheet: {}", result.error());
+            document->set_native_appearance_user_style_sheet_text({});
+        }
+        navigable.set_native_appearance_theme({});
+    };
+
+    if (!m_native_appearance_policy_context.has_value()) {
+        clear_document_appearance();
+        // The wallpaper is not Force Dark. Still put the shared emoji scene under top-level sites
+        // when the appearance setting is on, so regular websites match about: pages.
+        if (is_top_level && has_window_emoji_backdrop() && document->is_html_document()
+            && (document->is_pdf_viewer_document()
+                || document->url().scheme().is_one_of("http"sv, "https"sv, "about"sv, "file"sv))) {
+            set_document_uses_window_backdrop(*document, true);
+            // PDF.js paints a solid chrome around the page; let the wallpaper show in that padding.
+            Utf16String css = document->is_pdf_viewer_document()
+                ? u"@media screen { html, body, #outerContainer, #viewerContainer, #viewer, .pdfViewer { background: transparent !important; } }\n"_utf16
+                : u"@media screen { :root, :root > body { background: transparent !important; } }\n"_utf16;
+            if (document->native_appearance_user_style_sheet_text() != css) {
+                if (auto result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view()); result.is_error())
+                    dbgln("Failed to install wallpaper transparency stylesheet: {}", result.error());
+                else
+                    document->set_native_appearance_user_style_sheet_text(move(css));
+            }
+        }
+        return;
+    }
+
+    JsonObject request = *m_native_appearance_policy_context;
+    if (navigable.is_top_level_traversable())
+        m_native_appearance_policy_context->set("topURL"sv, document->url().serialize());
+    auto top_url_string = m_native_appearance_policy_context->get_string("topURL"sv).value_or(document->url().serialize());
+    request.set("topURL"sv, top_url_string);
+    Optional<URL::URL> top_url;
+    if (navigable.is_top_level_traversable())
+        top_url = document->url();
+    else if (auto parsed_top_url = URL::create_with_url_or_path(top_url_string.to_byte_string()); parsed_top_url.has_value())
+        top_url = move(*parsed_top_url);
+    if (auto host_overrides = m_native_appearance_policy_context->get_object("hostOverrides"sv); host_overrides.has_value()) {
+        JsonValue host_override;
+        if (top_url.has_value()) {
+            auto host = WebView::host_for_settings(*top_url);
+            if (auto value = host_overrides->get_bool(host); value.has_value())
+                host_override = *value;
+        }
+        request.set("hostOverride"sv, move(host_override));
+    }
+    request.set("operation"sv, "evaluate"sv);
+    request.set("dataId"sv, m_native_appearance_data_id);
+    request.set("url"sv, document->url().serialize());
+    request.set("isTopFrame"sv, navigable.is_top_level_traversable());
+    request.set("isPDF"sv, document->is_pdf_viewer_document());
+    if (auto detected = document->native_appearance_detected_dark_theme(); detected.has_value())
+        request.set("detectedDarkTheme"sv, *detected);
+    JsonValue evaluation_request { move(request) };
+    auto evaluation = Web::Appearance::process(evaluation_request);
+    bool should_detect_dark_theme = !evaluation.is_error() && evaluation.value().is_object() && evaluation.value().as_object().get_bool("shouldDetectDarkTheme"sv).value_or(false);
+    if (!should_detect_dark_theme)
+        document->set_native_appearance_detector_pending(false);
+    if (should_detect_dark_theme && document->readiness() == HTML::DocumentReadyState::Complete && !document->native_appearance_detected_dark_theme().has_value() && !document->native_appearance_detector_snapshot_in_progress() && document->native_appearance_detector_attempt_count() < 32) {
+        auto const& initial_result = evaluation.value().as_object();
+        if (initial_result.get_bool("ok"sv).value_or(false) && initial_result.get_bool("enabled"sv).value_or(false)) {
+            auto saved_sheet = document->native_appearance_user_style_sheet_text();
+            auto saved_preferred_scheme = m_native_appearance_preferred_color_scheme;
+            document->set_native_appearance_detector_snapshot_in_progress(true);
+            ScopeGuard finish_snapshot = [&] { document->set_native_appearance_detector_snapshot_in_progress(false); };
+            document->set_native_appearance_detector_attempt_count(document->native_appearance_detector_attempt_count() + 1);
+            ErrorOr<void> detached;
+            if (!saved_sheet.is_empty())
+                detached = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
+            if (detached.is_error()) {
+                dbgln("Could not suspend native appearance stylesheet for dark-theme detection: {}", detached.error());
+                document->set_native_appearance_detector_pending(false);
+            } else {
+                if (!saved_sheet.is_empty())
+                    document->set_native_appearance_user_style_sheet_text({});
+                if (is_preferred_scheme_owner)
+                    set_native_appearance_preferred_color_scheme({});
+                document->update_style();
+                bool system_dark = m_native_appearance_policy_context->get_bool("systemDark"sv).value_or(false);
+                bool is_dark = navigable.is_top_level_traversable();
+                Optional<bool> detected;
+                if (auto hints = initial_result.get_array("detectorHints"sv); hints.has_value())
+                    detected = detect_native_dark_theme(*document, *hints, system_dark, is_dark);
+                else
+                    detected = detect_native_dark_theme(*document, JsonArray {}, system_dark, is_dark);
+                if (is_preferred_scheme_owner)
+                    set_native_appearance_preferred_color_scheme(saved_preferred_scheme);
+                ErrorOr<void> restored;
+                if (!saved_sheet.is_empty())
+                    restored = document->style_scope().set_native_appearance_user_style_sheet(saved_sheet.utf16_view());
+                if (restored.is_error()) {
+                    dbgln("Could not restore native appearance stylesheet after dark-theme detection: {}", restored.error());
+                    document->set_native_appearance_user_style_sheet_text({});
+                } else if (!saved_sheet.is_empty()) {
+                    document->set_native_appearance_user_style_sheet_text(saved_sheet);
+                }
+                document->update_style();
+                if (detected.has_value()) {
+                    document->set_native_appearance_detected_dark_theme(*detected);
+                    document->set_native_appearance_detector_pending(false);
+                    evaluation_request.as_object().set("detectedDarkTheme"sv, *detected);
+                    evaluation = Web::Appearance::process(evaluation_request);
+                } else {
+                    document->set_native_appearance_detector_pending(document->native_appearance_detector_attempt_count() < 32);
+                }
+            }
+        }
+    }
+    if (evaluation.is_error() || !evaluation.value().is_object()) {
+        dbgln("Native appearance evaluation failed for a hosted document");
+        clear_document_appearance();
+        return;
+    }
+
+    auto const& result = evaluation.value().as_object();
+    if (!result.get_bool("ok"sv).value_or(false) || !result.get_bool("enabled"sv).value_or(false)) {
+        clear_document_appearance();
+        return;
+    }
+
+    auto theme = result.get_object("theme"sv);
+    auto engine = result.get_string("engine"sv).value_or(String {});
+    if (!theme.has_value()) {
+        clear_document_appearance();
+        return;
+    }
+
+    Vector<DOM::Document::NativeAppearanceSvgFilter> native_svg_filters;
+    auto valid_filter_id = [](String const& id) {
+        auto view = id.bytes_as_string_view();
+        constexpr StringView main_prefix = "gribble-appearance-main-"sv;
+        constexpr StringView reverse_prefix = "gribble-appearance-reverse-"sv;
+        StringView prefix;
+        if (view.starts_with(main_prefix))
+            prefix = main_prefix;
+        else if (view.starts_with(reverse_prefix))
+            prefix = reverse_prefix;
+        else
+            return false;
+        if (!id.is_ascii() || view.length() > 96 || view.length() != prefix.length() + 16)
+            return false;
+        auto suffix = view.substring_view(prefix.length());
+        for (auto character : suffix) {
+            if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f')))
+                return false;
+        }
+        return true;
+    };
+    if (engine == "svgFilter"sv) {
+        if (auto svg_filters = result.get_array("svgFilters"sv); svg_filters.has_value()) {
+            for (auto const& value : svg_filters->values()) {
+                if (native_svg_filters.size() >= 2 || !value.is_object())
+                    break;
+                auto const& filter = value.as_object();
+                auto id = filter.get_string("id"sv);
+                auto matrix = filter.get_array("matrix"sv);
+                if (!id.has_value() || !valid_filter_id(*id) || !matrix.has_value() || matrix->size() != 20) {
+                    dbgln("Rejected malformed native SVG appearance filter record");
+                    continue;
+                }
+                DOM::Document::NativeAppearanceSvgFilter native_filter;
+                native_filter.id = Utf16String::from_utf8(id->bytes_as_string_view());
+                bool valid_matrix = true;
+                for (size_t index = 0; index < 20; ++index) {
+                    auto coefficient = matrix->at(index).get_float_with_precision_loss();
+                    if (!coefficient.has_value() || !__builtin_isfinite(*coefficient) || *coefficient < -32.0f || *coefficient > 32.0f) {
+                        valid_matrix = false;
+                        break;
+                    }
+                    native_filter.matrix[index] = *coefficient;
+                }
+                if (!valid_matrix) {
+                    dbgln("Rejected out-of-range native SVG appearance matrix");
+                    continue;
+                }
+                native_svg_filters.append(move(native_filter));
+            }
+        }
+    }
+    document->set_native_appearance_svg_filters(move(native_svg_filters));
+
+    auto mode = theme->get_integer<u8>("mode"sv).value_or(1);
+    if (is_preferred_scheme_owner) {
+        if (theme->get_bool("styleSystemControls"sv).value_or(true))
+            set_native_appearance_preferred_color_scheme(mode == 1 ? CSS::PreferredColorScheme::Dark : CSS::PreferredColorScheme::Light);
+        else
+            set_native_appearance_preferred_color_scheme({});
+    }
+    auto theme_color = [&](StringView key, Gfx::Color fallback) {
+        auto value = theme->get_string(key);
+        if (!value.has_value())
+            return fallback;
+        return Gfx::Color::from_string(value->bytes_as_string_view()).value_or(fallback);
+    };
+
+    auto dark_background = theme_color("darkSchemeBackgroundColor"sv, Gfx::Color { 25, 26, 30 });
+    auto dark_text = theme_color("darkSchemeTextColor"sv, Gfx::Color { 255, 244, 214 });
+    auto light_background = theme_color("lightSchemeBackgroundColor"sv, Gfx::Color { 243, 238, 219 });
+    auto light_text = theme_color("lightSchemeTextColor"sv, Gfx::Color { 23, 32, 42 });
+    auto dynamic_engine = engine == "dynamicTheme"sv;
+    auto non_static_engine = engine == "cssFilter"sv || engine == "svgFilter"sv || dynamic_engine;
+
+    auto background_variable = non_static_engine ? "#ffffff"_string : (mode == 1 ? dark_background.to_string_without_alpha() : light_background.to_string_without_alpha());
+    auto text_variable = non_static_engine ? "#000000"_string : (mode == 1 ? dark_text.to_string_without_alpha() : light_text.to_string_without_alpha());
+    auto border_variable = non_static_engine ? "#808080"_string : "#777777"_string;
+    auto selection_background_variable = non_static_engine ? "#b3d7ff"_string : "#4a78b8"_string;
+
+    StringBuilder stylesheet_builder;
+    stylesheet_builder.append(":root {"sv);
+    stylesheet_builder.appendff(
+        " --gribble-appearance-background: {}; --gribble-appearance-text: {}; --gribble-appearance-border: {}; --gribble-appearance-foreground: {}; --gribble-appearance-neutral-background: {}; --gribble-appearance-neutral-text: {}; --gribble-appearance-selection-background: {}; --gribble-appearance-selection-text: {}; }}",
+        background_variable, text_variable, border_variable, text_variable, background_variable, text_variable,
+        selection_background_variable, text_variable);
+    stylesheet_builder.append("\n"sv);
+    if (auto compatibility_stylesheet = result.get_string("stylesheet"sv); compatibility_stylesheet.has_value())
+        stylesheet_builder.append(compatibility_stylesheet->bytes_as_string_view());
+
+    // PDF page canvases bypass the native dynamic color resolver. This marker is set only for
+    // Ladybird's bundled PDF viewer, so ordinary website canvases are not filtered by this rule.
+    // CSS/SVG filter engines already transform the viewer canvas with their document-wide filter.
+    if (document->is_pdf_viewer_document() && mode == 1 && (dynamic_engine || engine == "staticTheme"sv))
+        stylesheet_builder.append("canvas { filter: invert(100%) hue-rotate(180deg) contrast(90%) !important; }\n"sv);
+
+    if (dynamic_engine) {
+        Vector<String> invert_selectors;
+        size_t selector_bytes = 0;
+        size_t skipped_inversion_selectors = 0;
+        auto invert_values = result.get_array("invert"sv);
+        if (invert_values.has_value()) {
+            CSS::Parser::Parser selector_parser { CSS::Parser::ParsingParams { *document } };
+            for (auto const& value : invert_values->values()) {
+                if (!value.is_string()) {
+                    ++skipped_inversion_selectors;
+                    continue;
+                }
+                auto const& selector = value.as_string();
+                if (selector.is_empty() || selector.bytes().size() > 4096 || invert_selectors.size() >= 128 || selector_bytes + selector.bytes().size() > 16 * KiB) {
+                    ++skipped_inversion_selectors;
+                    continue;
+                }
+                auto utf16_selector = Utf16String::from_utf8(selector.bytes_as_string_view());
+                if (!selector_parser.parse_as_selector(utf16_selector.utf16_view()).has_value()) {
+                    ++skipped_inversion_selectors;
+                    continue;
+                }
+                selector_bytes += selector.bytes().size();
+                invert_selectors.append(selector);
+            }
+        }
+        if (skipped_inversion_selectors > 0)
+            dbgln("Ignored {} invalid or over-limit native inversion selectors", skipped_inversion_selectors);
+        if (!invert_selectors.is_empty()) {
+            StringBuilder filter;
+            if (mode == 1)
+                filter.append("invert(100%) hue-rotate(180deg)"sv);
+            auto append_filter = [&](StringView name, float value, float default_value) {
+                if (value == default_value)
+                    return;
+                if (!filter.is_empty())
+                    filter.append(' ');
+                filter.appendff("{}({}%)", name, value);
+            };
+            append_filter("brightness"sv, theme->get_float_with_precision_loss("brightness"sv).value_or(100.0f), 100.0f);
+            auto contrast = theme->get_float_with_precision_loss("contrast"sv).value_or(100.0f);
+            if (mode == 1)
+                contrast = contrast > 10.0f ? contrast - 10.0f : 0.0f;
+            append_filter("contrast"sv, contrast, 100.0f);
+            append_filter("grayscale"sv, theme->get_float_with_precision_loss("grayscale"sv).value_or(0.0f), 0.0f);
+            append_filter("sepia"sv, theme->get_float_with_precision_loss("sepia"sv).value_or(0.0f), 0.0f);
+            if (!filter.is_empty()) {
+                for (size_t index = 0; index < invert_selectors.size(); ++index) {
+                    if (index)
+                        stylesheet_builder.append(",\n"sv);
+                    stylesheet_builder.append(invert_selectors[index].bytes_as_string_view());
+                }
+                stylesheet_builder.append(" { color-scheme: only light !important; filter: "sv);
+                stylesheet_builder.append(filter.string_view());
+                stylesheet_builder.append(" !important; }\n"sv);
+            }
+        }
+    }
+
+    if (dynamic_engine) {
+        Vector<String> image_analysis_exceptions;
+        size_t image_exception_bytes = 0;
+        size_t skipped_image_exceptions = 0;
+        if (auto selectors = result.get_array("ignoreImageAnalysis"sv); selectors.has_value()) {
+            CSS::Parser::Parser selector_parser { CSS::Parser::ParsingParams { *document } };
+            for (auto const& value : selectors->values()) {
+                if (!value.is_string()) {
+                    ++skipped_image_exceptions;
+                    continue;
+                }
+                auto const& selector = value.as_string();
+                if (selector.is_empty() || selector.bytes().size() > 4096 || image_analysis_exceptions.size() >= 128 || image_exception_bytes + selector.bytes().size() > 16 * KiB) {
+                    ++skipped_image_exceptions;
+                    continue;
+                }
+                auto utf16_selector = Utf16String::from_utf8(selector.bytes_as_string_view());
+                if (!selector_parser.parse_as_selector(utf16_selector.utf16_view()).has_value()) {
+                    ++skipped_image_exceptions;
+                    continue;
+                }
+                image_exception_bytes += selector.bytes().size();
+                image_analysis_exceptions.append(selector);
+            }
+        }
+        if (skipped_image_exceptions > 0)
+            dbgln("Ignored {} invalid or over-limit native image-analysis selectors", skipped_image_exceptions);
+        if (!image_analysis_exceptions.is_empty()) {
+            for (auto const& selector : image_analysis_exceptions) {
+                stylesheet_builder.append(selector.bytes_as_string_view());
+                stylesheet_builder.append(" { --gribble-internal-appearance-ignore-image-analysis: 1 !important; }\n"sv);
+            }
+        }
+    }
+
+    bool use_window_backdrop = false;
+    if (is_top_level) {
+        // Wallpaper enabled in Appearance is enough; Force Dark's useBrowserBackground is optional.
+        bool wants_background = theme->get_bool("useBrowserBackground"sv).value_or(false) || has_window_emoji_backdrop();
+        use_window_backdrop = has_window_emoji_backdrop() && document->is_html_document()
+            && (document->is_pdf_viewer_document()
+                || document->url().scheme().is_one_of("http"sv, "https"sv, "about"sv, "file"sv));
+        if (use_window_backdrop || !wants_background)
+            clear_website_background();
+        if (use_window_backdrop && document->is_pdf_viewer_document())
+            stylesheet_builder.append("\n@media screen { html, body, #outerContainer, #viewerContainer, #viewer, .pdfViewer { background: transparent !important; } }\n"sv);
+        else if (use_window_backdrop)
+            stylesheet_builder.append("\n@media screen { :root, :root > body { background: transparent !important; } }\n"sv);
+        else if (wants_background && update_website_background(*document, mode == 1 ? dark_background : light_background))
+            stylesheet_builder.append("\n@media screen { :root, :root > body { background-color: transparent !important; } }\n"sv);
+    }
+
+    auto css = Utf16String::from_utf8(stylesheet_builder.string_view());
+    if (document->native_appearance_user_style_sheet_text() != css) {
+        auto stylesheet_result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view());
+        if (stylesheet_result.is_error()) {
+            dbgln("Rejected native appearance stylesheet: {}", stylesheet_result.error());
+            clear_document_appearance();
+            return;
+        }
+        document->set_native_appearance_user_style_sheet_text(move(css));
+    }
+
+    document->set_applied_light_skin(mode == 0);
+    if (is_top_level)
+        set_document_uses_window_backdrop(*document, use_window_backdrop);
+
+    if (!dynamic_engine) {
+        navigable.set_native_appearance_theme({});
+        return;
+    }
+
+    HTML::NativeAppearancePaintTheme paint_theme;
+    paint_theme.mode = mode;
+    paint_theme.brightness = theme->get_float_with_precision_loss("brightness"sv).value_or(100.0f);
+    paint_theme.contrast = theme->get_float_with_precision_loss("contrast"sv).value_or(100.0f);
+    paint_theme.grayscale = theme->get_float_with_precision_loss("grayscale"sv).value_or(0.0f);
+    paint_theme.sepia = theme->get_float_with_precision_loss("sepia"sv).value_or(0.0f);
+    paint_theme.style_system_controls = theme->get_bool("styleSystemControls"sv).value_or(true);
+    paint_theme.dark_background = dark_background;
+    paint_theme.dark_text = dark_text;
+    paint_theme.light_background = light_background;
+    paint_theme.light_text = light_text;
+    navigable.set_native_appearance_theme(paint_theme);
+}
+
 GC::Ptr<HTML::Navigable> Page::navigable_with_id(HTML::CrossProcessId id) const
 {
     for (auto& navigable : HTML::all_local_navigables()) {
@@ -1007,6 +2024,7 @@ void Page::discard_provisional_navigable_of(HTML::RemoteNavigable& remote_naviga
     navigable->set_container({}, nullptr);
     // The tab's stand-in gives the page's traversable back to the RemoteNavigable it stood in for.
     if (m_top_level_traversable.ptr() == navigable.ptr()) {
+        clear_website_background();
         m_top_level_traversable = remote_navigable;
         update_needs_beforeunload_check();
         update_had_user_edits();
@@ -1109,6 +2127,8 @@ void Page::stop_hosting(HTML::LocalNavigable& local_navigable, HTML::ReplicatedN
     // process hosts, or as the traversable of a page displaying the tab no longer.
     auto parent = local_navigable.parent();
     auto remote_navigable = HTML::RemoteNavigable::create(*this, local_navigable.id(), parent, move(state));
+    if (!parent)
+        clear_website_background();
     // The container's page can destroy the navigable while its document activates here, after the UI process's walk
     // unloaded the document it displayed before: the document is unloaded now, as that walk would have.
     if (auto document = local_navigable.active_document()) {
@@ -1221,6 +2241,7 @@ void Page::discard()
 
     // Nothing answers a dialog of a closed tab anymore, and the process's event loop stays paused while it is open.
     close_pending_dialog_of_discarded_page();
+    clear_website_background();
 
     // A tab closed while this page still displayed a document of it: the document goes without the unload the UI
     // process runs otherwise, as the documents of a top-level traversable being destroyed do.
@@ -2437,7 +3458,14 @@ bool Page::content_blocking_enabled_for_url(Optional<URL::URL> const& url) const
     return !host.has_value() || !m_content_blocking_disabled_sites.contains(*host);
 }
 
-void Page::set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabled_sites)
+bool Page::content_blocking_protection_enabled(ContentBlocking::RequestProtection protection, Optional<URL::URL> const& site_url) const
+{
+    return (m_content_blocking_protections & to_underlying(protection)) != 0
+        && site_url.has_value() && site_url->scheme().is_one_of("http"sv, "https"sv)
+        && content_blocking_enabled_for_url(site_url);
+}
+
+void Page::set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabled_sites, u8 protections)
 {
     HashTable<String> sites;
     sites.ensure_capacity(disabled_sites.size());
@@ -2448,8 +3476,21 @@ void Page::set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabl
     }
 
     m_content_blocking_enabled = enabled;
+    m_content_blocking_protections = protections;
     m_content_blocking_disabled_sites = move(sites);
     invalidate_user_style();
+
+    // Stop active procedural work without disturbing the element picker or rerunning start-of-document
+    // scriptlets. A reload restarts procedural filters and restores elements that filters removed.
+    if (!(protections & to_underlying(ContentBlocking::RequestProtection::DisableCosmetics)))
+        return;
+    for (auto const& navigable : hosted_navigables()) {
+        auto document = navigable->active_document();
+        if (document && content_blocking_protection_enabled(ContentBlocking::RequestProtection::DisableCosmetics, document->relevant_settings_object().top_level_creation_url)) {
+            if (auto runtime = document->content_blocker_runtime())
+                runtime->stop_procedural_filters();
+        }
+    }
 }
 
 // The documents find-in-page searches: the active document, and then those of the navigables nested in it that this

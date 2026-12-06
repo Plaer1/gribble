@@ -6,6 +6,7 @@
 
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/OpenClankAccents.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WindowControlButton.h>
 
@@ -45,10 +46,6 @@ static constexpr int ROUND_BUTTON_SIZE = 24;
 static constexpr int ROUND_BUTTON_LEADING_GAP = 6;
 // Square buttons run to the window's edge, but a circle keeps clear of it.
 static constexpr int ROUND_BUTTONS_TRAILING_GAP = 8;
-// Its glyph is drawn in a 10 px box, with a heavier line than the hairlines of the square buttons.
-static constexpr qreal ROUND_BUTTON_GLYPH_SIZE = 10;
-static constexpr qreal ROUND_BUTTON_GLYPH_STROKE_WIDTH = 1.5;
-
 static constexpr auto pressed_outside_property = "pressedOutside";
 
 static char const* object_name_for_type(ControlButton type)
@@ -85,51 +82,68 @@ void WindowControlButton::set_round(bool is_round)
     update();
 }
 
-void WindowControlButton::paintEvent(QPaintEvent* event)
+void WindowControlButton::paintEvent(QPaintEvent*)
 {
-    if (!m_is_round) {
-        QToolButton::paintEvent(event);
-        return;
-    }
-
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    QRectF circle { static_cast<qreal>(width() - ROUND_BUTTON_SIZE), (height() - ROUND_BUTTON_SIZE) / 2.0, ROUND_BUTTON_SIZE, ROUND_BUTTON_SIZE };
+    painter.setRenderHint(QPainter::Antialiasing);
     auto const& chrome = Theme::chrome(*this);
-    auto is_hovered = isDown() || underMouse();
-    auto is_close_hovered = m_type == ControlButton::Close && is_hovered;
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(chrome.field);
-    painter.drawEllipse(circle);
-    if (is_hovered) {
-        painter.setBrush(is_close_hovered ? ChromeStyle::chrome_destructive_hover() : isDown() ? Theme::panel().pressed
-                                                                                               : chrome.hover);
-        painter.drawEllipse(circle);
+    auto side = min(ROUND_BUTTON_SIZE, min(width(), height()) - 2);
+    auto surface_width = min(width() - 4, side + 4);
+    QRectF surface { (width() - surface_width) / 2.0, (height() - side) / 2.0, qreal(surface_width), qreal(side) };
+    auto outline = qGray(chrome.field.rgb()) < 128 ? QColor(Qt::white) : QColor(Qt::black);
+    auto border = outline;
+    border.setAlpha(68);
+    QColor fill = chrome.field;
+    if (m_type == ControlButton::Close) {
+        fill = QColor::fromRgb(open_clank_accents[3]);
+        if (isDown())
+            fill = fill.darker(120);
+        else if (underMouse())
+            fill = fill.lighter(110);
+    } else if (underMouse() || isDown()) {
+        fill = isDown() ? Theme::panel().pressed : chrome.hover;
     }
+    painter.setPen(QPen(border, 1));
+    painter.setBrush(fill);
+    auto radius = min(Theme::chrome_corner_radius(ChromeStyle::CONTROL_FRAME_RADIUS), (side - 1) / 2.0);
+    painter.drawRoundedRect(surface.adjusted(.5, .5, -.5, -.5), radius, radius);
 
+    painter.translate(surface.center());
     QPainterPath glyph;
+    QColor ink;
     switch (m_type) {
     case ControlButton::Minimize:
-        glyph.moveTo(1.5, 5);
-        glyph.lineTo(8.5, 5);
+        ink = QColor::fromRgb(open_clank_accents[1]);
+        glyph.moveTo(-4, 1);
+        glyph.lineTo(4, 1);
         break;
-    case ControlButton::Maximize:
-        glyph.addRoundedRect(QRectF(1.5, 1.5, 7, 7), 1.5, 1.5);
-        break;
-    case ControlButton::Close:
-        glyph.moveTo(1.5, 1.5);
-        glyph.lineTo(8.5, 8.5);
-        glyph.moveTo(8.5, 1.5);
-        glyph.lineTo(1.5, 8.5);
+    case ControlButton::Maximize: {
+        ink = QColor::fromRgb(open_clank_accents[2]);
+        auto restoring = window()->isMaximized();
+        for (int direction : { -1, 1 }) {
+            QPointF corner(direction * (restoring ? 1 : 5), -direction * (restoring ? 1 : 5));
+            auto wing = direction * (restoring ? -3 : 3);
+            glyph.moveTo(corner - QPointF(wing, 0));
+            glyph.lineTo(corner);
+            glyph.lineTo(corner + QPointF(0, wing));
+            glyph.moveTo(corner);
+            glyph.lineTo(corner + QPointF(-wing, wing));
+        }
         break;
     }
-    auto inactive = ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Inactive;
-    auto glyph_color = inactive ? chrome.muted : chrome.icon;
-    if (is_close_hovered)
-        glyph_color = ChromeStyle::chrome_destructive_text();
-    painter.translate(circle.center() - QPointF(ROUND_BUTTON_GLYPH_SIZE / 2, ROUND_BUTTON_GLYPH_SIZE / 2));
-    painter.setPen(QPen(glyph_color, ROUND_BUTTON_GLYPH_STROKE_WIDTH, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    case ControlButton::Close:
+        ink = QColor(38, 36, 39);
+        glyph.moveTo(-4, -4);
+        glyph.lineTo(4, 4);
+        glyph.moveTo(-4, 4);
+        glyph.lineTo(4, -4);
+        break;
+    }
     painter.setBrush(Qt::NoBrush);
+    outline.setAlpha(110);
+    painter.setPen(QPen(outline, 2.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPath(glyph);
+    painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.drawPath(glyph);
 }
 

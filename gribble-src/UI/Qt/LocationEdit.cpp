@@ -9,7 +9,9 @@
 #include <AK/kmalloc.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/URL.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/Autocomplete.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
@@ -17,7 +19,9 @@
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/SiteCustomizationsButton.h>
 #include <UI/Qt/Theme.h>
 
 #include <QAction>
@@ -43,7 +47,6 @@
 
 namespace Ladybird {
 
-static constexpr qreal LOCATION_BUTTON_RADIUS = 5;
 static constexpr int SITE_SETTINGS_KNOB_SLIDE_DURATION_MS = 240;
 
 // A button in the field looks pressed while the panel it opened is up. The property also selects that look in the style
@@ -93,18 +96,16 @@ private:
     static constexpr qreal POP_PEAK_AT = 0.45;
     static constexpr int FADE_DURATION_MS = 160;
 
-    virtual void paintEvent(QPaintEvent*) override
+    virtual void paintEvent(QPaintEvent* event) override
     {
+        // The star rides with the moon and shield chips, so the style sheet paints its chip
+        // background and icon in every state rather than only a hand-drawn hover fill.
+        QToolButton::paintEvent(event);
+        if (m_motion_animation.state() != QAbstractAnimation::Running)
+            return;
+
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
-
-        auto looks_pressed = isDown() || property(PANEL_OPEN_PROPERTY).toBool();
-        if (looks_pressed || underMouse()) {
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(looks_pressed ? Theme::panel().pressed : Theme::chrome(*this).hover);
-            painter.drawRoundedRect(QRectF(rect()), LOCATION_BUTTON_RADIUS, LOCATION_BUTTON_RADIUS);
-        }
-
         auto icon_rect = QRect(
             (width() - iconSize().width()) / 2,
             (height() - iconSize().height()) / 2,
@@ -112,22 +113,21 @@ private:
             iconSize().height());
         auto mode = isEnabled() ? QIcon::Normal : QIcon::Disabled;
         auto state = isDown() ? QIcon::On : QIcon::Off;
+        auto progress = m_motion_animation.currentValue().toReal();
 
-        if (m_motion_animation.state() == QAbstractAnimation::Running) {
-            auto progress = m_motion_animation.currentValue().toReal();
-            if (m_motion == LocationEdit::TrailingActionMotion::Fade) {
-                painter.setOpacity(1 - progress);
-                m_previous_icon.paint(&painter, icon_rect, Qt::AlignCenter, mode, state);
-                painter.setOpacity(progress);
-            } else {
-                painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-                auto scale = 1 + (POP_SCALE * Motion::there_and_back(progress, POP_PEAK_AT));
-                auto center = QRectF(icon_rect).center();
-                painter.translate(center);
-                painter.scale(scale, scale);
-                painter.translate(-center);
-            }
+        if (m_motion == LocationEdit::TrailingActionMotion::Fade) {
+            // The new icon is already painted underneath; the old one fades away over it.
+            painter.setOpacity(1 - progress);
+            m_previous_icon.paint(&painter, icon_rect, Qt::AlignCenter, mode, state);
+            return;
         }
+
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        auto scale = 1 + (POP_SCALE * Motion::there_and_back(progress, POP_PEAK_AT));
+        auto center = QRectF(icon_rect).center();
+        painter.translate(center);
+        painter.scale(scale, scale);
+        painter.translate(-center);
         icon().paint(&painter, icon_rect, Qt::AlignCenter, mode, state);
     }
 
@@ -168,7 +168,7 @@ private:
         painter->drawPixmap(offset, source);
 
         auto field_rect = sourceBoundingRect(Qt::LogicalCoordinates);
-        auto radius = static_cast<qreal>(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
+        auto radius = Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
@@ -208,12 +208,12 @@ static constexpr int LOCATION_TEXT_MARGIN_FOR_TEXT_X = LOCATION_TEXT_X - 1 - LOC
 static constexpr int LOCATION_TRAILING_ITEM_GAP = 6;
 static constexpr int LOCATION_LEADING_ITEM_GAP = 6;
 static constexpr int LOCATION_TRAILING_ACTION_WIDTH = 24;
+static constexpr int LOCATION_TRAILING_ICON_SIZE = 16;
 static constexpr int LOCATION_SITE_SETTINGS_BUTTON_WIDTH = 26;
 static constexpr int LOCATION_TRAILING_ACTION_HEIGHT = 22;
 static constexpr int LOCATION_PILL_HEIGHT = 22;
 static constexpr int LOCATION_PILL_HORIZONTAL_PADDING = 16;
-// The zoom chip is at least wide enough for any zoom level up to 999%, so it keeps its width as the level changes.
-static constexpr int LOCATION_ZOOM_CHIP_MIN_WIDTH = 54;
+
 static constexpr int LOCATION_ZOOM_CHIP_GAP = 3;
 // The translate button's pulse while a download runs: one breath, and how far it fades.
 static constexpr int TRANSLATE_PULSE_DURATION_MS = 1600;
@@ -256,19 +256,63 @@ public:
         });
     }
 
-    void set_in_use(bool in_use)
+    void set_in_use(bool in_use, bool announce = true)
     {
-        if (in_use == !isHidden())
+        // A pinned chip (the dark-mode moon and the adblock shield) stays in the field.
+        // Only its wording and whether it announces change.
+        if (!m_pinned && in_use == !isHidden())
             return;
 
-        m_says_in_words = in_use;
+        m_says_in_words = in_use && announce;
         update_form();
-        setVisible(in_use);
-        if (in_use)
+        if (!m_pinned)
+            setVisible(in_use);
+        else
+            show();
+        if (m_says_in_words)
             m_collapse_timer->start();
         else
             m_collapse_timer->stop();
 
+        if (on_size_change)
+            on_size_change();
+    }
+
+    void set_pinned(bool pinned)
+    {
+        if (m_pinned == pinned)
+            return;
+        m_pinned = pinned;
+        setObjectName(pinned ? "LadybirdPinnedLocationAction" : "LadybirdInUseChip");
+        int icon_size = pinned ? LOCATION_TRAILING_ICON_SIZE : IN_USE_CHIP_ICON_SIZE;
+        setIconSize({ icon_size, icon_size });
+        if (m_pinned) {
+            m_says_in_words = false;
+            update_form();
+            show();
+        }
+        if (on_size_change)
+            on_size_change();
+    }
+
+    // Filled-in chip while the feature is on (e.g. Force dark moon).
+    void set_shaded(bool shaded)
+    {
+        if (m_shaded == shaded)
+            return;
+        m_shaded = shaded;
+        setProperty("shaded", shaded);
+        style()->unpolish(this);
+        style()->polish(this);
+        update();
+    }
+
+    void set_status_text(QString const& text, QString const& tool_tip, QString const& accessible_name)
+    {
+        setText(text);
+        setToolTip(tool_tip);
+        setAccessibleName(accessible_name);
+        update_form();
         if (on_size_change)
             on_size_change();
     }
@@ -292,7 +336,15 @@ public:
     {
         if (isHidden())
             return 0;
-        return width() - IN_USE_CHIP_ICON_ONLY_WIDTH;
+        return width() - icon_only_width();
+    }
+
+    void set_icon_kind(ChromeIcon kind, QPalette const& palette)
+    {
+        if (kind != m_icon) {
+            m_icon = kind;
+            update_icon(palette);
+        }
     }
 
     void update_icon(QPalette const& palette)
@@ -304,10 +356,12 @@ public:
     Function<void()> on_size_change;
 
 private:
+    int icon_only_width() const { return m_pinned ? LOCATION_TRAILING_ACTION_WIDTH : IN_USE_CHIP_ICON_ONLY_WIDTH; }
+
     int width_in_words() const
     {
         ensurePolished();
-        return fontMetrics().horizontalAdvance(text()) + IN_USE_CHIP_ICON_SIZE + IN_USE_CHIP_ICON_TEXT_GAP + LOCATION_PILL_HORIZONTAL_PADDING;
+        return fontMetrics().horizontalAdvance(text()) + iconSize().width() + IN_USE_CHIP_ICON_TEXT_GAP + LOCATION_PILL_HORIZONTAL_PADDING;
     }
 
     void update_form()
@@ -317,7 +371,7 @@ private:
             setFixedWidth(width_in_words());
         } else {
             setToolButtonStyle(Qt::ToolButtonIconOnly);
-            setFixedWidth(IN_USE_CHIP_ICON_ONLY_WIDTH);
+            setFixedWidth(icon_only_width());
         }
     }
 
@@ -325,12 +379,24 @@ private:
     QTimer* m_collapse_timer { nullptr };
     bool m_says_in_words { false };
     bool m_words_fit { true };
+    bool m_pinned { false };
+    bool m_shaded { false };
 };
 
+LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private, Optional<WebView::SessionWindowId> session_window_id, Optional<WebView::SessionTabId> current_tab_id)
+    : LocationEdit(parent, Application::settings(), is_private, make<SuggestionProvider>(is_private, false, session_window_id, current_tab_id))
+{
+}
+
 LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, NonnullOwnPtr<WebView::OmniboxSuggestionProvider> suggestion_provider)
+    : LocationEdit(parent, settings, WebView::IsPrivate::No, AK::move(suggestion_provider))
+{
+}
+
+LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView::IsPrivate is_private, NonnullOwnPtr<WebView::OmniboxSuggestionProvider> suggestion_provider)
     : NativeTextEditingLineEdit(parent)
     , WebView::SettingsObserver(settings)
-    , m_settings(settings)
+    , m_is_private(is_private)
     , m_omnibox(AK::move(suggestion_provider))
     , m_autocomplete(new Autocomplete(this))
 {
@@ -365,7 +431,7 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
     m_trailing_action_button = new LocationActionButton(this);
     m_trailing_action_button->setObjectName("LadybirdLocationAction");
     m_trailing_action_button->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    m_trailing_action_button->setIconSize({ 16, 16 });
+    m_trailing_action_button->setIconSize({ LOCATION_TRAILING_ICON_SIZE, LOCATION_TRAILING_ICON_SIZE });
     m_trailing_action_button->setFixedSize(LOCATION_TRAILING_ACTION_WIDTH, LOCATION_TRAILING_ACTION_HEIGHT);
     m_trailing_action_button->setAutoRaise(true);
     m_trailing_action_button->setFocusPolicy(Qt::NoFocus);
@@ -409,34 +475,6 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
     m_completion_title->setFont(completion_title_font);
     m_completion_title->hide();
 
-    m_zoom_indicator_button = new QToolButton(this);
-    m_zoom_indicator_button->setObjectName("LadybirdLocationZoomIndicator");
-    m_zoom_indicator_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    m_zoom_indicator_button->setFixedHeight(LOCATION_PILL_HEIGHT);
-    m_zoom_indicator_button->setAutoRaise(true);
-    m_zoom_indicator_button->setFocusPolicy(Qt::NoFocus);
-    m_zoom_indicator_button->setCursor(Qt::ArrowCursor);
-    m_zoom_indicator_button->hide();
-    m_zoom_indicator_opacity = new QGraphicsOpacityEffect(m_zoom_indicator_button);
-    m_zoom_indicator_button->setGraphicsEffect(m_zoom_indicator_opacity);
-    m_zoom_indicator_fade = new QVariantAnimation(this);
-    m_zoom_indicator_fade->setDuration(Motion::FAST);
-    m_zoom_indicator_fade->setEndValue(1.0);
-    connect(m_zoom_indicator_fade, &QVariantAnimation::valueChanged, this, [this](QVariant const& value) {
-        m_zoom_indicator_opacity->setOpacity(value.toReal());
-    });
-    connect(m_zoom_indicator_fade, &QVariantAnimation::finished, this, [this] {
-        if (m_zoom_indicator_opacity->opacity() > 0)
-            return;
-        m_zoom_indicator_button->hide();
-        update_text_margins();
-        update_trailing_item_positions();
-    });
-    connect(m_zoom_indicator_button, &QToolButton::clicked, this, [this] {
-        if (on_zoom_requested)
-            on_zoom_requested();
-    });
-
     m_location_in_use_chip = new InUseChip(this, ChromeIcon::Location, "Using your location", "This page is using your location");
     m_microphone_in_use_chip = new InUseChip(this, ChromeIcon::Microphone, "Using your microphone", "This page is using your microphone");
     m_camera_in_use_chip = new InUseChip(this, ChromeIcon::Camera, "Using your camera", "This page is using your camera");
@@ -445,6 +483,21 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
             update_text_margins();
             update_trailing_item_positions();
         };
+    }
+    // Moon gets its own Force dark popup; the other chips open site settings.
+    connect(m_site_skin_chip, &QToolButton::clicked, this, [this] {
+        if (on_force_dark_requested)
+            on_force_dark_requested();
+        else if (on_site_settings_requested)
+            on_site_settings_requested();
+    });
+    connect(m_adblock_chip, &QToolButton::clicked, this, [this] {
+        if (on_content_blocking_requested)
+            on_content_blocking_requested();
+        else if (on_site_settings_requested)
+            on_site_settings_requested();
+    });
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip }) {
         connect(chip, &QToolButton::clicked, this, [this] {
             if (on_site_settings_requested)
                 on_site_settings_requested();
@@ -494,7 +547,17 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
         update_location_icon();
     };
 
+    m_omnibox.on_local_tab_suggestion_activated = [this](auto const& target) {
+        if (on_local_tab_suggestion_activated)
+            on_local_tab_suggestion_activated(target);
+    };
     m_omnibox.on_commit = [this](String const& input) {
+        if (Application::settings().resolve_local_search_query(input).has_value()) {
+            clearFocus();
+            if (on_local_scope_submitted_without_result)
+                on_local_scope_submitted_without_result();
+            return;
+        }
         auto destination_kind = m_omnibox.destination_kind_for_last_commit();
         auto input_text = qstring_from_ak_string(input);
         if (text() != input_text)
@@ -505,14 +568,50 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, Nonnull
         auto ctrl_held = QApplication::keyboardModifiers() & Qt::ControlModifier;
         auto append_tld = ctrl_held ? WebView::AppendTLD::Yes : WebView::AppendTLD::No;
 
-        auto url = WebView::url_for_omnibox_destination(input, destination_kind, m_settings.search_engine_settings().engine, append_tld);
+        auto committed_search_target = m_omnibox.search_target_for_last_commit();
+        auto search_engine = committed_search_target.has_value()
+            ? Optional<WebView::SearchEngine> { committed_search_target->engine }
+            : Application::settings().search_engine_settings().address_search_enabled
+                ? Application::settings().search_engine_for(m_is_private)
+                : Optional<WebView::SearchEngine> {};
+        auto url = WebView::url_for_omnibox_destination(input, destination_kind, search_engine, append_tld);
         auto classified_input = WebView::classify_user_input(input, append_tld);
+
+        Optional<Web::HTML::PreparedNavigationDescriptor> prepared_navigation;
+        if (destination_kind == WebView::OmniboxDestinationKind::Search) {
+            if (committed_search_target.has_value()) {
+                if (committed_search_target->used_nickname)
+                    Application::settings().remember_search_engine_use(committed_search_target->engine);
+                auto prepared = WebView::prepare_search_navigation(committed_search_target->engine, input.bytes_as_string_view());
+                if (prepared.is_error()) {
+                    url = {};
+                } else {
+                    prepared_navigation = prepared.release_value();
+                    url = prepared_navigation->url;
+                }
+            } else {
+                auto resolved = Application::settings().search_engine_settings().address_search_enabled
+                    ? Application::settings().resolve_search_query(m_is_private, input.bytes_as_string_view())
+                    : Optional<WebView::ResolvedSearchQuery> {};
+                if (resolved.has_value()) {
+                    if (resolved->used_nickname)
+                        Application::settings().remember_search_engine_use(resolved->engine);
+                    if (auto prepared = WebView::prepare_search_navigation(resolved->engine, resolved->query); !prepared.is_error()) {
+                        prepared_navigation = prepared.release_value();
+                        url = prepared_navigation->url;
+                    } else {
+                        url = {};
+                    }
+                }
+            }
+        }
+
         if (destination_kind == WebView::OmniboxDestinationKind::Search
             || classified_input.classification != WebView::UserInputClassification::ExternalURL)
             set_url(url);
 
         if (on_navigation)
-            on_navigation(input, AK::move(url), destination_kind);
+            on_navigation(input, AK::move(url), destination_kind, AK::move(prepared_navigation));
     };
 
     connect(m_autocomplete, &Autocomplete::suggestion_clicked, this, [this](int suggestion_index) {
@@ -558,6 +657,11 @@ QWidget& LocationEdit::trailing_action_button() const
 QWidget& LocationEdit::site_settings_button() const
 {
     return *m_leading_icon_button;
+}
+
+void LocationEdit::set_local_suggestion_context(Optional<WebView::SessionWindowId> window_id, Optional<WebView::SessionTabId> tab_id)
+{
+    m_omnibox.set_local_tab_context(window_id, tab_id);
 }
 
 void LocationEdit::set_trailing_action(QAction* action)
@@ -633,7 +737,6 @@ void LocationEdit::update_trailing_action_visibility()
 {
     m_trailing_action_button->setVisible(m_trailing_action_button->defaultAction() && !m_is_editing_location && !m_url_is_hidden);
     update_translate_button();
-    update_zoom_indicator();
     update_text_margins();
     update_trailing_item_positions();
 }
@@ -697,22 +800,6 @@ void LocationEdit::update_translate_button()
     m_translate_button->setVisible(visible);
     update_text_margins();
     update_trailing_item_positions();
-}
-
-void LocationEdit::set_zoom_action(QAction* action)
-{
-    if (m_zoom_action == action)
-        return;
-
-    if (m_zoom_action)
-        QObject::disconnect(m_zoom_action, nullptr, this, nullptr);
-
-    m_zoom_action = action;
-
-    if (m_zoom_action)
-        connect(m_zoom_action, &QAction::changed, this, &LocationEdit::update_zoom_indicator);
-
-    update_zoom_indicator();
 }
 
 void LocationEdit::set_url_is_hidden(bool url_is_hidden)
@@ -831,7 +918,7 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
     auto qt_clipboard_text = QGuiApplication::clipboard()->text();
     auto clipboard_text = ak_string_from_qstring(qt_clipboard_text);
 
-    bool has_search_engine = m_settings.search_engine_settings().engine.has_value();
+    bool has_search_engine = Application::settings().search_engine_settings().address_search_enabled && Application::settings().search_engine_for(m_is_private).has_value();
     auto paste_and_go_text = WebView::Omnibox::text_for_paste_and_go_action(clipboard_text, has_search_engine);
     // Escape any &s so Qt doesn't treat them as mnemonics.
     paste_and_go_text = MUST(paste_and_go_text.replace("&"sv, "&&"sv, ReplaceMode::All));
@@ -862,7 +949,17 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
     if (!added_paste_and_go_action)
         menu->addAction(paste_and_go_action);
 
-    execute_context_menu(*menu, event->globalPos());
+    auto* browser_window = qobject_cast<BrowserWindow*>(window());
+    QPointer<BrowserWindow> window_guard(browser_window);
+    QPointer<LocationEdit> self_guard(this);
+    QPointer<QMenu> menu_guard(menu);
+    bool handled_radially = browser_window && browser_window->try_execute_chrome_radial_context_menu(*menu, event->globalPos(), this);
+    if ((browser_window && !window_guard) || !self_guard || !menu_guard)
+        return;
+    if (!handled_radially)
+        execute_context_menu(*menu, event->globalPos());
+    if (menu_guard)
+        delete menu;
 }
 
 // Leaving a tab parks its omnibox's editing session: the suggestion popup closes, but everything else is kept,
@@ -1024,6 +1121,7 @@ void LocationEdit::hide_focus_ring()
         emit editing_location_changed();
     }
     update_trailing_action_visibility();
+    update_text_margins();
     update_completion_title();
 
     if (m_focus_ring_animation)
@@ -1112,13 +1210,15 @@ void LocationEdit::mouseReleaseEvent(QMouseEvent* event)
     QLineEdit::mouseReleaseEvent(event);
 
     if (event->button() == Qt::LeftButton && m_should_show_full_url_on_mouse_release)
-        show_full_url_preserving_display_selection();
+        show_full_url_preserving_display_selection(event->position().x());
 }
 
 void LocationEdit::resizeEvent(QResizeEvent* event)
 {
     QLineEdit::resizeEvent(event);
 
+    if (m_url.has_value() && m_url->scheme() == "http"sv)
+        update_location_icon();
     update_text_margins();
     update_trailing_item_positions();
 }
@@ -1175,14 +1275,11 @@ void LocationEdit::update_trailing_item_positions()
 {
     auto button_size = m_leading_icon_button->size();
     m_leading_icon_button->move(leading_indicator_inset(*this, *m_leading_icon_button), (height() - button_size.height()) / 2);
+    update_embedded_leading_control();
 
-    auto trailing_button_size = m_trailing_action_button->size();
-    auto trailing_x = width() - trailing_button_size.width() - LOCATION_TRAILING_EDGE_MARGIN;
-    auto trailing_y = (height() - trailing_button_size.height()) / 2;
-    m_trailing_action_button->move(trailing_x, trailing_y);
-
-    // NB: The items before the star are placed from the star's place, whether it shows or not.
-    auto items_x = trailing_x;
+    // The bookmark star rides with the moon and shield chips instead of sitting at the field's
+    // far right, so the other trailing items are placed from the trailing edge directly.
+    auto items_x = width() - LOCATION_TRAILING_EDGE_MARGIN;
 
     auto translate_button_size = m_translate_button->size();
     m_translate_button->move(items_x - translate_button_size.width(), (height() - translate_button_size.height()) / 2);
@@ -1193,24 +1290,27 @@ void LocationEdit::update_trailing_item_positions()
     auto completion_title_size = m_completion_title->size();
     m_completion_title->move(width() - LOCATION_TRAILING_EDGE_MARGIN - LOCATION_TEXT_PADDING - completion_title_size.width(), (height() - completion_title_size.height()) / 2);
 
-    auto zoom_button_size = m_zoom_indicator_button->size();
-    auto zoom_y = (height() - zoom_button_size.height()) / 2;
-    m_zoom_indicator_button->move(items_x - LOCATION_ZOOM_CHIP_GAP - zoom_button_size.width(), zoom_y);
-    m_zoom_indicator_button->raise();
-
-    // The location chip stands before the zoom chip, when there is one, and the microphone chip before the location
-    // chip, when there is one.
+    // The microphone chip stands before the location chip, when there is one.
     auto chip_x = items_x;
     if (!m_zoom_indicator_button->isHidden())
         chip_x -= LOCATION_ZOOM_CHIP_GAP + zoom_button_size.width();
     for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
         auto chip_size = chip->size();
+        if (chip_size.isEmpty())
+            chip_size = chip->sizeHint();
         chip->move(chip_x - LOCATION_ZOOM_CHIP_GAP - chip_size.width(), (height() - chip_size.height()) / 2);
         chip->raise();
         if (!chip->isHidden())
             chip_x -= LOCATION_ZOOM_CHIP_GAP + chip_size.width();
     }
     m_trailing_action_button->raise();
+}
+
+void LocationEdit::appearance_changed()
+{
+    setFont(QApplication::font());
+    update_chrome_style();
+    updateGeometry();
 }
 
 void LocationEdit::search_engine_settings_changed()
@@ -1222,7 +1322,46 @@ void LocationEdit::update_text_margins()
 {
     if (m_location_in_use_chip && m_microphone_in_use_chip && m_camera_in_use_chip)
         fit_in_use_chips();
-    setTextMargins(m_text_leading_margin, 0, trailing_text_margin(), 0);
+
+    auto leading_margin = m_text_leading_margin;
+    if (m_embedded_leading_control && m_embedded_leading_control_enabled && !m_is_editing_location) {
+        auto control_start = m_leading_icon_button->isHidden()
+            ? LOCATION_LEADING_ICON_X
+            : m_leading_icon_button->x() + m_leading_icon_button->width() + LOCATION_LEADING_ITEM_GAP;
+        leading_margin = control_start + m_embedded_leading_control->width() + LOCATION_LEADING_ITEM_GAP - LOCATION_TEXT_PADDING;
+    }
+    setTextMargins(leading_margin, 0, trailing_text_margin(), 0);
+    update_embedded_leading_control();
+}
+
+void LocationEdit::set_embedded_leading_control(QWidget* control, bool enabled)
+{
+    if (m_embedded_leading_control && m_embedded_leading_control != control)
+        m_embedded_leading_control->hide();
+    m_embedded_leading_control = control;
+    m_embedded_leading_control_enabled = enabled;
+    update_text_margins();
+}
+
+void LocationEdit::update_embedded_leading_control()
+{
+    if (!m_embedded_leading_control)
+        return;
+
+    auto should_show = m_embedded_leading_control_enabled && !m_is_editing_location;
+    m_embedded_leading_control->setVisible(should_show);
+    if (!should_show)
+        return;
+
+    auto control_start = m_leading_icon_button->isHidden()
+        ? LOCATION_LEADING_ICON_X
+        : m_leading_icon_button->x() + m_leading_icon_button->width() + LOCATION_LEADING_ITEM_GAP;
+    auto* control_host = m_embedded_leading_control->parentWidget();
+    if (!control_host)
+        return;
+    auto position = mapTo(control_host, QPoint(control_start, (height() - m_embedded_leading_control->height()) / 2));
+    m_embedded_leading_control->move(position);
+    m_embedded_leading_control->raise();
 }
 
 int LocationEdit::trailing_text_margin() const
@@ -1254,7 +1393,6 @@ void LocationEdit::update_chrome_style()
     if (styleSheet() != style_sheet)
         setStyleSheet(style_sheet);
     m_is_updating_chrome_style = false;
-    update_zoom_indicator();
     update_in_use_chip_icons();
 }
 
@@ -1271,7 +1409,6 @@ void LocationEdit::schedule_chrome_style_update()
         // NB: The editing icon's color follows the appearance.
         m_editing_icon_kind = {};
         update_location_icon();
-        update_zoom_indicator();
         highlight_location();
         update();
         m_has_pending_chrome_style_update = false;
@@ -1342,25 +1479,45 @@ void LocationEdit::update_location_icon()
         m_shows_site_settings_button = true;
         m_leading_icon_button->setIconSize({ 16, 16 });
         m_leading_icon_button->setFixedSize(LOCATION_SITE_SETTINGS_BUTTON_WIDTH, LOCATION_PILL_HEIGHT);
+        m_leading_icon_button->setAccessibleName("Site settings");
         m_leading_icon_button->setToolTip("Site settings");
         show_indicator(LOCATION_TEXT_MARGIN_FOR_TEXT_X);
     };
 
     auto show_not_secure_indicator = [&] {
         update_indicator_style(true);
-        m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        m_leading_icon_button->setIcon(create_chrome_icon(ChromeIcon::Warning, Theme::chrome(*this).warning_ink));
-        m_leading_icon_button->setIconSize({ 14, 14 });
-        m_leading_icon_button->setText("Not secure");
-
+        auto warning_icon = create_chrome_icon(ChromeIcon::Warning, Theme::chrome(*this).warning_ink);
         auto font = m_leading_icon_button->font();
         font.setPixelSize(12);
         font.setWeight(QFont::Medium);
-        auto width = QFontMetrics(font).horizontalAdvance("Not secure") + 14 + 5 + LOCATION_PILL_HORIZONTAL_PADDING;
-        m_leading_icon_button->setFixedSize(width, LOCATION_PILL_HEIGHT);
+        auto pill_width = QFontMetrics(font).horizontalAdvance("Not secure") + 14 + 5 + LOCATION_PILL_HORIZONTAL_PADDING;
+
+        auto feedback_width = m_embedded_leading_control && m_embedded_leading_control_enabled && !m_is_editing_location
+            ? m_embedded_leading_control->width()
+            : 0;
+        auto feedback_gap = feedback_width > 0 ? LOCATION_LEADING_ITEM_GAP : 0;
+        auto leading_inset = leading_indicator_inset(*this, *m_leading_icon_button);
+        auto leading_text_start = leading_inset + pill_width + LOCATION_LEADING_ITEM_GAP + feedback_width + feedback_gap;
+        auto available_text_width = width() - leading_text_start - trailing_text_margin() - LOCATION_TEXT_PADDING;
+        auto use_icon_only_warning = available_text_width < 24;
+
+        m_leading_icon_button->setAccessibleName("Connection is not secure");
         m_leading_icon_button->setToolTip("The connection to this site is not secure");
-        // NB: The pill is wider than the icon, so the text follows it.
-        show_indicator(leading_indicator_inset(*this, *m_leading_icon_button) + width + LOCATION_LEADING_ITEM_GAP - LOCATION_TEXT_PADDING);
+        m_leading_icon_button->setIcon(warning_icon);
+        m_leading_icon_button->setIconSize({ 14, 14 });
+        if (use_icon_only_warning) {
+            m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            m_leading_icon_button->setText({});
+            m_leading_icon_button->setFixedSize(LOCATION_SITE_SETTINGS_BUTTON_WIDTH, LOCATION_PILL_HEIGHT);
+            show_indicator(LOCATION_SITE_SETTINGS_BUTTON_WIDTH);
+            return;
+        }
+
+        m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_leading_icon_button->setText("Not secure");
+        m_leading_icon_button->setFont(font);
+        m_leading_icon_button->setFixedSize(pill_width, LOCATION_PILL_HEIGHT);
+        show_indicator(pill_width);
     };
 
     if (m_is_editing_location) {
@@ -1396,59 +1553,6 @@ void LocationEdit::update_location_icon()
     else
         show_site_settings_button();
     set_panel_open(*m_leading_icon_button, m_site_settings_popover && m_site_settings_popover->isVisible());
-}
-
-void LocationEdit::update_zoom_indicator()
-{
-    if (!m_zoom_indicator_button)
-        return;
-
-    if (m_is_editing_location || m_url_is_hidden) {
-        m_zoom_indicator_fade->stop();
-        m_zoom_indicator_button->hide();
-        return;
-    }
-
-    // The chip fades in when the page is zoomed and out when the zoom is reset. Its number changes in place.
-    auto fade_to = [this](qreal opacity) {
-        if (SystemAppearance::prefers_reduced_motion()) {
-            m_zoom_indicator_fade->stop();
-            m_zoom_indicator_opacity->setOpacity(opacity);
-            if (opacity == 0) {
-                m_zoom_indicator_button->hide();
-                update_text_margins();
-                update_trailing_item_positions();
-            }
-            return;
-        }
-        m_zoom_indicator_fade->stop();
-        m_zoom_indicator_fade->setEasingCurve(opacity > 0 ? Motion::enter_easing() : Motion::exit_easing());
-        m_zoom_indicator_fade->setStartValue(m_zoom_indicator_opacity->opacity());
-        m_zoom_indicator_fade->setEndValue(opacity);
-        m_zoom_indicator_fade->start();
-    };
-
-    auto visible = m_zoom_action && m_zoom_action->isVisible() && !m_zoom_action->text().isEmpty();
-    if (!visible) {
-        if (!m_zoom_indicator_button->isHidden())
-            fade_to(0);
-        return;
-    }
-
-    m_zoom_indicator_button->setText(m_zoom_action->text());
-    m_zoom_indicator_button->setToolTip(m_zoom_action->toolTip());
-
-    auto width = max(LOCATION_ZOOM_CHIP_MIN_WIDTH, m_zoom_indicator_button->fontMetrics().horizontalAdvance(m_zoom_indicator_button->text()) + LOCATION_PILL_HORIZONTAL_PADDING);
-    m_zoom_indicator_button->setFixedSize(width, LOCATION_PILL_HEIGHT);
-    if (m_zoom_indicator_button->isHidden() || m_zoom_indicator_fade->endValue().toReal() == 0) {
-        if (m_zoom_indicator_button->isHidden())
-            m_zoom_indicator_opacity->setOpacity(0);
-        m_zoom_indicator_button->show();
-        fade_to(1);
-    }
-
-    update_text_margins();
-    update_trailing_item_positions();
 }
 
 void LocationEdit::set_location_in_use(bool in_use)
@@ -1577,7 +1681,7 @@ void LocationEdit::set_url(Optional<URL::URL> url)
     update_location_icon();
 }
 
-void LocationEdit::show_full_url_preserving_display_selection()
+void LocationEdit::show_full_url_preserving_display_selection(qreal click_x)
 {
     if (!m_should_show_full_url_on_mouse_release)
         return;
@@ -1589,6 +1693,7 @@ void LocationEdit::show_full_url_preserving_display_selection()
 
     auto selection_start = selectionStart();
     auto selection_length = selectedText().length();
+    auto text_area = contentsRect().marginsRemoved(textMargins());
 
     set_text_and_restart_editing(serialized_url());
 
@@ -1596,6 +1701,9 @@ void LocationEdit::show_full_url_preserving_display_selection()
         auto serialized_selection_start = serialized_url_position_for_display_position(selection_start);
         auto serialized_selection_end = serialized_url_position_for_display_position(selection_start + selection_length);
         setSelection(serialized_selection_start, serialized_selection_end - serialized_selection_start);
+    } else if ((click_x - text_area.left()) * 3 < text_area.width()) {
+        auto length = static_cast<int>(text().size());
+        setSelection(length, -length);
     } else {
         selectAll();
     }
@@ -1681,7 +1789,7 @@ int LocationEdit::serialized_url_position_for_display_position(int display_posit
 
 // NB: The field never shows the address of the new tab page, so that it is empty there, ready to be typed in. A website
 //     chosen as the new tab page is shown, as on any other tab.
-static bool is_new_tab_page(URL::URL const& url, WebView::Settings const& settings)
+static bool is_new_tab_page(URL::URL const& url)
 {
     if (url.scheme() != "about"sv)
         return false;
@@ -1691,13 +1799,13 @@ static bool is_new_tab_page(URL::URL const& url, WebView::Settings const& settin
     //     off as a new tab, even when one of them is chosen as the new tab page.
     if (url.serialize_path().is_one_of("blank"sv, "srcdoc"sv))
         return false;
-    return url == settings.new_tab_page_url();
+    return url == Application::settings().new_tab_page_url();
 }
 
 QString LocationEdit::serialized_url() const
 {
     VERIFY(m_url.has_value());
-    if (is_new_tab_page(*m_url, m_settings))
+    if (is_new_tab_page(*m_url))
         return {};
     return qstring_from_ak_string(m_url->serialize());
 }
@@ -1705,7 +1813,7 @@ QString LocationEdit::serialized_url() const
 QString LocationEdit::display_url() const
 {
     VERIFY(m_url.has_value());
-    if (is_new_tab_page(*m_url, m_settings))
+    if (is_new_tab_page(*m_url))
         return {};
     if (m_shows_host_only && m_url->scheme().is_one_of("http"sv, "https"sv))
         return qstring_from_ak_string(WebView::authority_for_display(*m_url));
@@ -1725,9 +1833,20 @@ void LocationEdit::set_shows_host_only(bool shows_host_only)
     }
 }
 
+void LocationEdit::submit_query(String query)
+{
+    m_autocomplete->close();
+    m_omnibox.navigate_directly_to_query(AK::move(query));
+}
+
 void LocationEdit::set_suggestions_host(QWidget* host)
 {
     m_autocomplete->set_host(host);
+}
+
+void LocationEdit::set_suggestions_maximum_height(int height)
+{
+    m_autocomplete->set_maximum_list_height(height);
 }
 
 }

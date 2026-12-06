@@ -1,0 +1,1517 @@
+Author,Commits at fork,Subsequent imported commits,Total upstream commits
+Andreas Kling,24031,1706,25737
+Timothy Flynn,5734,149,5883
+Aliaksandr Kalenik,4239,732,4971
+Sam Atkins,4053,0,4053
+Shannon Booth,2727,809,3536
+Linus Groh,3472,0,3472
+Tim Ledbetter,2561,125,2686
+Ali Mohammad Pur,2546,71,2617
+Jelle Raaijmakers,2068,143,2211
+Nico Weber,1887,0,1887
+Zaggy1024,1497,202,1699
+Luke Wilde,1566,105,1671
+Andrew Kaster,1638,0,1638
+Idan Horowitz,1410,0,1410
+sideshowbarker,574,784,1358
+Liav A,1273,0,1273
+Callum Law,1152,90,1242
+Brian Gianforcaro,993,0,993
+Ben Wiederhake,984,0,984
+Gunnar Beutner,974,0,974
+Tim Schumacher,885,0,885
+Lucas CHOLLET,817,0,817
+MacDue,814,0,814
+kleines Filmröllchen,695,0,695
+Kenneth Myhra,608,0,608
+Matthew Olsson,580,0,580
+Daniel Bertalan,567,0,567
+thankyouverycool,562,0,562
+Tom,558,0,558
+Karol Kosek,536,0,536
+Itamar,523,0,523
+Sergey Bugaev,511,0,511
+Hendiadyoin1,427,0,427
+stelar7,403,0,403
+davidot,358,0,358
+asynts,293,0,293
+Stephan Unverwerth,274,0,274
+Jamie Mansfield,253,0,253
+Tobias Christiansen,252,0,252
+Brendan Coles,244,0,244
+Timon Kruiper,244,0,244
+sin-ack,237,0,237
+Lady Gegga,229,0,229
+Simon Wanner,215,0,215
+Dan Klishch,212,0,212
+Bastiaan van der Plaat,208,0,208
+devgianlu,201,0,201
+Lenny Maiorani,201,0,201
+Conrad Pankoff,198,0,198
+EWouters,194,0,194
+Max Wipfli,194,0,194
+Robin Burchell,176,0,176
+Peter Elliott,175,0,175
+Undefine,168,0,168
+Jesse Buhagiar,165,0,165
+networkException,165,0,165
+Jean-Baptiste Boric,164,0,164
+martinfalisse,157,0,157
+ayeteadoe,152,0,152
+Psychpsyo,151,0,151
+Mustafa Quraish,147,0,147
+Tete17,146,0,146
+Hüseyin ASLITÜRK,144,0,144
+Sönke Holz,143,0,143
+djwisdom,140,0,140
+Xexxa,137,0,137
+Pavel Shliak,134,0,134
+implicitfield,133,0,133
+Marcus Nilsson,129,0,129
+Rodrigo Tobar,129,0,129
+FrHun,128,0,128
+Andi Gallo,118,0,118
+InvalidUsernameException,117,0,117
+Gingeh,114,0,114
+Julian Offenhäuser,106,0,106
+Maciej,101,0,101
+stasoid,101,0,101
+FalseHonesty,100,0,100
+electrikmilk,99,0,99
+Kyle Elliott,95,1,96
+rmg-x,95,0,95
+Sahan Fernando,95,0,95
+Tibor Nagy,93,0,93
+circl,85,0,85
+DexesTTP,85,0,85
+Jonne Ransijn,83,0,83
+Valtteri Koskivuori,82,0,82
+Johan Dahlin,79,0,79
+Emanuele Torre,77,0,77
+Pankaj Raghav,77,0,77
+Fabian Dellwing,76,0,76
+James Mintram,76,0,76
+R-Goc,75,0,75
+dependabot[bot],73,0,73
+aplefull,71,0,71
+Cameron Youell,71,0,71
+Kemal Zebari,70,0,70
+joshua stein,67,0,67
+brapru,65,0,65
+thislooksfun,62,0,62
+Cubic Love,61,0,61
+Jonathan Gamble,60,0,60
+Michiel Visser,60,0,60
+Arda Cinar,59,0,59
+Diego,58,0,58
+Glenn Skrzypczak,58,0,58
+creator1creeper1,55,0,55
+mikiubo,55,0,55
+Marco Cutecchia,54,0,54
+Caoimhe,52,0,52
+Michel Hermier,49,0,49
+ronak69,49,0,49
+Karol Baraniecki,48,0,48
+nipos,48,0,48
+Pedro Pereira,48,0,48
+William McPherson,47,0,47
+rhin123,45,0,45
+Hugh Davenport,41,0,41
+LuK1337,41,0,41
+Sebastian Zaha,41,0,41
+BenJilks,40,0,40
+Filiph Sandström,40,0,40
+Jan de Visser,40,0,40
+Baitinq,39,0,39
+Peter Nelson,39,0,39
+Maciej Zygmanowski,38,0,38
+Rocco Corsi,38,0,38
+Timothy,38,0,38
+Diego Frias,37,0,37
+Torstennator,37,0,37
+Brandon Scott,35,0,35
+Mițca Dumitru,35,0,35
+Ryan Liptak,35,0,35
+david072,34,0,34
+Martin Janiczek,34,0,34
+Rummskartoffel,34,0,34
+Adam Hodgen,33,0,33
+Dan MacDonald,33,0,33
+demostanis,32,0,32
+Emanuel Sprung,32,0,32
+Federico Guerinoni,32,0,32
+Lucien Fiorini,32,0,32
+0xtechnobabble,30,0,30
+Christopher Dumas,30,0,30
+Jonah,30,0,30
+Timothy Slater,30,0,30
+Liav A.,29,0,29
+Muhammad Zahalqa,29,0,29
+Samuel Bowman,29,0,29
+Till Mayer,29,0,29
+ForLoveOfCats,28,0,28
+Mart G,28,0,28
+Astraeus-,27,0,27
+Hediadyoin1,27,0,27
+Lorenz A,27,0,27
+Oriko,27,0,27
+Adam Harald Jørgensen,26,0,26
+CountBleck,26,0,26
+David Isaksson,26,0,26
+Eli Youngs,26,0,26
+howar6hill,26,0,26
+Rafał Babiarz,26,0,26
+David Lindbom,25,0,25
+Drew Stratford,25,0,25
+faxe1008,25,0,25
+konrad,25,0,25
+Kyle Lanmon,25,0,25
+mjz19910,25,0,25
+Moustafa Raafat,25,0,25
+Simon Danner,25,0,25
+Srikavin Ramkumar,25,0,25
+x-yl,25,0,25
+Aziz Berkay Yesilyurt,24,0,24
+Egor Ananyin,24,0,24
+Luke Warlow,24,0,24
+Andres Vieira,23,0,23
+Joel Hansen,23,0,23
+Timur Sultanov,23,0,23
+Totto16,23,0,23
+cflip,22,0,22
+Dawid Wolosowicz,22,0,22
+Jack Karamanian,22,0,22
+Jess,22,0,22
+LepkoQQ,22,0,22
+Nicolas Ramz,22,0,22
+Spencer Dixon,22,0,22
+thatlittlegit,22,0,22
+Arne Elster,21,0,21
+Manuel Zahariev,21,0,21
+Mr.UNIX,21,0,21
+Olekoop,21,0,21
+TheFightingCatfish,21,0,21
+u9g,21,0,21
+Zac,21,0,21
+Edwin Hoksberg,20,0,20
+Junior Rantila,20,0,20
+Kesse Jones,20,0,20
+Marcin Gasperowicz,20,0,20
+Ralf Donau,20,0,20
+Cesar Torres,19,0,19
+Feng Yu,19,0,19
+huttongrabiel,19,0,19
+Lennon Donaghy,19,0,19
+Rok Povsic,19,0,19
+Thitat Auareesuksakul,19,0,19
+Andreas Oppebøen,18,0,18
+Dmitrii Ubskii,18,0,18
+Dylan Katz,18,0,18
+Elyse,18,0,18
+b14ckcat,17,0,17
+Beckett Normington,17,0,17
+faissaloo,17,0,17
+Gal Horowitz,17,0,17
+iliadsh,17,0,17
+Jami Kettunen,17,0,17
+Kevin Meyer,17,0,17
+simonkrauter,17,0,17
+tetektoza,17,0,17
+0GreenClover0,16,0,16
+Colin Reeder,16,0,16
+Gurkirat Singh,16,0,16
+Igor Pissolati,16,0,16
+James Puleo,16,0,16
+Kostya Farber,16,0,16
+Mahmoud Mandour,16,0,16
+Musab Kılıç,16,0,16
+Nick Vella,16,0,16
+Praise-Garfield,16,0,16
+Alex Studer,15,0,15
+Nick Johnson,15,0,15
+PrestonLTaylor,15,0,15
+speles,15,0,15
+Brian Callahan,14,0,14
+Conor Byrne,14,0,14
+Enver Balalic,14,0,14
+Erik Kurzinger,14,0,14
+Jakub Berkop,14,0,14
+Matthew Jones,14,0,14
+Olivier De Cannière,14,0,14
+Pierce Andjelkovic,14,0,14
+SeekingBlues,14,0,14
+Thomas Wagenveld,14,0,14
+Ali Chraghi,13,0,13
+angel,13,0,13
+Ariel Don,13,0,13
+norbiros,13,0,13
+pbrw,13,0,13
+Taj Morton,13,0,13
+VAN BOSSUYT Nicolas,13,0,13
+Xavier Defrang,13,0,13
+zac,13,0,13
+Aatos Majava,12,0,12
+Anonymous,12,0,12
+Diego Iastrubni,12,0,12
+ericLemanissier,12,0,12
+Evan Smal,12,0,12
+hanaa12G,12,0,12
+juhotuho10,12,0,12
+kamp,12,0,12
+Nick Miller,12,0,12
+RasmusNylander,12,0,12
+Srimanta Barua,12,0,12
+TheMorc,12,0,12
+Thomas Keppler,12,0,12
+Yonatan Goldschmidt,12,0,12
+Alec Murphy,11,0,11
+AnicJov,11,0,11
+Aryan Baburajan,11,0,11
+Ashton,11,0,11
+BodilessSleeper,11,0,11
+Dennis Camera,11,0,11
+devashish,11,0,11
+Marcin Undak,11,0,11
+Martin Chrástek,11,0,11
+Mathis Wiehl,11,0,11
+Peter Ross,11,0,11
+RubenKelevra,11,0,11
+Simon Farre,11,0,11
+Space Meyer,11,0,11
+Stefano Cristiano,11,0,11
+Adam Colvin,10,0,10
+Alexander Narsudinov,10,0,10
+alexmajor,10,0,10
+bbb651,10,0,10
+Ben Eidson,10,0,10
+bugreport0,10,0,10
+Carlos César Neves Enumo,10,0,10
+Emil Militzer,10,0,10
+Emily Trau,10,0,10
+Erik Biederstadt,10,0,10
+etaIneLp,10,0,10
+Jan200101,10,0,10
+jarhill0,10,0,10
+Jorropo,10,0,10
+Manuel Palenzuela,10,0,10
+marprok,10,0,10
+ne0ndrag0n,10,0,10
+Nícolas F. R. A. Prado,10,0,10
+Obinna Ikeh,10,0,10
+Panagiotis Vasilopoulos,10,0,10
+Rob Ryan,10,0,10
+Tomasz Strejczek,10,0,10
+Alexander,9,0,9
+Daniel La Rocque,9,0,9
+dgaston,9,0,9
+Jagger De Leo,9,0,9
+Khaled Lakehal,9,0,9
+Larkin Nickle,9,0,9
+Niklas Poslovski,9,0,9
+Oleg Sikorskiy,9,0,9
+Peter Bindels,9,0,9
+Rhin,9,0,9
+Romain Chardiny,9,0,9
+Sviatoslav Peleshko,9,0,9
+Thomas Queiroz,9,0,9
+Tom Needham,9,0,9
+xSlendiX,9,0,9
+Andrew January,8,0,8
+Benoît Lormeau,8,0,8
+Calvin Buckley,8,0,8
+Edgar Araújo,8,0,8
+Jonathan Archer,8,0,8
+Kyle Anthony Williams,8,0,8
+Kyle McLean,8,0,8
+Kyle Pereira,8,0,8
+Leandro Pereira,8,0,8
+lucastarche,8,0,8
+Mathieu PATUREL,8,0,8
+Milo van der Tier,8,0,8
+Mykola,8,0,8
+Nicholas Hollett,8,0,8
+Nicolas Van Bossuyt,8,0,8
+Noah Rosamilia,8,0,8
+pancake,8,0,8
+Simon Woertz,8,0,8
+Stephan Vedder,8,0,8
+Thomas Voss,8,0,8
+Tommy Nguyen,8,0,8
+Veeti Paananen,8,0,8
+Vladimir Serbinenko,8,0,8
+Vrins,8,0,8
+William Marlow,8,0,8
+xnacly,8,0,8
+0x4261756D,7,0,7
+Aaron Malpas,7,0,7
+Agustin Gianni,7,0,7
+Carwyn Nelson,7,0,7
+Clemens Wasser,7,0,7
+Cody Hein,7,0,7
+Cory Virok,7,0,7
+David Smith,7,0,7
+Dov Alperin,7,0,7
+DragonAlex98,7,0,7
+Francesco Gazzetta,7,0,7
+Grubre,7,0,7
+Hendi,7,0,7
+Humberto Alves,7,0,7
+int16,7,0,7
+James Bellamy,7,0,7
+Jan Koudijs,7,0,7
+lanmonster,7,0,7
+Marios Prokopakis,7,0,7
+Martin Bříza,7,0,7
+matcool,7,0,7
+Max Trussell,7,0,7
+Michael Manganiello,7,0,7
+Mim Hufford,7,0,7
+mobounya,7,0,7
+Nathan Ell,7,0,7
+ngc6302h,7,0,7
+Ollrogge,7,0,7
+Patrick Meyer,7,0,7
+Peter Brottveit Bock,7,0,7
+Ryan Chandler,7,0,7
+Smrtnyk,7,0,7
+Vyacheslav Pukhanov,7,0,7
+Abhinav,6,0,6
+Alex Muscar,6,0,6
+Ben Maxwell,6,0,6
+Daniel Gołębiewski,6,0,6
+Elisée Maurer,6,0,6
+Grigoris Pavlakis,6,0,6
+Jesús (gsus) Lapastora,6,0,6
+John Diamond,6,0,6
+justus2510,6,0,6
+K-Adam,6,0,6
+leeight,6,0,6
+luizgfc,6,0,6
+Mandar Kulkarni,6,0,6
+Matrix89,6,0,6
+Matthew Hall,6,0,6
+Mauri de Souza Nunes,6,0,6
+Mehran Kamal,6,0,6
+meiskam,6,0,6
+MinusGix,6,0,6
+Monroe Clinton,6,0,6
+nimelehin,6,0,6
+Noah Bright,6,0,6
+Owen Smith,6,0,6
+Paul Roukema,6,0,6
+pheonixfirewingz,6,0,6
+Poseydon42,6,0,6
+Saleem Abdulrasool,6,0,6
+Sasan Hezarkhani,6,0,6
+Seal Sealy,6,0,6
+Tom Finet,6,0,6
+Vincent Sanders,6,0,6
+=,5,0,5
+Adam Patterson,5,0,5
+Ali Caglayan,5,0,5
+Andre Herbst,5,0,5
+Andrew Smith,5,0,5
+Arhcout,5,0,5
+Bastian Neumann,5,0,5
+bcoles,5,0,5
+Benoit Lormeau,5,0,5
+Braydn,5,0,5
+Chase Knowlden,5,0,5
+Christian Frey,5,0,5
+Chyza,5,0,5
+Crax97,5,0,5
+Daniel,5,0,5
+Daniel Lemos,5,0,5
+Davipb,5,0,5
+diogenes,5,0,5
+Dmitry Petrov,5,0,5
+doctortheemh,5,0,5
+Dominique Liberda,5,0,5
+dosisod,5,0,5
+Florian Cramer,5,0,5
+Florian Stellbrink,5,0,5
+GeekFiftyFive,5,0,5
+Geordie Hall,5,0,5
+Glenford Williams,5,0,5
+Guilherme Gonçalves,5,0,5
+Jannis Weis,5,0,5
+Jonatan Klemets,5,0,5
+Justin,5,0,5
+LekKit,5,0,5
+Marcos Del Sol Vives,5,0,5
+Matteo Sozzi,5,0,5
+Matthew B. Jones,5,0,5
+Matthew Costa,5,0,5
+Matthew L. Curry,5,0,5
+Michał Lach,5,0,5
+miere43,5,0,5
+Nicholas-Baron,5,0,5
+Nick Tiberi,5,0,5
+Nicolas Danelon,5,0,5
+Oleg Kosenkov,5,0,5
+Paul Redmond,5,0,5
+Paweł Łukasik,5,0,5
+premek,5,0,5
+pwespi,5,0,5
+r-paiva,5,0,5
+Read H,5,0,5
+René Hickersberger,5,0,5
+Saksham Mittal,5,0,5
+Samu698,5,0,5
+samu698,5,0,5
+segfaultdev,5,0,5
+setepenre,5,0,5
+Slimey,5,0,5
+Staubfinger,5,0,5
+Stephen Gregoratto,5,0,5
+Tetsui Ohkubo,5,0,5
+tuftedocelot,5,0,5
+tuqqu,5,0,5
+Vitaly Dyachkov,5,0,5
+Abhishek Raturi,4,0,4
+Alex Chronopoulos,4,0,4
+Alex McGrath,4,0,4
+AmusedNetwork,4,0,4
+Andrew Weller,4,0,4
+Angus Gibson,4,0,4
+Apoorv Mishra,4,0,4
+Arran Ireland,4,0,4
+asliturk,4,0,4
+balatt,4,0,4
+blukai,4,0,4
+breakgimme,4,0,4
+Brendan Kelly,4,0,4
+Bui Quang Minh,4,0,4
+coderdreams,4,0,4
+crpz1,4,0,4
+czapek1337,4,0,4
+Davide Carella,4,0,4
+DerpyCrabs,4,0,4
+Devashish,4,0,4
+dylanbobb,4,0,4
+Ed Rochenski,4,0,4
+Edward Banner,4,0,4
+Edwin Rijkee,4,0,4
+Eric Butler,4,0,4
+Eric Seifert,4,0,4
+Fausto Tommasi,4,0,4
+Filiph Siitam Sandström,4,0,4
+Gasim Gasimzada,4,0,4
+Hermes Junior,4,0,4
+Ignas S,4,0,4
+Jean-Paul Balabanian,4,0,4
+Joel Petersson,4,0,4
+Johannes Gustafsson,4,0,4
+jonno85uk,4,0,4
+Jonta,4,0,4
+Julen Ruiz Aizpuru,4,0,4
+Julian Dominguez-Schatz,4,0,4
+junior rantila,4,0,4
+Karthik Karanth,4,0,4
+Keir Davis,4,0,4
+Konstantin Konstantin,4,0,4
+LukasACH,4,0,4
+Marcel Schneider,4,0,4
+Martin Blicha,4,0,4
+Martin Frederic,4,0,4
+Mike Akers,4,0,4
+Mike Swanson,4,0,4
+Nathan Lanza,4,0,4
+Neil Viloria,4,0,4
+Niccolo Antonelli Dziri,4,0,4
+NonStandardModel,4,0,4
+offtkp,4,0,4
+Oliver Kraitschy,4,0,4
+Optimoos,4,0,4
+Pascal Puffke,4,0,4
+Paul Scharnofske,4,0,4
+Paweł Cholewa,4,0,4
+Pierre,4,0,4
+Piotr,4,0,4
+Quentin Ligier,4,0,4
+Refrag,4,0,4
+Roberto Bampi,4,0,4
+rvictorr,4,0,4
+ry755,4,0,4
+Sam Kravitz,4,0,4
+serenitydev,4,0,4
+Shadowfacts,4,0,4
+Simek,4,0,4
+SimonFJ20,4,0,4
+Skye Sprung,4,0,4
+snooze6214,4,0,4
+Snow,4,0,4
+Stanisław Wiśniewski,4,0,4
+Steffen Rusitschka,4,0,4
+supercomputer7,4,0,4
+Thiago Henrique Hupner,4,0,4
+timmot,4,0,4
+timre13,4,0,4
+Tommy van der Vorst,4,0,4
+Uma Sankar,4,0,4
+Viktor Szépe,4,0,4
+Xavier Cooney,4,0,4
+Xuekun Li,4,0,4
+Zack Penn,4,0,4
+zhiyuang,4,0,4
+Zyper,4,0,4
+Abu Sakib,3,0,3
+Abuneri,3,0,3
+Alex Ungurianu,3,0,3
+Alexander Richards,3,0,3
+Allan Regush,3,0,3
+Andrés Vieira,3,0,3
+Anthony Van de Gejuchte,3,0,3
+Arthur Hartwig Carlsson,3,0,3
+aryanbaburajan,3,0,3
+Avery,3,0,3
+Ben Abraham,3,0,3
+bitwitch,3,0,3
+BrandonKi,3,0,3
+BuggieBot,3,0,3
+CanadaHonk,3,0,3
+Chris Frey,3,0,3
+Cristian-Bogdan SIRB,3,0,3
+DaftMouse,3,0,3
+Daniel Glazman,3,0,3
+Dano Perniš,3,0,3
+Darshanx256,3,0,3
+Daste,3,0,3
+Dmitrii Trifonov,3,0,3
+DolphinChips,3,0,3
+Domenico Iezzi,3,0,3
+Dominik Madarász,3,0,3
+Dominika Liberda,3,0,3
+DoubleNegation,3,0,3
+DrewStratford,3,0,3
+Dylan Hart,3,0,3
+easrng,3,0,3
+Ewan,3,0,3
+Fabian INGREMEAU,3,0,3
+Faeliore,3,0,3
+Felipe Muñoz Mazur,3,0,3
+Felix Rauch,3,0,3
+ferhatgec,3,0,3
+Florian Angermeier,3,0,3
+François Guerraz,3,0,3
+Gabriel Nava Marino,3,0,3
+Gabriel Tassinari,3,0,3
+GuillaumeGas,3,0,3
+Hexeption,3,0,3
+Holden Green,3,0,3
+Isak Holmstrom,3,0,3
+Ivan Zuzak,3,0,3
+iyush,3,0,3
+Jack Byrne,3,0,3
+jakewestrip,3,0,3
+javabird25,3,0,3
+Jesse,3,0,3
+Joe Petrus,3,0,3
+John Bundgaard,3,0,3
+Jookia,3,0,3
+Julian Eigmüller,3,0,3
+kalenikaliaksandr,3,0,3
+Kevin Nobel,3,0,3
+Lawrence Manning,3,0,3
+Lorenz Steinert,3,0,3
+luozhiya,3,0,3
+M4x1m3,3,0,3
+Marco Rebhan,3,0,3
+Martin Åberg,3,0,3
+Mateusz Górzyński,3,0,3
+Matheus Vinicius,3,0,3
+matjojo,3,0,3
+Matt Jacobson,3,0,3
+Maurice Hieronymus,3,0,3
+Maxwell Trussell,3,0,3
+Michael Watt,3,0,3
+Michal Grich,3,0,3
+modmuss50,3,0,3
+Mohamed amine Bounya,3,0,3
+Morten Larsen,3,0,3
+Mustafa Ali CAN,3,0,3
+myphs,3,0,3
+Nathan E. Egge,3,0,3
+Nathan van der Kamp,3,0,3
+Nathan Wallace,3,0,3
+Nicholas Cellino,3,0,3
+Nikodem Rabuliński,3,0,3
+NonStdModel,3,0,3
+Nufflee,3,0,3
+Olivier De Canniere,3,0,3
+Oskar Skog,3,0,3
+Pixel Brush,3,0,3
+pkotzbach,3,0,3
+Prajjwal,3,0,3
+ReimarPB,3,0,3
+Ruben,3,0,3
+ry-sev,3,0,3
+safarp,3,0,3
+Samuel Fry,3,0,3
+Sanil,3,0,3
+Sarah,3,0,3
+scwfri,3,0,3
+serenityosrocks,3,0,3
+SINF-KEN,3,0,3
+slydetector,3,0,3
+sppmacd,3,0,3
+Strawby,3,0,3
+Suraj Yadav,3,0,3
+theonlyasdk,3,0,3
+Thomas Fach-Pedersen,3,0,3
+Thomas Symalla,3,0,3
+Tim Morgan,3,0,3
+Tim Waterhouse,3,0,3
+Tom Lebreux,3,0,3
+Tyler Lanphear,3,0,3
+Uku Loskit,3,0,3
+Vetrox,3,0,3
+Vishal Biswas,3,0,3
+volovikariel,3,0,3
+Wesley Moore,3,0,3
+Xiao NuoFu,3,0,3
+Yedaya Katsman,3,0,3
+Yuval Carmon,3,0,3
+Zorby,3,0,3
+Ömer Kurttekin,3,0,3
+Ørjan Malde,3,0,3
+⭐caitp⭐,3,0,3
+aabajyan,2,0,2
+Aaron Dewes,2,0,2
+Aaron Van Doren,2,0,2
+Aayush,2,0,2
+Adam Jakubek,2,0,2
+Adam Plumb,2,0,2
+Ahmed Hussein,2,0,2
+Alan Kemp,2,0,2
+Amjad Alsharafi,2,0,2
+Andrea Martinelli,2,0,2
+Andres Crucitti,2,0,2
+Andrew Dykema,2,0,2
+Angel,2,0,2
+Annya,2,0,2
+Anthony Iacono,2,0,2
+antoniospg,2,0,2
+Ariel Abreu,2,0,2
+Arif Orhun Uzun,2,0,2
+auipc,2,0,2
+Barney Wilks,2,0,2
+Bastian Müller,2,0,2
+Benjamin Bjerken,2,0,2
+Bernard Niset,2,0,2
+BodgeMaster,2,0,2
+Brandon,2,0,2
+Brandon Jordan,2,0,2
+Brandon Rothweiler,2,0,2
+Børlaag,2,0,2
+Caitlin Potter,2,0,2
+camc,2,0,2
+Camisul,2,0,2
+CenTdemeern1,2,0,2
+Chase Struck,2,0,2
+ChaseKnowlden,2,0,2
+Christoffer Sandberg,2,0,2
+Christophe Naud-Dulude,2,0,2
+Chun Ngai Au,2,0,2
+Cnidarias,2,0,2
+cocateh,2,0,2
+CodeforEvolution,2,0,2
+Coderdreams,2,0,2
+Corey Williamson,2,0,2
+Cr4xy,2,0,2
+Cyber Gsus,2,0,2
+DAlperin,2,0,2
+Damien Firmenich,2,0,2
+Dan Berglund,2,0,2
+Dana Burkart,2,0,2
+Daniel Price,2,0,2
+Daniel van Gerpen,2,0,2
+Davi Gomes,2,0,2
+David Hewitt,2,0,2
+Davide Cavalca,2,0,2
+dayarthvader,2,0,2
+ddorando,2,0,2
+Dennis Bonke,2,0,2
+Devashish Jaiswal,2,0,2
+Diego Garza,2,0,2
+DJtheRedstoner,2,0,2
+Dominik Madarasz,2,0,2
+Easton Pillay,2,0,2
+Edward Palmer,2,0,2
+ElDonad,2,0,2
+Elliot Maisl,2,0,2
+Emil Engler,2,0,2
+Erik Sommer,2,0,2
+Estefania,2,0,2
+Eugene Barnett,2,0,2
+Evgeniy Baskov,2,0,2
+Fabian Neundorf,2,0,2
+Florent Castelli,2,0,2
+forchane,2,0,2
+Fragstiller,2,0,2
+Gabriel Dinner-David,2,0,2
+Gavin Downard,2,0,2
+gggggg-gggggg,2,0,2
+gloof11,2,0,2
+Grant Yap,2,0,2
+Han,2,0,2
+Hans Joachim Desserud,2,0,2
+HawDevelopment,2,0,2
+Holger Hans Peter Freyther,2,0,2
+Hunter Kvalevog,2,0,2
+ignas-sa,2,0,2
+Iman Seyed,2,0,2
+Isaac,2,0,2
+itskarudo,2,0,2
+Ivan Hansgaard Hansen,2,0,2
+jacob gw,2,0,2
+Jaime Valenzuela Durán,2,0,2
+Jakub V. Flasar,2,0,2
+Jan Grau,2,0,2
+jared,2,0,2
+Jaycadox,2,0,2
+Jelle Besseling,2,0,2
+"Jesús ""gsus"" Lapastora",2,0,2
+Jim Broadbent,2,0,2
+Joe Bentley,2,0,2
+Johannes Laudenberg,2,0,2
+Johannes Røsvik,2,0,2
+John Brehm,2,0,2
+John te Bokkel,2,0,2
+Jonah Alligood,2,0,2
+Jose Flores,2,0,2
+Joseph Bywater,2,0,2
+Josh Perry,2,0,2
+Josh Spicer,2,0,2
+Justin Brown,2,0,2
+Keegan Saunders,2,0,2
+Ken Herner,2,0,2
+Kenzi Jeanis,2,0,2
+Kevin Murphy,2,0,2
+Kim Kulak,2,0,2
+kimlintu,2,0,2
+Kirill Nikolaev,2,0,2
+koenditor,2,0,2
+kperdlich,2,0,2
+kunlinglio,2,0,2
+Kyle Ambroff-Kao,2,0,2
+lalitrn44,2,0,2
+Larkin,2,0,2
+Lee Hanken,2,0,2
+Leonardo Duarte,2,0,2
+Lion Kortlepel,2,0,2
+ljamar,2,0,2
+ls,2,0,2
+luiz,2,0,2
+luk1337,2,0,2
+Lukas Scheller,2,0,2
+Maciej Sobaczewski,2,0,2
+Malik Ammar Faisal,2,0,2
+Marco Biscaro,2,0,2
+Marco Santos,2,0,2
+Mathieu Gaillard,2,0,2
+Matt Purnell,2,0,2
+Matt Van Horn,2,0,2
+Matteo Benetti,2,0,2
+Matthias Zimmerman,2,0,2
+Matus Ferech,2,0,2
+Maxim Solovyov,2,0,2
+me-it-is,2,0,2
+mierenhoop,2,0,2
+Miika Hämynen,2,0,2
+MINAqwq,2,0,2
+mkljczk,2,0,2
+Mohsan Ali,2,0,2
+Morc - Richard Gráčik,2,0,2
+MWGuy,2,0,2
+Names4Noobs,2,0,2
+Niccolo Antonelli-Dziri,2,0,2
+Nicolas Josef Zunker,2,0,2
+Niklas Lahnstein,2,0,2
+Noah,2,0,2
+nooga,2,0,2
+NotAShelf,2,0,2
+Oliver Medhurst,2,0,2
+Ollie Hensman-Crook,2,0,2
+one-some,2,0,2
+Ostap Brehin,2,0,2
+ovf,2,0,2
+PaddiM8,2,0,2
+Patryk Pilipczuk,2,0,2
+Paul Berg,2,0,2
+Paul Irwin,2,0,2
+Pavel,2,0,2
+PerikiyoXD,2,0,2
+Peter,2,0,2
+Petróczi Zoltán,2,0,2
+PGHales,2,0,2
+Philipp Dreher,2,0,2
+Pierre Delagrave,2,0,2
+PiyushXCoder,2,0,2
+Psychpsyo (Cameron),2,0,2
+quonverbat,2,0,2
+r00ster91,2,0,2
+Rafał,2,0,2
+redoste,2,0,2
+redsnout,2,0,2
+Reimar,2,0,2
+Riccardo Arena,2,0,2
+Riyyi,2,0,2
+Robbe De Greef,2,0,2
+Robert Stefanic,2,0,2
+Rodolfo Olivieri,2,0,2
+Roi,2,0,2
+roughjericho,2,0,2
+roytam1,2,0,2
+Rudolf Adamkovič,2,0,2
+ryanb-dev,2,0,2
+Samuel Eisenhandler,2,0,2
+Sebastian-Webster,2,0,2
+Sergio Ahumada,2,0,2
+Sergiy Stupar,2,0,2
+Shane Murphy,2,0,2
+Shivendra Kumar,2,0,2
+Sidicer,2,0,2
+Sigmund Lahn,2,0,2
+Simon McMahon,2,0,2
+Simon Rask,2,0,2
+spigwitmer,2,0,2
+Sreelakshmi,2,0,2
+ste,2,0,2
+Steven Schmoll,2,0,2
+Stijn,2,0,2
+SvDp,2,0,2
+Taylor Mapes,2,0,2
+tgsm,2,0,2
+thatdutchguy,2,0,2
+TheDumpap,2,0,2
+TheGeopard,2,0,2
+TheGrizzlyDev,2,0,2
+TheOddGarlic,2,0,2
+Thomas,2,0,2
+Tobias Lundberg,2,0,2
+Todderod,2,0,2
+Tom Lynch,2,0,2
+Tommaso Peduzzi,2,0,2
+Torben Thaysen,2,0,2
+Torben Virtmann,2,0,2
+Tyler Dence,2,0,2
+Uma Sankar Yedida,2,0,2
+uysalibov,2,0,2
+Vahan Arakelyan,2,0,2
+Vanand Gasparyan,2,0,2
+Vaxry,2,0,2
+Veronika Horáčků,2,0,2
+Victor Song,2,0,2
+Wesley Moret,2,0,2
+Wuzado,2,0,2
+xspager,2,0,2
+Yayoi-cs,2,0,2
+Your Name,2,0,2
+Yuval,2,0,2
+Yuval Tasher,2,0,2
+yyny,2,0,2
+Zac Brannelly,2,0,2
+zawwwu,2,0,2
+zzLinus,2,0,2
+Ángel Carias,2,0,2
+Érico Nogueira Rolim,2,0,2
+Στέφανος,2,0,2
+0x6D70,1,0,1
+0xbigshaq,1,0,1
+0xxFF,1,0,1
+3541,1,0,1
+4ourbit,1,0,1
+66542e,1,0,1
+Aaron J Yoder,1,0,1
+Aarushi Chauhan,1,0,1
+Adam Sandberg Ericsson,1,0,1
+adoni,1,0,1
+Adrian Kiezik,1,0,1
+Adrian Mück,1,0,1
+aguiarcode,1,0,1
+ahl-trifork,1,0,1
+Ahmed Elawad,1,0,1
+Al Hoang,1,0,1
+Albert Gafiyatullin,1,0,1
+Albert S,1,0,1
+Alex,1,0,1
+Alex Gordon,1,0,1
+Alex M,1,0,1
+Alex Major,1,0,1
+Alex O'Brien,1,0,1
+Alexander Bosu-Kellett,1,0,1
+Alexander F. Rødseth,1,0,1
+Alexander Rigbo,1,0,1
+Alexander Ulmer,1,0,1
+"Alfonso Saavedra ""Son Link",1,0,1
+Algot Axelzon,1,0,1
+Alice Lee,1,0,1
+Alisson Lauffer,1,0,1
+alwin,1,0,1
+AMACB,1,0,1
+Aman Singh,1,0,1
+Amish K. Naidu,1,0,1
+Anand,1,0,1
+anarchyrucks,1,0,1
+Anders Fimreite,1,0,1
+Anders Jenbo,1,0,1
+Andre Eisenbach,1,0,1
+Andrea Giancola,1,0,1
+Andreas Krohn,1,0,1
+Andrew Duerig,1,0,1
+Andrew Mbugua,1,0,1
+Andrew Pardoe,1,0,1
+Andrew Pietila,1,0,1
+Andrew Thurman,1,0,1
+Andy Heitke,1,0,1
+Andy Jansson,1,0,1
+Ankur Sundara,1,0,1
+Ankush Chatterjee,1,0,1
+Annie Song,1,0,1
+anon,1,0,1
+Anton Kling,1,0,1
+Antoni Duda,1,0,1
+AppleFlavored,1,0,1
+Arjan Zuidema,1,0,1
+Arthur Grillo,1,0,1
+Arthur Mendes,1,0,1
+Arun Nanduri,1,0,1
+AsciiWolf,1,0,1
+Ashleigh Newman-Jones,1,0,1
+Asish Kumar,1,0,1
+Asutosh Variar,1,0,1
+Atharva Kulkarni,1,0,1
+Atilla Lonny,1,0,1
+Ava Rider,1,0,1
+B0IIZZ,1,0,1
+belginul,1,0,1
+Ben Reeves,1,0,1
+Ben Sloane,1,0,1
+Benjamin Rottler,1,0,1
+Benjamin S Osenbach,1,0,1
+Beyley Thomas,1,0,1
+bingyuan.ng,1,0,1
+Blake Smith,1,0,1
+bleusakura,1,0,1
+Bobby Raduloff,1,0,1
+Bogdan,1,0,1
+Borna Lang,1,0,1
+Brad Parbs,1,0,1
+Bram Borggreve,1,0,1
+Bram Otte,1,0,1
+Brandon Doornbos,1,0,1
+Brandon Hamilton,1,0,1
+Brandon van Houten,1,0,1
+Brandon Woodford,1,0,1
+Breno Silva,1,0,1
+Brian Pfeil,1,0,1
+Brianna,1,0,1
+Bruno Conde,1,0,1
+Bryan Steele,1,0,1
+busybox,1,0,1
+CalebC48,1,0,1
+Callum Attryde,1,0,1
+Callum Walker,1,0,1
+CallumAttryde,1,0,1
+campital,1,0,1
+Camron,1,0,1
+Carlos Sousa,1,0,1
+Carter Snook,1,0,1
+caztanj,1,0,1
+cbsirb,1,0,1
+Charlie Tonneslan,1,0,1
+Chase Willden,1,0,1
+cheb,1,0,1
+CheewyOFF,1,0,1
+Chris,1,0,1
+Chris Mulder,1,0,1
+Christoffer Haglund,1,0,1
+Christopher Wales,1,0,1
+Clay Freeman,1,0,1
+Clément Sibille,1,0,1
+codelikecraze,1,0,1
+Colin,1,0,1
+Colleirose,1,0,1
+csb6,1,0,1
+ctfloyd,1,0,1
+Cygnix Proto,1,0,1
+Cypher87,1,0,1
+César Torres,1,0,1
+Daeraxa,1,0,1
+Dan Vittegleo,1,0,1
+Daniel Adams,1,0,1
+Daniel Ehrenberg,1,0,1
+daniel eliad,1,0,1
+Daniel Gustafsson,1,0,1
+Daniel K Bueno,1,0,1
+Danik2343,1,0,1
+Daniël van de Burgt,1,0,1
+Danny Feliz,1,0,1
+Dante Catalfamo,1,0,1
+dantje,1,0,1
+Dario Castañé,1,0,1
+Darius Arnold,1,0,1
+darshan,1,0,1
+Dave-London,1,0,1
+Davi,1,0,1
+David Briggs,1,0,1
+David Carlier,1,0,1
+David Gannerud,1,0,1
+David Gow,1,0,1
+DavidKorczynski,1,0,1
+DavidLindbom,1,0,1
+Debdut Chakraborty,1,0,1
+Dennis,1,0,1
+Dennis Esternon,1,0,1
+desmese,1,0,1
+Dexter,1,0,1
+dhirsbrunner,1,0,1
+Dhruv Maroo,1,0,1
+DhruvMaroo,1,0,1
+Dimenus,1,0,1
+dmaivel,1,0,1
+Doc O,1,0,1
+Doctor5555,1,0,1
+Dodoross,1,0,1
+Dolphin von Chips,1,0,1
+dominick038,1,0,1
+Dominik M. Kwiatek,1,0,1
+dotjpg3141,1,0,1
+Douwe Zumker,1,0,1
+Dowsley,1,0,1
+drblah,1,0,1
+Drew DeVault,1,0,1
+edvwib,1,0,1
+Elie Donadio,1,0,1
+elodotwe,1,0,1
+Emilio Cobos Álvarez,1,0,1
+Emir Sarı,1,0,1
+Emmanuel Ferdman,1,0,1
+enkvadrat,1,0,1
+erf,1,0,1
+Erick Howard,1,0,1
+Erlend,1,0,1
+Erlend Fagerheim,1,0,1
+Erlend Lind Madsen,1,0,1
+Ernests Kuzņecovs,1,0,1
+Eryk Skalinski,1,0,1
+Estanislao Pérez Nartallo,1,0,1
+Ethan Yeager,1,0,1
+Etienne Rodriguez,1,0,1
+euclidianAce,1,0,1
+euro20179,1,0,1
+EvilHowl,1,0,1
+EvoPot,1,0,1
+Eyad Hossam,1,0,1
+Fabian Meyer,1,0,1
+Faissal Bensefia,1,0,1
+falkdavid,1,0,1
+fanzidanzhidi,1,0,1
+Federico Tedin,1,0,1
+Federico Zotti,1,0,1
+Ferhat Geçdoğan,1,0,1
+Fernando Kiotheka,1,0,1
+Filip Kania,1,0,1
+fish4terrisa-MSDSM,1,0,1
+fladd,1,0,1
+fleximus,1,0,1
+flofriday,1,0,1
+Florian Förster,1,0,1
+Florian Kaiser,1,0,1
+flyingwombat921,1,0,1
+Freakness109,1,0,1
+frhun,1,0,1
+fryssen,1,0,1
+g0mb4,1,0,1
+Gabe,1,0,1
+Gabriel Mihalache,1,0,1
+Gabriel Nava,1,0,1
+Galvin,1,0,1
+Gamerappa,1,0,1
+GamingCraft_hd,1,0,1
+Gaven Rendell,1,0,1
+gbowser3@gmail.com,1,0,1
+Geo25rey,1,0,1
+George Pickering,1,0,1
+Georgiy Komarov,1,0,1
+Gil Mendes,1,0,1
+gla3dr,1,0,1
+gohai,1,0,1
+goldenzach,1,0,1
+Golho,1,0,1
+gouchi,1,0,1
+Grant Knowlton,1,0,1
+grxnola,1,0,1
+Guilherme Goncalves,1,0,1
+Guilherme Mendes,1,0,1
+Gustavo Ramirez,1,0,1
+gustrb,1,0,1
+Haikal Zain,1,0,1
+Harm133,1,0,1
+Harrison Marshall,1,0,1
+hashem78,1,0,1
+hhsdev,1,0,1
+Hikmat Jafarli,1,0,1
+HolonProduction,1,0,1
+hstde,1,0,1
+huwdp,1,0,1
+Hwang Joonhyung,1,0,1
+Héctor Molinero Fernández,1,0,1
+iCristalrope,1,0,1
+ihsinme,1,0,1
+Ilya Hanov,1,0,1
+inalone,1,0,1
+isakBSD,1,0,1
+IT6uru,1,0,1
+Ivan Krasilnikov,1,0,1
+J-VdS,1,0,1
+Jaan,1,0,1
+Jack Delahunt,1,0,1
+jack gleeson,1,0,1
+Jackson,1,0,1
+Jacob Lindgren,1,0,1
+Jacob M Hunter,1,0,1
+Jacob Wischnat,1,0,1
+jahway603,1,0,1
+Jake Wilson,1,0,1
+jake.westrip,1,0,1
+Jakub Pyszczak,1,0,1
+jakubiakdev,1,0,1
+James Liu,1,0,1
+James Magahern,1,0,1
+James Raspass,1,0,1
+James Triantafylos,1,0,1
+James Williams,1,0,1
+Jan Metzger,1,0,1
+Jani Hautakangas,1,0,1
+Jared,1,0,1
+Jason,1,0,1
+Jason Fairchild,1,0,1
+Javier Alvarez,1,0,1
+jd,1,0,1
+Jean Lourenço,1,0,1
+jeetsh4h,1,0,1
+Jenn Barosa,1,0,1
+Jeremia Dominguez,1,0,1
+Jeremy Borgman,1,0,1
+JetStarBlues,1,0,1
+jg99,1,0,1
+JJ Roberts-White,1,0,1
+jmdeejay,1,0,1
+Joachim Le Fournis,1,0,1
+joanvilarrasa,1,0,1
+Joao Luz,1,0,1
+Joaquim Monteiro,1,0,1
+Joel Puig Rubio,1,0,1
+Johannes Fritz,1,0,1
+Jonas Kvinge,1,0,1
+Jonathan,1,0,1
+Jonathan Marler,1,0,1
+Jonathan Turner,1,0,1
+Jordan Dalcq,1,0,1
+Joseph,1,0,1
+Joshua Gollaher,1,0,1
+João Moreno,1,0,1
+João Paulo Pulga,1,0,1
+JT,1,0,1
+Julien Le Bras,1,0,1
+Julius Elshoff,1,0,1
+Jun Zhang,1,0,1
+jwijenbergh,1,0,1
+Jörg Strebel,1,0,1
+Kaif Mavani,1,0,1
+Kampsjaak,1,0,1
+Kasper Karlsson,1,0,1
+Keith,1,0,1
+Keith Cirkel,1,0,1
+Kelvium,1,0,1
+kemzeb,1,0,1
+Kevin Bortis,1,0,1
+Kevin Kuehler,1,0,1
+Kevin Mas Ruiz,1,0,1
+Kevin Perdlich,1,0,1
+KikooDX,1,0,1
+Konrad Bartecki,1,0,1
+Kotaro Ichihara,1,0,1
+Kristiyan Stoimenov,1,0,1
+Kristoffer Ellersgaard Koch,1,0,1
+Kristoffer Højelse,1,0,1
+krutalevex,1,0,1
+Kuba314,1,0,1
+kuchikuu,1,0,1
+L Pereira,1,0,1
+Lachlan Jowett,1,0,1
+Laco Papay,1,0,1
+Laria Carolin Chabowski,1,0,1
+Laura Braun,1,0,1
+Laurent Cimon,1,0,1
+Lawrence Gimenez,1,0,1
+Leonardo Nicolas,1,0,1
+LevitatingBusinessMan (Rein Fernhout),1,0,1
+Lluc Simó,1,0,1
+lmutter,1,0,1
+Lorenzo Concas,1,0,1
+Louis Dalibard,1,0,1
+Luiz,1,0,1
+Lukas Schmidt,1,0,1
+lukasxcs,1,0,1
+Lukasz Maciejewski,1,0,1
+Luke Payne,1,0,1
+Lynn,1,0,1
+Lyra,1,0,1
+M,1,0,1
+macarc,1,0,1
+Magentah,1,0,1
+Magnus Alvestad,1,0,1
+Magnus Johansson,1,0,1
+Maja Kądziołka,1,0,1
+Maks Verver,1,0,1
+Marc Jessome,1,0,1
+Marc Luqué,1,0,1
+Marcel Hernandez,1,0,1
+marcin mikołajczak,1,0,1
+Marco,1,0,1
+Marco Wang,1,0,1
+Mark Langen,1,0,1
+Markus Pfeifenberger,1,0,1
+masi456,1,0,1
+Massimo Paladin,1,0,1
+matan-h,1,0,1
+Mateusz Krajewski,1,0,1
+Mathias Danielsen,1,0,1
+Mathias Jakobsen,1,0,1
+Matthias-Sleurink,1,0,1
+Mattias Nilsson,1,0,1
+Max Desiatov,1,0,1
+Max Stevens,1,0,1
+Max Thrun,1,0,1
+Maxim Brunnmeier,1,0,1
+May,1,0,1
+mbal,1,0,1
+Melissa Goad,1,0,1
+meme,1,0,1
+mendhak,1,0,1
+MetallicSquid,1,0,1
+MFMF-EGY,1,0,1
+Michael Boonstra,1,0,1
+Michael Lelli,1,0,1
+Michiel,1,0,1
+michiell1,1,0,1
+MichielN19,1,0,1
+Mihai Parparita,1,0,1
+Mika Sundland,1,0,1
+Mikkel Krautz,1,0,1
+minus,1,0,1
+Mitchel Humpherys,1,0,1
+mnlrsn,1,0,1
+montiagne,1,0,1
+Mr.doob,1,0,1
+mrdcbrush,1,0,1
+mrkubax10,1,0,1
+Mustafa,1,0,1
+N00byEdge,1,0,1
+nanoproductions,1,0,1
+Natsuki Ikeguchi,1,0,1
+Neolyum,1,0,1
+Netanel Haber,1,0,1
+NHOrus,1,0,1
+Nicholas Baron,1,0,1
+Nick Hawke,1,0,1
+Nick Wanninger,1,0,1
+nickalfi,1,0,1
+Nicole,1,0,1
+Niek van der Maas,1,0,1
+Nihal Jere,1,0,1
+Niko,1,0,1
+Nikolay Kochulin,1,0,1
+Noah Haasis,1,0,1
+NoahR02,1,0,1
+Nukiloco,1,0,1
+Nullspeak,1,0,1
+nyabla,1,0,1
+nyyakko,1,0,1
+Ohad Rau,1,0,1
+Oleg,1,0,1
+Oliver Hunt,1,0,1
+Oliver Wales,1,0,1
+Om Prakaash,1,0,1
+ominusliticus,1,0,1
+Onorio Catenacci,1,0,1
+Orel,1,0,1
+Osamu-kj,1,0,1
+paaspaas00,1,0,1
+panky-codes,1,0,1
+Pascal Pomper,1,0,1
+Patrick Wilmes,1,0,1
+Paul Herman,1,0,1
+Paul Wratt,1,0,1
+PAUL007,1,0,1
+Paulo Henrique Silva,1,0,1
+Pavel Panchekha,1,0,1
+Pavel Safar,1,0,1
+pepperoni21,1,0,1
+Peter Bocan,1,0,1
+Peter Wang,1,0,1
+Petr Akhlamov,1,0,1
+pfg,1,0,1
+Philip Herron,1,0,1
+Phoenix,1,0,1
+pierre,1,0,1
+Piotr Bartoszewicz,1,0,1
+Pratyush Nair,1,0,1
+Przemysław R. Kusiak,1,0,1
+ptrcnull,1,0,1
+python-69,1,0,1
+pyunbiwi,1,0,1
+Přemysl Janouch,1,0,1
+qeeg,1,0,1
+qiu-x,1,0,1
+R Smith,1,0,1
+Rahmanu Hermawan,1,0,1
+Raphaël Jakse,1,0,1
+Ravi J,1,0,1
+Rawley,1,0,1
+Raymond Lucke,1,0,1
+remyabel,1,0,1
+Rewi Haar,1,0,1
+Reza,1,0,1
+RGBCube,1,0,1
+rgret-dev,1,0,1
+Richard Gibson,1,0,1
+Richard Wurth,1,0,1
+RickySeverino,1,0,1
+rileylyman,1,0,1
+Rimvydas Naktinis,1,0,1
+RKBethke,1,0,1
+rmgx,1,0,1
+Robbie Vanbrabant,1,0,1
+Robert Syring,1,0,1
+Robin Voetter,1,0,1
+roepfeli,1,0,1
+Ruairidh MacLeod,1,0,1
+Russell,1,0,1
+ryan gibbons,1,0,1
+Ryan Wilson,1,0,1
+Ryszard Goc,1,0,1
+sa,1,0,1
+Saksham Goyal,1,0,1
+salaaad2,1,0,1
+Salem Yaslem,1,0,1
+Salman Chishti - SalmanMKC,1,0,1
+Sameem Zahoor Taray,1,0,1
+Samq64,1,0,1
+Samuel El-Borai,1,0,1
+Samuel Kelemen,1,0,1
+Samuel Klein,1,0,1
+sarsaparilla89,1,0,1
+sasetz,1,0,1
+savary1,1,0,1
+sayhan,1,0,1
+sbcohen2000,1,0,1
+Schlufi,1,0,1
+scorpion-26,1,0,1
+Scott Antipa,1,0,1
+Scott R. Parish,1,0,1
+Sebastian Bernauer,1,0,1
+Sebastian Rueth,1,0,1
+sec05,1,0,1
+Semyon Danilov,1,0,1
+Sergei Azarkin,1,0,1
+Sergei Reznikov,1,0,1
+Sergey Lisov,1,0,1
+Sergey Semushin,1,0,1
+sfdd,1,0,1
+Shane Cardoz,1,0,1
+shannonbooth,1,0,1
+Shehab,1,0,1
+Shehab Ahmed,1,0,1
+sholm,1,0,1
+Siddhant Rao,1,0,1
+Siddharth Kapoor,1,0,1
+Silvano Cerza,1,0,1
+Simon Haegler,1,0,1
+Simon König,1,0,1
+sinmineryt,1,0,1
+skelegorg,1,0,1
+Slappy826,1,0,1
+slim,1,0,1
+sno2,1,0,1
+snooze,1,0,1
+sSt3lla,1,0,1
+Steren,1,0,1
+stijndr,1,0,1
+Stéphane Travostino,1,0,1
+supercyp,1,0,1
+surrealegg,1,0,1
+SViN24,1,0,1
+sw1tchbl4d3,1,0,1
+tanner.drake,1,0,1
+teaalltr,1,0,1
+theazgra,1,0,1
+Thi Doãn,1,0,1
+Thijs Waalen,1,0,1
+thisSyntaxSucksAndYouKnowIt,1,0,1
+Thiyagesh Venkatesan,1,0,1
+Thomas Klausner,1,0,1
+Thomas Mangin,1,0,1
+Tiaan Louw,1,0,1
+Tidux,1,0,1
+toadkarter,1,0,1
+Tobias Soppa,1,0,1
+Tom L,1,0,1
+Tom Maisey,1,0,1
+Tom Martin,1,0,1
+Tommy Murphy,1,0,1
+Tor-björn Claesson,1,0,1
+Trey Shaffer,1,0,1
+Tristan Menke,1,0,1
+Tucker Polomik,1,0,1
+Tuur Martens,1,0,1
+Umar Haroon,1,0,1
+usebeforefree,1,0,1
+utku,1,0,1
+VayuDev,1,0,1
+vcollette,1,0,1
+vdjagilev,1,0,1
+vedant-pandey,1,0,1
+vger92,1,0,1
+Victor Hugo Aguiar Pacce,1,0,1
+Victor Panisa,1,0,1
+Victor Tran,1,0,1
+Vincent Sgherzi,1,0,1
+vincent-rg,1,0,1
+Vinicius,1,0,1
+Vinicius Deolindo,1,0,1
+Vitaly Takmazov,1,0,1
+Vitriol1744,1,0,1
+vl-ms,1,0,1
+Vladimir Shakhov,1,0,1
+Vladislav Vorobev,1,0,1
+Vojtech Moravec,1,0,1
+Vroumm,1,0,1
+watkinsr,1,0,1
+wertzuz,1,0,1
+wesinator,1,0,1
+Will,1,0,1
+Will Hawkins,1,0,1
+William Bowling,1,0,1
+willmcpherson2,1,0,1
+wilsonk,1,0,1
+xackus,1,0,1
+xyanrch,1,0,1
+Yaroslav Lelkin,1,0,1
+yeeter-the-dog,1,0,1
+yegor,1,0,1
+ylluminate,1,0,1
+Yori,1,0,1
+Young-Jin Park,1,0,1
+yuanchen,1,0,1
+Zachary Huang,1,0,1
+Zak-K-Abdi,1,0,1
+Zhiyuan Guo,1,0,1
+zilrich,1,0,1
+zoupingshi,1,0,1
+Łukasz Maciejewski,1,0,1
+Štěpán Balážik,1,0,1
+Максим Тарасов,1,0,1

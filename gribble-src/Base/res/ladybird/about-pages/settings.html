@@ -1,11 +1,17 @@
 <!doctype html>
-<html>
+<html data-layout-page="settings">
     <head>
         <title>Settings</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="icon" type="image/png" href="resource://ladybird/icons/gribble-aviators.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/settings/blocking.css" />
         <style>
+            :where(html:not([data-ladybird-browser-owned])) { /* GRIBBLE_INITIAL_FONT */ }
+            #mouse-radial-editor[hidden] {
+                display: none !important;
+            }
+
             body {
                 font-size: 14px;
                 line-height: 1.5;
@@ -61,6 +67,49 @@
                 cursor: pointer;
             }
 
+            .unread-indicator-style-preview {
+                position: relative;
+                display: inline-block;
+                flex: 0 0 24px;
+                width: 24px;
+                height: 20px;
+                border: 1px solid var(--border-color);
+                border-radius: 4px;
+                background: var(--surface-color, transparent);
+            }
+
+            .unread-indicator-style-preview::after {
+                position: absolute;
+                content: "";
+                background: var(--accent-color, currentColor);
+            }
+
+            .unread-indicator-style-preview[data-style="dot"]::after {
+                width: 7px;
+                height: 7px;
+                right: 4px;
+                top: 4px;
+                border-radius: 50%;
+            }
+
+            .unread-indicator-style-preview[data-style="corner"]::after {
+                width: 0;
+                height: 0;
+                right: 0;
+                top: 0;
+                background: transparent;
+                border-top: 9px solid var(--accent-color, currentColor);
+                border-left: 9px solid transparent;
+            }
+
+            .unread-indicator-style-preview[data-style="underline"]::after {
+                left: 3px;
+                right: 3px;
+                bottom: 2px;
+                height: 3px;
+                border-radius: 2px;
+            }
+
             .input-reset-button:hover {
                 background-color: var(--control);
                 opacity: 0.8;
@@ -89,7 +138,7 @@
 
             #tab-advanced .search-container {
                 width: auto;
-                margin: 16px 0 16px 0;
+                margin-bottom: 16px;
             }
 
             #tab-layout-group {
@@ -154,6 +203,459 @@
 
             .form-row input {
                 flex: 1;
+            }
+
+            #gesture-binding-list {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                margin: 12px 0;
+            }
+
+            .gesture-settings-grid {
+                display: grid;
+                grid-template-columns: minmax(220px, 0.85fr) minmax(0, 1.15fr);
+                gap: 18px;
+                align-items: start;
+            }
+
+            .gesture-card {
+                min-width: 0;
+                padding: 16px;
+                border: 1px solid var(--separator-soft);
+                border-radius: 10px;
+                background: var(--surface);
+            }
+
+            .gesture-card h3,
+            .gesture-card h4 {
+                margin-top: 0;
+            }
+
+            .gesture-range-row {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) 90px;
+                align-items: center;
+                gap: 12px;
+            }
+
+            .gesture-range-row input[type="range"] {
+                min-width: 0;
+                width: 100%;
+                accent-color: var(--accent);
+            }
+
+            #gesture-binding-list {
+                display: grid;
+                gap: 6px;
+                max-height: 420px;
+                overflow: auto;
+            }
+
+            .gesture-map-option {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                min-width: 0;
+                width: 100%;
+                min-height: 42px;
+                padding: 8px 10px;
+                border: 1px solid transparent;
+                border-radius: 7px;
+                background: transparent;
+                color: var(--text);
+                text-align: left;
+                cursor: pointer;
+            }
+
+            .gesture-map-option:hover {
+                background: var(--control);
+            }
+
+            .gesture-map-option[aria-selected="true"] {
+                border-color: var(--focus-edge);
+                background: var(--choice-fill);
+            }
+
+            .gesture-map-option:focus-visible {
+                outline: 2px solid var(--focus-ring);
+                outline-offset: 2px;
+            }
+
+            .gesture-card select {
+                box-sizing: border-box;
+                width: 100%;
+                margin-bottom: 10px;
+            }
+
+            .gesture-card figure {
+                margin: 12px 0;
+            }
+
+            .gesture-map-option strong,
+            .gesture-map-sequence {
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
+
+            .gesture-map-sequence {
+                flex: none;
+                color: var(--muted);
+                font-size: 12px;
+                text-align: right;
+            }
+
+            .gesture-path-preview[hidden] {
+                display: none;
+            }
+
+            .gesture-path-preview {
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 8px;
+                min-height: 54px;
+                margin: 10px 0;
+                padding: 8px;
+                border-radius: 8px;
+                background: var(--control);
+                list-style: none;
+            }
+
+            .gesture-preview-token {
+                display: grid;
+                place-items: center;
+                width: 34px;
+                height: 34px;
+                border: 1px solid var(--separator);
+                border-radius: 7px;
+                background: var(--surface);
+                font-size: 21px;
+                line-height: 1;
+            }
+
+            .gesture-preview-token-label {
+                width: auto;
+                padding: 0 10px;
+                font-size: 13px;
+            }
+
+            #gesture-reset-dialog {
+                max-width: 560px;
+            }
+
+            #gesture-record-pad {
+                display: grid;
+                place-items: center;
+                flex: 1;
+                min-height: 180px;
+                margin: 12px 0;
+                border: 1px dashed var(--focus-edge);
+                border-radius: 12px;
+                background: var(--control);
+                color: var(--muted);
+                text-align: center;
+                touch-action: none;
+                user-select: none;
+            }
+
+            #gesture-record-pad:focus-visible {
+                outline: 2px solid var(--focus-ring);
+                outline-offset: 2px;
+            }
+
+            .gesture-editor-layout {
+                display: grid;
+                grid-template-columns: minmax(250px, 0.7fr) minmax(0, 1.3fr);
+                gap: 14px;
+                align-items: stretch;
+            }
+
+            .gesture-list-actions {
+                display: flex;
+                gap: 6px;
+            }
+
+            .gesture-icon-button {
+                width: 34px;
+                min-width: 34px;
+                height: 34px;
+                padding: 0;
+                font-size: 20px;
+                line-height: 1;
+            }
+
+            .gesture-command-picker {
+                width: min(560px, calc(100vw - 32px));
+                max-height: min(78vh, 700px);
+            }
+
+            .gesture-command-picker .dialog-body {
+                max-height: calc(78vh - 110px);
+                overflow: auto;
+            }
+
+            .gesture-selected-command {
+                max-width: 40rem;
+                margin-bottom: 8px;
+            }
+
+            .gesture-mapping-options {
+                margin: 8px 0 12px;
+                padding: 8px 10px;
+                border: 1px solid var(--separator-soft);
+                border-radius: 8px;
+            }
+
+            .gesture-mapping-options > summary {
+                cursor: pointer;
+                color: var(--muted);
+            }
+
+            .gesture-mapping-options[open] > .gesture-mapping-fields {
+                margin-top: 10px;
+            }
+
+            #gesture-binding-sequence[hidden] {
+                display: none;
+            }
+
+            #gesture-binding-list {
+                max-height: 520px;
+                min-height: 190px;
+            }
+
+            #gesture-record-pad {
+                min-height: 210px;
+            }
+
+            .gesture-section-heading,
+            .gesture-recorder-footer {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+            }
+
+            .gesture-section-heading h3,
+            .gesture-section-heading h4,
+            .gesture-section-heading p {
+                margin-top: 0;
+            }
+
+            .gesture-section-heading .description {
+                margin-bottom: 0;
+            }
+
+            #gesture-command-list,
+            #gesture-binding-list {
+                display: grid;
+                gap: 5px;
+                max-height: 300px;
+                overflow: auto;
+                margin: 10px 0;
+            }
+
+            .gesture-command-option,
+            .gesture-map-option {
+                display: grid;
+                gap: 3px;
+                min-width: 0;
+                width: 100%;
+                padding: 8px 10px;
+                border: 1px solid transparent;
+                border-radius: 7px;
+                background: transparent;
+                color: var(--text);
+                text-align: left;
+                cursor: pointer;
+            }
+
+            .gesture-command-option:hover,
+            .gesture-map-option:hover {
+                background: var(--control);
+            }
+
+            .gesture-command-option[aria-selected="true"],
+            .gesture-map-option[aria-selected="true"] {
+                border-color: var(--focus-edge);
+                background: var(--choice-fill);
+            }
+
+            .gesture-command-option small,
+            .gesture-map-sequence,
+            .gesture-command-context {
+                color: var(--muted);
+                font-size: 0.9em;
+                overflow-wrap: anywhere;
+            }
+
+            .gesture-command-option:focus-visible,
+            .gesture-map-option:focus-visible,
+            .gesture-mouse-button:focus-visible {
+                outline: 2px solid var(--focus-ring);
+                outline-offset: 2px;
+            }
+
+
+            .gesture-workbench-top {
+                display: grid;
+                grid-template-columns: minmax(150px, 0.55fr) minmax(180px, 1fr);
+                gap: 18px;
+                align-items: center;
+            }
+
+            .gesture-mouse {
+                position: relative;
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                width: min(100%, 190px);
+                min-height: 130px;
+                margin: 12px auto;
+                padding: 9px;
+                overflow: hidden;
+                border: 2px solid var(--separator);
+                border-radius: 48% 48% 38% 38% / 34% 34% 22% 22%;
+                background: var(--control);
+                box-shadow: inset 0 2px 4px var(--separator-soft);
+            }
+
+            .gesture-mouse-button {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 5px;
+                min-width: 0;
+                border: 1px solid var(--separator);
+                border-radius: 40% 40% 12% 12%;
+                background: var(--surface);
+                color: var(--text);
+                cursor: pointer;
+            }
+
+            .gesture-mouse-button[aria-pressed="true"] {
+                background: var(--choice-fill);
+                box-shadow: inset 0 0 0 2px var(--focus-edge);
+            }
+
+            .gesture-mouse-button small {
+                color: var(--muted);
+                font-size: 0.75em;
+            }
+
+            .gesture-mouse-wheel {
+                position: absolute;
+                top: 10px;
+                left: calc(50% - 5px);
+                width: 10px;
+                height: 22px;
+                border: 1px solid var(--separator);
+                border-radius: 8px;
+                background: var(--surface);
+                pointer-events: none;
+            }
+
+            .gesture-mapping-fields {
+                display: grid;
+                grid-template-columns: minmax(110px, auto) minmax(0, 1fr);
+                gap: 8px 12px;
+                align-items: center;
+            }
+
+            .gesture-mapping-fields label,
+            .gesture-mapping-fields select {
+                margin: 0;
+            }
+
+            #gesture-record-pad {
+                position: relative;
+                display: grid;
+                place-items: center;
+                min-height: 150px;
+                margin: 10px 0;
+                overflow: hidden;
+                border: 1px dashed var(--focus-edge);
+                border-radius: 10px;
+                background: var(--control);
+                color: var(--muted);
+                text-align: center;
+                touch-action: none;
+                user-select: none;
+            }
+
+            #gesture-record-pad[data-armed="true"] {
+                border-style: solid;
+                background: var(--choice-fill);
+                cursor: crosshair;
+            }
+
+            #gesture-record-pad svg {
+                position: absolute;
+                inset: 0;
+                width: 100%;
+                height: 100%;
+                overflow: visible;
+                pointer-events: none;
+            }
+
+            #gesture-live-trail {
+                fill: none;
+                stroke: var(--accent);
+                stroke-width: 8;
+                stroke-linecap: round;
+                stroke-linejoin: round;
+            }
+
+            #gesture-record-hint {
+                position: absolute;
+                left: 50%;
+                bottom: 8px;
+                max-width: calc(100% - 20px);
+                padding: 4px 8px;
+                border-radius: 6px;
+                background: color-mix(in srgb, var(--surface) 88%, transparent);
+                transform: translateX(-50%);
+                pointer-events: none;
+            }
+
+            .gesture-recorder-footer {
+                flex-wrap: wrap;
+            }
+
+            .gesture-recorder-footer > p {
+                margin: 0;
+            }
+
+            .gesture-options {
+                margin-top: 16px;
+                border: 1px solid var(--separator-soft);
+                border-radius: 9px;
+                padding: 12px;
+                background: var(--surface);
+            }
+
+            .gesture-options > summary {
+                cursor: pointer;
+                font-weight: 600;
+            }
+
+            .gesture-options[open] > .gesture-settings-grid {
+                margin-top: 14px;
+            }
+
+            @media (max-width: 900px) {
+                .gesture-editor-layout,
+                .gesture-workbench-top,
+                .gesture-settings-grid {
+                    grid-template-columns: minmax(0, 1fr);
+                }
+
+                .gesture-command-card,
+                .gesture-workbench {
+                    padding: 12px;
+                }
             }
 
             label {
@@ -523,10 +1025,6 @@
                 display: block;
             }
 
-            .expandable-list {
-                margin-top: 6px;
-            }
-
             .expandable-list summary {
                 width: fit-content;
                 margin-left: -6px;
@@ -534,13 +1032,6 @@
                 border-radius: 5px;
 
                 cursor: pointer;
-            }
-
-            .expandable-list summary:hover {
-                background-color: var(--control);
-            }
-
-            .expandable-list[open] summary {
                 margin-bottom: 20px;
             }
 
@@ -562,7 +1053,7 @@
                 max-width: none;
                 min-height: 100vh;
                 padding: 0;
-                font-size: 13px;
+                font-size: var(--browser-ui-font-size, 13px);
             }
 
             .settings-sidebar {
@@ -574,6 +1065,7 @@
                 box-sizing: border-box;
                 padding: 28px 12px;
                 border-right: 1px solid var(--separator-soft);
+                background-color: var(--browser-ui-opaque-surface, var(--page));
                 overflow: auto;
             }
 
@@ -582,10 +1074,11 @@
                 display: flex;
                 align-items: center;
                 gap: 8px;
-                height: 28px;
+                min-height: 28px;
+                height: auto;
                 margin: 0 0 14px;
                 padding: 0 10px;
-                border-radius: 7px;
+                border-radius: var(--browser-ui-control-radius, 7px);
                 background-color: var(--control);
             }
 
@@ -638,11 +1131,15 @@
             }
 
             .tab-button {
-                height: 30px;
+                min-width: 0;
+                min-height: 30px;
+                height: auto;
                 padding: 0 10px;
+                white-space: normal;
+                overflow-wrap: anywhere;
                 border: none;
                 border-radius: 6px;
-                font-size: 13px;
+                font-size: var(--browser-ui-font-size, 13px);
                 font-weight: 400;
                 text-align: left;
                 opacity: 1;
@@ -674,6 +1171,106 @@
                 display: flex;
                 align-items: center;
                 gap: 12px;
+            }
+
+            .new-tab-background-controls {
+                flex-wrap: wrap;
+                justify-content: flex-end;
+                min-width: 0;
+                max-width: min(100%, 27rem);
+            }
+
+            .new-tab-background-controls input[type="range"] {
+                width: min(15rem, 46vw);
+                min-width: 7rem;
+            }
+
+            .new-tab-background-advanced {
+                grid-column: 1 / -1;
+                min-width: 0;
+                border: 0;
+                border-radius: 0;
+                padding: 0;
+                background: transparent;
+            }
+
+            .new-tab-background-advanced > summary {
+                cursor: pointer;
+                font-weight: 600;
+                padding: 0.65rem 0.8rem;
+                border: 1px solid var(--browser-ui-card-border, var(--separator-soft));
+                border-radius: var(--browser-ui-card-radius, var(--radius, 0.7rem));
+                background: var(--browser-ui-card-surface, color-mix(in srgb, var(--surface) 90%, transparent));
+            }
+
+            .new-tab-background-control-list {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+                gap: 0.45rem;
+                margin: 0.6rem 0;
+            }
+
+            .new-tab-background-control-row {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.75rem;
+                min-width: 0;
+                padding: 0.45rem 0.6rem;
+                border: 1px solid var(--browser-ui-card-border, var(--separator-soft));
+                border-radius: var(--browser-ui-control-radius, 7px);
+                background: var(--browser-ui-card-surface, color-mix(in srgb, var(--surface) 90%, transparent));
+            }
+
+            .new-tab-background-control-row > label {
+                flex: 1 1 auto;
+                min-width: 0;
+                overflow-wrap: break-word;
+            }
+
+            .new-tab-background-control-row:has(input[type="range"]) {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr);
+                justify-content: stretch;
+                align-items: stretch;
+                gap: 0.35rem;
+            }
+
+            .new-tab-background-control-row:has(input[type="range"]) > label {
+                width: 100%;
+            }
+
+            .new-tab-background-control-row .control-inputs {
+                display: flex;
+                align-items: center;
+                gap: 0.45rem;
+                min-width: 0;
+            }
+
+            .new-tab-background-control-row:has(input[type="range"]) .control-inputs {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) 6.5rem auto;
+                width: 100%;
+            }
+
+            .new-tab-background-control-row input[type="range"] {
+                width: 100%;
+                min-width: 0;
+            }
+
+            .new-tab-background-control-row input[type="number"] {
+                box-sizing: border-box;
+                width: 6.5rem;
+                min-width: 0;
+            }
+
+            .new-tab-background-control-row output {
+                min-width: 0;
+                text-align: end;
+            }
+
+            .new-tab-background-advanced > button {
+                margin-block-start: 0.4rem;
             }
 
             /* The content column is centered in the room right of the sidebar, so a wide window doesn't leave it leaning
@@ -716,6 +1313,41 @@
                 border-top: 1px solid var(--separator-soft);
             }
 
+            /* Request log rows contain a summary, a potentially long URL/filter description,
+               wrapped controls, and a status message. Keep those fields within the panel
+               instead of letting the generic boxed-list flex row force horizontal overflow. */
+            #content-blocking-log-entries > .content-blocking-log-entry {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr);
+                align-items: start;
+                justify-items: stretch;
+                gap: 6px;
+                min-width: 0;
+                width: 100%;
+            }
+
+            #content-blocking-log-entries .content-blocking-log-entry > div,
+            #content-blocking-log-entries .content-blocking-log-entry > [role="status"] {
+                min-width: 0;
+                max-width: 100%;
+                overflow-wrap: anywhere;
+                white-space: normal;
+            }
+
+            #content-blocking-log-entries .content-blocking-log-entry > .inline-container {
+                display: flex;
+                flex-wrap: wrap;
+                justify-content: flex-start;
+                min-width: 0;
+                max-width: 100%;
+                gap: 8px;
+            }
+
+            #content-blocking-log-entries .content-blocking-log-entry select,
+            #content-blocking-log-entries .content-blocking-log-entry button {
+                max-width: 100%;
+            }
+
             .boxed-list .item-name {
                 display: flex;
                 flex: 1;
@@ -729,6 +1361,13 @@
             .boxed-list .item-name .description {
                 margin: 0;
                 font-size: 12px;
+            }
+
+            /* A group's subheading. At regular weight, it would read as a setting with a missing control. */
+            #tab-layout-title,
+            #crash-reports-title,
+            .list-heading > span:first-child {
+                font-weight: 600;
             }
 
             .list-heading {
@@ -767,10 +1406,6 @@
 
             .list-section {
                 padding: 16px 0 6px;
-            }
-
-            .tab-panel > .list-section {
-                padding-top: 40px;
             }
 
             button.link-button {
@@ -853,6 +1488,32 @@
                 margin: 0;
             }
 
+            #tab-blocking .filter-list-row[hidden],
+            #tab-blocking .filter-list-actions[hidden],
+            #tab-blocking .filter-list-actions > [hidden],
+            #tab-blocking [data-content-blocker-preference-row][hidden] {
+                display: none;
+            }
+
+            #tab-blocking .filter-list-actions {
+                display: flex;
+                flex: 0 1 auto;
+                flex-wrap: wrap;
+                justify-content: flex-end;
+                align-items: baseline;
+                gap: 4px 8px;
+                max-width: 35%;
+            }
+
+            #tab-blocking .filter-list-actions a {
+                color: var(--text);
+                font-size: 12px;
+            }
+
+            #tab-blocking [data-content-blocker-preference-status]:empty {
+                margin: 0;
+            }
+
             /* While searching, every section shows the settings that match, and the sidebar selects none. */
             body.searching .tab-panel:not(.search-miss) {
                 display: block;
@@ -863,8 +1524,17 @@
             }
 
             body.searching .tab-panel > .description,
+            body.searching .tab-panel [role="tablist"],
             body.searching .search-miss {
                 display: none !important;
+            }
+
+            body.searching .tab-panel [role="tabpanel"][hidden]:not(.search-miss, .hidden, [inert], [aria-hidden="true"]) {
+                display: block !important;
+            }
+
+            body.searching details.search-expanded::details-content {
+                content-visibility: visible !important;
             }
 
             body.searching .tab-button.active {
@@ -889,13 +1559,9 @@
 
             .card-title {
                 margin: 24px 0 2px;
-                font-size: 13px;
+                font-size: clamp(13px, 0.9em, 22px);
                 font-weight: 600;
                 color: var(--text);
-            }
-
-            .tab-panel > .card-title:not(:first-child) {
-                margin-top: 40px;
             }
 
             .card,
@@ -913,16 +1579,56 @@
 
             .card-group,
             .card.card-body.inline-container {
-                padding: 14px 0;
-                border-bottom: 1px solid var(--separator-soft);
+                padding: 0.75rem 0.9rem;
+                border: 1px solid var(--browser-ui-card-border, var(--separator-soft));
+                border-radius: var(--browser-ui-card-radius, var(--radius, 0.7rem));
+                background: var(--browser-ui-card-surface, color-mix(in srgb, var(--surface) 90%, transparent));
             }
 
             .card-group:not(.hidden) ~ .card-group:not(.hidden) {
-                margin-top: 0;
-                padding-top: 14px;
-                border-top: none;
+                margin-top: 0.5rem;
             }
 
+            #tab-appearance .card-group#force-dark-controls { grid-column: 1 / -1; }
+            #force-dark-controls > summary { display:flex; align-items:center; justify-content:space-between; gap:1rem; list-style:none; }
+            #force-dark-controls > summary > span:first-child { display:flex; flex-wrap:wrap; align-items:baseline; gap:.15rem .45rem; min-width:0; }
+            #force-dark-controls > summary > span:first-child .description { margin:0; }
+            #force-dark-controls > summary::-webkit-details-marker { display:none; }
+            #force-dark-controls > summary::after { content:"▾"; color:var(--muted); }
+            #force-dark-controls:not([open]) > summary::after { content:"▸"; }
+            .force-dark-summary-state { color:var(--muted); font-size:.88em; white-space:nowrap; }
+            .force-dark-content { display:grid; gap:.65rem; margin-top:.8rem; }
+            .force-dark-master-row { margin:0; }
+            .force-dark-status,.force-dark-site-context,.force-dark-site-evaluation { padding:.7rem .85rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
+            .force-dark-site-context { display:grid; grid-template-columns:auto 1fr auto auto; align-items:center; gap:.65rem; }
+            .force-dark-site-context .force-dark-export-help { grid-column:1/-1; margin:0; }
+            .force-dark-site-evaluation[hidden],.force-dark-site-context[hidden] { display:none; }
+            .force-dark-actions,.force-dark-inline-form { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
+            .force-dark-controls-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.5rem; }
+            .force-dark-field { min-width:0; display:grid; grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr); align-items:center; gap:.6rem; padding:.65rem .8rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); background:var(--surface); }
+            .force-dark-field > label { min-width:0; font-weight:500; }
+            .force-dark-field > :not(label) { min-width:0; max-width:100%; }
+            .force-dark-unavailable-control { opacity:.72; }
+            .force-dark-unavailable-control input,.force-dark-unavailable-control select { cursor:not-allowed; }
+            .force-dark-field .description { grid-column:1/-1; margin:.15rem 0 0; }
+            .force-dark-field input[type=text],.force-dark-field input[type=number],.force-dark-field select,.force-dark-field textarea,.force-dark-inline-form input,.force-dark-inline-form textarea,.force-dark-inline-form select { min-width:0; max-width:100%; }
+            .force-dark-range-pair { display:grid; grid-template-columns:minmax(5rem,1fr) 5rem; align-items:center; gap:.45rem; min-width:0; width:100%; max-width:100%; }
+            .force-dark-range-pair > input[type=range],.force-dark-range-pair > input[type=number] { box-sizing:border-box; min-width:0; width:100%; max-width:100%; }
+            .force-dark-profile-editor { display:grid; gap:.55rem; padding:.8rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
+            .force-dark-inline-form > input,.force-dark-inline-form > textarea,.force-dark-inline-form > select { flex:1 1 10rem; }
+            .force-dark-profile-row textarea,.force-dark-preset-row textarea { box-sizing:border-box; width:100%; min-width:0; resize:vertical; }
+            .force-dark-preset-row { display:grid; grid-template-columns:minmax(8rem,1fr) minmax(12rem,2fr); align-items:start; gap:.5rem; padding:.5rem; border-bottom:1px solid var(--separator-soft); }
+            .force-dark-preset-actions { display:flex; flex-wrap:wrap; gap:.4rem; grid-column:1/-1; }
+            .force-dark-dynamic-only[aria-disabled="true"] { opacity:.72; }
+            .force-dark-dynamic-only[aria-disabled="true"] > .description { margin:.2rem 0 0; }
+            .force-dark-profile-row { display:grid; grid-template-columns:minmax(8rem,1fr) minmax(8rem,1fr) auto auto auto; align-items:center; gap:.5rem; padding:.5rem; border-bottom:1px solid var(--separator-soft); }
+            .force-dark-local-fixes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.55rem; }
+            .force-dark-local-fixes details,.force-dark-advanced { min-width:0; padding:.65rem .8rem; border:1px solid var(--separator-soft); border-radius:var(--radius,.7rem); }
+            .force-dark-advanced > textarea { box-sizing:border-box; width:100%; margin-top:.6rem; font-family:monospace; }
+            .force-dark-local-fixes textarea { box-sizing:border-box; width:100%; font-family:monospace; }
+            @media (max-width:1023px) { .force-dark-controls-grid,.force-dark-local-fixes { grid-template-columns:minmax(0,1fr); } .force-dark-site-context { grid-template-columns:1fr; } .force-dark-field { grid-template-columns:1fr; } .force-dark-profile-row,.force-dark-preset-row { grid-template-columns:1fr; } .force-dark-preset-actions { grid-column:auto; } }
+
+            body.searching #tab-appearance .settings-group-heading { display: none; }
             @media (max-width: 720px) {
                 body {
                     grid-template-columns: minmax(0, 1fr);
@@ -941,14 +1647,68 @@
                     overflow-x: auto;
                 }
 
+                .tab-bar > .tab-button {
+                    flex: 0 0 auto;
+                    white-space: nowrap;
+                    overflow-wrap: normal;
+                }
+
                 .settings-content {
                     padding: 20px;
                 }
             }
+
+            .paired-setting-controls {
+                display: grid;
+                grid-template-columns: minmax(8rem, 1fr) 5.5rem;
+                align-items: center; gap: 12px; width: min(28rem, 58%);
+            }
+            .paired-setting-controls input[type="range"] { width: 100%; min-width: 0; }
+            .paired-setting-controls input[type="number"] { width: 100%; min-width: 0; }
+            @media (max-width: 760px) { .paired-setting-controls { width: min(100%, 32rem); } }
+
+            .search-engine-defaults { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+            .search-engine-choice { display: grid; gap: 5px; padding: 10px 12px; border: 1px solid var(--separator-soft); border-radius: 10px; background: var(--surface); }
+            .search-engine-choice label { margin: 0; font-size: 12px; font-weight: 600; }
+            .search-engine-choice select { width: 100%; min-width: 0; }
+            .search-workbench { margin: 18px 0 22px; padding: 14px; border: 1px solid var(--separator-soft); border-radius: 12px; background: var(--surface); }
+            .search-workbench-heading, .search-workbench-toolbar, .search-editor-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+            .search-workbench-heading h3, .search-engine-detail-heading h4 { margin: 0; }
+            .search-workbench-heading .description, .search-engine-detail-heading .description { margin: 3px 0 0; }
+            .search-workbench-toolbar { margin: 12px 0; flex-wrap: wrap; }
+            .search-workbench-filter { display: grid; gap: 4px; flex: 1 1 15rem; max-width: 26rem; margin: 0; }
+            .search-workbench-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+            .search-workbench-grid { display: grid; grid-template-columns: minmax(12rem, 0.72fr) minmax(22rem, 1.8fr); gap: 14px; align-items: start; }
+            .search-engine-list-pane, .search-engine-detail-pane { min-width: 0; }
+            .search-engine-list { display: grid; gap: 5px; max-height: 36rem; overflow: auto; padding: 2px; }
+            .search-engine-row { min-width: 0; display: grid; align-items: center; padding: 6px 8px; border: 1px solid var(--separator-soft); border-radius: 9px; background: var(--surface); }
+            .search-engine-row.is-selected { border-color: var(--choice); background: var(--choice-fill); }
+            .search-engine-row-summary { min-width: 0; width: 100%; display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: center; gap: 8px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+            .search-engine-row-summary:focus-visible { outline: 2px solid var(--choice); outline-offset: 2px; border-radius: 5px; }
+            .search-engine-row-summary[aria-pressed="true"] { color: var(--text); }
+            .search-engine-row-summary span:last-child { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+            .search-engine-icon { width: 22px; height: 22px; color: var(--muted); }
+            .search-engine-row-summary small { display: block; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+            .search-engine-list-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+            .search-engine-list-actions button { min-height: 2rem; padding: 4px 8px; font-size: 0.82rem; }
+            #search-custom-new { margin-right: auto; }
+            #search-list-action-status { min-height: 1.2em; margin: 4px 0 0; }
+            .search-engine-enabled { display: flex; align-items: center; gap: 0.5rem; margin: 0.75rem 0 0; color: var(--text); }
+            .search-engine-detail-pane { padding: 12px; border: 1px solid var(--separator-soft); border-radius: 10px; }
+            .search-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 12px; margin-top: 12px; }
+            .search-field-grid .form-group { min-width: 0; margin: 0; }
+            .search-field-grid input, .search-field-grid select, .search-field-grid textarea { width: 100%; min-width: 0; }
+            .search-editor-actions { justify-content: flex-end; margin-top: 12px; }
+            .search-behavior-settings { margin-top: 18px; border-top: 1px solid var(--separator-soft); }
+            .search-behavior-settings > summary { padding: 12px 2px; cursor: pointer; font-weight: 600; }
+            @media (max-width: 900px) { .search-workbench-grid { grid-template-columns: minmax(0, 1fr); } .search-engine-list { max-height: 18rem; } }
+            @media (max-width: 620px) { .search-engine-defaults, .search-field-grid { grid-template-columns: minmax(0, 1fr); } .search-workbench { padding: 10px; } .search-workbench-actions { width: 100%; } }
         </style>
+        <link rel="stylesheet" href="resource://ladybird/about-pages/settings/mouse.css" />
+<link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
     </head>
     <body>
-        <nav class="settings-sidebar">
+        <nav class="settings-sidebar" aria-label="Settings"><div class="settings-mast"><strong>Settings</strong>
             <label class="search-field">
                 <span class="visually-hidden">Search settings</span>
                 <svg
@@ -963,15 +1723,16 @@
                 </svg>
                 <input id="settings-search" type="search" placeholder="Search settings" spellcheck="false" />
             </label>
+            </div>
             <div class="tab-bar" role="tablist" aria-label="Settings categories">
-                <button id="tab-button-appearance" class="tab-button active" data-tab="appearance" role="tab">
+                <button id="tab-button-overview" class="tab-button active" data-tab="overview" role="tab">Overview</button>
+                <button id="tab-button-appearance" class="tab-button" data-tab="appearance" role="tab">
                     Appearance
                 </button>
                 <button id="tab-button-search" class="tab-button" data-tab="search" role="tab">Search</button>
-                <button id="tab-button-browsing" class="tab-button" data-tab="browsing" role="tab">
-                    Startup and browsing
-                </button>
+                <button id="tab-button-tabs" class="tab-button" data-tab="tabs" role="tab">Tabs and startup</button>
                 <button id="tab-button-memory" class="tab-button" data-tab="memory" role="tab">Memory</button>
+                <button id="tab-button-mouse" class="tab-button" data-tab="mouse" role="tab">Mouse</button>
                 <button id="tab-button-privacy" class="tab-button" data-tab="privacy" role="tab">
                     Privacy and security
                 </button>
@@ -981,6 +1742,7 @@
                 <button id="tab-button-blocking" class="tab-button" data-tab="blocking" role="tab">
                     Content blocking
                 </button>
+                <button id="tab-button-languages" class="tab-button" data-tab="languages" role="tab">Languages</button>
                 <button id="tab-button-feedback" class="tab-button" data-tab="feedback" role="tab">Feedback</button>
                 <button id="tab-button-advanced" class="tab-button" data-tab="advanced" role="tab">Advanced</button>
             </div>
@@ -991,12 +1753,14 @@
                 Ladybird couldn’t save your settings, so changes last only until you quit.
             </p>
             <p id="search-empty" class="search-empty" hidden>No settings match this search.</p>
-            <div class="tab-panel active" id="tab-appearance" data-title="Appearance">
+            <div class="tab-panel active" id="tab-overview" data-title="All settings"><div class="category-index"></div></div>
+            <div class="tab-panel" hidden id="tab-appearance" data-title="Appearance">
                 <div class="card">
-                    <div class="card-body">
+                    <div class="card-body settings-group-grid">
+                        <h4 class="settings-group-heading">Theme and color</h4>
                         <div class="card-group inline-container">
-                            <span>Appearance</span>
-                            <div id="interface-theme" class="segmented" role="radiogroup" aria-label="Appearance">
+                            <span>Theme</span>
+                            <div id="interface-theme" class="segmented" role="radiogroup" aria-label="Theme">
                                 <label><input type="radio" name="interface-theme" value="system" />System</label>
                                 <label><input type="radio" name="interface-theme" value="light" />Light</label>
                                 <label><input type="radio" name="interface-theme" value="dark" />Dark</label>
@@ -1004,7 +1768,7 @@
                         </div>
                         <div class="card-group inline-container">
                             <span id="color-theme-title">
-                                Accent color
+                                Color theme
                                 <p class="description">The colors of tabs, toolbars, menus and highlights.</p>
                             </span>
                             <div
@@ -1043,12 +1807,23 @@
                                 <label class="color-swatch" title="Lavender" style="--swatch: #7563d4">
                                     <input type="radio" name="color-theme" value="lavender" aria-label="Lavender" />
                                 </label>
+                                <label class="color-swatch open-clank-swatch" title="Open Clank" style="--swatch: #c99500; position: relative; background: #191A1E">
+                                    <input type="radio" name="color-theme" value="open-clank" aria-label="Open Clank" />
+                                    <img src="resource://ladybird/icons/clanker-eye-gold.svg" alt="" aria-hidden="true" style="position: absolute; left: 15%; top: 15%; width: 70%; height: 70%; object-fit: contain" />
+                                </label>
                             </div>
                         </div>
                         <div class="card-group inline-container">
+                            <label for="reduced-emojis">
+                                Reduced emojis
+                                <p class="description">Reduce emoji decoration in browser chrome. Web-page text and explicitly chosen new-tab backgrounds are unchanged.</p>
+                            </label>
+                            <input id="reduced-emojis" type="checkbox" switch checked />
+                        </div>
+                        <div class="card-group inline-container">
                             <span>
-                                Websites
-                                <p id="website-color-scheme-description" class="description">
+                                Website appearance
+                                <p class="description">
                                     Whether websites are asked to show their light or dark design.
                                 </p>
                             </span>
@@ -1056,26 +1831,96 @@
                                 id="website-color-scheme"
                                 class="segmented"
                                 role="radiogroup"
-                                aria-label="Websites"
-                                aria-describedby="website-color-scheme-description"
+                                aria-label="Website appearance"
                             >
                                 <label><input type="radio" name="website-color-scheme" value="system" />System</label>
                                 <label><input type="radio" name="website-color-scheme" value="light" />Light</label>
                                 <label><input type="radio" name="website-color-scheme" value="dark" />Dark</label>
                             </div>
                         </div>
-                        <div class="card-group inline-container control-row">
-                            <label for="enable-force-dark">
-                                Force dark mode
-                                <p class="description">
-                                    Darken web pages that don’t provide a dark theme of their own.
-                                </p>
-                            </label>
-                            <div class="setting-controls">
-                                <input id="enable-force-dark" type="checkbox" switch />
-                                <button id="force-dark-settings" class="secondary-button row-action" hidden>
-                                    Overrides…
-                                </button>
+                        <h4 class="settings-group-heading">Browser-page backgrounds</h4>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="gold">
+                            <label for="new-tab-background-base-color">Base color<p class="description">Use theme surface to follow the current browser theme.</p></label>
+                            <div class="setting-controls new-tab-background-controls"><label for="new-tab-background-base-auto"><input id="new-tab-background-base-auto" type="checkbox" switch />Use theme surface</label><input id="new-tab-background-base-color" type="color" /></div>
+                        </div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="cyan">
+                            <label for="new-tab-background-enabled">Enable background pattern<p class="description">Use this pattern on browser pages. Website dark appearance can also use it on recolored pages.</p></label>
+                            <input id="new-tab-background-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="lime"><label for="new-tab-background-pattern">Pattern<p class="description">Emoji effects use bundled standard and Kitchen artwork; no catalog is downloaded.</p></label><select id="new-tab-background-pattern">
+                            <option value="none">None</option><option value="dots">Dots</option><option value="clanker-routefield">Route field</option><option value="clanker-kene-weave">Kene weave</option><option value="clanker-signal-weave">Signal weave</option><option value="clanker-lcars">LCARS</option><option value="clanker-gem-drift">Gem drift</option><option value="clanker-emoji-drift">Emoji drift</option><option value="clanker-matrix-rain">Matrix rain</option><option value="clanker-emoji-rain">Emoji rain</option><option value="clanker-blueprint">Blueprint</option><option value="synapse">Synapse</option><option value="rain">Rain</option><option value="constellations">Constellations</option><option value="perlin-flow">Perlin flow</option><option value="petals">Petals</option><option value="sparkles">Sparkles</option><option value="embers">Embers</option>
+                        </select></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="coral"><label for="new-tab-background-color">Pattern ink color<p class="description">Automatic uses the current theme-aware palette.</p></label><div class="setting-controls new-tab-background-controls"><label for="new-tab-background-auto-color"><input id="new-tab-background-auto-color" type="checkbox" switch />Automatic</label><input id="new-tab-background-color" type="color" /></div></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="pink"><label for="new-tab-background-intensity">Intensity gain<p class="description">100% is the tuned default intensity.</p></label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-intensity" type="range" min="0" max="1" step="0.01" /><output id="new-tab-background-intensity-value"></output></div></div>
+                        <div class="card-group inline-container new-tab-background-control" data-accent="gold"><label for="new-tab-background-size">Overall size gain<p class="description">100% is the tuned default scale.</p></label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-size" type="range" min="0.25" max="3" step="0.05" /><output id="new-tab-background-size-value"></output></div></div>
+                        <details id="new-tab-background-advanced-controls" class="new-tab-background-control new-tab-background-advanced">
+                            <summary>Advanced pattern controls</summary>
+                            <p class="description">Tune the selected pattern. Values stay saved when you switch patterns or close this section.</p>
+                            <div id="new-tab-background-control-list" class="new-tab-background-control-list"></div>
+                            <p id="new-tab-background-controls-empty" class="description hidden">This pattern has no additional controls.</p>
+                            <button id="new-tab-background-reset-controls" type="button">Reset selected pattern controls</button>
+                        </details>
+                        <div id="force-dark-background-shortcut">
+                            <div id="force-dark-background-control" class="card-group" data-filter-text="force dark website appearance use theme background pattern"></div>
+                        </div>
+                        <h4 class="settings-group-heading">Interface controls</h4>
+                        <details id="force-dark-controls" class="card-group force-dark-panel" data-filter-text="force dark website appearance themes colors fonts schedules compatibility sites profiles presets updates import export">
+                            <summary><span><strong>Website dark appearance</strong><span class="description">Choose how regular web pages are darkened and tune site exceptions.</span></span><span id="force-dark-summary-state" class="force-dark-summary-state">Loading…</span></summary>
+                            <div class="force-dark-content">
+                                <div class="card-group inline-container force-dark-master-row">
+                                    <label for="enable-force-dark">Force dark mode<p class="description">Apply the selected website appearance policy to eligible pages. Browser settings pages keep their native theme.</p></label>
+                                    <div class="setting-controls"><input id="enable-force-dark" type="checkbox" switch /><button id="force-dark-settings" class="secondary-button" hidden>Site overrides…</button></div>
+                                </div>
+                                <div id="force-dark-background-panel-slot"></div>
+                                <div id="force-dark-site-context" class="force-dark-site-context" hidden>
+                                    <strong>Configured for this site</strong><span id="force-dark-site-summary">Checking saved policy…</span>
+                                    <button id="force-dark-site-enabled" type="button" class="secondary-button">Add to enabled sites</button>
+                                    <button id="force-dark-site-disabled" type="button" class="secondary-button">Add to disabled sites</button>
+                                    <p class="description force-dark-export-help">Stylesheet export contains generated compatibility rules and supported font/custom CSS, not a full copy of the transformed page CSS. Native paint adjustments are not included.</p>
+                                </div>
+                                <div id="force-dark-controls-status" class="force-dark-status" role="status" aria-live="polite"></div>
+                                <div class="force-dark-actions">
+                                    <button id="force-dark-update-data" type="button" class="secondary-button">Check for compatibility updates</button>
+                                    <button id="force-dark-reset-options" type="button" class="secondary-button">Reset appearance options</button>
+                                    <button id="force-dark-reset-data" type="button" class="secondary-button">Restore bundled compatibility data</button>
+                                    <button id="force-dark-import" type="button" class="secondary-button">Import settings…</button>
+                                    <button id="force-dark-export" type="button" class="secondary-button">Export settings…</button>
+                                    <button id="force-dark-export-css" type="button" class="secondary-button" hidden>Export generated stylesheet…</button>
+                                    <input id="force-dark-import-file" type="file" accept="application/json,.json" hidden />
+                                </div>
+                                <div id="force-dark-site-evaluation" class="force-dark-site-evaluation" hidden>
+                                    <h4>Site policy preview</h4>
+                                    <p class="description">Configured/requested policy only; native dark detection may decide a page does not need the filter.</p>
+                                    <div class="force-dark-site-evaluation-result" id="force-dark-site-evaluation-result"></div>
+                                </div>
+                                <h4 class="settings-group-heading">Engine and theme</h4>
+                                <p class="description">Native appearance rules are attached before the first page paint; imports preserve upstream timing preferences without exposing a separate switch that has no native effect.</p>
+                                <div id="force-dark-theme-controls" class="force-dark-controls-grid"></div>
+                                <h4 class="settings-group-heading">Site lists and profiles</h4>
+                                <div id="force-dark-site-controls" class="force-dark-controls-grid"></div>
+                                <div class="force-dark-profile-editor">
+                                    <div class="force-dark-editor-heading"><strong>Named presets</strong><span class="description">Save the current theme and URL patterns as a reusable site preset.</span></div>
+                                    <div class="force-dark-inline-form"><input id="force-dark-preset-name" type="text" maxlength="128" placeholder="Preset name" /><textarea id="force-dark-preset-urls" rows="2" placeholder="One URL pattern per line"></textarea><button id="force-dark-save-preset" type="button" class="secondary-button">Save current theme</button></div>
+                                    <div id="force-dark-presets-list" class="force-dark-profile-list"></div>
+                                </div>
+                                <div class="force-dark-profile-editor">
+                                    <div class="force-dark-editor-heading"><strong>Site-specific themes</strong><span class="description">Create a site profile from the current theme or a named preset.</span></div>
+                                    <div class="force-dark-inline-form"><input id="force-dark-profile-url" type="text" maxlength="2048" placeholder="URL pattern or site URL" /><select id="force-dark-profile-preset"><option value="">Current theme</option></select><button id="force-dark-add-profile" type="button" class="secondary-button">Add site profile</button></div>
+                                    <div id="force-dark-profiles-list" class="force-dark-profile-list"></div>
+                                </div>
+                                <h4 class="settings-group-heading">Automation and compatibility</h4>
+                                <div id="force-dark-automation-controls" class="force-dark-controls-grid"></div>
+                                <h4 class="settings-group-heading">Developer controls</h4>
+                                <details id="force-dark-custom-css" class="force-dark-advanced">
+                                    <summary>Custom website stylesheet</summary>
+                                    <p class="description">Local CSS applied through the native appearance stylesheet path. Maximum 128 KiB. @import is rejected; write rules directly here. No auxiliary stylesheet fetches.</p>
+                                    <textarea id="force-dark-custom-stylesheet" rows="8" maxlength="131072" aria-label="Custom website stylesheet"></textarea>
+                                </details>
+                                <details id="force-dark-developer-fixes" class="force-dark-advanced">
+                                    <summary>Local compatibility rules</summary>
+                                    <p class="description">These bounded rules stay on this device. Native rendering does not fetch auxiliary CSS or send page URLs.</p>
+                                    <div id="force-dark-local-fixes" class="force-dark-local-fixes"></div>
+                                </details>
                             </div>
                         </div>
                         <div id="tab-layout-group" class="card-group">
@@ -1138,6 +1983,23 @@
                             <label for="show-menu-bar">Show system menu bar</label>
                             <input id="show-menu-bar" type="checkbox" switch />
                         </div>
+                        <div class="card-group inline-container"><label for="browser-ui-font-family">Browser interface font</label><select id="browser-ui-font-family"><option value="">System default</option></select></div>
+                        <div class="card-group inline-container"><label for="browser-ui-font-size">Browser interface text size</label><select id="browser-ui-font-size"><option value="">System default</option><option value="10">10 px</option><option value="11">11 px</option><option value="12">12 px</option><option value="13">13 px</option><option value="14">14 px</option><option value="15">15 px</option><option value="16">16 px</option><option value="17">17 px</option><option value="18">18 px</option><option value="19">19 px</option><option value="20">20 px</option><option value="21">21 px</option><option value="22">22 px</option><option value="23">23 px</option><option value="24">24 px</option></select></div>
+                        <div class="card-group inline-container"><label for="browser-ui-density">Interface density</label><select id="browser-ui-density"><option value="regular">Regular</option><option value="compact">Compact</option></select></div>
+                        <div class="card-group inline-container"><label for="chrome-roundness">Chrome roundness<p class="description">Adjust the corners of browser tabs, fields, and buttons.</p></label><div class="paired-setting-controls"><input id="chrome-roundness-range" type="range" min="0" max="100" step="1" aria-label="Chrome roundness slider" /><input id="chrome-roundness" type="number" min="0" max="100" step="1" /></div></div>
+                        <div class="card-group inline-container">
+                            <label for="low-motion">Low motion<p class="description">Stops browser-interface and tab-strip animations and keeps browser-page backgrounds static.</p></label>
+                            <input id="low-motion" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="brand-band-below-tabs">Place Open Clank color bar below tabs<p class="description">Turn off to place the color bar between the address toolbar and tabs.</p></label>
+                            <input id="brand-band-below-tabs" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="show-status-bar">Show status bar</label>
+                            <input id="show-status-bar" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container hidden" hidden><label for="compact-tab-titles">Use compact tab titles</label><input id="compact-tab-titles" type="checkbox" switch /></div>
                         <div class="card-group inline-container control-row hidden" id="window-decorations-group">
                             <label for="use-client-side-window-decorations">
                                 Use client-side window decorations
@@ -1156,7 +2018,14 @@
                                 <option value="onNewTabPage">Only on the new tab page</option>
                             </select>
                         </div>
-                        <div class="card-group inline-container control-row">
+                        <div class="card-group inline-container">
+                            <label for="bookmarks-bar-only-on-new-tab">
+                                Show bookmarks bar only on the new tab page
+                                <p class="description">Show the bookmarks bar on New Tab and hide it on other pages. This also turns on a hidden bar.</p>
+                            </label>
+                            <input id="bookmarks-bar-only-on-new-tab" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
                             <label for="default-zoom-level">Default page zoom</label>
                             <div class="setting-controls">
                                 <select id="default-zoom-level"></select>
@@ -1169,83 +2038,518 @@
                 </div>
             </div>
 
+            <div class="tab-panel" id="tab-mouse" data-title="Mouse">
+                <p class="description">Choose how mouse input works. Gesture mappings stay saved in every mode and run in Gestures or Combined mode.</p>
+                <section class="mouse-mode-card" aria-labelledby="mouse-mode-heading">
+                    <div><h3 id="mouse-mode-heading">Mouse input mode</h3><p class="description">Right-click behavior is controlled by the selected mode. Hold Shift with right-click to open the native menu.</p></div>
+                    <fieldset class="mouse-mode-options"><legend>Choose a mode</legend>
+                        <label><input type="radio" name="mouse-mode" value="native"><span><strong>Native</strong><small>Use the browser and page context menus.</small></span></label>
+                        <label><input type="radio" name="mouse-mode" value="gestures"><span><strong>Gestures</strong><small>Use saved mouse paths and button gestures.</small></span></label>
+                        <label><input type="radio" name="mouse-mode" value="radial"><span><strong>Radial</strong><small>Open a customizable shortcut menu with right-click.</small></span></label>
+                        <label><input type="radio" name="mouse-mode" value="combined"><span><strong>Combined</strong><small>Tap for the native menu; hold for Radial; move while holding for a gesture.</small></span></label>
+                    </fieldset>
+                    <label class="mouse-inline-control" id="mouse-quick-radial-row"><input id="mouse-quick-radial" type="checkbox" />In Radial mode, open the radial menu on a quick click</label>
+                    <p id="mouse-mode-help" class="description">Radial mode uses the quick-click option below. Combined mode uses a quick tap for the native menu, a stationary hold for Radial, and movement during the hold for a gesture. Shift + right-click always opens the native menu.</p>
+                    <div class="mouse-apply-row"><button id="mouse-mode-apply" type="button" class="primary-button" disabled>Apply Mouse settings</button><span class="description">Saves the selected mode and radial settings.</span></div>
+                    <p id="mouse-apply-status" class="description" role="status">Loading Mouse settings…</p>
+                    <p id="mouse-mode-status" class="description" role="status" aria-live="polite">Loading Mouse settings…</p>
+                    <p id="mouse-mode-note" class="description">Gesture mappings remain available below while another mode is selected.</p>
+                </section>
+                <section class="mouse-mode-card" id="mouse-radial-appearance" aria-labelledby="mouse-radial-appearance-heading">
+                    <div>
+                        <h3 id="mouse-radial-appearance-heading">Radial menu appearance</h3>
+                        <p class="description">
+                            Choose how the radial menu looks and behaves. The designer is still hidden for now; these
+                            are the settings worth choosing without it.
+                        </p>
+                    </div>
+                    <div id="mouse-radial-appearance-fields" class="mouse-fields"></div>
+                    <p class="description">
+                        Changes here are part of the same draft as the mode above — use
+                        <strong>Apply Mouse settings</strong> to save them.
+                    </p>
+                </section>
+                <p class="description">WARNING; RADIAL MENU BEST EDITED IN CODE FOR NOW. GUI WAS VERY UNSTABLE</p>
+                <section id="mouse-radial-editor" class="mouse-editor-card" aria-labelledby="mouse-radial-heading" hidden inert aria-hidden="true">
+                    <div class="mouse-section-heading"><div><h3 id="mouse-radial-heading">Radial menu designer</h3><p class="description">Edit a draft, inspect the preview, then Apply. Preview items never run browser commands.</p></div><span id="mouse-radial-status" class="mouse-status" role="status" aria-live="polite">Loading Mouse settings…</span></div>
+                    <div class="mouse-designer-layout">
+                        <section class="mouse-settings-pane" aria-label="Radial menu settings">
+                            <details id="mouse-controls-details" class="mouse-controls-details"><summary>View, motion, and advanced settings</summary>
+                                <div id="mouse-radial-fields" class="mouse-fields"></div>
+                                <details class="mouse-json-panel"><summary>Import or export complete configuration</summary>
+                                    <label for="mouse-json">Complete Mouse configuration JSON</label><textarea id="mouse-json" rows="8" spellcheck="false"></textarea>
+                                    <div class="mouse-action-row"><button id="mouse-export" type="button" class="secondary-button">Show draft JSON</button><button id="mouse-import" type="button" class="secondary-button">Import JSON to draft</button></div>
+                                </details>
+                            </details>
+                        </section>
+                        <section class="mouse-preview-pane" aria-label="Floating menu playground and shortcut editor">
+                            <div class="mouse-toolbar"><label for="mouse-preview-context">Sample context</label><select id="mouse-preview-context"><option value="page">Page background</option><option value="link">Link</option><option value="image">Image</option><option value="media">Media</option><option value="editable">Editable field</option><option value="selection">Selected text</option></select><label for="mouse-preview-anchor">Preview origin</label><select id="mouse-preview-anchor"><option value="center">Center</option><option value="left">Left edge</option><option value="right">Right edge</option><option value="top">Top edge</option><option value="bottom">Bottom edge</option><option value="top-left">Upper-left corner</option><option value="top-right">Upper-right corner</option><option value="bottom-left">Lower-left corner</option><option value="bottom-right">Lower-right corner</option></select></div>
+                            <p id="mouse-preview-breadcrumb" class="description">Preview · Page background · Top level</p>
+                            <div class="mouse-playground" id="mouse-playground" aria-label="Drag the radial menu over a sample to preview that context; no sample action is executed">
+                                <div class="mouse-sample-surface" aria-label="Offline context examples">
+                                    <div class="mouse-sample-page" data-mouse-sample-context="page"><span>Page background</span><small>Drag the menu here for page actions.</small></div>
+                                    <a class="mouse-sample-link" href="#mouse-preview-link" data-mouse-sample-context="link">Sample link</a>
+                                    <div class="mouse-sample-image" data-mouse-sample-context="image" role="img" aria-label="Offline illustrative image context sample">
+                                        <svg viewBox="0 0 280 150" aria-hidden="true"><rect width="280" height="150" fill="#c7e3ec"/><circle cx="218" cy="36" r="18" fill="#f3ce7a"/><path d="M0 108 65 48l58 59 40-42 78 73H0Z" fill="#6f9a79"/><path d="m118 106 45-41 78 73h-129Z" fill="#54788c"/><path d="M0 123c40-18 76 10 116-2s81-9 164 5v24H0Z" fill="#789c6b"/></svg>
+                                        <span>Offline image illustration</span>
+                                    </div>
+                                    <div class="mouse-sample-selection" data-mouse-sample-context="selection"><mark>Highlighted text</mark></div>
+                                    <button type="button" class="mouse-sample-media" data-mouse-sample-context="media">Muted media sample · no network</button>
+                                    <label class="mouse-sample-editable" data-mouse-sample-context="editable">Editable field <input type="text" value="Type in this example field" aria-label="Example website field" /></label>
+                                </div>
+                                <div class="mouse-floating-menu" id="mouse-floating-menu" aria-label="Floating radial menu preview">
+                                    <button id="mouse-preview-drag-handle" class="mouse-preview-drag-handle" type="button" aria-label="Drag the preview menu to a sample context; arrow keys also move it" title="Drag over a sample to change context; use arrow keys for small moves">Move preview</button>
+                                    <div class="mouse-preview-frame">
+                                        <svg id="mouse-radial-preview" viewBox="0 0 520 390" role="group" aria-label="Non-executing radial menu preview"></svg>
+                                    </div>
+                                </div>
+                            </div>
+                            <p class="description">Drag the menu by its handle over the page, link, photo, selected text, media, or editable sample. It stays parked while you edit. The preview never runs commands or opens links. New shortcuts use the selected sample context; choose All contexts in the inspector for every context.</p>
+                            <p id="mouse-preview-flow-note" class="description" role="status">Flow preview shows the actions that fit around the parked menu. The tree keeps every entry available for editing.</p>
+                            <details id="mouse-add-menu" class="mouse-add-entry mouse-quick-add">
+                                <summary>Add</summary>
+                                <label for="mouse-add-command-select">Browser command</label><select id="mouse-add-command-select"></select><button id="mouse-add-command" class="secondary-button" type="button">Add command to selected context</button>
+                                <button id="mouse-add-folder" class="secondary-button" type="button">Add folder to selected context</button>
+                                <label for="mouse-new-url-label">URL shortcut label</label><input id="mouse-new-url-label" maxlength="80" placeholder="Open project site" />
+                                <label for="mouse-new-url">URL (http, https, or about)</label><input id="mouse-new-url" maxlength="2048" inputmode="url" placeholder="https://example.com" />
+                                <label class="mouse-inline-control"><input id="mouse-new-url-background" type="checkbox" />Open in a background tab (off opens a foreground tab)</label><button id="mouse-add-url" class="secondary-button" type="button">Add URL shortcut</button>
+                                <p id="mouse-command-catalog-status" class="description" role="status">Waiting for browser commands…</p>
+                            </details>
+                            <details id="mouse-library-details" class="mouse-library-details">
+                                <summary>Browse shortcuts and edit an item</summary>
+                                <div class="mouse-entry-layout">
+                                <section class="mouse-entry-list-pane" aria-labelledby="mouse-entry-list-heading">
+                                    <div class="mouse-section-heading"><h4 id="mouse-entry-list-heading">Shortcut tree</h4><button id="mouse-preview-back" class="secondary-button" type="button" disabled>Back to parent</button></div>
+                                    <ol id="mouse-entry-tree" class="mouse-entry-tree" role="tree" aria-label="Radial shortcut tree"></ol>
+                                </section>
+                                <section id="mouse-entry-inspector" class="mouse-inspector-pane" aria-labelledby="mouse-inspector-heading">
+                                    <h4 id="mouse-inspector-heading">Selected item</h4><p id="mouse-entry-kind-label" class="description">No item selected</p>
+                                    <p id="mouse-entry-empty" class="description">Select an item in the tree or preview to edit it.</p>
+                                    <div id="mouse-entry-fields" hidden>
+                                        <label class="mouse-inspector-field" for="mouse-entry-label">Label</label><input class="mouse-inspector-field" id="mouse-entry-label" maxlength="80" />
+                                        <div class="mouse-inspector-field"><label for="mouse-entry-command">Browser command</label><select id="mouse-entry-command"></select></div>
+                                        <div class="mouse-inspector-field"><label for="mouse-entry-url">URL</label><input id="mouse-entry-url" maxlength="2048" inputmode="url" /></div>
+                                        <label class="mouse-inline-control mouse-inspector-field" for="mouse-entry-background"><input id="mouse-entry-background" type="checkbox" />Open in a background tab (off opens a foreground tab)</label>
+                                        <fieldset id="mouse-entry-contexts" class="mouse-contexts mouse-inspector-field"><legend>Sample contexts</legend></fieldset>
+                                        <div class="mouse-inspector-field"><label for="mouse-entry-target-folder">Move to folder</label><select id="mouse-entry-target-folder"></select><button id="mouse-entry-move-to-folder" type="button" class="secondary-button">Move item</button></div>
+                                        <p id="mouse-entry-unavailable" class="mouse-warning" hidden>This saved command is unavailable in the current browser command catalog. Its stable ID is preserved; it will not execute.</p>
+                                        <div class="mouse-action-row"><button id="mouse-entry-move-up" type="button" class="secondary-button">Move up</button><button id="mouse-entry-move-down" type="button" class="secondary-button">Move down</button><button id="mouse-entry-open-folder" type="button" class="secondary-button">Edit folder</button><button id="mouse-entry-delete" type="button" class="secondary-button">Remove</button></div>
+                                    </div>
+                                </section>
+                                </div>
+                            </details>
+                            <details class="mouse-presets"><summary>More: presets, reset, import and export</summary><p class="description">Presets change actual motion values and keep your shortcut tree. Reset tuning restores the built-in layout and motion values while keeping shortcuts and mode.</p><div class="mouse-action-row"><button id="mouse-preset-snappy" type="button" class="secondary-button">Snappy</button><button id="mouse-preset-bouncy" type="button" class="secondary-button">Bouncy</button><button id="mouse-preset-floaty" type="button" class="secondary-button">Floaty</button><button id="mouse-reset-tuning" type="button" class="secondary-button">Reset tuning</button><button id="mouse-reset-defaults" type="button" class="secondary-button">Restore all defaults…</button></div></details>
+                            <div class="mouse-apply-row"><button id="mouse-apply" type="button" class="primary-button" disabled>Apply Mouse settings</button><span class="description">Changes stay local until you Apply.</span></div>
+                        </section>
+                    </div>
+                </section>
+                <dialog id="mouse-delete-dialog" class="mouse-delete-dialog"><form method="dialog"><h3>Remove shortcut?</h3><p id="mouse-delete-entry-description"></p><div class="mouse-action-row"><button id="mouse-delete-cancel" type="button" class="secondary-button">Keep item</button><button id="mouse-delete-confirm" type="button" class="danger-button">Remove from draft</button></div></form></dialog>
+                <dialog id="mouse-reset-dialog" class="mouse-delete-dialog"><form method="dialog"><h3>Restore all Mouse defaults?</h3><p>This replaces the Mouse draft with the built-in Gestures mode, radial values, and shortcut tree. Nothing is saved until you select Apply.</p><div class="mouse-action-row"><button id="mouse-reset-cancel" type="button" class="secondary-button">Cancel</button><button id="mouse-reset-confirm" type="button" class="danger-button">Restore draft defaults</button></div></form></dialog>
+                <section class="gesture-settings-section"><div class="gesture-section-heading"><div><h3>Gesture mappings</h3><p class="description">Mappings stay available in all modes. Choose one to preview, edit, or draw its path.</p></div></div>
+                <div class="gesture-editor-layout">
+                    <section class="gesture-card gesture-command-card" aria-labelledby="gesture-mappings-title">
+                        <div class="gesture-section-heading">
+                            <h3 id="gesture-mappings-title">Defined gestures</h3>
+                            <div class="gesture-list-actions"><button id="gesture-add-binding" class="secondary-button gesture-icon-button" type="button" aria-label="Add gesture" title="Add gesture">+</button><button id="gesture-mapping-remove" class="secondary-button gesture-icon-button" type="button" aria-label="Remove selected gesture" title="Remove selected gesture" disabled>−</button></div>
+                        </div>
+                        <div id="gesture-binding-list" role="listbox" aria-label="Defined gesture mappings"></div>
+                        <button id="gesture-restore-mappings" class="secondary-button" type="button">Restore defaults</button>
+                    </section>
+
+                    <section class="gesture-card gesture-workbench" aria-labelledby="gesture-workbench-title">
+                        <div class="gesture-section-heading"><div><h3 id="gesture-workbench-title">Selected gesture</h3><p id="gesture-command-detail" class="description">Select a mapping or add a gesture.</p></div><button id="gesture-record-open" class="secondary-button" type="button" disabled>Edit path</button></div>
+                        <div class="gesture-selected-command"><label for="gesture-binding-command">Command</label><select id="gesture-binding-command"></select></div>
+                        <div id="gesture-selected-mapping" class="gesture-selected-mapping">
+                            <p id="gesture-preview-description" class="description">Choose a mapping to preview its path.</p>
+                            <ol id="gesture-preview-path" class="gesture-path-preview" aria-label="Gesture path" hidden></ol>
+                        </div>
+                        <details id="gesture-mapping-options" class="gesture-mapping-options">
+                            <summary>Mapping options · type and link context</summary>
+                            <div class="gesture-mapping-fields">
+                                <label for="gesture-binding-trigger">Gesture type</label>
+                                <select id="gesture-binding-trigger">
+                                    <option value="stroke">Direction path</option>
+                                    <option value="rocker">Button rocker</option>
+                                    <option value="wheel">Mouse wheel</option>
+                                </select>
+                                <label for="gesture-binding-sequence">Direction or button order</label>
+                                <select id="gesture-binding-sequence" hidden></select>
+                                <label class="inline-container" for="gesture-binding-over-link">
+                                    <span>Apply when starting over a link</span>
+                                    <input id="gesture-binding-over-link" type="checkbox" />
+                                </label>
+                            </div>
+                        </details>
+                        <div class="gesture-recorder" aria-labelledby="gesture-recorder-title">
+                            <div class="gesture-section-heading"><div><h4 id="gesture-recorder-title">Path preview and drawing area</h4><p class="description">Select Edit path or add a mapping, then drag here. Commands never run while editing.</p></div></div>
+                            <div id="gesture-record-pad" tabindex="0" role="group" aria-label="Gesture path preview and recording pad. Start recording, then drag with the left mouse button. Press Escape to cancel.">
+                                <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true"><polyline id="gesture-live-trail" points="" /></svg>
+                                <span id="gesture-record-hint">Select a stroke mapping to preview or edit its path</span>
+                            </div>
+                            <div class="gesture-recorder-footer"><p id="gesture-record-preview" role="status" aria-live="polite">Select a stroke gesture to preview its path.</p><div class="button-container"><button id="gesture-record-cancel" class="secondary-button" type="button" disabled>Cancel</button><button id="gesture-record-save" class="primary-button" type="button" disabled>Use this path</button></div></div>
+                        </div>
+                    </section>
+                </div>
+                <dialog id="gesture-command-picker" class="gesture-command-picker" aria-labelledby="gesture-command-title">
+                    <div class="dialog-header"><h2 id="gesture-command-title">Add a gesture</h2><button id="gesture-command-picker-close" class="secondary-button" type="button">Cancel</button></div>
+                    <div class="dialog-body"><p class="description">Search for a command. Choosing one starts path recording immediately.</p><label for="gesture-command-search">Search commands</label><input id="gesture-command-search" type="search" autocomplete="off" placeholder="Find an action" /><p id="gesture-command-status" class="description" role="status" aria-live="polite">Loading available commands…</p><div id="gesture-command-list" class="gesture-command-list" role="listbox" aria-label="Available browser commands"></div></div>
+                </dialog>
+
+                <details class="gesture-options" id="gesture-advanced">
+                    <summary>Gesture behavior, wheel mappings, and import/export</summary>
+                    <div class="gesture-settings-grid">
+                        <section class="gesture-card" aria-labelledby="gesture-main-title">
+                            <h3 id="gesture-main-title">Gesture behavior</h3>
+                            <div class="card-group inline-container">
+                                <label for="gesture-enabled">Enable gestures</label>
+                                <input id="gesture-enabled" type="checkbox" switch />
+                            </div>
+                            <div class="card-group inline-container">
+                                <label for="gesture-right-enabled">Right-button strokes</label>
+                                <input id="gesture-right-enabled" type="checkbox" switch />
+                            </div>
+                            <p class="description">Hold the right button, draw a path, then release to run the selected command.</p>
+                            <div class="card-group inline-container">
+                                <label for="gesture-alt-left-enabled">Allow Alt + left-button strokes</label>
+                                <input id="gesture-alt-left-enabled" type="checkbox" switch />
+                            </div>
+                            <div class="card-group inline-container">
+                                <label for="gesture-rocker-enabled">Allow rocker gestures</label>
+                                <input id="gesture-rocker-enabled" type="checkbox" switch />
+                            </div>
+                            <div class="card-group">
+                                <h4>Rocker commands</h4>
+                                <label for="gesture-rocker-left-command">Right button, then left button</label>
+                                <select id="gesture-rocker-left-command"></select>
+                                <label for="gesture-rocker-right-command">Left button, then right button</label>
+                                <select id="gesture-rocker-right-command"></select>
+                            </div>
+                            <div class="card-group">
+                                <label for="gesture-threshold-slider">Gesture sensitivity <span id="gesture-threshold-value">20</span> logical pixels</label>
+                                <div class="gesture-range-row">
+                                    <input id="gesture-threshold-slider" type="range" min="1" max="256" step="1" aria-label="Gesture movement sensitivity" />
+                                    <input id="gesture-threshold" type="number" min="1" max="256" step="1" aria-label="Gesture sensitivity in logical pixels" />
+                                </div>
+                            </div>
+                            <div class="card-group">
+                                <label for="gesture-timeout">Maximum gesture duration (milliseconds)</label>
+                                <input id="gesture-timeout" type="number" min="1" max="10000" step="1" />
+                            </div>
+                        </section>
+                        <section class="gesture-card" aria-labelledby="gesture-options-title">
+                            <h3 id="gesture-options-title">Wheel mappings and backup</h3>
+                            <div class="card-group">
+                                <h4>Wheel mappings</h4>
+                                <div id="gesture-wheel-list" role="group" aria-label="Advanced wheel mappings"></div>
+                                <button id="gesture-add-wheel-binding" class="secondary-button" type="button">Add wheel mapping</button>
+                            </div>
+                            <div class="card-group">
+                                <label for="gesture-json">Import or export gesture settings JSON</label>
+                                <textarea id="gesture-json" rows="8" spellcheck="false" aria-describedby="gesture-json-help"></textarea>
+                                <p id="gesture-json-help" class="description">Paste JSON to import. Export fills this field; copy it to save a file. Imports are limited to 64 KiB.</p>
+                                <div class="button-container">
+                                    <input id="gesture-import-file" type="file" accept="application/json,.json" class="visually-hidden" aria-label="Choose gesture settings JSON file" />
+                                    <button id="gesture-select-file" class="secondary-button" type="button">Choose JSON file</button>
+                                    <button id="gesture-import" class="secondary-button" type="button">Import JSON</button>
+                                    <button id="gesture-export" class="secondary-button" type="button">Export JSON</button>
+                                </div>
+                            </div>
+                            <div class="button-container">
+                                <button id="gesture-reset-all" class="secondary-button" type="button">Reset all Mouse settings</button>
+                            </div>
+                        </section>
+                    </div>
+                </details>
+                <div class="button-container">
+                    <button id="gesture-apply" class="primary-button" type="button" disabled>Apply</button>
+                </div>
+                <p id="gesture-status" role="status" aria-live="polite"></p>
+                </section>
+            </div>
+
+            <dialog id="gesture-reset-dialog" aria-labelledby="gesture-reset-title">
+                <div class="dialog-header">
+                    <h2 id="gesture-reset-title">Reset all Mouse settings?</h2>
+                    <button id="gesture-reset-cancel" class="secondary-button" type="button">Cancel</button>
+                </div>
+                <div class="dialog-body">
+                    <p>This restores the built-in mappings, sensitivity, rocker and button options. Your current values remain until you select Apply.</p>
+                    <div class="dialog-controls">
+                        <button id="gesture-reset-confirm" class="primary-button" type="button">Restore defaults</button>
+                    </div>
+                </div>
+            </dialog>
+
             <div class="tab-panel" id="tab-search" data-title="Search">
                 <div class="card">
                     <div class="card-body">
+                        <section class="search-engine-defaults" aria-label="Search engine choices">
+                            <div class="search-engine-choice"><label for="search-engine">Default search engine</label><select id="search-engine" aria-label="Default search engine"></select></div>
+                            <div class="search-engine-choice"><label for="search-private-engine">Private window</label><select id="search-private-engine"></select></div>
+                            <div class="search-engine-choice"><label for="search-image-engine">Image search</label><select id="search-image-engine"></select></div>
+                        </section>
+                        <section id="search-dialog" class="search-workbench" aria-labelledby="search-workbench-title">
+                            <header class="search-workbench-heading"><div><h3 id="search-workbench-title">Search engines</h3><p class="description">Select an engine to inspect or edit it. Built-in engines can be switched off or removed; Remove can be undone with Restore defaults.</p></div><button id="search-settings" class="secondary-button" type="button">Focus engine filter</button></header>
+                            <div class="search-workbench-toolbar"><label class="search-workbench-filter" for="search-list-filter">Filter engines<input id="search-list-filter" type="search" placeholder="Name, nickname, or URL" autocomplete="off" /></label><div class="search-workbench-actions"><button id="search-export" class="secondary-button" type="button">Export</button><button id="search-reset" class="secondary-button" type="button">Restore defaults…</button></div></div>
+                            <div class="search-workbench-grid">
+                                <section class="search-engine-list-pane" aria-label="Search engine list">
+                                    <div id="search-list" class="search-engine-list" role="list" aria-label="Search engines"></div>
+                                    <div class="search-engine-list-actions" aria-label="Selected search engine actions">
+                                        <button id="search-custom-new" class="primary-button" type="button">Add engine</button>
+                                        <button id="search-engine-remove-selected" class="secondary-button" type="button" disabled>Remove</button>
+                                        <button id="search-engine-move-up" class="secondary-button" type="button" disabled aria-label="Move selected custom engine up">↑</button>
+                                        <button id="search-engine-move-down" class="secondary-button" type="button" disabled aria-label="Move selected custom engine down">↓</button>
+                                    </div>
+                                    <p id="search-list-action-status" class="description" role="status" aria-live="polite"></p>
+                                </section>
+                                <section class="search-engine-detail-pane" aria-label="Selected search engine details">
+                                    <div class="search-engine-detail-heading"><h4>Engine details</h4><p class="description">Select an engine to edit its saved definition. GET, POST form fields, suggestions, and image-search actions are supported.</p></div>
+                                    <form id="search-engine-edit-form" class="search-engine-edit-form" autocomplete="off">
+                                        <label class="search-engine-enabled"><input id="search-custom-enabled" type="checkbox" checked /> Use this engine</label>
+                                        <div class="search-field-grid">
+                                            <div class="form-group"><label for="search-custom-name">Name</label><input id="search-custom-name" type="text" placeholder="Example" /></div>
+                                            <div class="form-group"><label for="search-custom-nickname">Nickname</label><input id="search-custom-nickname" type="text" placeholder="example" /></div>
+                                            <div class="form-group"><label for="search-custom-method">Search method</label><select id="search-custom-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
+                                            <div class="form-group"><label for="search-custom-url">Search URL or POST action<p class="description">GET: use %s (encoded) or %S (raw). POST: use an HTTP(S) action URL.</p></label><input id="search-custom-url" type="url" placeholder="https://example.com/search?q=%s" /></div>
+                                            <div class="form-group" id="search-custom-post-group" hidden><label for="search-custom-post-parameters">POST form fields<p class="description">One name=value pair per line. Use {{searchTerms}} in values.</p></label><textarea id="search-custom-post-parameters" rows="4" spellcheck="false"></textarea></div>
+                                            <div class="form-group"><label for="search-custom-suggestions-url">Suggestions URL (optional)<p class="description">Use %s for the query. Supported responses: OpenSearch JSON, DuckDuckGo, or Yahoo.</p></label><input id="search-custom-suggestions-url" type="url" placeholder="https://example.com/suggest?q=%s" /></div>
+                                            <div class="form-group"><label for="search-custom-image-url">Image search URL (optional)<p class="description">Use {{imageUrl}} or {{imageDataBase64}}. GET encodes {{imageUrl}} as one URL component; POST encodes it as a form value.</p></label><input id="search-custom-image-url" type="url" placeholder="https://example.com/image?q={{imageUrl}}" /></div>
+                                            <div class="form-group"><label for="search-custom-image-method">Image method</label><select id="search-custom-image-method"><option value="get">GET URL</option><option value="post-form">POST form</option></select></div>
+                                            <div class="form-group" id="search-custom-image-post-group" hidden><label for="search-custom-image-parameters">Image POST fields<p class="description">One name=value pair per line. Use {{imageUrl}} or {{imageDataBase64}}.</p></label><textarea id="search-custom-image-parameters" rows="4" spellcheck="false"></textarea></div>
+                                        </div>
+                                        <p id="search-edit-status" class="description" role="status" aria-live="polite" hidden></p>
+                                        <div class="search-editor-actions"><button id="search-custom-cancel" class="secondary-button" type="button">Discard edits</button><button id="search-custom-add" class="primary-button" type="button">Add engine</button></div>
+                                    </form>
+                                </section>
+                            </div>
+                        </section>
+                        <details class="search-behavior-settings"><summary>Search behavior and suggestions</summary>
+                        <div class="card-group inline-container"><label for="search-address-enabled">Search in the address field</label><input id="search-address-enabled" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-address-suggestions">Search suggestions in the address field<p id="search-address-suggestions-description" class="description"></p></label><input id="search-address-suggestions" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-direct-site-suggestions">Direct site suggestions<p class="description">Match saved bookmark titles and addresses on this device. Remote suggestions follow the separate setting above.</p></label><input id="search-direct-site-suggestions" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-field-enabled">Show a separate search field</label><input id="search-field-enabled" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-field-button">Show the search field as a button</label><input id="search-field-button" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-field-suggestions">Suggestions in the search field<p id="search-field-suggestions-description" class="description"></p></label><input id="search-field-suggestions" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-suggestions-nickname">Only fetch suggestions after an engine nickname<p class="description">Type @nickname followed by a space and your query. This limits what is sent to the suggestion service.</p></label><input id="search-suggestions-nickname" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-show-nickname">Show engine nicknames in suggestions</label><input id="search-show-nickname" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-always-new-tab">Always search in a new tab</label><input id="search-always-new-tab" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-show-icon">Show a local search icon beside the search button</label><input id="search-show-icon" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-dashboard-field">Show search on the dashboard</label><input id="search-dashboard-field" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-keep-last-engine">Keep the last selected search engine</label><input id="search-keep-last-engine" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-retain-text">Keep typed text after searching</label><input id="search-retain-text" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="search-selection-background">Search selected text in the background</label><input id="search-selection-background" type="checkbox" switch /></div>
                         <div class="list-section">
-                            <div class="list-heading">
-                                <span id="search-engine-title">Search engine</span>
-                            </div>
-                            <div
-                                id="search-engine"
-                                class="boxed-list"
-                                role="radiogroup"
-                                aria-labelledby="search-engine-title"
-                            ></div>
-                            <div class="list-footer">
-                                <button id="search-settings" class="link-button">Custom search engines…</button>
-                            </div>
+                            <div class="list-heading"><span>Local search shortcuts</span></div>
+                            <p class="description">Type a shortcut and a query to search bookmarks, history, or tabs without sending the query to a search service.</p>
+                            <div class="card-group inline-container"><label for="search-bookmarks-shortcut-enabled">Search bookmarks</label><label for="search-bookmarks-shortcut-nickname">Nickname</label><input id="search-bookmarks-shortcut-nickname" type="text" maxlength="32" aria-label="Bookmarks shortcut nickname" /><input id="search-bookmarks-shortcut-enabled" type="checkbox" switch /></div>
+                            <div class="card-group inline-container"><label for="search-history-shortcut-enabled">Search history</label><label for="search-history-shortcut-nickname">Nickname</label><input id="search-history-shortcut-nickname" type="text" maxlength="32" aria-label="History shortcut nickname" /><input id="search-history-shortcut-enabled" type="checkbox" switch /></div>
+                            <div class="card-group inline-container"><label for="search-tabs-shortcut-enabled">Search this window’s tabs</label><label for="search-tabs-shortcut-nickname">Nickname</label><input id="search-tabs-shortcut-nickname" type="text" maxlength="32" aria-label="Tabs shortcut nickname" /><input id="search-tabs-shortcut-enabled" type="checkbox" switch /></div>
+                            <p id="search-shortcut-status" class="description" role="status" hidden></p>
                         </div>
-                        <div class="card-group inline-container control-row search-suggestions-row">
-                            <label for="search-suggestions-enabled">
-                                Show search suggestions
-                                <p id="search-suggestions-description" class="description"></p>
-                            </label>
-                            <input
-                                id="search-suggestions-enabled"
-                                type="checkbox"
-                                switch
-                                aria-describedby="search-suggestions-description"
-                            />
-                        </div>
+                        </details>
                     </div>
                 </div>
             </div>
 
-            <div class="tab-panel" id="tab-browsing" data-title="Startup and browsing">
+            <div class="tab-panel" id="tab-tabs" data-title="Tabs and startup">
+                <h3 class="card-title">Tabs and tab strip</h3>
+                <div class="card"><div class="card-body">
+                        <div id="tab-layout-group" class="card-group inline-container">
+                            <label for="tab-bar-position">Tab bar position<p class="description">The tab strip can sit at the top, bottom, or either side. Unified puts navigation controls in the side panel.</p></label>
+                            <select id="tab-bar-position">
+                                <option value="top">Top</option><option value="bottom">Bottom</option><option value="left">Left</option><option value="right">Right</option><option value="unified">Unified side panel</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tabs-on-top">Put tabs back on top</label>
+                            <input id="tabs-on-top" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-inline-address-editing">Edit tab addresses in the tab strip (experimental)<p class="description">Double-click a tab to edit its address. A normal single-click selects it. Rename Tab stays in the context menu.</p></label>
+                            <input id="tab-inline-address-editing" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container hidden" id="vertical-tabs-expand-row">
+                            <label for="vertical-tabs-expand-on-hover">Expand the side tabs on hover when collapsed</label>
+                            <input id="vertical-tabs-expand-on-hover" type="checkbox" switch />
+                        </div>
+                        <h4>Tab strip</h4>
+                        <div class="card-group inline-container">
+                            <label for="show-tab-close-button">Show close buttons</label>
+                            <input id="show-tab-close-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-close-button-policy">Show close button</label>
+                            <select id="tab-close-button-policy">
+                                <option value="selected-or-hover">On the selected or hovered tab</option>
+                                <option value="always">On every tab</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-close-button-side">Close button side</label>
+                            <select id="tab-close-button-side"><option value="right">Right</option><option value="left">Left</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="align-next-close-button">Keep the next tab close button in the same position</label>
+                            <input id="align-next-close-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="remove-tab-spacing-maximized">Remove spacing between tabs when maximized</label>
+                            <input id="remove-tab-spacing-maximized" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-overflow-mode">When tabs do not fit</label>
+                            <select id="tab-overflow-mode"><option value="shrink-then-scroll">Shrink, then scroll</option><option value="fixed-width-scroll">Keep width and scroll</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="active-tab-minimum-width">Minimum active tab width</label>
+                            <div class="paired-setting-controls"><input id="active-tab-minimum-width-range" type="range" min="60" max="480" step="1" aria-label="Minimum active tab width slider" /><input id="active-tab-minimum-width" type="number" min="60" max="480" step="1" /></div>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="horizontal-tab-alignment">Horizontal tab alignment</label>
+                            <select id="horizontal-tab-alignment"><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="limit-tab-width">Limit horizontal tab width<p class="description">Turn off to let tabs fill available space. The active tab can expand up to 300 px for its title.</p></label>
+                            <input id="limit-tab-width" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="maximum-tab-width">Maximum tab width (px)</label>
+                            <div class="paired-setting-controls"><input id="maximum-tab-width-range" type="range" min="72" max="1200" step="1" aria-label="Maximum tab width slider" /><input id="maximum-tab-width" type="number" min="72" max="1200" step="1" /></div>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="compact-tab-style">Use compact tabs</label>
+                            <input id="compact-tab-style" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="stacking-enabled">Allow tab stacks</label>
+                            <input id="stacking-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tiling-enabled">Drag and Drop Tiling<p class="description">Drag a tab onto a page or pane to open it in split view.</p></label>
+                            <input id="tiling-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="stacking-drop-delay">Stack tabs after hovering for (ms)</label>
+                            <div class="paired-setting-controls"><input id="stacking-drop-delay-range" type="range" min="100" max="2000" step="50" aria-label="Stack tabs after hovering delay slider" /><input id="stacking-drop-delay" type="number" min="100" max="2000" step="50" /></div>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="auto-open-stack-editor">Open the stack name editor for a new foreground stack<p class="description">Background stacks do not open a dialog.</p></label>
+                            <input id="auto-open-stack-editor" type="checkbox" switch />
+                        </div>
+                        <hr />
+                        <h4>Opening and closing tabs</h4>
+                        <div class="card-group inline-container">
+                            <label for="open-new-tabs-in-current-stack">Open related tabs in the current stack</label>
+                            <input id="open-new-tabs-in-current-stack" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="new-tab-position">Position for new tabs</label>
+                            <select id="new-tab-position"><option value="after-related">After the related tab</option><option value="after-active">After the active tab</option><option value="last">At the end</option><option value="stack-related">At the end of the current stack</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="duplicate-tab-position">Position for duplicates</label>
+                            <select id="duplicate-tab-position"><option value="next-to-original">Next to the original</option><option value="last">At the end</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="open-links-in-background">Open links in background</label>
+                            <input id="open-links-in-background" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="focus-page-on-new-tab">Focus the page when a new tab opens</label>
+                            <input id="focus-page-on-new-tab" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="activate-related-tab-on-close">Activate a related tab when closing</label>
+                            <input id="activate-related-tab-on-close" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="minimize-active-tab">Clicking the active tab switches to the previous tab</label>
+                            <input id="minimize-active-tab" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="close-tab-activation-policy">Otherwise select</label>
+                            <select id="close-tab-activation-policy"><option value="right-in-tab-order">The tab to the right</option><option value="recently-used">The most recently used tab</option><option value="left-in-tab-order">The tab to the left</option></select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="keep-window-open-on-last-tab">Keep the window open after closing its last tab</label>
+                            <input id="keep-window-open-on-last-tab" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="confirm-close-tabs">Confirm when closing many tabs</label>
+                            <input id="confirm-close-tabs" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="confirm-close-tab-threshold">Ask when closing this many tabs</label>
+                            <input id="confirm-close-tab-threshold" type="number" min="1" max="9999" step="1" />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="leaf-double-click-action">Double-click a tab stack leaf to</label>
+                            <select id="leaf-double-click-action"><option value="rename">Rename it</option><option value="close">Close it</option><option value="ignore">Do nothing</option></select>
+                        </div>
+                        <h4>Tab state</h4>
+                        <div class="card-group inline-container"><label for="dim-hibernated-tabs">Dim hibernated tabs</label><input id="dim-hibernated-tabs" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-selection-enabled">Allow multi-selection in the tab strip</label><input id="tab-selection-enabled" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="include-active-tab-in-initial-selection">Include the active tab when selecting its group</label><input id="include-active-tab-in-initial-selection" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-load-progress-mode">Page loading indicator<p class="description">Shows loading activity, not a completion percentage.</p></label><select id="tab-load-progress-mode"><option value="favicon-spinner">Favicon spinner</option><option value="progress-bar">Indeterminate bar</option><option value="favicon-progress">Favicon ring</option><option value="none">None</option></select></div>
+                        <div class="card-group inline-container"><label for="show-tab-preview-popup">Show tab preview popup on hover<p class="description">Shows the hovered tab title, address, and a page thumbnail when available. Sleeping tabs are not opened.</p></label><input id="show-tab-preview-popup" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="show-tab-thumbnails">Show inline tab thumbnails<p class="description">Adds a preview beside the hovered tab in the visible strip. Sleeping tabs remain asleep.</p></label><input id="show-tab-thumbnails" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-thumbnail-height">Inline thumbnail height (px)</label><input id="tab-thumbnail-height" type="number" min="24" max="48" step="2" /></div>
+                        <div class="card-group inline-container"><label for="show-tab-cycler">Show the tab cycler while switching<p class="description">Hold Ctrl+Tab to open it; release Ctrl to switch or press Escape to cancel.</p></label><input id="show-tab-cycler" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="tab-cycle-order">Cycle tabs in</label><select id="tab-cycle-order"><option value="tab-order">Tab strip order</option><option value="recently-used">Recently used order</option></select></div>
+                        <div class="card-group inline-container"><label for="cycler-presentation">Tab cycler preview</label><select id="cycler-presentation"><option value="list">List</option><option value="thumbnails">List and selected-tab thumbnail</option></select></div>
+                        <div class="card-group inline-container"><label for="show-tab-memory-usage">Show memory estimates in previews<p class="description">Estimates include shared processes and say how many other tabs share them.</p></label><input id="show-tab-memory-usage" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="inactive-tab-days">Treat tabs as inactive after (days)<p class="description">The cycler can filter to tabs older than this without loading them.</p></label><input id="inactive-tab-days" type="number" min="1" max="3650" step="1" value="30" /></div>
+                        <div class="card-group inline-container"><label for="switch-tabs-by-scrolling">Switch tabs when scrolling over the tab strip<p class="description">Hover over the strip to cycle. Alt or right-button wheel also cycles. Hold Shift to scroll the strip instead.</p></label><input id="switch-tabs-by-scrolling" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="detect-page-title-notifications">Notice title changes in background tabs</label><input id="detect-page-title-notifications" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="show-unread-indicators">Show the unread indicator on tabs</label><input id="show-unread-indicators" type="checkbox" switch /></div>
+                        <div class="card-group inline-container"><label for="unread-indicator-style">Unread indicator appearance<p class="description">Choose a dot, corner marker, or underline. The preview updates as you choose.</p></label><select id="unread-indicator-style"><option value="dot">Dot</option><option value="corner">Corner marker</option><option value="underline">Underline</option></select><span id="unread-indicator-style-preview" class="unread-indicator-style-preview" data-style="dot" role="img" aria-label="Dot preview"></span></div>
+                        <div class="card-group inline-container">
+                            <label for="tab-stack-presentation">Show tab stacks</label>
+                            <select id="tab-stack-presentation">
+                                <option value="two-level">In a second row</option>
+                                <option value="accordion">Inline, expanded in place</option>
+                                <option value="compact">Compact, one tab per stack</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="tab-audio-policy">Audio across tabs<p class="description">Applies independently in each window. Manual mute remains in effect.</p></label>
+                            <select id="tab-audio-policy">
+                                <option value="play-all">Play all tabs</option>
+                                <option value="only-active">Play only the active tab in each window</option>
+                                <option value="prioritize-active">Prioritize the active tab while it is playing</option>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container" id="automatic-hibernation-group"><label for="automatic-hibernation-policy">Automatically hibernate inactive tabs<p class="description">Pages that cannot be saved safely stay awake.</p></label><select id="automatic-hibernation-policy"><option value="never">Never</option><option value="480">After 8 hours (Minimum)</option><option value="240">After 4 hours (Balanced)</option><option value="60">After 1 hour (Maximum)</option><option value="custom">Custom interval</option></select></div>
+                        <div class="card-group inline-container"><label for="automatic-hibernation-timeout">Custom interval in minutes</label><input id="automatic-hibernation-timeout" type="number" min="1" max="10080" step="1" /></div>
+                    </div></div>
                 <h3 class="card-title">Startup</h3>
                 <div class="card">
                     <div class="card-body">
-                        <div class="card-group inline-container hidden" id="default-browser-group">
-                            <label id="default-browser-label">
-                                Default browser
-                                <p id="default-browser-status" class="description" role="status"></p>
+                        <div class="card-group inline-container">
+                            <label for="startup-mode">When Gribble starts</label>
+                            <select id="startup-mode"><option value="last-session">Restore the previous session</option><option value="homepage">Open the homepage</option><option value="start-page">Open the start page</option><option value="specific-pages">Open these pages</option></select>
+                        </div>
+                        <div class="card-group inline-container" id="startup-homepage-row"><label for="startup-homepage">Homepage URL</label><input id="startup-homepage" type="url" placeholder="about:newtab" /></div>
+                        <div class="card-group inline-container" id="startup-start-page-row"><label for="startup-start-page">Start page URL</label><input id="startup-start-page" type="url" placeholder="about:newtab" /></div>
+                        <div class="card-group" id="startup-specific-pages-row"><label for="startup-pages">Startup pages, one URL per line (up to 32)</label><textarea id="startup-pages" rows="5" spellcheck="false"></textarea><p id="startup-pages-error" class="description error hidden"></p></div>
+                        <div class="card-group inline-container">
+                            <label for="lazy-restore-tabs">
+                                Load background tabs only when selected
+                                <p class="description">Visible tiled panes load immediately. Other restored tabs, including pinned tabs, stay deferred until selected. When off, background tabs start in small batches.</p>
                             </label>
-                            <button id="make-default-browser" class="secondary-button">Make default</button>
+                            <input id="lazy-restore-tabs" type="checkbox" switch />
                         </div>
-                        <div class="card-group inline-container control-row">
-                            <label for="restore-previous-session">Restore previous windows and tabs</label>
-                            <input id="restore-previous-session" type="checkbox" switch />
-                        </div>
-                        <div class="card-group inline-container control-row">
-                            <label for="new-tab-page-url">New tab page URL</label>
-                            <div class="input-with-reset">
-                                <input id="new-tab-page-url" type="url" spellcheck="false" />
-                                <button
-                                    id="new-tab-page-url-reset"
-                                    class="input-reset-button row-action hidden"
-                                    title="Restore default"
-                                >
-                                    &times;
-                                </button>
-                            </div>
-                        </div>
+                        <hr />
+                        <h3 class="card-title">New tabs</h3>
+                        <div class="card-group inline-container"><label for="new-tab-page-mode">New tab page</label><select id="new-tab-page-mode"><option value="dashboard">Dashboard</option><option value="homepage">Homepage</option><option value="blank">Blank page</option><option value="specific">Specific URL</option></select></div>
+                        <div class="card-group inline-container" id="specific-new-tab-page-row"><label for="specific-new-tab-page-url">Specific new-tab URL</label><input id="specific-new-tab-page-url" type="url" placeholder="https://example.com/" /></div>
                     </div>
                 </div>
 
                 <h3 class="card-title">Browsing</h3>
                 <div class="card">
                     <div class="card-body">
-                        <div class="card-group inline-container control-row">
-                            <label for="languages-settings">
-                                Website languages
-                                <p class="description">
-                                    Languages that websites are asked to use, in order of preference.
-                                </p>
-                            </label>
-                            <button id="languages-settings" class="secondary-button">Edit…</button>
-                        </div>
-                        <div class="card-group inline-container control-row">
+                        <div class="card-group inline-container">
                             <label for="enable-autoscroll">
                                 Use autoscrolling
                                 <p class="description">
@@ -1351,7 +2655,7 @@
 
                 <h3 class="card-title">Automatic connections</h3>
                 <p class="description">
-                    Services are automatic connections Ladybird makes for browser features in the background. These
+                    Services are automatic connections Gribble makes for browser features in the background. These
                     controls do not affect normal browsing or actions you explicitly request, such as updating filter
                     lists.
                 </p>
@@ -1464,85 +2768,256 @@
                         <label for="enable-content-blocking">Block ads, trackers and more</label>
                         <input id="enable-content-blocking" type="checkbox" switch />
                     </div>
-                    <template id="filter-list-row">
-                        <div class="filter-list-row control-row">
-                            <input type="checkbox" />
-                            <label class="item-name">
-                                <span class="label"></span>
-                                <span class="description"></span>
-                            </label>
-                            <button class="link-button row-action">Remove</button>
-                        </div>
-                    </template>
-                    <div class="card-group list-section">
-                        <div class="list-heading">
-                            <span>Filter lists</span>
-                            <span>
-                                <button id="update-content-blocker-lists" class="link-button">
-                                    Update enabled lists
-                                </button>
-                                <button
-                                    id="add-filter-list"
-                                    class="link-button"
-                                    aria-expanded="false"
-                                    aria-controls="add-filter-list-form"
-                                >
-                                    Add filter list…
-                                </button>
-                            </span>
-                        </div>
-                        <div id="content-blocker-lists" class="boxed-list"></div>
-                        <div id="add-filter-list-form" class="add-filter-list" hidden>
-                            <p class="description">
-                                Add a filter list maintained by a source you trust. Automatic updates reveal your IP
-                                address to that source.
-                            </p>
-                            <div class="input-field-container form-row">
-                                <input
-                                    id="custom-content-blocker-subscription-url"
-                                    type="url"
-                                    placeholder="Filter list URL"
-                                    spellcheck="false"
-                                />
-                                <button id="add-content-blocker-subscription" class="secondary-button">Add</button>
-                            </div>
-                            <p id="custom-content-blocker-subscription-status" class="description" role="status"></p>
-                            <div class="inline-container">
-                                <p class="description">Or import an Adblock-compatible list stored on this computer.</p>
-                                <input
-                                    id="local-content-blocker-list-picker"
-                                    type="file"
-                                    accept=".txt,text/plain"
-                                    hidden
-                                />
-                                <button id="import-local-content-blocker-list" class="secondary-button">
-                                    Import list…
-                                </button>
-                            </div>
-                            <p id="local-content-blocker-list-status" class="description" role="status"></p>
-                        </div>
-                        <details class="expandable-list">
-                            <summary>Show language-specific lists</summary>
-                            <div id="language-content-blocker-lists" class="boxed-list"></div>
-                        </details>
+                </div>
+                <div class="card card-body">
+                    <h3 class="card-title">Social embeds</h3>
+                    <p class="description">These opt-in tags activate matching subscription rules, including exceptions that may allow requests. They are profile-wide and apply to regular and private windows. Unknown subscription tags are never enabled automatically.</p>
+                    <div class="card-group inline-container">
+                        <label for="social-embed-facebook">Enable Facebook embed compatibility rules</label>
+                        <input id="social-embed-facebook" type="checkbox" switch data-tag="fb-embeds" />
                     </div>
-
-                    <div id="content-blocker-disabled-sites-section" class="card-group list-section" hidden>
-                        <div class="list-heading"><span>Turned off on</span></div>
-                        <div id="content-blocker-disabled-sites" class="boxed-list"></div>
+                    <div class="card-group inline-container">
+                        <label for="social-embed-twitter">Enable X/Twitter embed compatibility rules</label>
+                        <input id="social-embed-twitter" type="checkbox" switch data-tag="twitter-embeds" />
                     </div>
-
-                    <div class="card-group">
-                        <div class="list-heading"><span>Custom filters</span></div>
-                        <label for="custom-content-blocker-filters">
-                            Add Adblock-compatible rules, one per line.
+                    <div class="card-group inline-container">
+                        <label for="social-embed-linkedin">Enable LinkedIn embed compatibility rules</label>
+                        <input id="social-embed-linkedin" type="checkbox" switch data-tag="linked-in-embeds" />
+                    </div>
+                    <p id="content-blocker-social-embed-status" class="description" role="status" aria-live="polite"></p>
+                </div>
+                <div id="content-blocker-protection-preferences" class="card card-body">
+                    <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
+                        <label for="blocker-remote-fonts">Block remote fonts</label>
+                        <input id="blocker-remote-fonts" type="checkbox" switch data-content-blocker-preference="blockRemoteFonts" />
+                    </div>
+                    <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
+                        <label for="blocker-website-scripts">
+                            Block website scripts
+                            <p class="description">Reload open pages for this setting to take effect.</p>
                         </label>
-                        <textarea id="custom-content-blocker-filters" rows="12" spellcheck="false"></textarea>
-                        <div class="button-container">
-                            <span id="custom-content-blocker-filters-status" class="description" role="status"></span>
-                            <button id="save-custom-content-blocker-filters" class="secondary-button">
-                                Save changes
+                        <input id="blocker-website-scripts" type="checkbox" switch data-content-blocker-preference="blockScripting" />
+                    </div>
+                    <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
+                        <label for="blocker-csp-reports">Block Content Security Policy reports</label>
+                        <input id="blocker-csp-reports" type="checkbox" switch data-content-blocker-preference="blockCspReports" />
+                    </div>
+                    <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
+                        <label for="blocker-prefetching">Block speculative connections and prefetch requests</label>
+                        <input id="blocker-prefetching" type="checkbox" switch data-content-blocker-preference="disablePrefetching" />
+                    </div>
+                    <p class="description" role="status" data-content-blocker-preference-status></p>
+                </div>
+                <template id="filter-list-row">
+                    <div class="filter-list-row">
+                        <input type="checkbox" />
+                        <label class="item-name">
+                            <span class="label"></span>
+                            <span class="description"></span>
+                        </label>
+                        <span class="filter-list-actions">
+                            <a target="_blank" rel="noopener noreferrer" hidden>Source</a>
+                            <button class="link-button" type="button" data-list-refresh hidden>Refresh</button>
+                            <button class="link-button" type="button" data-list-remove hidden>Remove</button>
+                        </span>
+                    </div>
+                </template>
+                <div class="list-section">
+                    <div class="list-heading">
+                        <span>Filter lists</span>
+                        <span>
+                            <button id="update-content-blocker-lists" class="link-button">Update enabled lists</button>
+                            <button
+                                id="add-filter-list"
+                                class="link-button"
+                                aria-expanded="false"
+                                aria-controls="add-filter-list-form"
+                            >
+                                Add filter list…
                             </button>
+                        </span>
+                    </div>
+                    <div class="card-group inline-container control-row">
+                        <label for="blocking-auto-list-updates">
+                            Automatically update enabled lists
+                            <p class="description">Gribble checks enabled subscriptions at startup and every 24 hours when they are due for refresh. Filter updates are independent of browser updates.</p>
+                        </label>
+                        <input id="blocking-auto-list-updates" type="checkbox" switch disabled />
+                    </div>
+                    <p id="blocking-auto-list-updates-status" class="description" role="status"></p>
+                    <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
+                        <label for="blocker-use-cosmetic-filters">
+                            Apply cosmetic filters
+                            <p class="description">Reload open pages to rerun procedural filters or restore elements they removed.</p>
+                        </label>
+                        <input id="blocker-use-cosmetic-filters" type="checkbox" switch data-content-blocker-preference="useCosmeticFilters" />
+                    </div>
+                    <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
+                        <label for="blocker-ignore-generic-cosmetic-filters">
+                            Ignore generic cosmetic filters
+                            <p class="description">Apply element-hiding filters only when they target this site.</p>
+                        </label>
+                        <input id="blocker-ignore-generic-cosmetic-filters" type="checkbox" switch data-content-blocker-preference="ignoreGenericCosmeticFilters" />
+                    </div>
+                    <p class="description" role="status" data-content-blocker-preference-status></p>
+                    <p id="content-blocking-procedural-status" class="description" role="status" aria-live="polite"></p>
+                    <div class="blocking-list-tools">
+                        <label>
+                            Find a filter list
+                            <input id="blocking-list-search" type="search" autocomplete="off" />
+                        </label>
+                        <label>
+                            Show
+                            <select id="blocking-list-category">
+                                <option value="all">All lists</option>
+                                <option value="enabled">Enabled</option>
+                                <option value="disabled">Disabled</option>
+                                <option value="added">Added by you</option>
+                            </select>
+                        </label>
+                        <label>
+                            Catalog source
+                            <select id="blocking-list-source">
+                                <option value="">All sources</option>
+                            </select>
+                        </label>
+                    </div>
+                    <p id="blocking-list-count" class="description" role="status"></p>
+                    <div id="content-blocker-lists" class="boxed-list"></div>
+                    <div id="add-filter-list-form" class="add-filter-list" hidden>
+                        <p class="description">
+                            Add a filter list maintained by a source you trust. Automatic updates reveal your IP address
+                            to that source.
+                        </p>
+                        <div class="input-field-container form-row">
+                            <input
+                                id="custom-content-blocker-subscription-url"
+                                type="url"
+                                placeholder="Filter list URL"
+                            />
+                            <button id="add-content-blocker-subscription" class="secondary-button">Add</button>
+                        </div>
+                        <p id="custom-content-blocker-subscription-status" class="description" role="status"></p>
+                        <div class="inline-container">
+                            <p class="description">Or import an Adblock-compatible list stored on this computer.</p>
+                            <input id="local-content-blocker-list-picker" type="file" accept=".txt,.adblock,text/plain" hidden />
+                            <button id="import-local-content-blocker-list" class="secondary-button">
+                                Import list…
+                            </button>
+                        </div>
+                        <p id="local-content-blocker-list-status" class="description" role="status"></p>
+                    </div>
+                </div>
+                <details class="expandable-list" id="content-blocker-language-section">
+                    <summary>Show language-specific lists</summary>
+                    <div id="language-content-blocker-lists" class="boxed-list"></div>
+                </details>
+
+                <div id="content-blocker-exception-controls" class="card card-body">
+                    <form id="add-content-blocker-exception">
+                        <label for="content-blocker-exception-host">Hostname to trust</label>
+                        <div class="input-field-container form-row">
+                            <input id="content-blocker-exception-host" type="text" required autocomplete="off" spellcheck="false" placeholder="example.com" />
+                            <button type="submit" class="secondary-button">Add exception</button>
+                        </div>
+                    </form>
+                    <div class="button-container">
+                        <span id="content-blocker-exception-status" class="description" role="status"></span>
+                        <button id="export-content-blocker-exceptions" type="button" class="secondary-button" disabled>Export trusted hostnames</button>
+                    </div>
+                </div>
+                <div id="content-blocker-disabled-sites-section" class="list-section" hidden>
+                    <div class="list-heading"><span>Turned off on</span></div>
+                    <div id="content-blocker-disabled-sites" class="boxed-list"></div>
+                </div>
+
+                <h3 class="card-title">Custom filters</h3>
+                <div class="card card-body">
+                    <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
+                        <label for="blocker-enable-my-filters">Enable my custom filters</label>
+                        <input id="blocker-enable-my-filters" type="checkbox" switch data-content-blocker-preference="enableMyFilters" />
+                    </div>
+                    <p class="description" role="status" data-content-blocker-preference-status></p>
+                    <label for="custom-content-blocker-filters">Add Adblock-compatible rules, one per line.</label>
+                    <textarea id="custom-content-blocker-filters" rows="12" spellcheck="false"></textarea>
+                    <div class="button-container">
+                        <span id="custom-content-blocker-filters-status" class="description" role="status"></span>
+                        <input id="pick-custom-content-blocker-filters" type="file" accept=".txt,.adblock,text/plain" hidden />
+                        <button id="import-custom-content-blocker-filters" type="button" class="secondary-button">Import to editor…</button>
+                        <button id="export-custom-content-blocker-filters" type="button" class="secondary-button">Export saved filters</button>
+                        <button id="revert-custom-content-blocker-filters" type="button" class="secondary-button">Revert edits</button>
+                        <button id="save-custom-content-blocker-filters" class="secondary-button">Save changes</button>
+                    </div>
+                </div>
+
+                <details class="expandable-list">
+                    <summary>Advanced dynamic rules</summary>
+                    <div class="card card-body">
+                        <p class="description">
+                            Dynamic rules are evaluated before filter-list rules. Use four columns: source host,
+                            destination host, resource type, and action. Supported actions are block, allow, and noop.
+                            Example: <code>example.com * image allow</code>
+                        </p>
+                        <p class="description">
+                            Rules created from the request log use a source/destination host pair and apply to all
+                            resource types and ports, including subdomains. Dynamic rules are saved to this profile
+                            and affect both normal and private windows.
+                        </p>
+                        <p class="description">
+                            Temporary rules from the request log apply only to the current browsing session, including
+                            its normal or private tabs and workers. They are kept in memory, disappear when that session
+                            ends, and can be reverted to the current permanent rule for the same cell.
+                        </p>
+                        <div id="temporary-dynamic-content-blocking-rules" class="boxed-list" aria-live="polite"></div>
+                        <label for="dynamic-content-blocking-rules">Dynamic rules, one per line</label>
+                        <textarea id="dynamic-content-blocking-rules" rows="12" spellcheck="false"></textarea>
+                        <div class="button-container">
+                            <span id="dynamic-content-blocking-rules-status" class="description" role="status"></span>
+                            <input id="pick-dynamic-content-blocker-rules" type="file" accept=".txt,text/plain" hidden />
+                            <button id="import-dynamic-content-blocker-rules" type="button" class="secondary-button">Import to editor…</button>
+                            <button id="export-dynamic-content-blocker-rules" type="button" class="secondary-button">Export saved rules</button>
+                            <button id="revert-dynamic-content-blocker-rules" type="button" class="secondary-button">Revert edits</button>
+                            <button id="save-dynamic-content-blocking-rules" class="secondary-button">Save changes</button>
+                        </div>
+                    </div>
+                </details>
+
+                <details class="expandable-list" id="content-blocking-log-panel">
+                    <summary>Request log</summary>
+                    <div class="card card-body">
+                        <p class="description">
+                            Optional, in-memory log for this browsing session. Entries retain only scheme, host, port,
+                            and path; request bodies, headers, credentials, query values, and fragments are omitted.
+                            A row can create either a temporary rule for this session or a permanent profile-wide
+                            rule. Private sessions can create temporary rules only.
+                        </p>
+                        <div class="card-group inline-container">
+                            <label for="content-blocking-log-enabled">Record content-blocking decisions</label>
+                            <input id="content-blocking-log-enabled" type="checkbox" switch />
+                        </div>
+                        <div class="button-container">
+                            <span id="content-blocking-log-status" class="description" role="status"></span>
+                            <button id="refresh-content-blocking-log" class="secondary-button">Refresh</button>
+                            <button id="clear-content-blocking-log" class="secondary-button">Clear log</button>
+                        </div>
+                        <p id="content-blocking-log-summary" class="description" aria-live="polite"></p>
+                        <div id="content-blocking-log-entries" class="boxed-list" aria-live="polite"></div>
+                        <button id="load-more-content-blocking-log" class="link-button" hidden>Load older entries</button>
+                    </div>
+                </details>
+            </div>
+
+            <div class="tab-panel" id="tab-languages" data-title="Languages">
+                <div class="card">
+                    <div class="card-body">
+                        <div class="card-group inline-container">
+                            <label for="languages-settings">
+                                Website languages
+                                <p class="description">
+                                    Languages that websites are asked to use, in order of preference.
+                                </p>
+                            </label>
+                            <button id="languages-settings" class="secondary-button">Edit…</button>
                         </div>
                     </div>
                 </div>
@@ -1551,8 +3026,8 @@
             <div class="tab-panel" id="tab-feedback" data-title="Feedback">
                 <div class="card">
                     <div class="card-body">
-                        <div id="show-feedback-button-group" class="card-group inline-container control-row hidden">
-                            <label for="show-feedback-button">Show Feedback button in toolbar</label>
+                        <div id="show-feedback-button-group" class="card-group inline-container hidden">
+                            <label for="show-feedback-button">Show Feedback button in address bar</label>
                             <input id="show-feedback-button" type="checkbox" switch />
                         </div>
                         <div class="card-group">
@@ -1561,17 +3036,17 @@
                                 <label class="crash-mode">
                                     <input type="radio" name="crash-report-sending" value="ask" />
                                     <span class="crash-mode-text">
-                                        Ask me
-                                        <span class="description">
-                                            Reports are kept on this computer until you review them
-                                        </span>
+                                        Keep reports for review
+                                        <span class="description"
+                                            >Crash reports stay on this device. They are never uploaded automatically.</span
+                                        >
                                     </span>
                                     <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
                                 </label>
                                 <label class="crash-mode">
                                     <input type="radio" name="crash-report-sending" value="never" />
                                     <span class="crash-mode-text">
-                                        Never send
+                                        Don’t keep reports
                                         <span class="description">Nothing is kept</span>
                                     </span>
                                     <svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
@@ -1582,8 +3057,8 @@
                             <span id="crash-reports-waiting" class="description"></span>
                             <button id="review-crash-reports" class="secondary-button">Review reports</button>
                         </div>
-                        <div class="card-group inline-container control-row">
-                            <label for="open-crash-reports">Open the folder containing saved crash reports.</label>
+                        <div class="card-group inline-container">
+                            <p>Crash reports stay on this device. They are never uploaded automatically.</p>
                             <button id="open-crash-reports" class="secondary-button">Open folder</button>
                         </div>
                         <p id="crash-reports-status" class="description" role="status" hidden></p>
@@ -1592,6 +3067,33 @@
             </div>
 
             <div class="tab-panel" id="tab-advanced" data-title="Advanced">
+                <div class="card">
+                    <div class="card-body">
+                        <div class="card-group">
+                            <div class="inline-container">
+                                <div>
+                                    <label for="browsing-data-settings-max-disk-cache-size">
+                                        Maximum disk cache size
+                                        <p class="description">Limit the space used for the HTTP disk cache.</p>
+                                    </label>
+                                </div>
+                                <div class="input-field-container">
+                                    <input
+                                        id="browsing-data-settings-max-disk-cache-size"
+                                        type="number"
+                                        min="1"
+                                        style="width: 150px"
+                                    />
+                                    <select id="browsing-data-settings-max-disk-cache-unit" style="width: 80px">
+                                        <option value="MiB">MiB</option>
+                                        <option value="GiB">GiB</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <h3 class="card-title">DNS</h3>
                 <div class="card">
                     <div class="card-body">
@@ -1600,8 +3102,8 @@
                         </span>
                         <p id="dns-proxy-note" class="description hidden"></p>
 
-                        <div class="card-group inline-container control-row" id="dns-settings-container">
-                            <label for="dns-upstream">DNS provider</label>
+                        <div class="card-group inline-container" id="dns-settings-container">
+                            <label for="dns-upstream">DNS upstream</label>
                             <select id="dns-upstream">
                                 <option value="system">System DNS</option>
                                 <option value="custom">Custom DNS server</option>
@@ -1654,7 +3156,7 @@
                 </label>
                 <div class="card">
                     <div class="card-body">
-                        <div id="config-list"></div>
+                        <div class="card-group" id="config-list"></div>
                     </div>
                 </div>
             </div>
@@ -1673,52 +3175,6 @@
                         <option value="">Select a language to add…</option>
                     </select>
                     <button id="languages-add" class="primary-button" disabled>Add</button>
-                </div>
-            </div>
-        </dialog>
-
-        <dialog id="search-dialog" closedby="any">
-            <div class="dialog-header">
-                <h3 class="dialog-title">Search settings</h3>
-                <button id="search-close" class="close-button dialog-button">&times;</button>
-            </div>
-            <div class="dialog-body" style="height: 300px">
-                <p class="description">Manage custom search engines</p>
-                <div id="search-list" class="dialog-list"></div>
-            </div>
-            <div class="dialog-form">
-                <div class="form-group">
-                    <label for="search-custom-name">Search engine name</label>
-                    <input id="search-custom-name" type="text" placeholder="Example" />
-                </div>
-                <div class="form-group">
-                    <label for="search-custom-url">
-                        Search URL
-                        <p class="description">Use %s as a placeholder for the search query</p>
-                    </label>
-                    <input
-                        id="search-custom-url"
-                        type="url"
-                        placeholder="https://example.com/search?q=%s"
-                        spellcheck="false"
-                    />
-                </div>
-                <div class="form-group">
-                    <label for="search-custom-suggestions-url">
-                        Suggestions URL (optional)
-                        <p class="description">
-                            Use %s for the query. The response must use the OpenSearch JSON format.
-                        </p>
-                    </label>
-                    <input
-                        id="search-custom-suggestions-url"
-                        type="url"
-                        placeholder="https://example.com/suggest?q=%s"
-                        spellcheck="false"
-                    />
-                </div>
-                <div class="dialog-controls">
-                    <button id="search-custom-add" class="primary-button">Add&nbsp;engine</button>
                 </div>
             </div>
         </dialog>
@@ -1802,6 +3258,7 @@
                 <div class="button-container">
                     <button id="clear-browsing-data-remove-data" class="secondary-button">Remove data</button>
                 </div>
+                <p id="clear-browsing-data-status" role="status" aria-live="polite" hidden></p>
             </div>
         </dialog>
 
@@ -1843,6 +3300,7 @@
         <script src="resource://ladybird/about-pages/settings/browsing-behavior.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/content.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/feedback.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/force-dark.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/languages.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/network.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/permissions.js" type="module"></script>
@@ -1851,6 +3309,8 @@
         <script src="resource://ladybird/about-pages/settings/services.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/startup.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/tabs.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/gestures.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/mouse.js" type="module"></script>
 
         <script type="module">
             import { tabForDeepLink } from "resource://ladybird/about-pages/settings/dialog-deep-link.js";
@@ -1859,47 +3319,92 @@
             const searchInput = document.querySelector("#settings-search");
             const searchEmpty = document.querySelector("#search-empty");
 
-            // Each setting is a row of a card, or a card of its own.
-            function searchableItems(card) {
-                return [card, ...card.querySelectorAll(".card-group, .card-body")].filter(
-                    item => item.matches(".card-group, .card-body") && !item.querySelector(".card-group")
-                );
+            const searchPanels = [...document.querySelectorAll(".tab-panel")];
+            const searchGroupSelector = ".card, .card-body, .card-group, .list-section, .mouse-field-row, section, details";
+            const searchExcludedSelector = "[hidden]:not([role='tabpanel']), .hidden, [inert], [aria-hidden='true'], [role='tablist'], dialog, template, script, style, svg";
+            let searchMisses = new Set();
+            let searchExpanded = new Set();
+
+            function normalizeSearchText(text) {
+                return text.replace(/\s+/g, " ").trim().toLocaleLowerCase();
             }
 
-            function matches(element, query) {
-                return element.textContent.toLocaleLowerCase().includes(query);
+            function collectSearchGroup(element, heading) {
+                const group = { element, text: [heading], children: [] };
+                // The engine list and editor need to stay together so a result can still be edited.
+                const keepTogether = element.matches(".search-workbench");
+                function collect(node) {
+                    if (node.nodeType === Node.TEXT_NODE) {
+                        group.text.push(node.textContent);
+                        return;
+                    }
+                    if (node.nodeType !== Node.ELEMENT_NODE || node.matches(searchExcludedSelector)) return;
+                    if (node !== element && !keepTogether && node.matches(searchGroupSelector)) {
+                        group.children.push(collectSearchGroup(node, ""));
+                        return;
+                    }
+                    group.text.push(node.dataset.filterText, node.getAttribute("aria-label"), node.getAttribute("placeholder"));
+                    node.childNodes.forEach(collect);
+                }
+                collect(element);
+                return group;
             }
 
-            // While searching, every section shows the settings whose text matches. A section or a card whose title
-            // matches shows all of its settings.
             function search() {
-                const query = searchInput.value.trim().toLocaleLowerCase();
+                const query = normalizeSearchText(searchInput.value);
                 const searching = query.length !== 0;
+                const misses = new Set();
+                const expand = new Set();
                 document.body.classList.toggle("searching", searching);
 
+                function filterGroup(group, showAll) {
+                    const ownMatch = normalizeSearchText(group.text.join(" ")).includes(query);
+                    let hasMatch = ownMatch;
+                    for (const child of group.children) {
+                        if (filterGroup(child, showAll || ownMatch)) hasMatch = true;
+                    }
+                    if (!showAll && !hasMatch) misses.add(group.element);
+                    if (hasMatch && group.element.localName === "details") expand.add(group.element);
+                    return hasMatch;
+                }
+
                 let anyMatch = false;
-                document.querySelectorAll(".tab-panel").forEach(panel => {
+                for (const panel of searchPanels) {
                     panel.hidden = !searching && !panel.classList.contains("active");
-                    const panelMatches = searching && panel.dataset.title.toLocaleLowerCase().includes(query);
+                    if (!searching) continue;
+                    const panelMatches = normalizeSearchText(panel.dataset.title).includes(query);
                     let panelHasMatch = panelMatches;
-                    panel.querySelectorAll(".card").forEach(card => {
-                        const title = card.previousElementSibling?.classList.contains("card-title")
-                            ? card.previousElementSibling
-                            : null;
-                        const cardMatches = panelMatches || (title && searching && matches(title, query));
-                        let cardHasMatch = cardMatches;
-                        searchableItems(card).forEach(item => {
-                            const itemMatches = !searching || cardMatches || matches(item, query);
-                            item.classList.toggle("search-miss", !itemMatches);
-                            cardHasMatch ||= itemMatches && !item.classList.contains("hidden");
-                        });
-                        card.classList.toggle("search-miss", searching && !cardHasMatch);
-                        title?.classList.toggle("search-miss", searching && !cardHasMatch);
-                        panelHasMatch ||= cardHasMatch;
-                    });
-                    panel.classList.toggle("search-miss", searching && !panelHasMatch);
+                    let heading = null;
+                    for (const element of panel.children) {
+                        if (element.matches(searchExcludedSelector + ", .description")) continue;
+                        if (element.matches(".card-title")) {
+                            heading = element;
+                            misses.add(heading);
+                            continue;
+                        }
+                        const group = collectSearchGroup(element, heading?.textContent ?? "");
+                        const groupMatches = element.matches(".category-index")
+                            ? panelMatches
+                            : filterGroup(group, panelMatches);
+                        if (groupMatches || panelMatches) {
+                            misses.delete(heading);
+                            panelHasMatch = true;
+                        }
+                    }
+                    if (!panelHasMatch) misses.add(panel);
                     anyMatch ||= panelHasMatch;
-                });
+                }
+                for (const element of searchMisses) {
+                    if (!misses.has(element)) element.classList.remove("search-miss");
+                }
+                for (const element of misses) element.classList.add("search-miss");
+                searchMisses = misses;
+                // Revealing matches must not trigger details toggle handlers or save a new open state.
+                for (const detail of searchExpanded) {
+                    if (!expand.has(detail)) detail.classList.remove("search-expanded");
+                }
+                for (const detail of expand) detail.classList.add("search-expanded");
+                searchExpanded = expand;
                 searchEmpty.hidden = !searching || anyMatch;
             }
 
@@ -1918,6 +3423,10 @@
                 if (!button || !panel) {
                     return;
                 }
+                if (searchInput.value.length !== 0) {
+                    searchInput.value = "";
+                    search();
+                }
 
                 tabButtons.forEach(tabButton => {
                     const active = tabButton === button;
@@ -1925,7 +3434,7 @@
                     tabButton.setAttribute("aria-selected", active ? "true" : "false");
                     tabButton.tabIndex = active ? 0 : -1;
                 });
-                document.querySelectorAll(".tab-panel").forEach(tabPanel => {
+                searchPanels.forEach(tabPanel => {
                     const active = tabPanel === panel;
                     tabPanel.classList.toggle("active", active);
                     tabPanel.hidden = !active;
@@ -1941,10 +3450,6 @@
                 panel.setAttribute("aria-labelledby", button.id);
 
                 button.addEventListener("click", () => {
-                    if (searchInput.value.length !== 0) {
-                        searchInput.value = "";
-                        search();
-                    }
                     switchTab(button.dataset.tab);
                     history.replaceState(null, "", `#${button.dataset.tab}`);
                 });
@@ -1968,8 +3473,51 @@
                 });
             });
 
-            const hash = location.hash.slice(1);
-            switchTab(hash ? tabForDeepLink(hash) : "appearance");
+            // Links to sections that were merged into others still open where their settings went.
+            const MOVED_SECTIONS = { general: "appearance", "force-dark-controls": "appearance", services: "privacy", browsing: "languages", network: "advanced", gestures: "mouse", searchEngines: "search" };
+            function switchTabForHash() {
+                const hash = location.hash.slice(1);
+                const section = hash ? tabForDeepLink(hash) : "overview";
+                switchTab(MOVED_SECTIONS[section] ?? section);
+            }
+            const categories = {
+                appearance: ["settings/palette-icon", "Theme, fonts and page colors"],
+                search: ["page-find", "Search engines and shortcuts"],
+                tabs: ["new-tab", "Tab strips, sessions and startup"],
+                memory: ["hibernate-background-tabs", "Sleeping tabs and memory use"],
+                mouse: ["settings/mouse-icon", "Gestures and radial menus"],
+                privacy: ["open-clear-browsing-data", "Browsing data and site security"],
+                permissions: ["settings/key-icon", "Camera, microphone and location"],
+                blocking: ["open-blocking-settings", "Filters, subscriptions and exceptions"],
+                languages: ["page-translate", "Preferred languages and translation"],
+                feedback: ["page-report-issue", "Issue reporting and diagnostics"],
+                advanced: ["open-settings", "Network, DNS and experimental controls"],
+            };
+            for (const button of tabButtons) {
+                const category = categories[button.dataset.tab];
+                if (!category) continue;
+                const link = document.createElement("a");
+                link.href = "#" + button.dataset.tab;
+                link.addEventListener("click", event => {
+                    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    button.click();
+                    button.focus();
+                });
+                const icon = document.createElement("span");
+                icon.className = "category-icon";
+                icon.setAttribute("aria-hidden", "true");
+                const iconRoot = category[0].startsWith("settings/") ? "about-pages/" : "icons/commands/";
+                icon.style.maskImage = `url("resource://ladybird/${iconRoot}${category[0]}.svg")`;
+                const title = document.createElement("strong");
+                title.textContent = button.textContent.trim();
+                const detail = document.createElement("small");
+                detail.textContent = category[1];
+                link.append(icon, title, detail);
+                document.querySelector(".category-index").append(link);
+            }
+            switchTabForHash();
+            window.addEventListener("hashchange", switchTabForHash);
 
             // FIXME: Remove this once closedby="any" triggers for Esc key.
             document.querySelectorAll("dialog").forEach(dialog => {

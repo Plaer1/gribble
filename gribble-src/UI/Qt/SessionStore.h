@@ -7,16 +7,20 @@
 #pragma once
 
 #include <AK/Error.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
+#include <AK/Span.h>
+#include <AK/StringView.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibCore/Timer.h>
 #include <LibDatabase/Database.h>
 #include <LibURL/URL.h>
 #include <LibWebView/SessionHistory.h>
+#include <LibWebView/TabModel.h>
 #include <UI/Qt/SessionHistorySnapshotStorage.h>
 
 namespace Ladybird {
@@ -48,6 +52,7 @@ struct ClosedSessionUnit {
         StartupRecovery = 1,
     };
 
+    SessionWindowId id { 0 };
     Vector<ClosedSessionTab> tabs;
     i64 active_tab_index { 0 };
     bool was_window { false };
@@ -63,7 +68,7 @@ struct RecentlyClosedSessionUnit {
     URL::URL active_url;
     size_t tab_count { 0 };
     bool was_window { false };
-    // Left open by the last run, which ended without closing it, rather than closed by the user.
+    // Kept for explicit recovery by a previous startup and still awaiting restoration.
     bool from_startup_recovery { false };
     UnixDateTime closed_at;
 };
@@ -92,9 +97,9 @@ struct RestoredSessionWindow {
     Optional<SessionWindowGeometry> geometry;
 };
 
-// Persists live windows and tabs plus a bounded recently-closed stack. State updates coalesce; lifecycle mutations
-// write through. At startup, recovery hands the windows the last run left open to the frontend, or to the closed stack,
-// as its launch policy says.
+// Persists live windows and tabs, bounded ordinary close history, and pending recovery windows. State updates
+// coalesce; lifecycle mutations write through. At startup, recovery hands leftover windows to the frontend or keeps
+// them for explicit restoration according to the launch policy.
 class SessionStore {
     AK_MAKE_NONCOPYABLE(SessionStore);
     AK_MAKE_NONMOVABLE(SessionStore);
@@ -113,6 +118,13 @@ public:
         Optional<i64> insertion_index;
         IsActive is_active { IsActive::No };
     };
+
+    using TabModelStackSnapshotBuilder = Function<ErrorOr<String>(
+        ReadonlySpan<SessionTabId> new_tab_ids,
+        ReadonlySpan<WebView::LogicalTabIdentity> new_tab_identities,
+        ReadonlySpan<SessionTabId> existing_tab_ids,
+        ReadonlySpan<WebView::LogicalTabIdentity> existing_tab_identities,
+        Optional<StringView> previous_snapshot)>;
 
     struct TabStateUpdate {
         SessionTabId tab_id { 0 };
@@ -135,6 +147,22 @@ public:
         SessionTabId tab_id { 0 };
         SessionWindowId new_window_id { 0 };
         i64 ordinal { 0 };
+    };
+
+    struct StackTransfer {
+        SessionWindowId source_window_id { 0 };
+        SessionWindowId target_window_id { 0 };
+        Vector<SessionTabId> moved_tab_ids;
+        Vector<SessionTabId> source_tabs_before;
+        Vector<SessionTabId> target_tabs_before;
+        Vector<SessionTabId> source_tabs_after;
+        Vector<SessionTabId> target_tabs_after;
+        Optional<SessionTabId> source_active_tab_after;
+        Optional<SessionTabId> target_active_tab_after;
+        Optional<String> expected_source_stack_snapshot;
+        Optional<String> expected_target_stack_snapshot;
+        String source_stack_snapshot;
+        String target_stack_snapshot;
     };
 
     struct TabOrderChanged {
@@ -161,10 +189,15 @@ public:
     void window_activated(SessionWindowId);
     void window_geometry_changed(SessionWindowId, SessionWindowGeometry);
     ErrorOr<SessionTabId> tab_opened(TabOpened);
+    ErrorOr<Optional<WebView::LogicalTabIdentity>> logical_tab_identity(SessionTabId) const;
+    ErrorOr<Vector<SessionTabId>> append_tabs_with_typed_stack_snapshot(SessionWindowId, Vector<URL::URL>, TabModelStackSnapshotBuilder);
+    ErrorOr<Optional<String>> load_tab_model_stack_snapshot(SessionWindowId) const;
+    ErrorOr<void> save_tab_model_stack_snapshot(SessionWindowId, String);
     void update_tab_state(TabStateUpdate);
     ErrorOr<void> tab_closed(TabClosed);
     void tab_detached(SessionTabId);
     void tab_moved(TabMoved);
+    ErrorOr<void> transfer_tabs_with_stack_snapshots(StackTransfer);
     void tab_order_changed(TabOrderChanged);
 
     // A pin moves the tab into or out of the pinned tabs at the start of its window, so it's written at once, together
@@ -188,9 +221,15 @@ public:
     void mark_clean_exit(AfterExit = AfterExit::KeepEverything);
 
     bool is_persistent() const { return m_persisted_storage.has_value(); }
+    WebView::TabModel& tab_model() { return m_tab_model; }
+    WebView::TabModel const& tab_model() const { return m_tab_model; }
 
     bool has_closed_units() const;
     ErrorOr<Optional<ClosedSessionUnit>> take_most_recently_closed();
+    ErrorOr<Optional<RestoredSessionWindow>> reopen_recovery_window(SessionWindowId);
+    ErrorOr<Optional<ClosedSessionUnit>> reserve_closed_unit(SessionWindowId);
+    ErrorOr<void> complete_closed_unit_restore(SessionWindowId, Vector<SessionTabId> const& restored_tab_ids);
+    void cancel_closed_unit_restore(SessionWindowId);
     // The closed units, most recently closed first.
     Vector<RecentlyClosedSessionUnit> recently_closed_units(size_t limit) const;
     ErrorOr<Optional<ClosedSessionUnit>> take_closed_unit(SessionWindowId);
@@ -237,6 +276,12 @@ private:
         Database::StatementID insert_session;
         Database::StatementID insert_tab;
         Database::StatementID insert_tab_if_missing;
+        Database::StatementID update_tab_identity;
+        Database::StatementID select_tab_identity;
+        Database::StatementID select_tab_model_snapshot;
+        Database::StatementID update_tab_model_snapshot;
+        Database::StatementID select_open_window_id;
+        Database::StatementID select_window_tab_identities;
         Database::StatementID update_tab_row;
         Database::StatementID update_tab_placement;
         Database::StatementID update_tab_parent;
@@ -255,7 +300,6 @@ private:
         Database::StatementID select_open_sessions;
         Database::StatementID select_restore_at_launch_session;
         Database::StatementID clear_restore_at_launch;
-        Database::StatementID clear_startup_recovery_origin;
         Database::StatementID reopen_closed_session;
         Database::StatementID recover_open_session;
         Database::StatementID delete_empty_open_sessions;
@@ -344,6 +388,7 @@ private:
 
     struct OpenTabWrite {
         TabWrite tab;
+        String incarnation;
         WindowMetadataWrite window;
     };
 
@@ -426,16 +471,23 @@ private:
         static ErrorOr<PersistedStorage> create(Database::Database&);
 
         ErrorOr<void> insert_open_window(SessionWindowId);
+        ErrorOr<void> insert_open_tab_row(TabWrite const&, String const& incarnation);
         ErrorOr<void> open_tab(OpenTabWrite const&);
+        ErrorOr<void> append_tabs(Vector<TabWrite> const&, ReadonlySpan<String> incarnations, WindowMetadataWrite const&, String const& stack_snapshot);
+        ErrorOr<Optional<String>> tab_incarnation(SessionTabId) const;
+        ErrorOr<Vector<WebView::LogicalTabIdentity>> tab_identities_for_window(SessionWindowId) const;
+        ErrorOr<Optional<String>> tab_model_stack_snapshot(SessionWindowId) const;
+        ErrorOr<void> write_tab_model_stack_snapshot(SessionWindowId, String const&);
+        ErrorOr<void> transfer_stack_windows(WindowMetadataWrite const&, ReadonlySpan<SessionTabId>, Optional<String> const&, String const&, WindowMetadataWrite const&, ReadonlySpan<SessionTabId>, Optional<String> const&, String const&);
         ErrorOr<void> flush_tab(TabWrite const&);
         ErrorOr<void> write_windows_metadata(Vector<WindowMetadataWrite> const&);
         ErrorOr<void> close_tab(ClosedTabWrite const&);
         ErrorOr<void> close_window(ClosedWindowWrite const&);
         ErrorOr<void> discard_tab(DiscardTabWrite const&);
         ErrorOr<void> clear_closed_units(ClearClosedUnitsWrite const&);
+        ErrorOr<Vector<RecoveredTab>> reopen_recovery_tabs(SessionWindowId);
         ErrorOr<RecoveryResult> recover_open_windows(RecoveryWrite const&, IdAllocator& session_id_allocator, IdAllocator& close_sequence_allocator);
         ErrorOr<void> clear_restore_at_launch();
-        ErrorOr<void> clear_startup_recovery_origin();
         ErrorOr<void> delete_session_rows(SessionWindowId);
         ErrorOr<void> prune_closed_units(UnitKind, u32 max_units);
         ErrorOr<void> write_lifecycle(bool clean_exit, u32 consecutive_unclean_exits, bool restart = false);
@@ -445,6 +497,9 @@ private:
         ErrorOr<WebView::SessionHistorySnapshot> load_tab_snapshot(SessionTabId, size_t current_used_step_index);
         ErrorOr<Vector<ClosedUnit>> load_closed_units();
         ErrorOr<Vector<ClosedSessionTab>> take_closed_unit(SessionWindowId);
+        ErrorOr<Vector<ClosedSessionTab>> read_closed_unit(SessionWindowId);
+        ErrorOr<Vector<ClosedSessionTab>> load_closed_unit(SessionWindowId);
+        ErrorOr<void> delete_closed_unit(SessionWindowId);
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
@@ -505,6 +560,7 @@ private:
         bool set_tab_pinned(SessionTabId, bool pinned);
         void mark_tab_flushed(SessionTabId, size_t current_used_step_index);
         void set_active_tab(SessionTabId);
+        void set_active_tab_for_window(SessionWindowId, Optional<SessionTabId>);
         void set_activation_sequence(SessionWindowId, i64);
         void set_geometry(SessionWindowId, SessionWindowGeometry);
         void set_tab_order(SessionWindowId, Vector<SessionTabId> const&);
@@ -547,6 +603,7 @@ private:
 
     explicit SessionStore(Optional<PersistedStorage>);
 
+    RestoredSessionWindow adopt_recovered_window(RecoveredWindow);
     ErrorOr<void> run_startup_recovery(UnixDateTime recovered_at, SessionLaunchPolicy);
     ErrorOr<void> flush_tab(SessionTabId, OpenTab const&);
     ErrorOr<void> drain_window_metadata();
@@ -565,6 +622,10 @@ private:
     static u32 max_closed_units(UnitKind);
 
     Optional<PersistedStorage> m_persisted_storage;
+    HashTable<SessionWindowId> m_reserved_closed_units;
+    WebView::TabModel m_tab_model;
+    HashMap<SessionTabId, String> m_transient_tab_incarnations;
+    HashMap<SessionWindowId, String> m_transient_tab_model_stack_snapshots;
     TransientStorage m_transient_storage;
     RefPtr<Core::Timer> m_flush_timer;
     Vector<PendingTabClose> m_pending_tab_closes;

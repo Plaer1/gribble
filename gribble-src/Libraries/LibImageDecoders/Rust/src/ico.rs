@@ -118,3 +118,15 @@ pub unsafe extern "C" fn ico_rust_decode_directory(
         true
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_the_largest_legacy_icon_with_the_same_bit_depth() {
+        let bytes = include_bytes!("../../../../Tests/LibGfx/test-inputs/ico/multiple-sizes-with-same-bpp.ico");
+        let info = decode_directory(bytes).expect("legacy ICO fixture");
+        assert_eq!((info.width, info.height), (256, 256));
+    }
+}

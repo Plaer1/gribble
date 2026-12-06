@@ -25,6 +25,7 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/MediaCapture/CameraVideoSource.h>
@@ -863,6 +864,8 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
         WebIDL::reject_promise(promise, JS::TypeError::create(realm, "No media types requested"sv));
         return;
     }
+
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(m_window->relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::MediaCapture);
 
     // 4. Let document be the relevant global object's associated Document.
     auto const& document = m_window->associated_document();

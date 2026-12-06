@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/JsonValue.h>
 #include <AK/Noncopyable.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
@@ -21,7 +23,9 @@
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/SharedImage.h>
+#include <LibWebCommon/ContentBlockingLogTransport.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
@@ -202,6 +206,7 @@ public:
 
     void begin_top_level_load(URL::URL const&);
     void begin_navigation_unload_check(CanonicalNavigable&, Utf16String const& navigation_id);
+    Messages::WebContentClient::DidRequestBrowserNavigationResponse did_request_browser_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint);
 
     void request_close();
     void discard();
@@ -289,15 +294,21 @@ private:
     virtual void did_resume_debugger() override;
     virtual void did_complete_debugger_breakpoint_operation(u64 request_id, Optional<String> error) override;
     virtual void did_take_screenshot(Gfx::ShareableBitmap screenshot) override;
+    virtual void did_prepare_svg_screenshot(Optional<Gfx::IntRect> document_rect, Optional<Core::AnonymousBuffer> document_html) override;
     virtual void did_get_internal_page_info(WebView::PageInfoType type, Optional<Core::AnonymousBuffer> info) override;
     virtual void did_describe_owners_of_visual_context_nodes(u64 structural_epoch, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices, Vector<String> owners) override;
     virtual void did_get_selected_text(u64 request_id, ByteString selection) override;
+    virtual void did_collect_download_candidates(u64 request_id, JsonValue result) override;
     virtual void did_get_selected_text_for_lookup(u64 request_id, Optional<DictionaryLookup> lookup) override;
     virtual void did_select_word_for_dictionary_lookup(u64 request_id, bool selected) override;
     virtual void did_cut_selected_text(u64 request_id, ByteString selection) override;
     virtual void did_execute_js_console_input(DebuggerValue result) override;
     virtual void did_output_js_console_message(ConsoleOutput console_output) override;
     virtual void did_block_resource(URL::URL url, String kind) override;
+    virtual void did_create_content_blocker_filter(String filter) override;
+    virtual void did_create_site_element_style(u8 mode, String selector) override;
+    virtual void did_capture_content_blocking_log_batch(u64 log_capture_epoch, u64 batch_id, JsonValue events, u64 dropped_count) override;
+    virtual void did_report_content_blocking_count(u64 statistics_epoch, u64 cumulative_blocked_count) override;
     virtual void did_start_network_request(u64 request_id, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority priority) override;
     virtual void did_receive_network_response_body(u64 request_id, ByteBuffer data) override;
     virtual void did_finish_network_request(u64 request_id, u64 body_size, Requests::RequestTimingInfo timing_info, Optional<Requests::NetworkError> network_error) override;
@@ -433,6 +444,10 @@ private:
     virtual void did_get_debugger_object_properties(u64 request_id, Optional<String> error, DebuggerObjectProperties properties) override;
     virtual void did_get_debugger_source_positions(u64 request_id, Vector<DebuggerSourcePosition> positions) override;
     virtual void did_request_alert(Utf16String message) override;
+    virtual void customization_gm_request(String token, u64 request_id, String operation, String payload) override;
+    virtual void report_document_script_snapshot_issues(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String issues_json) override;
+    virtual void report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json) override;
+    virtual void report_document_user_style_activity(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String activity_json) override;
     virtual void did_request_before_unload(String source) override;
     virtual void did_request_confirm(Utf16String message) override;
     virtual void did_request_prompt(Utf16String message, Utf16String default_) override;
@@ -491,6 +506,7 @@ private:
 
     WeakPtr<WebContentClient> m_client;
     Web::PageId m_id;
+    HashMap<u64, Function<void(JsonValue)>> m_download_candidate_callbacks;
     WeakPtr<CanonicalTraversable> m_traversable;
     bool m_is_open { true };
 

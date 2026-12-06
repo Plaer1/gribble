@@ -5,7 +5,9 @@
  */
 
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/SvgPaintResources.h>
@@ -46,6 +48,18 @@ FfiSvgPaintResourceResolution push_svg_filter_reference(Layout::BegunRead const&
     if (!document.svg_paint_resources_are_as_painted_frame_saw_them())
         return FfiSvgPaintResourceResolution::NotYet;
     auto const& layout_node = as<Layout::NodeWithStyle>(*document.layout_node_arena().node_if_live(read, slot));
+    auto fragment = CSS::ComputedFilterView::url_fragment({ .pointer = url_value });
+    if (auto const* native_filter = document.native_appearance_svg_filter(fragment.utf16_view())) {
+        Layout::RustFFI::FfiSvgFilterPrimitive primitive {};
+        primitive.values.kind = Layout::RustFFI::FfiSvgFilterPrimitiveKind::ColorMatrix;
+        primitive.values.operating_color_space = CSS::to_interpolation_color_space(CSS::ColorInterpolation::Srgb);
+        primitive.values.color_matrix_type = 1;
+        primitive.color_matrix_values = native_filter->matrix.data();
+        primitive.color_matrix_value_count = native_filter->matrix.size();
+        Layout::RustFFI::layout_arena_paint_push_svg_filter_primitive(sink, &primitive);
+        return true;
+    }
+
     auto filter_element = resolve_svg_filter_reference({ .pointer = url_value }, layout_node);
     size_t primitives_used = 0;
     if (!filter_element || !svg_filter_fits_primitive_budget(*filter_element, primitives_used))

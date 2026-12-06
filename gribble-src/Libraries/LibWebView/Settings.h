@@ -7,8 +7,11 @@
 #pragma once
 
 #include <AK/Array.h>
+#include <AK/ByteString.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
 #include <AK/Platform.h>
@@ -19,13 +22,20 @@
 #include <LibHTTP/Cache/DiskCacheSettings.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
+#include <LibWebCommon/Interaction/GestureConfiguration.h>
+#include <LibWebCommon/Interaction/MouseConfiguration.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 #include <LibWebCommon/WebView/BrowsingBehavior.h>
+#include <LibWebCommon/WebView/BrowserUIPresentation.h>
+#include <LibWebCommon/WebView/ContentBlockerPreferences.h>
+#include <LibWebCommon/WebView/ContentBlockerSocialEmbedTags.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Options.h>
 #include <LibWebView/SearchEngine.h>
 
 namespace WebView {
+
+enum class IsPrivate : u8;
 
 struct WindowSettings {
     Optional<Gfx::IntPoint> position;
@@ -58,12 +68,23 @@ enum class ThemePreference : u8 {
     X(Copper, "copper")           \
     X(Cherry, "cherry")           \
     X(Blossom, "blossom")         \
-    X(Lavender, "lavender")
+    X(Lavender, "lavender")       \
+    X(OpenClank, "open-clank")
 
 enum class ColorTheme : u8 {
 #define __ENUMERATE_COLOR_THEME(name, string) name,
     ENUMERATE_COLOR_THEMES(__ENUMERATE_COLOR_THEME)
 #undef __ENUMERATE_COLOR_THEME
+};
+
+struct NewTabBackground {
+    String base_color;
+    bool enabled { false };
+    String pattern { "clanker-signal-weave"_string };
+    String color;
+    double intensity { 0.2 };
+    double size { 1.8 };
+    JsonObject controls;
 };
 
 struct Appearance {
@@ -76,9 +97,30 @@ struct Appearance {
     bool always_show_scrollbars { true };
 #endif
     ShowBookmarksBar show_bookmarks_bar { ShowBookmarksBar::Never };
+    bool bookmarks_bar_only_on_new_tab { false };
     ThemePreference interface_theme { ThemePreference::System };
     ThemePreference website_color_scheme { ThemePreference::System };
-    ColorTheme color_theme { ColorTheme::Neutral };
+    ColorTheme color_theme { ColorTheme::OpenClank };
+    bool reduced_emojis { true };
+    BrowserUIDensity density { BrowserUIDensity::Regular };
+    bool compact_tab_titles { false };
+    Optional<String> browser_font_family;
+    Optional<u8> browser_font_size;
+    u8 chrome_roundness { 50 };
+    bool low_motion { false };
+    bool brand_band_below_tabs { false };
+    bool show_status_bar { false };
+    Optional<NewTabBackground> new_tab_background;
+};
+
+enum class CustomizationSiteKind : u8 {
+    Userscripts,
+    UserStyles,
+};
+
+struct CustomizationSiteSettings {
+    HashTable<String> disabled_script_sites;
+    HashTable<String> disabled_style_sites;
 };
 
 enum class HostSetting : u8 {
@@ -92,6 +134,12 @@ struct ContentSettings {
 
     bool enable_force_dark { false };
     HashMap<String, bool> force_dark_per_host;
+    JsonObject force_dark_options;
+
+    // Per-host CSS selectors styled by the moon-menu Background/Invert element pickers.
+    // mode 2 = Background (widget card fill), mode 3 = Invert (color invert).
+    HashMap<String, Vector<String>> element_background_selectors_per_host;
+    HashMap<String, Vector<String>> element_invert_selectors_per_host;
 };
 
 // Which tabs may share a WebContent process. Sharing one uses less memory, but a crash then takes all its tabs down.
@@ -107,7 +155,120 @@ enum class VerticalTabsPosition : u8 {
     Right,
 };
 
+enum class TabBarPosition : u8 {
+    Top,
+    Bottom,
+    Left,
+    Right,
+};
+
+enum class TabCloseButtonPolicy : u8 {
+    SelectedOrHover,
+    Always,
+};
+
+enum class TabCloseButtonSide : u8 {
+    Left,
+    Right,
+};
+
+enum class CloseTabActivationPolicy : u8 {
+    RightInTabOrder,
+    RecentlyUsed,
+    LeftInTabOrder,
+};
+
+enum class HorizontalTabAlignment : u8 {
+    Left,
+    Center,
+    Right,
+};
+
+enum class TabOverflowMode : u8 {
+    ShrinkThenScroll,
+    FixedWidthScroll,
+};
+
+enum class NewTabPosition : u8 {
+    AfterRelated,
+    AfterActive,
+    Last,
+    StackRelated,
+};
+
+enum class DuplicateTabPosition : u8 {
+    NextToOriginal,
+    Last,
+};
+
+enum class LeafDoubleClickAction : u8 {
+    Rename,
+    Close,
+    Ignore,
+};
+
+enum class TabStackPresentation : u8 {
+    TwoLevel,
+    Accordion,
+    Compact,
+};
+
+enum class TabAudioPolicy : u8 {
+    PlayAll,
+    OnlyActive,
+    PrioritizeActive,
+};
+
+enum class TabCycleOrder : u8 {
+    TabOrder,
+    RecentlyUsed,
+};
+
+enum class TabCyclerPresentation : u8 {
+    List,
+    Thumbnails,
+};
+
+enum class TabLoadProgressMode : u8 {
+    FaviconSpinner,
+    ProgressBar,
+    FaviconProgress,
+    None,
+};
+
+enum class TabUnreadIndicatorStyle : u8 {
+    Dot,
+    Corner,
+    Underline,
+};
+
 struct TabSettings {
+    // Canonical placement. The legacy vertical fields below are maintained as aliases for existing consumers.
+    TabBarPosition tab_bar_position { TabBarPosition::Top };
+    // Keep the navigation/address row above tabs by default; this option restores the older tabs-first layout.
+    bool tabs_on_top { false };
+    bool show_tab_close_button { true };
+    TabCloseButtonPolicy tab_close_button_policy { TabCloseButtonPolicy::SelectedOrHover };
+    TabCloseButtonSide tab_close_button_side { TabCloseButtonSide::Right };
+    TabOverflowMode tab_overflow_mode { TabOverflowMode::ShrinkThenScroll };
+    u16 active_tab_minimum_width { 60 };
+    bool limit_tab_width { false };
+    u16 maximum_tab_width { 184 };
+    HorizontalTabAlignment horizontal_tab_alignment { HorizontalTabAlignment::Left };
+    bool compact_tab_style { false };
+    bool stacking_enabled { true };
+    u16 stacking_drop_delay_ms { 450 };
+    bool open_new_tabs_in_current_stack { true };
+    bool activate_related_tab_on_close { true };
+    CloseTabActivationPolicy close_tab_activation_policy { CloseTabActivationPolicy::RightInTabOrder };
+    bool focus_page_on_new_tab { false };
+    NewTabPosition new_tab_position { NewTabPosition::AfterRelated };
+    DuplicateTabPosition duplicate_tab_position { DuplicateTabPosition::NextToOriginal };
+    bool open_links_in_background { false };
+    bool keep_window_open_on_last_tab { true };
+    bool confirm_close_tabs { true };
+    u16 confirm_close_tab_threshold { 10 };
+    LeafDoubleClickAction leaf_double_click_action { LeafDoubleClickAction::Rename };
     bool vertical_tabs_enabled { false };
     bool vertical_tabs_expanded { true };
     bool vertical_tabs_expand_on_hover { false };
@@ -115,16 +276,131 @@ struct TabSettings {
     // With vertical tabs, the open sidebar also holds the navigation buttons, the address field and the toolbar's other
     // buttons, and there is no toolbar row. The sidebar is then always on the left.
     bool everything_in_sidebar { false };
+    bool inline_address_editing { false };
     Optional<u16> vertical_tabs_expanded_width;
+
+    // Display and interaction preferences for the stack-aware tab strip.
+    bool remove_tab_spacing_maximized { false };
+    bool align_next_close_button { true };
+    bool auto_open_stack_editor { false };
+    bool show_tab_preview_popup { true };
+    bool show_tab_thumbnails { false };
+    u16 tab_thumbnail_height { 32 };
+    bool show_tab_memory_usage { false };
+    bool dim_hibernated_tabs { true };
+    bool detect_page_title_notifications { true };
+    bool show_unread_indicators { true };
+    TabUnreadIndicatorStyle unread_indicator_style { TabUnreadIndicatorStyle::Dot };
+    u16 inactive_tab_days { 30 };
+    TabLoadProgressMode load_progress_mode { TabLoadProgressMode::FaviconSpinner };
+    TabCycleOrder cycle_order { TabCycleOrder::TabOrder };
+    bool show_tab_cycler { true };
+    TabCyclerPresentation cycler_presentation { TabCyclerPresentation::List };
+    bool switch_tabs_by_scrolling { false };
+    bool minimize_active_tab { false };
+    bool tab_selection_enabled { true };
+    bool include_active_tab_in_initial_selection { true };
+    TabAudioPolicy audio_policy { TabAudioPolicy::PlayAll };
+
+    bool suppresses_background_audio(bool active_tab_is_audible, bool active_tab_is_manually_muted) const
+    {
+        switch (audio_policy) {
+        case TabAudioPolicy::PlayAll:
+            return false;
+        case TabAudioPolicy::OnlyActive:
+            return true;
+        case TabAudioPolicy::PrioritizeActive:
+            return active_tab_is_audible && !active_tab_is_manually_muted;
+        }
+        VERIFY_NOT_REACHED();
+    }
+
+    // B05 consumes these fields; keeping them here makes the settings schema coherent across the split pane work.
+    bool tiling_enabled { false };
+    bool show_title_bar_on_each_tile { true };
+
+    // Automatic hibernation of background tabs stays off until the user enables it. Balanced is 4 hours.
+    static constexpr u32 default_automatic_hibernation_timeout_minutes = 240;
+    static constexpr u32 minimum_automatic_hibernation_timeout_minutes = 1;
+    static constexpr u32 maximum_automatic_hibernation_timeout_minutes = 7 * 24 * 60;
+    TabStackPresentation stack_presentation { TabStackPresentation::TwoLevel };
+    bool automatic_hibernation_enabled { false };
+    u32 automatic_hibernation_timeout_minutes { default_automatic_hibernation_timeout_minutes };
+    // Exact canonical HTTP(S) hostnames protected from automatic and manual hibernation.
+    // These are user preferences, not browsing history, and are never modified by private windows.
+    OrderedHashTable<String> hibernation_site_exclusions;
+
     // A tab that was hidden for this many minutes is discarded, unless it does something the user would notice. Zero
     // means that tabs are kept however long they are hidden.
     u32 discard_hidden_tabs_after_minutes { 120 };
     TabProcesses tab_processes { TabProcesses::PerOrigin };
 };
 
+enum class StartupMode : u8 {
+    LastSession,
+    Homepage,
+    StartPage,
+    SpecificPages,
+};
+
+enum class NewTabPageMode : u8 {
+    Dashboard,
+    Homepage,
+    Blank,
+    Specific,
+};
+
+struct StartupSettings {
+    // Full session restore is the default so every tab returns on restart; an explicit saved choice still wins.
+    StartupMode mode { StartupMode::LastSession };
+    URL::URL homepage_url;
+    URL::URL start_page_url;
+    Vector<URL::URL> startup_urls;
+    bool lazy_restore_tabs { true };
+    NewTabPageMode new_tab_page_mode { NewTabPageMode::Dashboard };
+    URL::URL specific_new_tab_page_url;
+};
+
+enum class LocalSearchScope : u8 {
+    Bookmarks,
+    History,
+    Tabs,
+};
+
+struct ResolvedLocalSearchQuery {
+    LocalSearchScope scope { LocalSearchScope::Bookmarks };
+    String query;
+};
+
+struct LocalSearchShortcutSettings {
+    bool enabled { true };
+    String nickname {};
+};
+
 struct SearchEngineSettings {
+    // `engine` remains as a resolved compatibility value for existing URL parsing and autocomplete callers.
     Optional<SearchEngine> engine;
     bool suggestions { false };
+    Optional<String> private_engine_id {};
+    Optional<String> last_selected_engine_id {};
+    Optional<String> image_engine_id {};
+    bool address_search_enabled { true };
+    bool address_suggestions_enabled { false };
+    bool direct_site_suggestions_enabled { true };
+    bool search_field_suggestions_enabled { false };
+    bool search_suggestions_require_nickname { false };
+    bool search_field_enabled { false };
+    bool search_field_is_button { false };
+    bool show_engine_nickname { true };
+    bool always_search_in_new_tab { false };
+    bool show_engine_icon { true };
+    bool search_field_on_dashboard { true };
+    bool keep_last_selected_engine { true };
+    bool retain_typed_search_text { false };
+    bool search_selection_in_background { false };
+    LocalSearchShortcutSettings bookmarks_shortcut { .enabled = true };
+    LocalSearchShortcutSettings history_shortcut { .enabled = true };
+    LocalSearchShortcutSettings tabs_shortcut { .enabled = true };
 };
 
 template<typename Policy, Policy default_policy>
@@ -153,6 +429,18 @@ enum class CrashReportSending {
 WEBVIEW_API CrashReportSending crash_report_sending_from_string(StringView);
 WEBVIEW_API StringView crash_report_sending_to_string(CrashReportSending);
 
+struct ContentBlockerPreferences {
+    bool enable_my_filters { true };
+    bool use_cosmetic_filters { true };
+    bool ignore_generic_cosmetic_filters { false };
+    bool block_remote_fonts { false };
+    bool block_csp_reports { false };
+    bool disable_prefetching { false };
+    bool block_scripting { false };
+
+    bool operator==(ContentBlockerPreferences const&) const = default;
+};
+
 struct ContentBlockerList {
     String identifier;
     String name;
@@ -161,7 +449,16 @@ struct ContentBlockerList {
     bool built_in { false };
     bool language_specific { false };
     String description {};
+    Vector<String> catalog_sources {};
+    Vector<URL::URL> mirrors {};
+    bool recommended_by_upstream { false };
 };
+
+// Local list names are persisted metadata and may also arrive through internal
+// WebUI messages. Keep them within a conventional filename-component bound.
+inline constexpr size_t maximum_content_blocker_list_name_size = 255;
+
+class ContentBlockingCatalog;
 
 enum class ConfigVariableID : u8 {
     ShowWebContentProcessIDInTabTitle,
@@ -212,6 +509,8 @@ public:
     virtual void appearance_changed() { }
     virtual void content_settings_changed() { }
     virtual void tab_settings_changed() { }
+    virtual void gesture_settings_changed() { }
+    virtual void mouse_settings_changed() { }
     virtual void browsing_behavior_changed() { }
     virtual void search_engine_settings_changed() { }
     virtual void autoplay_settings_changed() { }
@@ -235,16 +534,26 @@ struct WEBVIEW_API SettingsData {
     WindowSettings m_window_settings;
 
     URL::URL m_new_tab_page_url;
-    bool m_restore_previous_session { false };
+    bool m_restore_previous_session { true };
+    StartupSettings m_startup_settings;
+    JsonObject m_startup_extension_fields;
     Vector<String> m_languages;
     bool m_translation_prefers_higher_quality { false };
 
     Appearance m_appearance;
+    JsonObject m_appearance_extension_fields;
     ContentSettings m_content_settings;
     TabSettings m_tab_settings;
+    JsonObject m_tab_settings_extension_fields;
+    Web::Interaction::GestureConfiguration m_gesture_settings { Web::Interaction::default_gesture_configuration() };
+    Web::Interaction::MouseConfiguration m_mouse_settings { Web::Interaction::default_mouse_configuration() };
+    CustomizationSiteSettings m_customization_site_settings;
+    JsonObject m_customization_site_extension_fields;
     BrowsingBehavior m_browsing_behavior;
 
     SearchEngineSettings m_search_engine_settings;
+    HashTable<String> m_removed_builtin_search_engine_ids;
+    Vector<SearchEngine> m_builtin_search_engine_overrides;
     Vector<SearchEngine> m_custom_search_engines;
 
     AutoplaySiteSetting m_autoplay;
@@ -254,14 +563,17 @@ struct WEBVIEW_API SettingsData {
     CrashReportSending m_crash_report_sending { CrashReportSending::AskMe };
 
     bool m_background_networking_enabled { true };
-    bool m_filter_list_updates_enabled { false };
+    bool m_filter_list_updates_enabled { true };
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    bool m_update_checks_enabled { true };
+    bool m_update_checks_enabled { false };
 #endif
-    bool m_content_blocker_enabled { false };
+    bool m_content_blocker_enabled { true };
+    ContentBlockerPreferences m_content_blocker_preferences;
+    u8 m_content_blocker_social_embed_tag_mask { 0 };
     HashTable<String> m_content_blocker_disabled_sites;
     Vector<ContentBlockerList> m_content_blocker_lists;
     String m_custom_content_blocker_filters;
+    String m_dynamic_content_blocking_rules;
 
     DNSSettings m_dns_settings { SystemDNS() };
 
@@ -303,13 +615,19 @@ public:
     WindowSettings const& window_settings() const { return m_window_settings; }
     void set_window_settings(WindowSettings);
 
+    // Compatibility accessor: returns the effective URL selected by StartupSettings::new_tab_page_mode.
     static URL::URL const& default_new_tab_page_url();
     URL::URL const& new_tab_page_url() const { return m_new_tab_page_url; }
+    NewTabPageMode new_tab_page_mode() const { return m_startup_settings.new_tab_page_mode; }
     void set_new_tab_page_url(URL::URL);
 
     // Read only at launch, so a change applies at the next launch.
     bool restore_previous_session() const { return m_restore_previous_session; }
     void set_restore_previous_session(bool);
+
+    static StartupSettings parse_startup_settings(JsonValue const&, StartupSettings fallback);
+    StartupSettings const& startup_settings() const { return m_startup_settings; }
+    void set_startup_settings(StartupSettings);
 
     static Vector<String> parse_json_languages(JsonValue const&);
     Vector<String> const& languages() const { return m_languages; }
@@ -326,9 +644,12 @@ public:
     static ContentSettings parse_content_settings(JsonValue const&);
     ContentSettings const& content_settings() const { return m_content_settings; }
     void set_content_settings(ContentSettings);
+    ErrorOr<void> set_force_dark_options(JsonObject const&);
 
     bool force_dark_for_host(StringView host) const;
     void set_force_dark_for_host(String const& host, bool enabled);
+    void add_site_element_style(StringView host, u8 mode, String const& selector);
+    String site_element_styles_css(StringView host) const;
 
     double zoom_for_host(StringView host) const;
     void set_zoom_for_host(String const& host, double zoom_level);
@@ -336,9 +657,24 @@ public:
     // Omitting the host resets every override for this setting.
     void reset_host_setting(HostSetting, Optional<StringView> host = {});
 
-    static TabSettings parse_tab_settings(JsonValue const&);
+    static TabSettings parse_tab_settings(JsonValue const&, TabSettings fallback = {});
     TabSettings const& tab_settings() const { return m_tab_settings; }
     void set_tab_settings(TabSettings);
+    bool is_hibernation_site_excluded(URL::URL const&) const;
+    ErrorOr<void> set_hibernation_site_excluded(URL::URL const&, bool excluded);
+
+    Web::Interaction::GestureConfiguration const& gesture_settings() const { return m_gesture_settings; }
+    ErrorOr<void> set_gesture_settings(Web::Interaction::GestureConfiguration);
+
+    Web::Interaction::MouseConfiguration const& mouse_settings() const { return m_mouse_settings; }
+    ErrorOr<void> set_mouse_settings(Web::Interaction::MouseConfiguration);
+
+    static constexpr size_t maximum_customization_site_gates = 256;
+    static constexpr size_t maximum_customization_site_host_bytes = 128;
+    bool customization_site_enabled_for_host(CustomizationSiteKind, StringView canonical_host) const;
+    bool customization_site_has_disabled_hosts(CustomizationSiteKind) const;
+    HashTable<String> const& customization_site_disabled_hosts(CustomizationSiteKind) const;
+    ErrorOr<void> set_customization_site_enabled_for_site(IsPrivate, CustomizationSiteKind, URL::URL const&, bool enabled);
 
     static BrowsingBehavior parse_browsing_behavior(JsonValue const&);
     BrowsingBehavior browsing_behavior() const;
@@ -347,10 +683,26 @@ public:
     SearchEngineSettings const& search_engine_settings() const { return m_search_engine_settings; }
     void set_search_engine_settings(SearchEngineSettings);
     Optional<SearchEngine> find_search_engine_by_name(StringView name) const;
+    Optional<SearchEngine> find_search_engine_by_id(StringView id) const;
+    Optional<SearchEngine> find_enabled_search_engine_by_id(StringView id) const;
+    Vector<SearchEngine> available_search_engines() const;
+    ErrorOr<void> update_builtin_search_engine(SearchEngine);
+    ErrorOr<void> set_builtin_search_engine_enabled(StringView id, bool enabled);
+    ErrorOr<void> remove_builtin_search_engine(StringView id);
+    Optional<SearchEngine> search_engine_for(IsPrivate) const;
+    Optional<ResolvedSearchQuery> resolve_search_query(IsPrivate, StringView query) const;
+    Optional<ResolvedLocalSearchQuery> resolve_local_search_query(StringView query) const;
+    void remember_search_engine_use(SearchEngine const&);
+    Optional<SearchEngine> image_search_engine() const;
 
     static Optional<SearchEngine> parse_custom_search_engine(JsonValue const&);
-    void add_custom_search_engine(SearchEngine);
-    void remove_custom_search_engine(SearchEngine const&);
+    ReadonlySpan<SearchEngine> custom_search_engines() const { return m_custom_search_engines; }
+    ErrorOr<void> add_custom_search_engine(SearchEngine);
+    ErrorOr<void> update_custom_search_engine(SearchEngine);
+    ErrorOr<void> move_custom_search_engine(StringView id, i32 offset);
+    ErrorOr<void> remove_custom_search_engine(StringView id);
+    void reset_search_engines();
+    ErrorOr<ByteString> reset_search_engines_with_profile_backup();
 
     AutoplaySiteSetting const& autoplay_settings() const { return m_autoplay; }
     void set_autoplay_policy(Web::HTML::AutoplayPolicy);
@@ -382,18 +734,30 @@ public:
 
     bool content_blocker_enabled() const { return m_content_blocker_enabled; }
     void set_content_blocker_enabled(bool);
+    ContentBlockerPreferences const& content_blocker_preferences() const { return m_content_blocker_preferences; }
+    ErrorOr<void> set_content_blocker_preferences(JsonObject const&);
+    u8 content_blocker_request_protections() const;
+    u8 content_blocker_social_embed_tag_mask() const { return m_content_blocker_social_embed_tag_mask; }
+    bool content_blocker_social_embed_tag_enabled(ContentBlockerSocialEmbedTag) const;
+    void set_content_blocker_social_embed_tag_enabled(ContentBlockerSocialEmbedTag, bool);
 
     HashTable<String> const& content_blocker_disabled_sites() const { return m_content_blocker_disabled_sites; }
     bool content_blocker_enabled_for_site(StringView) const;
     ErrorOr<void> set_content_blocker_enabled_for_site(StringView, bool enabled);
 
     Vector<ContentBlockerList> const& content_blocker_lists() const { return m_content_blocker_lists; }
+    // Merge data-only catalog entries before reading saved enabled states. Existing identifiers remain stable.
+    void merge_content_blocking_catalog(ContentBlockingCatalog const&);
     Optional<ContentBlockerList const&> content_blocker_list(StringView identifier) const;
+    String generate_content_blocker_list_identifier() const;
+    ErrorOr<void> add_content_blocker_list_checked(String identifier, String name, Optional<URL::URL> = {});
     String add_content_blocker_list(String name, Optional<URL::URL> = {});
     void set_content_blocker_list_enabled(StringView identifier, bool);
     bool remove_content_blocker_list(StringView identifier);
     String const& custom_content_blocker_filters() const { return m_custom_content_blocker_filters; }
     void set_custom_content_blocker_filters(String);
+    String const& dynamic_content_blocking_rules() const { return m_dynamic_content_blocking_rules; }
+    ErrorOr<void> set_dynamic_content_blocking_rules(String);
 
     static DNSSettings parse_dns_settings(JsonValue const&);
     DNSSettings const& dns_settings() const { return m_dns_settings; }
@@ -418,6 +782,8 @@ public:
     void remove_observer(Badge<SettingsObserver>, SettingsObserver&);
 
 private:
+    friend class SettingsTestAccess;
+
     explicit Settings(ByteString settings_path);
 
     void reset_to_defaults();

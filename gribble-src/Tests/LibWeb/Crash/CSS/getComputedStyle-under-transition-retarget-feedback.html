@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<style>
+    #target {
+        width: 100px;
+        transition: width 1s;
+    }
+    #target::after {
+        content: "";
+    }
+</style>
+<div id="target"></div>
+<script>
+    // Style feedback through a transition retargeted beside each read: installing the element's
+    // record composes the transition and records element style input, which reads of the element
+    // and its pseudo-elements would read before a style update takes it.
+    const target = document.getElementById("target");
+    for (let i = 0; i < 128; ++i) {
+        target.style.width = 100 + (i % 2) * 40 + "px";
+        getComputedStyle(target).width;
+        getComputedStyle(target, "::after").content;
+    }
+</script>

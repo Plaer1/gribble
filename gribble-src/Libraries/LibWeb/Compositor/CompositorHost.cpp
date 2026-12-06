@@ -446,4 +446,14 @@ void CompositorHost::request_screenshot(Web::CompositorContextId context_id, Non
         callback(ScreenshotResult::Failed);
 }
 
+void CompositorHost::flush_screenshot_frame(Web::CompositorContextId context_id, Function<void(bool)>&& callback)
+{
+    if (auto* connection = compositor_connection()) {
+        connection->flush_screenshot_frame(context_id, move(callback));
+        return;
+    }
+    if (callback)
+        callback(false);
+}
+
 }

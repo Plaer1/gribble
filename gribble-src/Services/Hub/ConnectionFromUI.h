@@ -59,6 +59,19 @@ private:
     // ^HubServerEndpoint
     virtual Messages::HubServer::InitializeResponse initialize() override;
     virtual Messages::HubServer::CreateViewResponse create_view(Hub::NewViewRequest request) override;
+    virtual Messages::HubServer::ViewBindLogicalTabIdentityResponse view_bind_logical_tab_identity(u64 view_id, WebView::LogicalTabIdentity identity, WebView::SessionWindowId window_id) override;
+    virtual Messages::HubServer::ViewUpdateLogicalTabWindowResponse view_update_logical_tab_window(u64 view_id, WebView::LogicalTabIdentity identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id) override;
+    virtual Messages::HubServer::ForgetLogicalTabIdentityResponse forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity identity) override;
+    virtual Messages::HubServer::ViewBeginHibernationResponse view_begin_hibernation(u64 view_id) override;
+    virtual Messages::HubServer::ViewCancelHibernationResponse view_cancel_hibernation(u64 view_id, u64 operation_nonce) override;
+    virtual void view_fast_forward(u64 view_id) override;
+    virtual void view_start_content_blocker_element_picker(u64 view_id, u8 picker_mode) override;
+    virtual Messages::HubServer::ViewMenuCommandsResponse view_menu_commands(u64 view_id) override;
+    virtual Messages::HubServer::ViewInvokeMenuCommandResponse view_invoke_menu_command(u64 view_id, String token, String command_id) override;
+    virtual Messages::HubServer::ViewIdentityMenuStateResponse view_identity_menu_state(u64 view_id) override;
+    virtual Messages::HubServer::DownloadCenterRequestResponse download_center_request(JsonValue request) override;
+    virtual void view_collect_download_candidates(u64 view_id, u64 request_id, bool selection_only, bool text_links) override;
+    virtual Messages::HubServer::ViewApplyTabIdentityResponse view_apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id) override;
     virtual Messages::HubServer::ViewDescriptionResponse view_description(u64 view_id) override;
     virtual void ui_did_start() override;
     virtual void add_web_ui_page(String host, String title) override;
@@ -82,7 +95,6 @@ private:
     virtual void set_shows_compositor_layers(bool shows) override;
     virtual void dump_cookies() override;
     virtual void crash_compositor_process() override;
-    virtual void launch_devtools_client() override;
     virtual void reset_private_browsing_session() override;
     virtual void notify_compositor_gpu_presentation_unavailable() override;
     virtual void ui_info_changed(Hub::UIInfo info) override;
@@ -116,9 +128,9 @@ private:
     virtual void view_show_all_compositor_layers(u64 view_id) override;
     virtual void view_reset_compositor_layer_raster_counts(u64 view_id) override;
     virtual void view_file_picker_closed(u64 view_id, Vector<Web::HTML::SelectedFile> selected_files) override;
-    virtual void view_save_screenshot(u64 view_id, Gfx::ShareableBitmap bitmap) override;
+    virtual void view_save_screenshot(u64 view_id, Gfx::ShareableBitmap bitmap, WebView::ScreenshotFormat format) override;
     virtual void view_request_selected_text(u64 view_id, u64 request_id) override;
-    virtual void view_request_close_preflight(u64 view_id, u64 request_id) override;
+    virtual void view_request_close_preflight(u64 view_id, u64 request_id, bool reveal_background_page) override;
     virtual void view_request_page_dumps(u64 view_id, u64 request_id) override;
     virtual void request_platform_features_description(u64 request_id) override;
     virtual void view_prepare_for_immediate_close(u64 view_id) override;
@@ -184,6 +196,7 @@ private:
     virtual void view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibility_state) override;
     virtual void view_set_pinned(u64 view_id, bool pinned) override;
     virtual void view_set_current_tab_of_window(u64 view_id, bool current_tab_of_window) override;
+    virtual void view_set_window_backdrop_supported(u64 view_id, bool supported) override;
     virtual void view_set_presents_from_cpu_memory(u64 view_id, bool presents_from_cpu_memory) override;
     virtual void view_set_hosts_remote_layer(u64 view_id, bool hosts_remote_layer) override;
     virtual void view_set_wants_frame_notifications(u64 view_id, bool wants_frame_notifications) override;
@@ -235,6 +248,12 @@ private:
     virtual void view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_cancel(u64 view_id) override;
+    virtual void view_start_native_node_picker(u64 view_id, u64 generation) override;
+    virtual void view_stop_native_node_picker(u64 view_id, u64 generation) override;
+    virtual void view_cancel_native_node_capture(u64 view_id, u64 generation) override;
+    virtual void view_capture_node_screenshot(u64 view_id, u64 generation, u64 node_id) override;
+    virtual void view_request_site_customizations(u64 view_id, u64 request_id, String expected_url, u64 offset) override;
+    virtual void view_set_site_customization_disabled(u64 view_id, u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled) override;
     virtual void view_alert_closed(u64 view_id) override;
     virtual void view_confirm_closed(u64 view_id, bool accepted) override;
     virtual void view_prompt_closed(u64 view_id, Optional<Utf16String> response) override;
@@ -244,7 +263,9 @@ private:
     virtual void view_set_marked_text_from_input_method(u64 view_id, Utf16String text) override;
     virtual void view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
     virtual void view_toggle_page_mute_state(u64 view_id) override;
-    virtual void view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type) override;
+    virtual void view_set_audio_policy_suppressed(u64 view_id, bool suppressed) override;
+    virtual void view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type, WebView::ScreenshotFormat format) override;
+    virtual void view_take_and_save_svg_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type, Optional<Gfx::IntRect> region, WebView::ScreenshotFormat format, Vector<Gfx::IntRect> clip) override;
     virtual void view_request_close(u64 view_id) override;
     virtual void view_exit_fullscreen(u64 view_id) override;
     virtual void view_deny_fullscreen_window(u64 view_id) override;

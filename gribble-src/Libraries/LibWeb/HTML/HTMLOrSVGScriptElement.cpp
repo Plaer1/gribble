@@ -9,6 +9,7 @@
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
+#include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>

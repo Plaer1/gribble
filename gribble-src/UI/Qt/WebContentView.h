@@ -23,6 +23,7 @@
 #include <LibGfx/Rect.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Forward.h>
+#include <LibWebCommon/Interaction/MouseConfiguration.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/AccessibilityTreeManager.h>
 #include <LibWebView/BrowsingSession.h>
@@ -36,6 +37,7 @@
 #include <QImage>
 #include <QPixmap>
 #include <QPointer>
+#include <QRubberBand>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
@@ -84,6 +86,7 @@ class CrashReportReviewWidget;
 class PageOverlay;
 class ScreenshotViewer;
 class SelectDropdown;
+class RadialMenuController;
 
 struct WebCompatReportCapture {
     WebView::WebCompatReport::Page page;
@@ -98,6 +101,12 @@ struct WebContentViewInitialState {
     Optional<float> high_dynamic_range_headroom;
     Optional<u64> owner_view_id;
     bool is_tab { true };
+    bool is_restoring_deferred_tab { false };
+    Optional<WebView::LogicalTabIdentity> logical_tab_identity;
+    Optional<WebView::SessionWindowId> logical_window_id;
+    bool requires_logical_tab_identity_binding { false };
+    WebView::TabRestoreDisposition tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
+    String restore_failure_message;
 };
 
 class WebContentView final
@@ -146,6 +155,21 @@ public:
     virtual void focusInEvent(QFocusEvent*) override;
     virtual void focusOutEvent(QFocusEvent*) override;
     void update_page_focus();
+
+    // A Tab binds these to its exact active view/window. The link URL is from the original context-menu request.
+    Function<bool()> on_can_open_radial_menu;
+    Function<void()> on_radial_hold_claim;
+    Function<bool(Web::Interaction::RadialMenuEntry const&, Optional<URL::URL>)> on_radial_shortcut;
+    void reconfigure_mouse_interactions();
+    void cancel_radial_menu();
+    // Left+right hold rubber-band selects text, images and elements in the box for copy.
+    void start_box_select(QPointF const& local_position);
+    void update_box_select(QPointF const& local_position);
+    void finish_box_select();
+    void clear_box_selection();
+    bool has_box_selection() const { return !m_box_select_active && !m_box_select_rect.isEmpty(); }
+    QRect box_selection_rect() const { return m_box_select_rect; }
+    void show_conventional_context_menu(Menu&, Gfx::IntPoint);
     virtual bool event(QEvent*) override;
 
     void set_viewport_rect(Gfx::IntRect);
@@ -172,10 +196,11 @@ public:
     void select_web_compat_report_screenshot(Function<void(QImage)> on_selected, Function<void()> on_close = {});
     void start_compositor_layer_picker(CompositorLayerPicker);
     void stop_compositor_layer_picker();
+    // A preview of a page that the Compositor shows itself comes from it, so it can lag a frame behind the page.
+    Optional<QPixmap> tab_preview_pixmap(QSize const& maximum_size);
 
     Function<void(WebCompatReportCapture)> on_request_web_compat_report_review;
     Function<void(Function<void(QImage)> on_selected)> on_request_web_compat_report_screenshot;
-    Function<void()> on_close_web_compat_report_tab;
 
     enum class PaletteMode {
         Default,
@@ -197,8 +222,10 @@ public:
     void set_follows_mouse_while_inactive(bool follows) { m_follows_mouse_while_inactive = follows; }
 
 signals:
+    void ready_to_paint();
     void crash_overlay_changed();
     void image_overlay_unavailable();
+    void tab_preview_changed();
     void urls_dropped(QList<QUrl> const&);
 
 private:
@@ -229,6 +256,7 @@ private:
     // What the view shows, which the Compositor takes where the view does not hold the frame itself.
     void take_visible_snapshot(Function<void(QImage)>);
     bool holds_displayed_frame() const;
+    void refresh_tab_preview(QSize const& maximum_size);
 
     void update_viewport_size();
     void update_cursor(Gfx::Cursor cursor);
@@ -253,6 +281,8 @@ private:
     void start_web_compat_report();
     ScreenshotSelectionOverlay& select_screenshot(QImage const& frame, ScreenshotSelectionOverlay::Purpose, Function<void()> on_close = {});
     void start_screenshot();
+    void start_element_screenshot_capture(bool keep_overlay = false);
+    void cancel_element_screenshot_capture();
     QPointer<QWidget> show_transient_overlay(QWidget&);
     void close_transient_overlay(QWidget&, QPointer<QWidget> const& focus_to_restore);
 
@@ -296,6 +326,10 @@ private:
 #endif
 
     bool m_follows_mouse_while_inactive { false };
+    QPixmap m_tab_preview;
+    QSize m_tab_preview_maximum_size;
+    bool m_tab_preview_is_stale { true };
+    bool m_tab_preview_request_in_flight { false };
 
     Optional<ByteString> m_tooltip_text;
     QTimer m_tooltip_hover_timer;
@@ -310,6 +344,7 @@ private:
     QPointer<SelectDropdown> m_select_dropdown;
     u64 m_select_dropdown_crash_count { 0 };
     QPointer<QMenu> m_context_menu;
+    OwnPtr<RadialMenuController> m_radial_menu_controller;
 
     PageOverlay* m_crash_overlay { nullptr };
     CrashOverlayUrlLabel* m_crash_overlay_url { nullptr };
@@ -331,6 +366,9 @@ private:
     };
     Vector<FloatingSurface> m_floating_surfaces;
     bool m_suggestions_over_page { false };
+    u64 m_element_screenshot_capture_generation { 0 };
+    u64 m_next_element_screenshot_capture_generation { 0 };
+    bool m_element_screenshot_capture_active { false };
     PageOverlay* m_web_compat_report_overlay { nullptr };
 
     bool handle_native_gesture_event(QNativeGestureEvent const&);
@@ -470,6 +508,7 @@ private:
     // page's window draws them in a swap chain of its own.
     OwnPtr<WaylandPageSurface> m_page_surface;
     bool m_page_surface_failed { false };
+    bool m_page_surface_cannot_show_backdrop { false };
     // Where the page surface shows a frame, in device pixels of the view.
     QRect m_page_surface_rect;
     // Where the page surface last showed a frame, in the logical coordinates of the browser window's surface.

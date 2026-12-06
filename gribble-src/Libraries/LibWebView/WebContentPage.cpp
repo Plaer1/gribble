@@ -29,6 +29,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/BlobURLStore.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
@@ -49,6 +50,7 @@
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/Settings.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/URL.h>
@@ -145,6 +147,18 @@ static Optional<JsonObject> parse_optional_json_object(StringView json, StringVi
     }
 
     return move(parsed_tree.release_value().as_object());
+}
+
+static WebView::Customization::DocumentScriptSnapshotPayload serialized_document_script_snapshot(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Optional<Web::HTML::CrossProcessId> document_id, Optional<URL::URL> const& destination_url, bool destination_document_available, bool destination_is_browser_owned)
+{
+    auto& session = host.view().session();
+    auto manager = session.ensure_customization_manager(Application::profile().paths().data);
+    if (manager.is_error()) {
+        warnln("Unable to open customization store for document snapshot: {}", manager.error());
+        return {};
+    }
+    auto& runtime = manager.value()->runtime(session);
+    return runtime.document_script_snapshot(host, navigable_id, navigation_id, document_id, destination_url, destination_document_available, destination_is_browser_owned);
 }
 
 static ErrorOr<Vector<DevTools::DevToolsDelegate::StorageItem>> parse_storage_items(String const& storage_items)
@@ -1136,7 +1150,10 @@ void WebContentPage::did_click_link(Web::HTML::PreparedNavigationDescriptor navi
         //     click handler opened.
         if (!view().take_input_to_open_link_in_new_tab({}, *this))
             return;
-        view().open_navigation_in_new_tab(verified_navigation.release_value(), open_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes);
+        auto activate_tab = open_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
+        if (modifiers == 0 && target == "_blank"sv && Application::settings().tab_settings().open_links_in_background)
+            activate_tab = Web::HTML::ActivateTab::No;
+        view().open_navigation_in_new_tab(verified_navigation.release_value(), activate_tab);
     } else {
         view().load(verified_navigation.release_value());
     }
@@ -1240,7 +1257,7 @@ void WebContentPage::did_accessibility_focus_change(i64 focused_node_id)
 void WebContentPage::did_get_node_id_at_position(u64 request_id, Web::UniqueNodeID node_id)
 {
     if (displays_tab()) {
-        view().did_receive_node_hit_test(request_id, node_id);
+        view().did_receive_node_hit_test(request_id, node_id, bounds);
     }
 }
 
@@ -1313,10 +1330,41 @@ void WebContentPage::did_take_screenshot(Gfx::ShareableBitmap screenshot)
         view().did_receive_screenshot({}, screenshot);
 }
 
+void WebContentPage::did_prepare_svg_screenshot(Optional<Gfx::IntRect> document_rect, Optional<Core::AnonymousBuffer> document_html)
+{
+    if (displays_tab())
+        view().did_prepare_svg_screenshot({}, document_rect, move(document_html));
+}
+
 void WebContentPage::did_get_internal_page_info(WebView::PageInfoType type, Optional<Core::AnonymousBuffer> info)
 {
     if (displays_tab())
         view().did_receive_internal_page_info({}, type, info);
+}
+
+bool WebContentPage::start_download_candidate_collection(u64 request_id, bool selection_only, bool text_links, Function<void(JsonValue)> callback)
+{
+    constexpr size_t maximum_pending_collections = 8;
+    if (!is_open() || m_download_candidate_callbacks.size() >= maximum_pending_collections || m_download_candidate_callbacks.contains(request_id))
+        return false;
+    m_download_candidate_callbacks.set(request_id, move(callback));
+    client().async_collect_download_candidates(m_id, request_id, selection_only, text_links);
+    return true;
+}
+
+void WebContentPage::cancel_download_candidate_collection(u64 request_id)
+{
+    m_download_candidate_callbacks.remove(request_id);
+}
+
+void WebContentPage::did_collect_download_candidates(u64 request_id, JsonValue result)
+{
+    auto callback_it = m_download_candidate_callbacks.find(request_id);
+    if (callback_it == m_download_candidate_callbacks.end())
+        return;
+    auto callback = move(callback_it->value);
+    m_download_candidate_callbacks.remove(callback_it);
+    callback(move(result));
 }
 
 void WebContentPage::did_describe_owners_of_visual_context_nodes(u64 structural_epoch, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices, Vector<String> owners)
@@ -1368,6 +1416,140 @@ void WebContentPage::did_output_js_console_message(ConsoleOutput console_output)
 void WebContentPage::did_block_resource(URL::URL url, String kind)
 {
     view().did_block_resource({}, url, kind);
+}
+
+void WebContentPage::did_create_content_blocker_filter(String filter)
+{
+    if (!is_open())
+        return;
+    // The picker runs in the renderer; only a cosmetic rule for this tab's own top-level host is accepted.
+    auto const& url = view().url();
+    if ((url.scheme() != "http"sv && url.scheme() != "https"sv) || !url.host().has_value())
+        return;
+    auto host = url.serialized_host().to_byte_string();
+    auto& settings = Application::settings();
+    auto filters = ContentBlocking::append_picked_cosmetic_filter(settings.custom_content_blocker_filters(), filter, host);
+    if (filters.is_error()) {
+        dbgln("Ignoring element picker rule: {}", filters.error());
+        return;
+    }
+    settings.set_custom_content_blocker_filters(filters.release_value());
+}
+
+void WebContentPage::did_create_site_element_style(u8 mode, String selector)
+{
+    if (!is_open() || view().is_private() == IsPrivate::Yes || (mode != 2 && mode != 3))
+        return;
+    auto const& url = view().url();
+    if ((url.scheme() != "http"sv && url.scheme() != "https"sv) || !url.host().has_value())
+        return;
+    auto host = url.serialized_host().to_byte_string();
+    auto& settings = Application::settings();
+    // mode 2 = Background, mode 3 = Invert (matches DocumentCosmeticRuntime::PickerMode).
+    settings.add_site_element_style(host, mode, selector);
+}
+
+
+void WebContentPage::did_capture_content_blocking_log_batch(u64 log_capture_epoch, u64 batch_id, JsonValue events, u64 dropped_count)
+{
+    if (!is_open())
+        return;
+
+    auto& session = view().session();
+    auto& log = session.content_blocking_log();
+    bool accepts_batch = log.enabled() && session.content_blocking_log_capture_epoch() == log_capture_epoch;
+    if (accepts_batch) {
+        m_content_blocking_log_batch_sequence.set_epoch(log_capture_epoch);
+        accepts_batch = m_content_blocking_log_batch_sequence.accept(log_capture_epoch, batch_id);
+    }
+
+    if (accepts_batch && events.is_array() && events.as_array().size() <= WebCommon::ContentBlockingLogTransportLimits::maximum_events_per_batch) {
+        if (dropped_count > 0)
+            log.record_dropped(dropped_count);
+
+        auto tab_id = view().session_tab_id();
+        Optional<i64> native_tab_id;
+        if (tab_id.has_value() && *tab_id > 0)
+            native_tab_id = *tab_id;
+
+        Vector<ContentBlockingLogInput> batch_entries;
+        size_t batch_text_bytes = 0;
+        bool valid_batch = true;
+        for (auto const& value : events.as_array().values()) {
+            if (!value.is_object()) {
+                valid_batch = false;
+                break;
+            }
+            auto const& object = value.as_object();
+            auto action = object.get_u64("action"sv);
+            auto request_type = object.get_u64("type"sv);
+            auto generation = object.get_u64("generation"sv);
+            auto destination = object.get_string("destination"sv);
+            auto source = object.get_string("source"sv);
+            auto attribution = object.get_string("attribution"sv);
+            if (!action.has_value() || *action > to_underlying(ContentBlockingLogAction::Noop)
+                || !request_type.has_value() || *request_type > to_underlying(ContentBlockingLogRequestType::Other)
+                || !generation.has_value() || !destination.has_value()
+                || destination->bytes().size() > WebCommon::ContentBlockingLogTransportLimits::maximum_url_bytes
+                || (source.has_value() && source->bytes().size() > WebCommon::ContentBlockingLogTransportLimits::maximum_url_bytes)
+                || (attribution.has_value() && attribution->bytes().size() > WebCommon::ContentBlockingLogTransportLimits::maximum_attribution_bytes)) {
+                valid_batch = false;
+                break;
+            }
+
+            auto entry_bytes = WebCommon::content_blocking_log_event_byte_budget(destination->bytes().size(), source.has_value() ? source->bytes().size() : 0, attribution.has_value() ? attribution->bytes().size() : 0);
+            if (batch_text_bytes > WebCommon::ContentBlockingLogTransportLimits::maximum_bytes_per_batch - entry_bytes) {
+                valid_batch = false;
+                break;
+            }
+            batch_text_bytes += entry_bytes;
+
+            ContentBlockingLogInput input {
+                .action = static_cast<ContentBlockingLogAction>(*action),
+                .request_type = static_cast<ContentBlockingLogRequestType>(*request_type),
+                .tab_id = native_tab_id,
+                .generation = *generation,
+                .destination_url = destination->bytes_as_string_view(),
+                .source_url = {},
+                .matched_rule = {},
+                .matched_list = {},
+            };
+            if (source.has_value())
+                input.source_url = source->bytes_as_string_view();
+            if (attribution.has_value())
+                input.matched_rule = attribution->bytes_as_string_view();
+            batch_entries.append(move(input));
+        }
+
+        if (valid_batch) {
+            for (auto const& input : batch_entries) {
+                auto result = log.append(input);
+                if (result.is_error()) {
+                    log.record_dropped(1);
+                    continue;
+                }
+                (void)log.record_action(input.action, input.request_type);
+            }
+        } else {
+            log.record_dropped(events.as_array().size() == 0 ? 1 : events.as_array().size());
+        }
+    } else if (accepts_batch) {
+        log.record_dropped(events.is_array() && events.as_array().size() > 0 ? events.as_array().size() : 1);
+    }
+
+    // Always acknowledge a live page's batch, including stale or malformed ones, so its bounded sender can proceed.
+    client().async_acknowledge_content_blocking_log_batch(id(), log_capture_epoch, batch_id);
+}
+
+void WebContentPage::did_report_content_blocking_count(u64 statistics_epoch, u64 cumulative_blocked_count)
+{
+    if (!is_open())
+        return;
+
+    auto& session = view().session();
+    auto delta = m_reported_content_blocking_count_sequence.accept_delta(session.content_blocking_statistics_epoch(), statistics_epoch, cumulative_blocked_count);
+    if (delta.has_value())
+        session.add_reported_blocked_decision_count(*delta);
 }
 
 void WebContentPage::did_start_network_request(u64 request_id, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority priority)
@@ -3444,6 +3626,71 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
         Application::the().allocate_ui_process_cross_process_id(),
         navigable->target_name());
     population_request.target_snapshot_params.sandboxing_flags |= navigable->snapshot_target_snapshot_params().sandboxing_flags;
+
+    // Bind the browser-resolved identity at the accepted navigation boundary. Child documents inherit the current
+    // top-level document snapshot; the renderer never chooses the profile or revision to commit.
+    Optional<String> document_identity;
+    if (navigable->is_top_level_traversable()) {
+        auto encoded_identity = view().session().identity_service().encoded_document_identity_for_view(view().view_id(), population_request.history_entry.url);
+        if (encoded_identity.is_error())
+            dbgln("Unable to capture identity for accepted top-level navigation: {}", encoded_identity.error());
+        else
+            document_identity = encoded_identity.release_value();
+    } else {
+        auto const& top_level_document = navigable->top_level_traversable().active_document();
+        if (top_level_document.document_identity().has_value()) {
+            document_identity = *top_level_document.document_identity();
+        } else {
+            auto encoded_identity = view().session().identity_service().encoded_document_identity_for_view(view().view_id(), top_level_document.creation_url());
+            if (encoded_identity.is_error())
+                dbgln("Unable to capture inherited identity for accepted child navigation: {}", encoded_identity.error());
+            else
+                document_identity = encoded_identity.release_value();
+        }
+    }
+    population_request.document_identity = move(document_identity);
+
+    RefPtr<BrowserOwnedNavigation> browser_owned_navigation;
+    auto const& source_snapshot = population_request.source_snapshot_params;
+    bool eligible_for_browser_owned_get = ongoing_navigation->is_native_url_navigation
+        && navigable->is_top_level_traversable()
+        && client().session().is_private() == IsPrivate::No
+        && population_request.history_entry.url.scheme().is_one_of("http"sv, "https"sv)
+        && !population_request.history_entry.url.includes_credentials()
+        && is_empty_document_resource
+        && population_request.history_entry.document_state.resource.has<Empty>()
+        && !population_request.history_entry.document_state.reload_pending
+        && !population_request.history_entry.document_state.ever_populated
+        && !source_snapshot.fetch_client.has_value();
+    if (eligible_for_browser_owned_get && population_request.document_identity.has_value()) {
+        auto decoded_identity = Web::Identity::DocumentIdentityCodec::decode(*population_request.document_identity);
+        auto site_compatibility_data = Web::SiteCompatibilityData::from_json(Application::the().site_compatibility_data());
+        if (!decoded_identity.is_error() && !site_compatibility_data.is_error()) {
+            auto identity = adopt_ref(*new Web::Identity::SharedDocumentIdentity(decoded_identity.release_value()));
+            auto site_compatibility = adopt_ref(*new Web::SharedSiteCompatibilityData(site_compatibility_data.release_value()));
+            auto const& settings = Application::settings();
+            Web::LoaderConfig loader_config {
+                .user_agent = Application::the().user_agent_string(),
+                .site_compatibility = move(site_compatibility),
+                .preferred_languages = settings.languages(),
+                .enable_global_privacy_control = settings.global_privacy_control() == GlobalPrivacyControl::Yes,
+            };
+            auto same_site_context = HTTP::Cookie::SameSiteContext {
+                .status = HTTP::Cookie::SameSiteStatus::SameSite,
+                .is_top_level_navigation = true,
+                .is_safe_method = true,
+            };
+            auto request_data = Web::Loader::create_browser_navigation_request(population_request.history_entry.url, loader_config, same_site_context, source_snapshot.has_transient_activation, identity.ptr());
+            if (!request_data.is_error()) {
+                auto owner = BrowserOwnedNavigation::create(client().session(), request_data.release_value());
+                if (!owner.is_error()) {
+                    browser_owned_navigation = owner.release_value();
+                    population_request.browser_owned_get_network_seam = true;
+                }
+            }
+        }
+    }
+
     ongoing_navigation->history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_session_history_entry_descriptor(population_request.history_entry, 0)));
     ongoing_navigation->history_change = CanonicalNavigation::HistoryChange {
         .history_handling = population_request.history_handling,
@@ -4078,6 +4325,53 @@ void WebContentPage::did_get_debugger_source_positions(u64 request_id, Vector<De
     }
 }
 
+void WebContentPage::customization_gm_request(String token, u64 request_id, String operation, String payload)
+{
+    auto& session = view().session();
+    auto manager = session.ensure_customization_manager(Application::profile().paths().data);
+    if (manager.is_error())
+        return;
+    manager.value()->runtime(session).handle_gm_request(*this, token, request_id, operation, payload);
+}
+
+void WebContentPage::report_document_script_snapshot_issues(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String issues_json)
+{
+    // WebContentClientPageRoutingStub routes this message by its page_id before
+    // dispatching here, so the page identity is implicit in this receiver.
+    if (!is_open())
+        return;
+    auto& session = view().session();
+    auto manager = session.ensure_customization_manager(Application::profile().paths().data);
+    if (manager.is_error())
+        return;
+    manager.value()->runtime(session).report_document_script_snapshot_issues(*this, navigable_id, navigation_id, document_id, issues_json.bytes_as_string_view());
+}
+
+void WebContentPage::report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json)
+{
+    if (!is_open() || diagnostics_json.bytes().size() > 64 * 1024)
+        return;
+    auto& session = view().session();
+    auto* manager = session.customization_manager_if_initialized();
+    auto* runtime = manager ? manager->runtime_if_exists() : nullptr;
+    if (!runtime)
+        return;
+    runtime->report_document_script_execution_diagnostics(*this, navigable_id, navigation_id, document_id, diagnostics_json.bytes_as_string_view());
+}
+
+
+void WebContentPage::report_document_user_style_activity(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String activity_json)
+{
+    if (!is_open() || activity_json.bytes().size() > 64 * 1024)
+        return;
+    auto& session = view().session();
+    auto* manager = session.customization_manager_if_initialized();
+    auto* runtime = manager ? manager->runtime_if_exists() : nullptr;
+    if (!runtime)
+        return;
+    runtime->report_document_user_style_activity(*this, navigable_id, navigation_id, document_id, activity_json.bytes_as_string_view());
+}
+
 void WebContentPage::did_request_alert(Utf16String message)
 {
     did_open_dialog(Web::PendingDialog::Alert, message);
@@ -4184,9 +4478,12 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
             return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, {} };
     }
 
+    // This accepted auxiliary/picture-in-picture admission creates related activity outside the source root. Keep the
+    // marker on both traversables even if the new view is subsequently dismissed.
+    traversable().top_level_traversable().note_hibernation_unsafe_activity();
+
     auto root_navigable_id = Application::the().allocate_ui_process_cross_process_id();
     auto document_id = Application::the().allocate_ui_process_cross_process_id();
-
     // A Picture-in-Picture window is not chosen by web content, so it skips the rules for choosing a navigable.
     auto [traversable, window_type] = picture_in_picture_navigable.has_value()
         ? CanonicalNavigable::ChosenTopLevelTraversable { CanonicalTraversable::create_a_new_top_level_traversable(root_navigable_id, {}, Web::HTML::create_initial_session_history_entry_descriptor(Application::the().allocate_ui_process_cross_process_id(), {}, {}), document_id), Web::HTML::WindowType::NewAndUnrestricted }
@@ -4362,6 +4659,7 @@ void WebContentPage::request_unload_check(Web::HTML::CrossProcessId navigable_id
 Messages::WebContentClient::StartWorkerAgentResponse WebContentPage::start_worker_agent(Web::HTML::WorkerAgentStartRequest request)
 {
     // A page hosting an isolated iframe's document belongs to its tab's view as much as the view's own page does.
+    traversable().top_level_traversable().note_hibernation_unsafe_activity();
     auto outside_settings = hosted_environment(request.outside_settings.id);
     auto started_agent = WorkerAgentManager::the().start_worker_agent(client(), m_id, outside_settings, move(request));
     return { started_agent.agent_id, move(started_agent.thread_transport), started_agent.is_hosted_in_owner_process };

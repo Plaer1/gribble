@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/JsonObject.h>
+#include <AK/Optional.h>
 #include <Hub/HubClientEndpoint.h>
 #include <Hub/HubServerEndpoint.h>
 #include <LibCore/GeolocationProvider.h>
@@ -127,6 +128,8 @@ private:
     virtual void download_added(Hub::DownloadState download) override;
     virtual void download_updated(Hub::DownloadState download) override;
     virtual void download_removed(u64 id, WebView::IsPrivate is_private) override;
+    virtual void download_center_changed(JsonValue snapshot) override;
+    virtual void download_candidates_collected(u64 view_id, u64 request_id, JsonValue result) override;
     virtual void app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) override;
     virtual void app_open_url_in_new_window(URL::URL url, WebView::IsPrivate is_private) override;
     virtual void app_open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) override;
@@ -150,7 +153,7 @@ private:
     virtual void app_read_clipboard_item(u64 request_id) override;
     virtual void app_ask_user_for_download_path(u64 request_id, ByteString file) override;
     virtual void settings_changed(ByteString settings_json, u64 last_applied_change_id) override;
-    virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) override;
+    virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private, Optional<u64> owner_view_id) override;
     virtual void web_ui_message(u64 web_ui_id, String name, JsonValue data) override;
     virtual void web_ui_closed(u64 web_ui_id) override;
     virtual void view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) override;
@@ -193,6 +196,7 @@ private:
     virtual void view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) override;
     virtual void view_release_input(u64 view_id, u64 input_id) override;
     virtual void view_state_changed(u64 view_id, Hub::ViewState state) override;
+    virtual void view_hibernation_finished(u64 view_id, u64 operation_nonce, Hub::HibernationOutcome, String message) override;
     virtual void view_load_start(u64 view_id) override;
     virtual void view_load_finish(u64 view_id, URL::URL url) override;
     virtual void view_activate_tab(u64 view_id) override;

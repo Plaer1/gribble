@@ -8,6 +8,7 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
@@ -63,6 +64,7 @@ public:
     Optional<HistoryEntry> entry_for_url(URL::URL const&);
     Vector<HistoryEntry> autocomplete_entries(StringView query, size_t limit = 8);
     Vector<HistoryEntry> list_entries(StringView query = {}, size_t offset = 0, size_t limit = 50);
+    Vector<HistoryEntry> top_visited_since(UnixDateTime since, size_t limit, HashTable<String> const& excluded_urls, size_t max_url_bytes);
     Vector<String> referenced_favicon_hashes();
 
     void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at = UnixDateTime::now());
@@ -80,6 +82,7 @@ private:
         Database::StatementID get_entry { 0 };
         Database::StatementID search_entries { 0 };
         Database::StatementID list_entries { 0 };
+        Database::StatementID top_visited_since { 0 };
         Database::StatementID referenced_favicon_hashes { 0 };
         Database::StatementID delete_entry { 0 };
         Database::StatementID delete_entries_accessed_since { 0 };
@@ -105,6 +108,7 @@ private:
         virtual Optional<HistoryEntry> entry_for_url(String const& url) = 0;
         virtual Vector<HistoryEntry> autocomplete_entries(StringView title_query, StringView url_query, size_t limit) = 0;
         virtual Vector<HistoryEntry> list_entries(StringView title_query, StringView url_query, size_t offset, size_t limit) = 0;
+        virtual Vector<HistoryEntry> top_visited_since(UnixDateTime since, size_t limit, HashTable<String> const& excluded_urls, size_t max_url_bytes) = 0;
         virtual Vector<String> referenced_favicon_hashes() = 0;
 
         virtual void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at) = 0;
@@ -134,6 +138,7 @@ private:
         virtual Optional<HistoryEntry> entry_for_url(String const& url) override;
         virtual Vector<HistoryEntry> autocomplete_entries(StringView title_query, StringView url_query, size_t limit) override;
         virtual Vector<HistoryEntry> list_entries(StringView title_query, StringView url_query, size_t offset, size_t limit) override;
+        virtual Vector<HistoryEntry> top_visited_since(UnixDateTime since, size_t limit, HashTable<String> const& excluded_urls, size_t max_url_bytes) override;
         virtual Vector<String> referenced_favicon_hashes() override { return {}; }
 
         virtual void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at) override;
@@ -146,6 +151,8 @@ private:
     private:
         Optional<FaviconStore&> m_favicon_store;
         HashMap<String, HistoryEntry> m_entries;
+        HashMap<String, Vector<UnixDateTime>> m_recent_visits;
+        UnixDateTime m_last_recent_visit_prune;
         Vector<StoredOmniboxEngagement> m_omnibox_engagements;
     };
 
@@ -163,6 +170,7 @@ private:
         virtual Optional<HistoryEntry> entry_for_url(String const& url) override;
         virtual Vector<HistoryEntry> autocomplete_entries(StringView title_query, StringView url_query, size_t limit) override;
         virtual Vector<HistoryEntry> list_entries(StringView title_query, StringView url_query, size_t offset, size_t limit) override;
+        virtual Vector<HistoryEntry> top_visited_since(UnixDateTime since, size_t limit, HashTable<String> const& excluded_urls, size_t max_url_bytes) override;
         virtual Vector<String> referenced_favicon_hashes() override;
 
         virtual void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at) override;

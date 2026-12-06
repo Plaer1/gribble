@@ -95,6 +95,9 @@ static ErrorOr<Web::CSS::SizeWithAspectRatio> decode_natural_size(Decoder& decod
 template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::HostedNavigableState const& state)
 {
+    TRY(encoder.encode(state.skinned_top_level_document_id));
+    TRY(encoder.encode(state.site_skin_light));
+    TRY(encoder.encode(state.window_backdrop_document_id));
     TRY(encoder.encode(state.active_document_is_fully_active));
     TRY(encoder.encode(state.is_closing));
     TRY(encoder.encode(state.container));
@@ -108,6 +111,9 @@ template<>
 ErrorOr<Web::HTML::HostedNavigableState> decode(Decoder& decoder)
 {
     return Web::HTML::HostedNavigableState {
+        .skinned_top_level_document_id = TRY(decoder.decode<Optional<Web::HTML::CrossProcessId>>()),
+        .site_skin_light = TRY(decoder.decode<bool>()),
+        .window_backdrop_document_id = TRY(decoder.decode<Optional<Web::HTML::CrossProcessId>>()),
         .active_document_is_fully_active = TRY(decoder.decode<bool>()),
         .is_closing = TRY(decoder.decode<bool>()),
         .container = TRY(decoder.decode<Web::HTML::ReplicatedContainerState>()),

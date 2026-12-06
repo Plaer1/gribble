@@ -1,0 +1,4 @@
+endpoint UserCSSCompilerClient
+{
+    compiled(u64 request_id, bool success, [MaxBytes=2097152] String css, [MaxBytes=128] String error_code, u32 line, u32 column, [MaxBytes=192] String compiler_identity) =|
+}

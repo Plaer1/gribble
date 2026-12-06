@@ -14,7 +14,9 @@ const searchSuggestionsDescription = document.querySelector("#search-suggestions
 const tabLayoutInputs = document.querySelectorAll('input[name="tab-layout"]');
 const colorThemeInputs = document.querySelectorAll('input[name="color-theme"]');
 const enableContentBlocking = document.querySelector("#enable-content-blocking");
-const enableUpdateChecks = document.querySelector("#enable-update-checks");
+const enableForceDark = document.querySelector("#enable-force-dark");
+const edgeHardness = document.querySelector("#edge-hardness");
+const mouseMode = document.querySelector("#mouse-mode");
 const defaultBrowser = document.querySelector("#default-browser");
 const defaultBrowserLabel = document.querySelector("#default-browser-label");
 const defaultBrowserDescription = document.querySelector("#default-browser-description");
@@ -25,6 +27,7 @@ let settings;
 let engines;
 let features;
 let initialized = false;
+let mouseRevision = 0;
 // Why the last attempt to make Ladybird the default browser failed, which is shown in place of the row's description.
 let defaultBrowserFailure = null;
 
@@ -122,10 +125,19 @@ function updateDefaultBrowser() {
     else defaultBrowserLabel.removeAttribute("for");
 }
 
-function updateUpdateChecks() {
-    const networkFeatures = settings.backgroundNetworking.features;
-    if (Object.hasOwn(networkFeatures, "updateChecks")) enableUpdateChecks.checked = networkFeatures.updateChecks;
-    else enableUpdateChecks.closest(".switch-row").remove();
+function updateForceDark() {
+    enableForceDark.checked = !!settings.content?.enableForceDark;
+}
+
+// The slider reads as edge hardness, where squarer corners are harder. The setting is stored
+// as chrome roundness, which is the same thing the other way around.
+function updateEdgeHardness() {
+    const roundness = Number.isInteger(settings.appearance?.chromeRoundness) ? settings.appearance.chromeRoundness : 50;
+    edgeHardness.value = String(100 - roundness);
+}
+
+function updateMouseMode() {
+    mouseMode.value = settings.mouse?.mode ?? "combined";
 }
 
 function initialize() {
@@ -141,7 +153,9 @@ function initialize() {
     updateSearchSuggestions();
 
     enableContentBlocking.checked = settings.contentBlockers.enabled;
-    updateUpdateChecks();
+    updateForceDark();
+    updateEdgeHardness();
+    updateMouseMode();
     setupOptions.disabled = false;
     startBrowsing.disabled = false;
 }
@@ -187,9 +201,21 @@ enableContentBlocking.addEventListener("change", () => {
     ladybird.sendMessage("setFilterListUpdatesEnabled", enableContentBlocking.checked);
 });
 
-enableUpdateChecks.addEventListener("change", () => {
+enableForceDark.addEventListener("change", () => {
     if (!initialized) return;
-    ladybird.sendMessage("setUpdateChecksEnabled", enableUpdateChecks.checked);
+    ladybird.sendMessage("setWelcomeForceDark", enableForceDark.checked);
+});
+
+edgeHardness.addEventListener("input", () => {
+    if (!initialized) return;
+    settings.appearance = { ...settings.appearance, chromeRoundness: 100 - edgeHardness.valueAsNumber };
+    ladybird.sendMessage("setAppearance", settings.appearance);
+});
+
+mouseMode.addEventListener("change", () => {
+    if (!initialized) return;
+    settings.mouse = { ...settings.mouse, mode: mouseMode.value };
+    ladybird.sendMessage("setMouseSettings", { revision: ++mouseRevision, settings: settings.mouse });
 });
 
 // The system may ask before it changes the default browser, so the button waits for its answer.
@@ -213,6 +239,14 @@ form.addEventListener("submit", event => {
     ladybird.sendMessage("completeFirstRun");
 });
 
+function applyWelcomeBackground() {
+    const pattern = features.bundledEmojiPack ? "clanker-emoji-drift" : "clanker-kene-weave";
+    document.documentElement.setAttribute(
+        "data-ladybird-browser-background",
+        JSON.stringify({ enabled: true, pattern, color: "", baseColor: "", intensity: 0.2, size: 1.8 }),
+    );
+}
+
 document.addEventListener("WebUILoaded", () => {
     ladybird.sendMessage("loadFeatures");
     ladybird.sendMessage("loadAvailableEngines");
@@ -235,7 +269,8 @@ document.addEventListener("WebUIMessage", event => {
             }
             if (Object.hasOwn(data, "contentBlockers"))
                 enableContentBlocking.checked = settings.contentBlockers.enabled;
-            if (Object.hasOwn(data, "backgroundNetworking")) updateUpdateChecks();
+            if (Object.hasOwn(data, "content")) updateForceDark();
+            if (Object.hasOwn(data, "mouse")) updateMouseMode();
             if (Object.hasOwn(data, "defaultBrowser")) {
                 defaultBrowserFailure = null;
                 updateDefaultBrowser();
@@ -245,6 +280,10 @@ document.addEventListener("WebUIMessage", event => {
         engines = data;
     } else if (name === "loadFeatures") {
         features = data;
+        applyWelcomeBackground();
+    } else if (name === "mouseSettingsResult" && data.revision === mouseRevision && !data.success) {
+        saveStatus.textContent = data.message;
+        ladybird.sendMessage("loadCurrentSettings");
     } else if (name === "defaultBrowserResult") {
         makeDefaultBrowser.disabled = false;
         defaultBrowserFailure = data;

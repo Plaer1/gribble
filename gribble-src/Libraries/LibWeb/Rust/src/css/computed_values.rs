@@ -306,6 +306,7 @@ impl_computed_payload_clone_and_eq!(MiscLayoutValues {
     appearance,
     computed_appearance,
     native_appearance_disabled,
+    native_appearance_ignore_image_analysis,
     user_agent_margin_sides,
     outline_style,
     object_fit,
@@ -2115,6 +2116,12 @@ impl<'a> GroupPayloadRef<'a> {
             pointer: std::ptr::NonNull::new(pointer.cast_mut())?,
             payload: std::marker::PhantomData,
         })
+    }
+
+    /// Whether the MISC_LAYOUT payload marks this node as exempt from native image analysis.
+    pub(crate) fn native_appearance_ignore_image_analysis(self) -> bool {
+        assert_eq!(self.group_index, group_index::MISC_LAYOUT);
+        self.values::<MiscLayoutValues>().native_appearance_ignore_image_analysis
     }
 
     /// The computed values the payload's group holds.
@@ -4207,7 +4214,8 @@ pub(crate) struct GroupValueFacts {
     display_before_box_type_transformation: u32,
     effective_color_scheme: i8,
     /// What the origins of the element's winning declarations decide for its box: whether an author declaration
-    /// disables its native appearance (`NATIVE_APPEARANCE_DISABLED_FACT`), and the physical sides whose margins the
+    /// disables its native appearance (`NATIVE_APPEARANCE_DISABLED_FACT`), whether the element opts out of native
+    /// image analysis (`NATIVE_APPEARANCE_IGNORE_IMAGE_ANALYSIS_FACT`), and the physical sides whose margins the
     /// user agent's style sheet sets in a quirks-mode document (`user_agent_margin_side` bits).
     /// https://drafts.csswg.org/css-ui/#appearance-disabling-properties
     origin_facts: u8,
@@ -4220,8 +4228,10 @@ pub(crate) struct GroupValueFacts {
 }
 
 /// The bit of [`GroupValueFacts::origin_facts`] that says an author declaration disables the element's native
-/// appearance. The bits below it are `user_agent_margin_side` bits.
+/// appearance. The bits below it hold the native image-analysis exclusion (`NATIVE_APPEARANCE_IGNORE_IMAGE_ANALYSIS_FACT`)
+/// and the `user_agent_margin_side` bits.
 const NATIVE_APPEARANCE_DISABLED_FACT: u8 = 1 << 7;
+const NATIVE_APPEARANCE_IGNORE_IMAGE_ANALYSIS_FACT: u8 = 1 << 6;
 const USER_AGENT_MARGIN_SIDES_FACTS: u8 = 0x0f;
 
 /// The bits standing for `groups` among the recorded values a group build reads in place: those of
@@ -4332,6 +4342,17 @@ impl GroupValueFacts {
 
     pub(crate) fn native_appearance_disabled(&self) -> bool {
         self.origin_facts & NATIVE_APPEARANCE_DISABLED_FACT != 0
+    }
+
+    pub(crate) fn native_appearance_ignore_image_analysis(&self) -> bool {
+        self.origin_facts & NATIVE_APPEARANCE_IGNORE_IMAGE_ANALYSIS_FACT != 0
+    }
+
+    pub(crate) fn set_native_appearance_ignore_image_analysis(&mut self, value: bool) {
+        self.origin_facts = match value {
+            true => self.origin_facts | NATIVE_APPEARANCE_IGNORE_IMAGE_ANALYSIS_FACT,
+            false => self.origin_facts & !NATIVE_APPEARANCE_IGNORE_IMAGE_ANALYSIS_FACT,
+        };
     }
 
     pub(crate) fn user_agent_margin_sides(&self) -> u8 {
@@ -4592,6 +4613,10 @@ pub(crate) struct GroupValues<'a> {
 }
 
 impl GroupValues<'_> {
+    pub(crate) fn set_native_appearance_ignore_image_analysis(&mut self, value: bool) {
+        self.facts.set_native_appearance_ignore_image_analysis(value);
+    }
+
     /// Whether the values of `group` are those of `payload` itself, a seed the element holds as it
     /// is, which taking the values into it leaves.
     #[inline]
@@ -6624,6 +6649,7 @@ impl MiscLayoutValues {
             appearance: 0,
             computed_appearance: 7,
             native_appearance_disabled: false,
+            native_appearance_ignore_image_analysis: false,
             user_agent_margin_sides: 0,
             outline_style: 1,
             object_fit: 0,

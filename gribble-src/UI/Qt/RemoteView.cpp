@@ -8,6 +8,7 @@
 #include <AK/HashMap.h>
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
 #    include <Hub/Application.h>
+#    include <Hub/HibernationCoordinator.h>
 #    include <LibWebView/PageTranslation.h>
 #endif
 #include <LibCore/EventLoop.h>
@@ -43,9 +44,15 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
     , m_device_pixel_ratio(initial_state.device_pixel_ratio)
     , m_display_id(initial_state.display_id)
 {
+    bool identity_binding_failed = false;
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     if (view_id.has_value()) {
         m_view_id = *view_id;
+        if (initial_state.is_tab) {
+            auto bound = initial_state.logical_tab_identity.has_value() && initial_state.logical_window_id.has_value()
+                && HubConnection::the().view_bind_logical_tab_identity(m_view_id, *initial_state.logical_tab_identity, *initial_state.logical_window_id);
+            identity_binding_failed = !bound;
+        }
         m_state = HubConnection::the().view_description(*view_id);
     } else if (!open_view(initial_state)) {
         m_initial_state_to_open_view_with = move(initial_state);
@@ -169,6 +176,208 @@ void RemoteView::reload(WebView::BypassCache bypass_cache)
         return;
     }
     HubConnection::the().async_view_reload(view_id(), move(bypass_cache));
+}
+
+bool RemoteView::update_logical_tab_window(WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id)
+{
+    if (!identity.is_valid() || expected_window_id <= 0 || new_window_id <= 0
+        || !m_state.logical_tab_identity.has_value() || *m_state.logical_tab_identity != identity
+        || !m_state.logical_window_id.has_value() || *m_state.logical_window_id != expected_window_id) {
+        fail_closed_identity_binding("This tab's saved window ownership could not be verified."_string);
+        return false;
+    }
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    auto updated = HubConnection::the().view_update_logical_tab_window(m_view_id, identity, expected_window_id, new_window_id);
+#else
+    auto updated = Hub::Application::the().update_view_logical_tab_window(m_view_id, identity, expected_window_id, new_window_id);
+#endif
+    if (!updated) {
+        fail_closed_identity_binding("This tab's saved window ownership could not be updated safely."_string);
+        return false;
+    }
+    m_state.logical_window_id = new_window_id;
+    return true;
+}
+
+bool RemoteView::retire_hub_view_preserving_identity()
+{
+    if (!m_state.logical_tab_identity.has_value() || !m_state.logical_tab_identity->is_valid()
+        || m_hub_view_destroy_requested || m_hibernation_operation_nonce != 0 || m_hibernation_begin_in_flight)
+        return false;
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    HubConnection::the().async_destroy_view(m_view_id);
+#else
+    Hub::Application::the().destroy_view(m_view_id);
+    m_view = nullptr;
+#endif
+    // This retires only the failed Hub view. The native tab identity and the exact Hibernated journal
+    // candidate remain owned by their stores; explicit tab close uses the separate forget operation.
+    m_hub_view_destroy_requested = true;
+    return true;
+}
+
+bool RemoteView::retire_candidate_wake_for_retry()
+{
+    if (!candidate_wake_retry_ready())
+        return false;
+    return retire_hub_view_preserving_identity();
+}
+
+ErrorOr<RemoteView::UserScriptMenuCommands> RemoteView::user_script_menu_commands() const
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    auto response = HubConnection::the().view_menu_commands(m_view_id);
+    return UserScriptMenuCommands { move(response.rows()), response.omitted_count() };
+#else
+    auto commands = Hub::Application::the().menu_commands(m_view_id);
+    return UserScriptMenuCommands { move(commands.rows), commands.omitted_count };
+#endif
+}
+
+ErrorOr<void, String> RemoteView::invoke_user_script_menu_command(String const& token, String const& command_id) const
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    auto response = HubConnection::the().view_invoke_menu_command(m_view_id, token, command_id);
+    if (!response.invoked())
+        return response.error_message();
+    return {};
+#else
+    auto result = Hub::Application::the().invoke_menu_command(m_view_id, token, command_id);
+    if (!result.invoked)
+        return result.error_message;
+    return {};
+#endif
+}
+
+void RemoteView::fast_forward_to_next_page()
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    HubConnection::the().async_view_fast_forward(m_view_id);
+#else
+    Hub::Application::the().fast_forward_view(m_view_id);
+#endif
+}
+
+void RemoteView::start_content_blocker_element_picker(u8 picker_mode)
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    HubConnection::the().async_view_start_content_blocker_element_picker(m_view_id, picker_mode);
+#else
+    Hub::Application::the().start_element_picker(m_view_id, picker_mode);
+#endif
+}
+
+ErrorOr<u64, String> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOutcome, String)> on_complete)
+{
+    if (m_hibernation_operation_nonce != 0 || m_hibernation_begin_in_flight)
+        return "A hibernation operation is already active for this page"_string;
+
+    m_hibernation_begin_in_flight = true;
+    m_early_hibernation_completion.clear();
+
+    u64 operation_nonce = 0;
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    auto response = HubConnection::the().view_begin_hibernation(m_view_id);
+    if (!response.accepted()) {
+        m_hibernation_begin_in_flight = false;
+        m_early_hibernation_completion.clear();
+        return response.error_message();
+    }
+    operation_nonce = response.operation_nonce();
+#else
+    auto view_id = m_view_id;
+    auto response = Hub::Application::the().begin_hibernation(m_view_id, [view_id](Hub::HibernationCoordinator::Result result) {
+        Hub::HibernationOutcome outcome;
+        switch (result.outcome) {
+        case Hub::HibernationCoordinator::Outcome::Refused:
+            outcome = Hub::HibernationOutcome::Refused;
+            break;
+        case Hub::HibernationCoordinator::Outcome::Aborted:
+            outcome = Hub::HibernationOutcome::Aborted;
+            break;
+        case Hub::HibernationCoordinator::Outcome::Hibernated:
+            outcome = Hub::HibernationOutcome::Hibernated;
+            break;
+        case Hub::HibernationCoordinator::Outcome::CommittedPendingRecovery:
+            outcome = Hub::HibernationOutcome::CommittedPendingRecovery;
+            break;
+        case Hub::HibernationCoordinator::Outcome::RecoveryRequired:
+            outcome = Hub::HibernationOutcome::RecoveryRequired;
+            break;
+        }
+        if (auto* view = RemoteView::find(view_id))
+            view->did_finish_hibernation(result.operation_nonce, outcome, move(result.message));
+    });
+    if (response.is_error()) {
+        m_hibernation_begin_in_flight = false;
+        m_early_hibernation_completion.clear();
+        return MUST(String::from_utf8(response.error().string_literal()));
+    }
+    operation_nonce = response.release_value();
+#endif
+
+    if (operation_nonce == 0) {
+        m_hibernation_begin_in_flight = false;
+        m_early_hibernation_completion.clear();
+        return "The Hub returned an invalid hibernation operation identifier"_string;
+    }
+    m_hibernation_operation_nonce = operation_nonce;
+    m_on_hibernation_complete = move(on_complete);
+    m_hibernation_begin_in_flight = false;
+
+    if (m_early_hibernation_completion.has_value()) {
+        auto completion = m_early_hibernation_completion.release_value();
+        if (completion.operation_nonce == operation_nonce)
+            did_finish_hibernation(completion.operation_nonce, completion.outcome, move(completion.message));
+    }
+    return operation_nonce;
+}
+
+bool RemoteView::cancel_hibernation(u64 operation_nonce)
+{
+    if (operation_nonce == 0 || m_hibernation_operation_nonce != operation_nonce)
+        return false;
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    return HubConnection::the().view_cancel_hibernation(m_view_id, operation_nonce);
+#else
+    return !Hub::Application::the().hibernation_coordinator().cancel(m_view_id, operation_nonce).is_error();
+#endif
+}
+
+void RemoteView::did_finish_hibernation(u64 operation_nonce, Hub::HibernationOutcome outcome, String message)
+{
+    if (m_hibernation_begin_in_flight) {
+        m_early_hibernation_completion = HibernationCompletion { operation_nonce, outcome, move(message) };
+        return;
+    }
+    if (operation_nonce == 0 || operation_nonce != m_hibernation_operation_nonce)
+        return;
+
+    if (outcome == Hub::HibernationOutcome::CommittedPendingRecovery || outcome == Hub::HibernationOutcome::RecoveryRequired) {
+        // The Hub continues to retain the operation until terminal proof/recovery. Keep the local
+        // nonce so activation, navigation, and close remain fenced until an authoritative result.
+        return;
+    }
+
+    auto completion = move(m_on_hibernation_complete);
+    m_hibernation_operation_nonce = 0;
+    if (completion)
+        completion(operation_nonce, outcome, move(message));
+}
+
+void RemoteView::fail_closed_identity_binding(String message)
+{
+    m_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
+    m_state.restore_failure_message = move(message);
+    update_view_actions();
+
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    HubConnection::the().async_destroy_view(m_view_id);
+#else
+    Hub::Application::the().destroy_view(m_view_id);
+    m_view = nullptr;
+#endif
+    m_hub_view_destroy_requested = true;
 }
 
 RemoteView::~RemoteView()
@@ -439,7 +648,7 @@ void RemoteView::did_get_selected_text(u64 request_id, Optional<ByteString> text
         (*promise)->reject(Error::from_errno(ECANCELED));
 }
 
-void RemoteView::request_close_preflight(Function<void(bool)> on_complete)
+void RemoteView::request_close_preflight(bool reveal_background_page, Function<void(bool)> on_complete)
 {
     if (m_view_id == 0) {
         on_complete(true);
@@ -447,7 +656,7 @@ void RemoteView::request_close_preflight(Function<void(bool)> on_complete)
     }
     auto request_id = m_next_request_id++;
     m_pending_close_preflights.set(request_id, move(on_complete));
-    HubConnection::the().async_view_request_close_preflight(view_id(), request_id);
+    HubConnection::the().async_view_request_close_preflight(view_id(), request_id, reveal_background_page);
 }
 
 void RemoteView::did_finish_close_preflight(u64 request_id, bool may_close)
@@ -909,6 +1118,8 @@ void RemoteView::did_make_link_to_highlight(Optional<URL::URL> url)
 
 void RemoteView::load_from_user_input(URL::URL const& url)
 {
+    if (m_state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed)
+        return;
     if (on_load_from_user_input)
         on_load_from_user_input();
 
@@ -926,6 +1137,8 @@ void RemoteView::load_from_user_input(StringView input)
 
 void RemoteView::load_from_user_input(StringView input, Optional<URL::URL> fallback_url)
 {
+    if (m_state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed)
+        return;
     if (on_load_from_user_input)
         on_load_from_user_input();
 

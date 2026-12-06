@@ -6,6 +6,7 @@
 
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/NavigationResponseCodecs.h>
 

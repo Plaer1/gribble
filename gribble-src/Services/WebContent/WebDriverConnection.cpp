@@ -320,10 +320,26 @@ void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossP
             return asynchronous(fullscreen_window());
         if (name == "consume_user_activation"sv)
             return synchronous(consume_user_activation());
+        // These are WebDriver test commands only. They do not cross IPC from a
+        // page, and PageClient rejects them unless this renderer has the
+        // dedicated TestConnection installed by test mode.
+        if (name == "hold_content_blocker_validation_for_testing"sv) {
+            if (auto result = m_page_client->hold_content_blocker_validation_for_testing(); result.is_error())
+                return synchronous(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, result.error().string_literal()));
+            return synchronous(JsonValue {});
+        }
+        if (name == "content_blocker_validation_was_held_for_testing"sv) {
+            auto result = m_page_client->content_blocker_validation_was_held_for_testing();
+            if (result.is_error())
+                return synchronous(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, result.error().string_literal()));
+            return synchronous(JsonValue { result.value() });
+        }
         if (name == "crash_current_page"sv) {
             crash_current_page();
             return synchronous(JsonValue {});
         }
+        if (name == "start_element_picker"sv)
+            return synchronous(start_element_picker(move(payload)));
         if (name == "find_element"sv)
             return asynchronous(find_element(move(payload)));
         if (name == "find_elements"sv)
@@ -450,6 +466,26 @@ Web::WebDriver::Response WebDriverConnection::get_current_url()
         connection->driver_execution_complete({ url.to_string() });
     }));
 
+    return JsonValue {};
+}
+
+// Ladybird test hook: starts the content blocker element picker or zapper on the top-level document.
+Web::WebDriver::Response WebDriverConnection::start_element_picker(JsonValue const& payload)
+{
+    TRY(ensure_current_top_level_browsing_context_is_open());
+    u8 picker_mode = 0;
+    if (payload.is_object()) {
+        if (auto mode = payload.as_object().get_string("mode"sv); mode.has_value()) {
+            if (*mode == "zap"sv)
+                picker_mode = 1;
+            else if (*mode == "background"sv)
+                picker_mode = 2;
+            else if (*mode == "invert"sv)
+                picker_mode = 3;
+        }
+    }
+    if (auto result = m_page_client->start_content_blocker_element_picker(picker_mode); result.is_error())
+        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, result.error().string_literal());
     return JsonValue {};
 }
 

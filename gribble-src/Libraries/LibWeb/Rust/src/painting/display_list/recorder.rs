@@ -345,6 +345,7 @@ pub struct DisplayListRecorder {
     // The color behind whatever is being drawn right now, as authored: the element's own background, set around
     // the draws whose force-dark result is judged against it (borders and selections). None outside those scopes.
     contrast_backdrop: Option<Color>,
+    suppress_image_analysis: bool,
     context: ContextRef,
     ambient_inline_clips: Vec<PendingInlineClip>,
     ambient_inline_transform: Option<AffineTransform>,
@@ -499,8 +500,24 @@ impl DisplayListRecorder {
     }
 
     // Images use only this much of the role; what happens after is decided by classifying the image itself.
+    pub fn set_suppress_image_analysis(&mut self, suppress: bool) -> bool {
+        std::mem::replace(&mut self.suppress_image_analysis, suppress)
+    }
+
     fn force_dark_applies(&self, force_dark_role: ForceDarkRole) -> bool {
-        self.force_dark.is_some() && force_dark_role != ForceDarkRole::None
+        if self.suppress_image_analysis {
+            return false;
+        }
+        let Some(resolver) = self.force_dark.as_ref() else {
+            return false;
+        };
+        // The light native palette transforms page colors, but its decoded images retain authored pixels.
+        // Legacy force-dark and dynamic dark mode continue to use image classification.
+        let appearance_allows_image_filter = resolver
+            .settings()
+            .appearance_theme
+            .map_or(true, |theme| theme.mode != 0);
+        appearance_allows_image_filter && force_dark_role != ForceDarkRole::None
     }
 
     /// Resolves a fill or stroke paint through force-dark; None means the authored paint goes out unchanged.

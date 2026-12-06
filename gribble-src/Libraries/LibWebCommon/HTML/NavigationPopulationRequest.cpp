@@ -129,6 +129,27 @@ NavigationPopulationRequest create_navigation_population_request(NavigationStart
 namespace IPC {
 
 template<>
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::BrowserOwnedHistoryNavigationContext const& context)
+{
+    TRY(encoder.encode(context.navigation_id));
+    TRY(encoder.encode(context.document_identity));
+    TRY(encoder.encode(context.browser_owned_get_network_seam));
+    TRY(encoder.encode(context.is_reload_navigation));
+    return {};
+}
+
+template<>
+ErrorOr<Web::HTML::BrowserOwnedHistoryNavigationContext> decode(Decoder& decoder)
+{
+    return Web::HTML::BrowserOwnedHistoryNavigationContext {
+        .navigation_id = TRY(decoder.decode<Utf16String>()),
+        .document_identity = TRY(decoder.decode<String>()),
+        .browser_owned_get_network_seam = TRY(decoder.decode<bool>()),
+        .is_reload_navigation = TRY(decoder.decode<bool>()),
+    };
+}
+
+template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationStartRequest const& request)
 {
     TRY(encoder.encode(request.navigable_id));

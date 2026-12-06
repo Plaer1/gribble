@@ -5,6 +5,7 @@
  */
 
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/WebLocks/LockManager.h>
 
 namespace Web::WebLocks {

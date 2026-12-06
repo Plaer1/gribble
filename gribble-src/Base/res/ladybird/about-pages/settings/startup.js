@@ -1,102 +1,82 @@
-const restorePreviousSession = document.querySelector("#restore-previous-session");
-const newTabPageURL = document.querySelector("#new-tab-page-url");
-const newTabPageURLReset = document.querySelector("#new-tab-page-url-reset");
-const defaultBrowserGroup = document.querySelector("#default-browser-group");
-const defaultBrowserLabel = document.querySelector("#default-browser-label");
-const defaultBrowserStatus = document.querySelector("#default-browser-status");
-const makeDefaultBrowser = document.querySelector("#make-default-browser");
+const startupMode = document.querySelector("#startup-mode");
+const startupHomepage = document.querySelector("#startup-homepage");
+const startupStartPage = document.querySelector("#startup-start-page");
+const startupPages = document.querySelector("#startup-pages");
+const startupPagesError = document.querySelector("#startup-pages-error");
+const lazyRestoreTabs = document.querySelector("#lazy-restore-tabs");
+const newTabPageMode = document.querySelector("#new-tab-page-mode");
+const specificNewTabPageURL = document.querySelector("#specific-new-tab-page-url");
+const startupSettings = { startupURLs: [] };
 
-const DEFAULT_BROWSER_STATUS = {
-    default: "Links from other apps open in Ladybird.",
-    "not-default": "Links from other apps open in another browser.",
-    unavailable: "Ladybird cannot determine or set the default browser on this system.",
-};
+function updateStartupVisibility() {
+    document.querySelector("#startup-homepage-row").classList.toggle("hidden", startupMode.value !== "homepage");
+    document.querySelector("#startup-start-page-row").classList.toggle("hidden", startupMode.value !== "start-page");
+    document.querySelector("#startup-specific-pages-row").classList.toggle("hidden", startupMode.value !== "specific-pages");
+    document.querySelector("#specific-new-tab-page-row").classList.toggle("hidden", newTabPageMode.value !== "specific");
+}
 
-let defaultBrowser;
-// Why the last attempt to make Ladybird the default browser failed, which is shown in place of the status.
-let defaultBrowserFailure = null;
+function saveStartupSettings() {
+    ladybird.sendMessage("setStartupSettings", startupSettings);
+}
 
-const updateDefaultBrowser = () => {
-    const canMakeDefault = defaultBrowser === "not-default";
+function loadSettings(settings) {
+    if (!settings.startup) return;
+    Object.assign(startupSettings, settings.startup);
+    startupMode.value = startupSettings.mode || "start-page";
+    startupHomepage.value = startupSettings.homepageURL || "about:newtab";
+    startupStartPage.value = startupSettings.startPageURL || "about:newtab";
+    startupPages.value = (startupSettings.startupURLs || []).join("\n");
+    lazyRestoreTabs.checked = startupSettings.lazyRestoreTabs !== false;
+    newTabPageMode.value = startupSettings.newTabPageMode || (settings.newTabPageURL === "about:blank" ? "blank" : settings.newTabPageURL === "about:newtab" ? "dashboard" : "specific");
+    specificNewTabPageURL.value = startupSettings.specificNewTabPageURL || (newTabPageMode.value === "specific" ? settings.newTabPageURL || "" : "");
+    updateStartupVisibility();
+}
 
-    defaultBrowserGroup.classList.toggle("hidden", !defaultBrowser);
-    defaultBrowserStatus.textContent = defaultBrowserFailure ?? DEFAULT_BROWSER_STATUS[defaultBrowser] ?? "";
-    makeDefaultBrowser.classList.toggle("hidden", !canMakeDefault);
-
-    // A control row is filled under the pointer, and a click anywhere on it reaches the control its label names. This
-    // row is one only while there is something for the button to do.
-    defaultBrowserGroup.classList.toggle("control-row", canMakeDefault);
-    if (canMakeDefault) {
-        defaultBrowserLabel.htmlFor = makeDefaultBrowser.id;
-    } else {
-        defaultBrowserLabel.removeAttribute("for");
-    }
-};
-
-const loadSettings = settings => {
-    if (Object.hasOwn(settings, "defaultBrowser")) {
-        defaultBrowser = settings.defaultBrowser;
-        defaultBrowserFailure = null;
-        updateDefaultBrowser();
-    }
-
-    if (Object.hasOwn(settings, "restorePreviousSession")) {
-        restorePreviousSession.checked = settings.restorePreviousSession === true;
-    }
-
-    if (Object.hasOwn(settings, "defaultNewTabPageURL")) {
-        newTabPageURLReset.classList.remove("hidden");
-        newTabPageURL.placeholder = settings.defaultNewTabPageURL;
-    }
-    if (Object.hasOwn(settings, "newTabPageURL")) {
-        newTabPageURL.classList.remove("error");
-        newTabPageURL.value = settings.newTabPageURL;
-    }
-};
-
-// The system may ask before it changes the default browser, so the button waits for its answer.
-makeDefaultBrowser.addEventListener("click", () => {
-    makeDefaultBrowser.disabled = true;
-    defaultBrowserFailure = null;
-    updateDefaultBrowser();
-
-    ladybird.sendMessage("makeDefaultBrowser");
+startupMode.addEventListener("change", () => {
+    startupSettings.mode = startupMode.value;
+    updateStartupVisibility();
+    saveStartupSettings();
 });
 
-restorePreviousSession.addEventListener("change", () => {
-    ladybird.sendMessage("setRestorePreviousSession", restorePreviousSession.checked);
-});
+for (const [control, key] of [[startupHomepage, "homepageURL"], [startupStartPage, "startPageURL"]]) {
+    control.addEventListener("change", () => {
+        control.classList.remove("error");
+        if (control.value.length > 4096 || !containsValidURL(control)) { control.classList.add("error"); return; }
+        startupSettings[key] = control.value;
+        saveStartupSettings();
+    });
+}
 
-newTabPageURL.addEventListener("change", () => {
-    newTabPageURL.classList.remove("success");
-    newTabPageURL.classList.remove("error");
-
-    newTabPageURL.value = ensureURLHasScheme(newTabPageURL.value);
-
-    if (!containsValidURL(newTabPageURL)) {
-        newTabPageURL.classList.add("error");
+startupPages.addEventListener("change", () => {
+    startupPagesError.classList.add("hidden");
+    const urls = startupPages.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    if (urls.length > 32 || urls.some(value => { try { return value.length > 4096 || !new URL(value); } catch { return true; } })) {
+        startupPagesError.textContent = "Enter up to 32 valid URLs, one per line.";
+        startupPagesError.classList.remove("hidden");
         return;
     }
-
-    ladybird.sendMessage("setNewTabPageURL", newTabPageURL.value);
-    newTabPageURL.classList.add("success");
-
-    setTimeout(() => {
-        newTabPageURL.classList.remove("success");
-    }, 1000);
+    startupSettings.startupURLs = urls;
+    saveStartupSettings();
 });
 
-newTabPageURLReset.addEventListener("click", () => {
-    newTabPageURL.value = newTabPageURL.placeholder;
-    newTabPageURL.dispatchEvent(new Event("change"));
+lazyRestoreTabs.addEventListener("change", () => {
+    startupSettings.lazyRestoreTabs = lazyRestoreTabs.checked;
+    saveStartupSettings();
+});
+
+newTabPageMode.addEventListener("change", () => {
+    startupSettings.newTabPageMode = newTabPageMode.value;
+    updateStartupVisibility();
+    saveStartupSettings();
+});
+
+specificNewTabPageURL.addEventListener("change", () => {
+    specificNewTabPageURL.classList.remove("error");
+    if (specificNewTabPageURL.value.length > 4096 || !containsValidURL(specificNewTabPageURL)) { specificNewTabPageURL.classList.add("error"); return; }
+    startupSettings.specificNewTabPageURL = specificNewTabPageURL.value;
+    saveStartupSettings();
 });
 
 document.addEventListener("WebUIMessage", event => {
-    if (event.detail.name === "loadSettings") {
-        loadSettings(event.detail.data);
-    } else if (event.detail.name === "defaultBrowserResult") {
-        makeDefaultBrowser.disabled = false;
-        defaultBrowserFailure = event.detail.data;
-        updateDefaultBrowser();
-    }
+    if (event.detail.name === "loadSettings") loadSettings(event.detail.data);
 });

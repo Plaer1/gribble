@@ -29,6 +29,46 @@ static NonnullOwnPtr<WebView::HistoryStore> create_persisted_store(Database::Dat
     return MUST(WebView::HistoryStore::create(database));
 }
 
+TEST_CASE(top_visited_ranks_only_recent_visits_and_excludes_favorites_before_limiting)
+{
+    auto database = TRY_OR_FAIL(Database::Database::create_memory_backed());
+    auto persisted = create_persisted_store(*database);
+    auto transient = WebView::HistoryStore::create();
+    auto frequent = parse_url("https://example.com/frequent"sv);
+    auto lately = parse_url("https://example.com/lately"sv);
+    auto favorite = parse_url("https://example.com/favorite"sv);
+    auto expired = parse_url("https://example.com/expired"sv);
+    auto now = UnixDateTime::now();
+    auto cutoff = now - AK::Duration::from_seconds(30 * 24 * 60 * 60);
+    auto older = cutoff - AK::Duration::from_seconds(1);
+    for (auto* store : { persisted.ptr(), transient.ptr() }) {
+        for (size_t i = 0; i < 5; ++i) {
+            store->record_visit(frequent, {}, older);
+            store->record_visit(expired, {}, older);
+            store->record_visit(favorite, {}, now);
+        }
+        store->record_visit(frequent, {}, now);
+        store->record_visit(lately, {}, now);
+        store->record_visit(lately, {}, cutoff);
+
+        HashTable<String> excluded;
+        excluded.set(favorite.serialize());
+        auto ranked = store->top_visited_since(cutoff, 2, excluded, 2048);
+        VERIFY(ranked.size() == 2);
+        EXPECT_EQ(ranked[0].url, lately.serialize());
+        EXPECT_EQ(ranked[0].visit_count, 2);
+        EXPECT_EQ(ranked[1].url, frequent.serialize());
+        EXPECT_EQ(ranked[1].visit_count, 1);
+
+        store->remove_entry_for_url(lately);
+        store->record_visit(lately, {}, now);
+        ranked = store->top_visited_since(cutoff, 2, excluded, 2048);
+        VERIFY(ranked.size() == 2);
+        EXPECT_EQ(ranked[1].url, lately.serialize());
+        EXPECT_EQ(ranked[1].visit_count, 1);
+    }
+}
+
 static String add_test_favicon(WebView::FaviconStore& favicon_store)
 {
     auto hash = favicon_store.add_favicon(MUST(ByteBuffer::copy("foo"sv.bytes())));

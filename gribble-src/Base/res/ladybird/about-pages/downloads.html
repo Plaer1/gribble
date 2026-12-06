@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="en">
+<html data-layout-page="downloads" lang="en">
     <head>
         <title>Downloads</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="icon" type="image/png" href="resource://ladybird/icons/gribble-aviators.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
         <style>
@@ -172,6 +172,7 @@
                 }
             }
         </style>
+    <link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
     </head>
     <body>
         <header>
@@ -253,7 +254,7 @@
                 if (download.status === "failed") return download.error || "The download failed.";
                 if (download.status === "paused" && download.error) return download.error;
                 if (download.status === "in-progress" && download.isWaitingToRetry)
-                    return "The server asked us to slow down, so Ladybird is waiting to retry.";
+                    return "The server asked us to slow down, so Gribble is waiting to retry.";
                 if (download.status !== "completed" && download.totalSize > 0) {
                     const unit = unitForDownloadSize(download.totalSize);
                     const parts = [
@@ -457,7 +458,7 @@
 
                 const isEmpty = downloads.length === 0;
                 downloadsEmpty.classList.toggle("hidden", !isEmpty);
-                downloadsEmpty.textContent = "Files you download in this session will show up here.";
+                downloadsEmpty.textContent = "Files you download will show up here.";
 
                 if (isEmpty) {
                     downloadsStatus.textContent = "No downloads yet.";
@@ -467,7 +468,7 @@
                 } else if (pausedCount > 0) {
                     downloadsStatus.textContent = `${pluralize(pausedCount, "paused download")} · ${pluralize(downloads.length, "item")} total.`;
                 } else {
-                    downloadsStatus.textContent = `${pluralize(downloads.length, "download")} in this session.`;
+                    downloadsStatus.textContent = `${pluralize(downloads.length, "download")}.`;
                 }
             }
 

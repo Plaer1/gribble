@@ -20,6 +20,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 
 namespace Web::Fetch::Engine {
 
@@ -69,14 +70,29 @@ public:
     HTTP::Cookie::SameSiteContext same_site_context() const { return m_same_site_context; }
     void set_same_site_context(HTTP::Cookie::SameSiteContext context) { m_same_site_context = context; }
 
+    bool reload_navigation() const { return m_reload_navigation; }
+    void set_reload_navigation(bool reload_navigation) { m_reload_navigation = reload_navigation; }
+
+    Optional<HTTP::Cookie::SameSiteStatus> const& reloaded_document_same_site_status() const { return m_reloaded_document_same_site_status; }
+    void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
+
     Optional<HTTP::NetworkIsolationKey> const& network_isolation_key() const { return m_network_isolation_key; }
     void set_network_isolation_key(Optional<HTTP::NetworkIsolationKey> network_isolation_key) { m_network_isolation_key = move(network_isolation_key); }
+
+    Optional<Loader::BrowserNavigationCorrelation> const& browser_navigation_correlation() const { return m_browser_navigation_correlation; }
+    void set_browser_navigation_correlation(Optional<Loader::BrowserNavigationCorrelation> correlation) { m_browser_navigation_correlation = move(correlation); }
 
     Optional<URL::URL> const& source_url() const { return m_source_url; }
     void set_source_url(URL::URL source_url) { m_source_url = move(source_url); }
 
+    Optional<URL::URL> const& requesting_document_url() const { return m_requesting_document_url; }
+    void set_requesting_document_url(Optional<URL::URL> url) { m_requesting_document_url = move(url); }
+
     Optional<URL::URL> const& top_level_creation_url() const { return m_top_level_creation_url; }
     void set_top_level_creation_url(Optional<URL::URL> url) { m_top_level_creation_url = move(url); }
+
+    Optional<URL::URL> const& content_blocking_site_url() const { return m_content_blocking_site_url; }
+    void set_content_blocking_site_url(Optional<URL::URL> url) { m_content_blocking_site_url = move(url); }
 
     void start_timer() { m_load_timer.start(); }
     AK::Duration load_time() const { return m_load_timer.elapsed_time(); }
@@ -102,9 +118,14 @@ private:
     bool m_is_navigation_request { false };
     Fetch::Infrastructure::Request::Priority m_priority { Fetch::Infrastructure::Request::Priority::Auto };
     Optional<URL::URL> m_source_url;
+    Optional<URL::URL> m_requesting_document_url;
     Optional<URL::URL> m_top_level_creation_url;
+    Optional<URL::URL> m_content_blocking_site_url;
     HTTP::Cookie::SameSiteContext m_same_site_context;
+    bool m_reload_navigation { false };
+    Optional<HTTP::Cookie::SameSiteStatus> m_reloaded_document_same_site_status;
     Optional<HTTP::NetworkIsolationKey> m_network_isolation_key;
+    Optional<Loader::BrowserNavigationCorrelation> m_browser_navigation_correlation;
 };
 
 }

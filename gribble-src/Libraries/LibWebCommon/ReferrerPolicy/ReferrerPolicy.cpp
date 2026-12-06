@@ -4,8 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/CharacterTypes.h>
+#include <LibURL/URL.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::ReferrerPolicy {
 
@@ -96,6 +100,80 @@ Optional<ReferrerPolicy> from_string(Utf16View string)
     if (equals_ignoring_ascii_case(string, "unsafe-url"sv))
         return ReferrerPolicy::UnsafeURL;
     return {};
+}
+
+// https://w3c.github.io/webappsec-referrer-policy/#strip-url
+Optional<URL::URL> strip_url_for_use_as_referrer(Optional<URL::URL> url, OriginOnly origin_only)
+{
+    if (!url.has_value() || Fetch::Infrastructure::is_local_url(*url))
+        return {};
+
+    url->set_username(""sv);
+    url->set_password(""sv);
+    url->set_fragment({});
+
+    if (origin_only == OriginOnly::Yes) {
+        url->set_path(Array { ""sv });
+        url->set_query({});
+    }
+
+    return url;
+}
+
+// https://w3c.github.io/webappsec-referrer-policy/#determine-requests-referrer
+Optional<URL::URL> determine_requests_referrer(Optional<URL::URL> referrer_source, URL::URL const& request_url, ReferrerPolicy policy)
+{
+    if (!referrer_source.has_value())
+        return {};
+
+    auto referrer_url = strip_url_for_use_as_referrer(referrer_source);
+    auto referrer_origin = strip_url_for_use_as_referrer(referrer_source, OriginOnly::Yes);
+    if (referrer_url.has_value()) {
+        auto serialized_referrer_url = referrer_url->serialize();
+        if (serialized_referrer_url.bytes().size() > 4096)
+            referrer_url = referrer_origin;
+    }
+
+    VERIFY(policy != ReferrerPolicy::EmptyString);
+    switch (policy) {
+    case ReferrerPolicy::NoReferrer:
+        return {};
+    case ReferrerPolicy::Origin:
+        return referrer_origin;
+    case ReferrerPolicy::UnsafeURL:
+        return referrer_url;
+    case ReferrerPolicy::StrictOrigin:
+        if (referrer_url.has_value()
+            && SecureContexts::is_url_potentially_trustworthy(*referrer_url) == SecureContexts::Trustworthiness::PotentiallyTrustworthy
+            && SecureContexts::is_url_potentially_trustworthy(request_url) == SecureContexts::Trustworthiness::NotTrustworthy)
+            return {};
+        return referrer_origin;
+    case ReferrerPolicy::StrictOriginWhenCrossOrigin:
+        if (referrer_url.has_value() && referrer_url->origin().is_same_origin(request_url.origin()))
+            return referrer_url;
+        if (referrer_url.has_value()
+            && SecureContexts::is_url_potentially_trustworthy(*referrer_url) == SecureContexts::Trustworthiness::PotentiallyTrustworthy
+            && SecureContexts::is_url_potentially_trustworthy(request_url) == SecureContexts::Trustworthiness::NotTrustworthy)
+            return {};
+        return referrer_origin;
+    case ReferrerPolicy::SameOrigin:
+        if (referrer_url.has_value() && referrer_url->origin().is_same_origin(request_url.origin()))
+            return referrer_url;
+        return {};
+    case ReferrerPolicy::OriginWhenCrossOrigin:
+        if (referrer_url.has_value() && referrer_url->origin().is_same_origin(request_url.origin()))
+            return referrer_url;
+        return referrer_origin;
+    case ReferrerPolicy::NoReferrerWhenDowngrade:
+        if (referrer_url.has_value()
+            && SecureContexts::is_url_potentially_trustworthy(*referrer_url) == SecureContexts::Trustworthiness::PotentiallyTrustworthy
+            && SecureContexts::is_url_potentially_trustworthy(request_url) == SecureContexts::Trustworthiness::NotTrustworthy)
+            return {};
+        return referrer_url;
+    case ReferrerPolicy::EmptyString:
+        VERIFY_NOT_REACHED();
+    }
+    VERIFY_NOT_REACHED();
 }
 
 }

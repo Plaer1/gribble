@@ -12,6 +12,7 @@
 #include <LibGfx/Size.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/NotificationsAPI/NotificationData.h>
+#include <Hub/TabIdentityCodecs.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
@@ -31,12 +32,30 @@
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/SessionHistory.h>
+#include <LibWebView/SessionIds.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ViewImplementation.h>
+
+enum Hub::HibernationOutcome : u8 {
+    Refused,
+    Aborted,
+    Hibernated,
+    CommittedPendingRecovery,
+    RecoveryRequired,
+}
+
+enum Hub::HibernationStatus : u8 {
+    Idle,
+    Preparing,
+    Aborting,
+    Waking,
+    CommittedPendingRecovery,
+    RecoveryRequired,
+}
 
 [ExistingCpp]
 struct WebView::BlockedResource {
@@ -89,6 +108,43 @@ struct WebView::SitePermissionRow {
 }
 
 [ExistingCpp]
+struct WebView::Customization::SiteHotlistRow {
+    String installation_id;
+    String installation_incarnation;
+    u32 active_revision;
+    bool is_style;
+    String name;
+    bool enabled;
+    bool site_disabled;
+    bool metadata_matches;
+    bool metadata_preview_unavailable;
+    u64 matching_style_sections;
+    u64 total_style_sections;
+    String script_activity;
+    bool style_active_here;
+    bool style_activity_known;
+}
+
+[ExistingCpp]
+struct WebView::Customization::SiteHotlistPage {
+    u64 request_id;
+    String current_url;
+    bool is_private;
+    bool scripts_globally_enabled;
+    bool styles_globally_enabled;
+    u64 activity_revision;
+    u32 executed_script_count;
+    u32 active_style_count;
+    bool activity_complete;
+    Vector<WebView::Customization::SiteHotlistRow> rows;
+    u64 offset;
+    u64 next_offset;
+    bool has_more;
+    bool has_more_activity;
+    String error;
+}
+
+[ExistingCpp]
 struct WebView::ViewImplementation::InputMethodState {
     bool is_enabled;
     i32 cursor_position;
@@ -125,8 +181,10 @@ struct Hub::DownloadState {
 // What only the UI can tell, which the Hub needs from the start.
 struct Hub::UIInfo {
     Optional<String> ui_font_family;
+    Vector<String> available_ui_font_families;
     Optional<String> system_font_family;
     Web::CSS::PreferredColorScheme interface_color_scheme;
+    bool system_prefers_dark;
     bool supports_picture_in_picture;
     bool has_location_source;
     bool has_translator;
@@ -243,7 +301,17 @@ struct Hub::ViewState {
     bool translation_prefers_higher_quality;
     WebView::ContentBlockingSnapshot content_blocking_snapshot;
     WebView::ViewImplementation::InputMethodState input_method_state;
+    Optional<WebView::LogicalTabIdentity> logical_tab_identity;
+    Optional<WebView::SessionWindowId> logical_window_id;
     Web::HTML::MuteState page_mute_state;
+    bool audio_policy_suppressed;
+    bool plays_audio_indicator_active;
+    WebView::TabRestoreDisposition tab_restore_disposition;
+    String restore_failure_message;
+    Optional<u64> hibernation_operation_nonce;
+    Hub::HibernationStatus hibernation_status;
+    String hibernation_status_message;
+    bool candidate_wake_retry_ready;
     bool plays_audio_indicator_visible;
     bool uses_location_indicator_visible;
     bool uses_microphone_indicator_visible;
@@ -304,6 +372,8 @@ endpoint HubClient
     download_added(Hub::DownloadState download) =|
     download_updated(Hub::DownloadState download) =|
     download_removed(u64 id, WebView::IsPrivate is_private) =|
+    download_center_changed(JsonValue snapshot) =|
+    download_candidates_collected(u64 view_id, u64 request_id, JsonValue result) =|
     app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) =|
     app_open_url_in_new_window(URL::URL url, WebView::IsPrivate is_private) =|
     app_open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) =|
@@ -327,7 +397,7 @@ endpoint HubClient
     app_read_clipboard_item(u64 request_id) =|
     app_ask_user_for_download_path(u64 request_id, ByteString file) =|
     settings_changed(ByteString settings_json, u64 last_applied_change_id) =|
-    web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) =|
+    web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private, Optional<u64> owner_view_id) =|
     web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_closed(u64 web_ui_id) =|
     view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) =|
@@ -370,6 +440,7 @@ endpoint HubClient
     view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_release_input(u64 view_id, u64 input_id) =|
     view_state_changed(u64 view_id, Hub::ViewState state) =|
+    view_hibernation_finished(u64 view_id, u64 operation_nonce, Hub::HibernationOutcome outcome, String message) =|
     view_load_start(u64 view_id) =|
     view_load_finish(u64 view_id, URL::URL url) =|
     view_activate_tab(u64 view_id) =|

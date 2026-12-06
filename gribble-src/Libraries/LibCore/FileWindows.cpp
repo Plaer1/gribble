@@ -47,11 +47,6 @@ ErrorOr<void> File::open_path(StringView filename, mode_t)
     // NOTE: Windows files have no POSIX permission bits, so the mode argument is ignored
     //       instead of being approximated.
 
-    if (has_flag(m_mode, OpenMode::Nonblocking)) {
-        dbgln("Core::File::OpenMode::Nonblocking is not implemented on Windows");
-        VERIFY_NOT_REACHED();
-    }
-
     DWORD desired_access = 0;
     if (has_flag(m_mode, OpenMode::Read))
         desired_access |= GENERIC_READ;

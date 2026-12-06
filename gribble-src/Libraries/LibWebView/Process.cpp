@@ -36,6 +36,25 @@
 
 namespace WebView {
 
+#if defined(AK_OS_LINUX)
+static void terminate_and_reap_unregistered_child(pid_t pid)
+{
+    (void)Core::Process::terminate_process(pid, Core::Process::TerminationMode::Forceful);
+
+    // This path is used only while this Process still owns an unregistered Core::Process. Registered children are
+    // reaped by ProcessMonitor and must never also be waited here.
+    for (;;) {
+        auto result = Core::System::waitpid(pid, 0);
+        if (!result.is_error())
+            return;
+        if (result.error().is_errno() && result.error().code() == EINTR)
+            continue;
+        warnln("Could not reap unregistered helper process after termination: {}", result.error());
+        return;
+    }
+}
+#endif
+
 Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, Core::Process process)
     : m_pid(process.pid())
     , m_process(move(process))

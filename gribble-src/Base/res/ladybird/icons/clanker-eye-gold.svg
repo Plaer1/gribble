@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Robot eye">
+  <path d="M24 19h52l8 10v38l-8 10H24l-8-10V29z" fill="#191A1E" stroke="#F4B827" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M28 31h44v31H28z" fill="#F3EEDB" stroke="#23AFC4" stroke-width="3"/>
+  <circle cx="50" cy="46.5" r="10" fill="#23AFC4" stroke="#17202A" stroke-width="3"/>
+  <circle cx="50" cy="46.5" r="4" fill="#17202A"/>
+  <path d="M34 71h32M38 80h24M10 42h6m68 0h6M10 54h6m68 0h6" fill="none" stroke="#F4B827" stroke-width="3" stroke-linecap="round"/>
+  <path d="M43 10v9m14-9v9M43 81v9m14-9v9" fill="none" stroke="#EC635C" stroke-width="3" stroke-linecap="round"/>
+</svg>

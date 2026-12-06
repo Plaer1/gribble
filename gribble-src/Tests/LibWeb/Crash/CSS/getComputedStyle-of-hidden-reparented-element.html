@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<div id="host" style="display: none"><div id="target"></div></div>
+<script>
+    // Reads of an element as it is hidden and reparented: the demands for kept-hidden records and
+    // for an element arriving again must answer what it holds (settled or deferred) rather than
+    // assert that no input is pending.
+    const host = document.getElementById("host");
+    const target = document.getElementById("target");
+    for (let i = 0; i < 32; ++i) {
+        getComputedStyle(target).color;
+        host.style.display = "block";
+        getComputedStyle(target).color;
+        document.body.appendChild(target);
+        getComputedStyle(target).color;
+        getComputedStyle(target, "::before").content;
+        host.appendChild(target);
+        host.style.display = "none";
+        getComputedStyle(target).color;
+    }
+</script>

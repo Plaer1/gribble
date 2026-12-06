@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html data-layout-page="version" lang="en">
     <head>
         <meta charset="UTF-8" />
         <meta name="color-scheme" content="light dark" />
-        <title>About Ladybird</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <title>About Gribble</title>
+        <link rel="icon" type="image/png" href="resource://ladybird/icons/gribble-aviators.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <style>
             body {
@@ -19,21 +19,7 @@
             .logomark {
                 width: 168px;
                 height: 141px;
-            }
-
-            .logomark path {
-                stroke: var(--brand-mark);
-                stroke-width: 0.95;
-            }
-
-            :root {
-                --brand-mark: #6a39db;
-            }
-
-            @media (prefers-color-scheme: dark) {
-                :root {
-                    --brand-mark: #b496ff;
-                }
+                object-fit: contain;
             }
 
             .name {
@@ -146,6 +132,7 @@
                 height: 12px;
             }
         </style>
+    <link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
     </head>
     <body>
         <svg
@@ -161,10 +148,11 @@
             />
         </svg>
         <div class="name">
-            <h1 id="browser-name">Ladybird</h1>
+            <h1 id="browser-name">Gribble</h1>
+            <p class="tagline">Built on Ladybird.</p>
             <span class="badge" id="release-stage" hidden></span>
         </div>
-        <p class="tagline">A truly independent web browser.</p>
+        <p class="tagline">a power browser for the everyuser</p>
         <div class="details">
             <div class="summary">
                 <dl>

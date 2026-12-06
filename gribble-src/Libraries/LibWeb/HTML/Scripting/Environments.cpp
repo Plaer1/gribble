@@ -32,6 +32,7 @@
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkletGlobalScope.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/MixedContent/SettingsObject.h>
 #include <LibWeb/Page/Page.h>
@@ -97,6 +98,7 @@ EnvironmentSettingsObject::EnvironmentSettingsObject(NonnullOwnPtr<JS::Execution
 
 void EnvironmentSettingsObject::finalize()
 {
+    Identity::forget_environment_identity(*this);
     responsible_event_loop().unregister_environment_settings_object({}, *this);
     Base::finalize();
 }
@@ -287,8 +289,11 @@ bool is_scripting_enabled(EnvironmentSettingsObject const& settings)
     auto const& document = window->associated_document();
 
     // NB: WebUI pages are internal pages requiring javascript, so we do not consider user configuration for these.
-    if (!document.page().is_scripting_enabled() && !URL::is_webui_url(document.url()))
-        return false;
+    if (!URL::is_webui_url(document.url())) {
+        if (!document.page().is_scripting_enabled()
+            || document.page().content_blocking_protection_enabled(ContentBlocking::RequestProtection::BlockScripting, settings.top_level_creation_url))
+            return false;
+    }
 
     // Either settings's global object is not a Window object, or settings's global object's associated Document's active sandboxing flag set does not have its sandboxed scripts browsing context flag set.
     if (has_flag(document.active_sandboxing_flag_set(), SandboxingFlagSet::SandboxedScripts))
@@ -636,6 +641,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
                     .site_for_cookies = window->associated_document().site_for_cookies(),
                     .relevant_settings_object_is_secure_context = relevant_settings_object_is_secure_context,
                     .relevant_settings_object_policy_container = move(relevant_settings_object_policy_container),
+                    .ch_ua_high_entropy_values_allowed = window->associated_document().is_allowed_to_use_feature(DOM::PolicyControlledFeature::ChUaHighEntropyValues),
                 },
                 .navigable_is_top_level = navigable && navigable->is_top_level_traversable(),
             };
@@ -648,6 +654,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
             .site_for_cookies = worker_global_scope->site_for_cookies(),
             .relevant_settings_object_is_secure_context = relevant_settings_object_is_secure_context,
             .relevant_settings_object_policy_container = move(relevant_settings_object_policy_container),
+            .ch_ua_high_entropy_values_allowed = worker_global_scope->ch_ua_high_entropy_values_allowed(),
             .is_supported_animation_frame_provider = supported_animation_frame_provider,
         };
     }();

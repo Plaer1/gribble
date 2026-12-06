@@ -168,6 +168,10 @@ void CompositorState::unregister_presentation(ConnectionFromPresentation& presen
 {
     RustFFI::compositor_core_unregister_presentation(m_core, presentation.presentation_id().value(), now_nanoseconds());
     m_presentations_by_id.remove(presentation.presentation_id());
+    m_pending_screenshots.remove_all_matching([&](u64, PendingScreenshot const& screenshot) {
+        auto const* svg = screenshot.target.get_pointer<PresentationSVGTarget>();
+        return svg && svg->presentation_id == presentation.presentation_id();
+    });
 }
 
 ConnectionFromPresentation* CompositorState::presentation_for_context(Web::CompositorContextId context_id) const
@@ -211,8 +215,9 @@ void CompositorState::destroy_contexts_for_web_content_client(ConnectionFromWebC
     m_screenshot_preparations.remove_all_matching([&](auto, auto const& preparation) {
         return preparation.requester == client.web_content_client_id();
     });
-    m_pending_screenshots.remove_all_matching([&](auto, auto const& screenshot) {
-        return screenshot.requester == client.web_content_client_id();
+    m_pending_screenshots.remove_all_matching([&](u64, PendingScreenshot const& screenshot) {
+        auto const* raster = screenshot.target.get_pointer<RasterTarget>();
+        return raster && raster->requester == client.web_content_client_id();
     });
     Vector<u64> preparations_awaiting_client;
     for (auto& [preparation_id, preparation] : m_screenshot_preparations) {
@@ -695,10 +700,17 @@ void CompositorState::set_context_visibility(Web::CompositorContextId context_id
 // How long a screenshot waits for the video sinks it draws to catch up to their clocks, after which it shows the frames
 // they have.
 static constexpr auto SCREENSHOT_VIDEO_SINK_LIMIT = AK::Duration::from_seconds(2);
+static constexpr int MAXIMUM_SVG_CAPTURE_DIMENSION = 65536;
+static constexpr size_t MAXIMUM_PENDING_SVG_SCREENSHOTS = 8;
 
 void CompositorState::request_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin)
 {
     VERIFY(presented_context_if_present(context_id));
+    enqueue_pending_screenshot({
+        .context_id = context_id,
+        .target = RasterTarget { requester.web_content_client_id(), request_id, move(target_bitmap), has_capture_viewport_device_offset, capture_viewport_device_offset },
+    });
+}
 
     PendingScreenshot screenshot { requester.web_content_client_id(), context_id, request_id, move(target_bitmap), origin, {}, {} };
     catch_up_newly_drawn_screenshot_sinks(screenshot);
@@ -962,6 +974,24 @@ void CompositorState::end_painting()
 {
     VERIFY(m_painting_depth > 0);
     m_display_list_players[--m_painting_depth]->end_painting();
+}
+
+Compositing::RustFFI::FfiRasterPainter CompositorState::begin_svg_painting(Web::CompositorContextId context_id)
+{
+    VERIFY(m_active_svg_player);
+    auto& context = presented_context(context_id);
+    auto& raster_targets = context.raster_targets;
+    return m_active_svg_player->begin_painting(
+        raster_targets.fonts(),
+        &raster_targets.image_frames(),
+        &raster_targets.canvas_surfaces(),
+        [this, &client = context.web_content_client](Media::VideoSinkHandle handle) { return current_video_frame(client, handle); });
+}
+
+void CompositorState::end_svg_painting()
+{
+    VERIFY(m_active_svg_player);
+    m_active_svg_player->end_painting();
 }
 
 namespace {

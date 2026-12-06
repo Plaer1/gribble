@@ -38,7 +38,7 @@ static ErrorOr<Core::Process> launch_process(StringView application, ReadonlySpa
     return result;
 }
 
-static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, bool headless, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, Optional<ByteString> const& proxy_autoconfig_url)
+static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, Optional<StringView> managed_identity_policy_path, bool headless, bool enable_content_blocker_validator_test_hook, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, Optional<ByteString> const& proxy_autoconfig_url)
 {
     Vector<ByteString> arguments;
 #if defined(AK_OS_MACOS)
@@ -56,12 +56,18 @@ static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint,
 
     if (headless)
         arguments.append("--headless"sv);
+    if (enable_content_blocker_validator_test_hook)
+        arguments.append("--test-mode"sv);
 
     arguments.append("--allow-popups"sv);
-    if (profile_name.has_value())
-        arguments.append(ByteString::formatted("--profile={}", *profile_name));
-    else
-        arguments.append(ByteString::formatted("--profile-path={}", profile_path.value()));
+    if (!enable_content_blocker_validator_test_hook) {
+        if (profile_name.has_value())
+            arguments.append(ByteString::formatted("--profile={}", *profile_name));
+        else
+            arguments.append(ByteString::formatted("--profile-path={}", profile_path.value()));
+    }
+    if (managed_identity_policy_path.has_value())
+        arguments.append(ByteString::formatted("--managed-identity-policy={}", *managed_identity_policy_path));
     arguments.append("--enable-autoplay"sv);
     arguments.append("--disable-scrollbar-painting"sv);
     if (expose_experimental_interfaces)
@@ -117,6 +123,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Optional<StringView> listen_address;
     Optional<StringView> profile_name;
     Optional<StringView> profile_path;
+    Optional<StringView> managed_identity_policy_path;
     Optional<StringView> profiles_directory;
     Optional<StringView> resource_substitution_map_path;
 
@@ -135,6 +142,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(default_time_zone, "Default time zone", "default-time-zone", 0, "time-zone-id");
     args_parser.add_option(profile_name, "Select or create a named browser profile", "profile", 0, "name");
     args_parser.add_option(profile_path, "Use a self-contained browser profile at an absolute path", "profile-path", 0, "path");
+    args_parser.add_option(managed_identity_policy_path, "Read a bounded managed identity policy at browser startup", "managed-identity-policy", 0, "path");
     args_parser.add_option(profiles_directory, "Directory in which to create the browser profile", "profiles-directory", 0, "path");
     args_parser.add_option(resource_substitution_map_path, "Path to JSON file mapping URLs to local files", "resource-map", 0, "path");
     args_parser.parse(arguments);
@@ -161,6 +169,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     if (has_persistent_profile && (*ipv4_address)[0] != 127)
         return Error::from_string_literal("--profile and --profile-path require a loopback listen address");
+    if (managed_identity_policy_path.has_value() && (*ipv4_address)[0] != 127)
+        return Error::from_string_literal("--managed-identity-policy requires a loopback listen address");
 
     if ((u16)port != port) {
         warnln("Invalid port number: {}", port);

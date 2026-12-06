@@ -87,17 +87,19 @@ function(create_ladybird_bundle target_name)
         # macOS 26 and later show the Icon Composer icon from the asset catalog, which adapts to the system's icon
         # styles. Earlier versions show the flat app_icon.icns.
         if (LADYBIRD_COMPILE_ICON_COMPOSER_ICON)
-            set(icon_composer_icon "${LADYBIRD_SOURCE_DIR}/UI/Icons/macos/AppIcon.icon")
+            set(icon_composer_manifest "${LADYBIRD_SOURCE_DIR}/UI/Icons/macos/AppIcon.icon/icon.json")
+            set(icon_composer_mark "${LADYBIRD_SOURCE_DIR}/UI/Icons/gribble.png")
+            set(icon_composer_icon "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_icon/AppIcon.icon")
             set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS
-                "${icon_composer_icon}/icon.json"
-                "${icon_composer_icon}/Assets/mark.svg"
-                "${icon_composer_icon}/Assets/mark-dark.svg"
-                "${icon_composer_icon}/Assets/mark-mono.svg"
+                "${icon_composer_manifest}"
+                "${icon_composer_mark}"
             )
 
             set(asset_catalog_dir "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_asset_catalog")
             add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND "${CMAKE_COMMAND}" -E make_directory "${asset_catalog_dir}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${asset_catalog_dir}" "${icon_composer_icon}/Assets"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${icon_composer_manifest}" "${icon_composer_icon}/icon.json"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${icon_composer_mark}" "${icon_composer_icon}/Assets/gribble.png"
                 COMMAND "${CMAKE_COMMAND}"
                     "-DLOG=${CMAKE_CURRENT_BINARY_DIR}/${target_name}-actool.log"
                     -P "${LADYBIRD_SOURCE_DIR}/Meta/CMake/run_quiet.cmake"
@@ -218,6 +220,27 @@ target_link_libraries(${LADYBIRD_TARGET} OpenSSL::Crypto OpenSSL::SSL)
 target_include_directories(${LADYBIRD_TARGET} ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR})
 target_include_directories(${LADYBIRD_TARGET} ${LADYBIRD_SOURCE_DIR}/Services/)
+
+if (TARGET TestBrowserWindowGestures)
+    target_link_libraries(TestBrowserWindowGestures PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestBrowserWindowGestures PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
+if (TARGET TestCopyPageURLContextMenu)
+    target_link_libraries(TestCopyPageURLContextMenu PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestCopyPageURLContextMenu PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
+if (TARGET TestNativeTabConsumer)
+    target_link_libraries(TestNativeTabConsumer PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestNativeTabConsumer PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
+if (TARGET TestHubHibernationConsumer)
+    target_link_libraries(TestHubHibernationConsumer PRIVATE ${LADYBIRD_LIBS} OpenSSL::Crypto OpenSSL::SSL)
+    target_include_directories(TestHubHibernationConsumer PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${LADYBIRD_SOURCE_DIR} ${LADYBIRD_SOURCE_DIR}/Services/)
+endif()
+
 
 if(WIN32)
     target_link_libraries(${LADYBIRD_TARGET} LibDevTools)

@@ -18,6 +18,7 @@
 #include <LibCore/Timer.h>
 #include <LibWebView/ChildIdentity.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/HibernationProcessHandle.h>
 #include <LibWebView/Process.h>
 #include <LibWebView/ProcessMonitor.h>
 #include <LibWebView/ProcessType.h>
@@ -45,8 +46,46 @@ public:
     Optional<Process&> find_process(pid_t);
     Optional<Process&> find_child(u64 child_id);
     ErrorOr<void> terminate_child(u64 child_id, Core::Process::TerminationMode);
+    // Register a runtime child whose owner waits for it only through this manager. Auxiliary children receive a
+    // terminal callback only; they do not become managed Processes and have no stop/signaling authority here.
+    ErrorOr<void> register_auxiliary_child(pid_t, Function<void(Optional<int> exit_status)> on_exit);
     void cancel_forced_exit(u64 child_id);
     void force_exit_after_timeout(u64 child_id, int timeout_ms);
+
+    enum class PinnedIdentityStatus : u8 {
+        Available,
+        InvalidChildIdentity,
+        Unregistered,
+        ChildMismatch,
+        WrongProcessType,
+        CaptureUnavailable,
+        WaitOwnershipLost,
+        TerminalOrUnverifiable,
+    };
+    struct PinnedIdentityResult {
+        Optional<HibernationVerifiedProcessIdentity> identity;
+        PinnedIdentityStatus refusal { PinnedIdentityStatus::Unregistered };
+    };
+    // Returns a copied identity only for an exact, live, wait-owned registered WebContent child. This does not
+    // expose the pidfd or grant signaling, suspension, release, or hibernation authority.
+    PinnedIdentityResult pinned_identity_for_child(ChildIdentity) const;
+
+    // Reserves one exact, live WebContent child for a caller-owned operation. The ticket is an identity binding, not
+    // proof that any external hibernation/preparation predicates have succeeded.
+    ErrorOr<HibernationOperationTicket> reserve_hibernation_operation(ChildIdentity, u64 nonce);
+    // Only for a trusted native caller that has proved it never posted the prepare request. This removes the exact
+    // AwaitingStop operation without signaling the child or clearing its one-attempt marker.
+    ErrorOr<void> abandon_unsubmitted_hibernation_reservation(HibernationOperationTicket const&);
+    // An empty result means the ticket is unknown or retired; it is never evidence of terminal exit or released state.
+    Optional<HibernationOperationPhase> hibernation_operation_phase(HibernationOperationTicket const&) const;
+    ErrorOr<void> request_hibernation_abort(HibernationOperationTicket const&);
+    ErrorOr<void> acknowledge_hibernation_resume(HibernationOperationTicket const&);
+    // Clears the per-child attempt latch only after this exact operation reached AbortResumed.
+    // The accepted nonce remains recorded so later reservations must be strictly newer.
+    ErrorOr<void> rearm_hibernation_after_abort(HibernationOperationTicket const&);
+    ErrorOr<void> commit_hibernation_operation(HibernationOperationTicket const&);
+    ErrorOr<void> terminate_committed_hibernation_child(HibernationOperationTicket const&);
+    ErrorOr<void> finish_hibernation_operation(HibernationOperationTicket const&);
 
 #if defined(AK_OS_MACH)
     void set_process_task_name_port(pid_t, Core::MachPort&&);
@@ -69,14 +108,48 @@ public:
     // Called when a helper was ended for using more memory than the limit, before its exit is handled.
     Function<void(Process&, u64 memory_usage_in_bytes)> on_process_exceeded_memory_limit;
 
+    struct ProcessStateObservation {
+        enum class Kind : u8 {
+            Stopped,
+            Continued,
+        };
+        ChildIdentity child;
+        Kind kind;
+        int wait_status;
+        u64 sequence;
+    };
+    Function<void(ProcessStateObservation const&)> on_process_state_observed;
+    Function<void(ChildIdentity, int error_code)> on_process_observation_lost;
+
 private:
+    struct HibernationOperation {
+        HibernationOperationTicket ticket;
+        HibernationOperationPhase phase { HibernationOperationPhase::AwaitingStop };
+        u64 last_observation_sequence { 0 };
+        bool observed_continued { false };
+        bool resume_acknowledged { false };
+    };
+
     void verify_event_loop() const;
+    bool operation_ticket_matches(HibernationOperation const&, HibernationOperationTicket const&) const;
+    void set_hibernation_operation_phase(u64 child_id, HibernationOperationPhase);
+    void observe_hibernation_state(ChildIdentity, int wait_status, u64 sequence);
+    void observe_hibernation_terminal(ChildIdentity, Optional<int> exit_status);
+    void mark_hibernation_operation_unverifiable(u64 child_id);
     void check_web_content_memory_use();
 
     Core::Platform::ProcessStatistics m_statistics;
     HashMap<u64, Process> m_processes;
     // NB: Exit notifications and statistics name processes by PID.
     HashMap<pid_t, u64> m_child_ids_by_pid;
+    HashTable<u64> m_child_wait_ownership_lost;
+    HashMap<u64, HibernationProcessHandle> m_pinned_webcontent_identities;
+    HashTable<u64> m_webcontent_identity_capture_failures;
+    HashTable<u64> m_hibernation_attempted_children;
+    HashMap<u64, u64> m_last_hibernation_nonce_by_child;
+    HashMap<u64, HibernationOperation> m_hibernation_operations;
+    bool m_removing_all_processes { false };
+    HashMap<pid_t, Function<void(Optional<int>)>> m_auxiliary_exit_handlers;
     HashMap<u64, RefPtr<Core::Timer>> m_forced_exit_timers;
     u64 m_web_content_memory_limit { 0 };
     RefPtr<Core::Timer> m_web_content_memory_limit_timer;

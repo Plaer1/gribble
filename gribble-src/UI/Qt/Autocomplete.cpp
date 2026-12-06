@@ -265,6 +265,8 @@ public:
             detail_text = subtitle_text;
         else if (source == WebView::AutocompleteSuggestionSource::Bookmark)
             detail_text = title_text.isEmpty() ? QStringLiteral("Bookmark") : QStringLiteral("Bookmark · %1").arg(url_text);
+        else if (source == WebView::AutocompleteSuggestionSource::Tab)
+            detail_text = QStringLiteral("Open tab · %1").arg(url_text);
         else if (!title_text.isEmpty())
             detail_text = url_text;
 
@@ -392,6 +394,17 @@ void Autocomplete::schedule_chrome_style_update()
     });
 }
 
+void Autocomplete::set_maximum_list_height(int height)
+{
+    m_maximum_list_height = max(0, height);
+    if (m_maximum_list_height == 0) {
+        close();
+        return;
+    }
+    if (m_list_view && m_list_view->isVisible())
+        m_list_view->setFixedHeight(min(list_height(), m_maximum_list_height));
+}
+
 void Autocomplete::show_with_suggestions(Vector<WebView::AutocompleteSuggestion> suggestions, Optional<size_t> selected_suggestion_index)
 {
     m_model->set_suggestions(move(suggestions));
@@ -409,7 +422,14 @@ void Autocomplete::show_current_suggestions()
 
     update_chrome_style();
     // NB: The host may be hidden until it sees the list is open, so the list's own visibility isn't watched.
-    m_list_view->setFixedHeight(list_height());
+    auto height = list_height();
+    if (m_maximum_list_height >= 0)
+        height = min(height, m_maximum_list_height);
+    if (height <= 0) {
+        close();
+        return;
+    }
+    m_list_view->setFixedHeight(height);
     // NB: The list's new height reaches the widgets around it one posted layout request at a time, and Qt may paint
     //     between two of those. That paint would show the new list in a host of the old size, so they resize now.
     for (QWidget* ancestor = m_list_view->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {

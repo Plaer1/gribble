@@ -30,6 +30,20 @@ static HTML::PaintConfig paint_config_from_ffi(Layout::RustFFI::FfiPaintConfig c
     paint_config.force_dark_enabled = config.force_dark_enabled;
     paint_config.force_dark_foreground_threshold = config.force_dark_foreground_threshold;
     paint_config.force_dark_background_threshold = config.force_dark_background_threshold;
+    if (config.appearance_theme_enabled) {
+        paint_config.native_appearance_theme = HTML::NativeAppearancePaintTheme {
+            .mode = config.appearance_mode,
+            .brightness = config.appearance_brightness,
+            .contrast = config.appearance_contrast,
+            .grayscale = config.appearance_grayscale,
+            .sepia = config.appearance_sepia,
+            .style_system_controls = config.style_system_controls,
+            .dark_background = config.appearance_dark_background,
+            .dark_text = config.appearance_dark_text,
+            .light_background = config.appearance_light_background,
+            .light_text = config.appearance_light_text,
+        };
+    }
     if (config.has_canvas_fill_rect)
         paint_config.canvas_fill_rect = config.canvas_fill_rect;
     return paint_config;
@@ -37,6 +51,7 @@ static HTML::PaintConfig paint_config_from_ffi(Layout::RustFFI::FfiPaintConfig c
 
 static Layout::RustFFI::FfiPaintConfig paint_config_to_ffi(HTML::PaintConfig const& config)
 {
+    auto appearance_theme = config.native_appearance_theme.value_or(HTML::NativeAppearancePaintTheme {});
     return {
         .paint_overlay = config.paint_overlay,
         .should_show_line_box_borders = config.should_show_line_box_borders,
@@ -44,6 +59,17 @@ static Layout::RustFFI::FfiPaintConfig paint_config_to_ffi(HTML::PaintConfig con
         .force_dark_enabled = config.force_dark_enabled,
         .force_dark_foreground_threshold = config.force_dark_foreground_threshold,
         .force_dark_background_threshold = config.force_dark_background_threshold,
+        .appearance_theme_enabled = config.native_appearance_theme.has_value(),
+        .appearance_mode = appearance_theme.mode,
+        .appearance_brightness = appearance_theme.brightness,
+        .appearance_contrast = appearance_theme.contrast,
+        .appearance_grayscale = appearance_theme.grayscale,
+        .appearance_sepia = appearance_theme.sepia,
+        .style_system_controls = appearance_theme.style_system_controls,
+        .appearance_dark_background = appearance_theme.dark_background,
+        .appearance_dark_text = appearance_theme.dark_text,
+        .appearance_light_background = appearance_theme.light_background,
+        .appearance_light_text = appearance_theme.light_text,
         .has_canvas_fill_rect = config.canvas_fill_rect.has_value(),
         .canvas_fill_rect = config.canvas_fill_rect.value_or({}),
     };

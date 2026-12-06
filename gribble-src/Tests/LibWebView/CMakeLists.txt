@@ -19,6 +19,7 @@ if (BUILD_TESTING AND NOT WIN32)
         ladybird_python_test(test-webdriver-worker-terminated-while-starting.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-window-size-reaches-every-page.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-worker-error-console.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-webdriver-content-blocker-validator-loss.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 120)
 
         foreach(helper IN ITEMS Compositor:ladybird-gpu ImageDecoder:ladybird-image RequestServer:ladybird-net)
             string(REPLACE ":" ";" helper "${helper}")
@@ -41,6 +42,9 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-click-count-across-commands.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-command-privileges.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-content-blockers.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
+    ladybird_python_test(test-webdriver-content-blocker-websocket.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
+    ladybird_python_test(test-webdriver-content-blocker-popup.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
+    ladybird_python_test(test-webdriver-content-blocker-cosmetics.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
     ladybird_python_test(test-webdriver-default-browser.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-delete-session.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-element-screenshot.py ARGS $<TARGET_FILE:WebDriver>)
@@ -55,7 +59,7 @@ if (BUILD_TESTING AND NOT WIN32)
     endif()
     ladybird_python_test(test-webdriver-rejects-web-page-requests.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-screenshot-with-cross-site-iframe.py ARGS $<TARGET_FILE:WebDriver>)
-    ladybird_python_test(test-webdriver-search-engine-settings.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-search-engine-settings.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 120)
     ladybird_python_test(test-webdriver-set-permission.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-settings-changes.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-settings-save-failure.py ARGS $<TARGET_FILE:WebDriver>)
@@ -65,7 +69,20 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-session-history.py
         ARGS $<TARGET_FILE:WebDriver>
         ENVIRONMENT "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/session-history-data"
+        TIMEOUT 120
     )
+
+    ladybird_python_test(test-webdriver-customization-manager-smoke.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 60)
+    ladybird_python_test(test-webdriver-customization-less.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 240)
+    if (LINUX)
+        ladybird_python_test(test-webdriver-customization-stylus.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 240)
+    endif()
+    ladybird_python_test(test-webdriver-usercss-image-budget.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 90)
+    ladybird_python_test(test-webdriver-customization-match-preview.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 45)
+    ladybird_python_test(test-webdriver-youtube-windowed-fullscreen.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
+    ladybird_python_test(test-webdriver-dashboard.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 120)
+    ladybird_python_test(test-webdriver-gesture-settings.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 120)
+    ladybird_python_test(test-webdriver-identity-ray-import.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
 endif()
 
 if (BUILD_TESTING AND WIN32)
@@ -88,9 +105,26 @@ set(TEST_SOURCES
     TestBackgroundNetworking.cpp
     TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
+    TestContentBlockingCatalog.cpp
+    TestContentBlockingSettings.cpp
+    TestContentBlockingLog.cpp
+    TestContentBlockerPicker.cpp
+    TestScriptletAdmission.cpp
+    TestDashboardStore.cpp
     TestCrashReportDiagnostics.cpp
+    TestCustomizationExecutionRegistry.cpp
+    TestCustomizationDocumentScriptSnapshot.cpp
+    TestCustomizationDependencyPlan.cpp
+    TestCustomizationDependencyBatch.cpp
+    TestCustomizationRuntimePolicy.cpp
+    TestCustomizationManager.cpp
+    TestCustomizationValueBroker.cpp
+    TestCustomizationStore.cpp
+    TestCustomizationURLMatcher.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
+    TestDownloadPlanner.cpp
+    TestDynamicContentBlockingRules.cpp
     TestExternalURLHandler.cpp
     TestFaviconStore.cpp
     TestForceDarkSettings.cpp
@@ -122,6 +156,17 @@ set(TEST_SOURCES
     TestSystemDescription.cpp
     TestTabIndicators.cpp
     TestTabPerformanceStats.cpp
+    TestTabActivitySnapshot.cpp
+    TestTabCaptureReadiness.cpp
+    TestTabFormCaptureTicket.cpp
+    TestTabModel.cpp
+    TestTraversableCloseBarrier.cpp
+    TestTabHibernationPolicy.cpp
+    TestTabFormRestoreSnapshot.cpp
+    TestTabFormRestoreTargetMatcher.cpp
+    TestTabModelSnapshot.cpp
+    TestViewportScrollCapture.cpp
+    TestUserscriptMetadata.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
 )
@@ -168,6 +213,8 @@ if ((APPLE AND NOT IOS) OR LINUX)
     target_include_directories(TestLibWebView PRIVATE "${LADYBIRD_SOURCE_DIR}/Services" "${CMAKE_BINARY_DIR}/Services")
     set_tests_properties(TestLibWebView PROPERTIES TIMEOUT 120)
 endif()
+
+target_compile_definitions(TestLibWebView PRIVATE TEST_RESOURCE_ROOT="${LADYBIRD_SOURCE_DIR}/Base/res")
 
 if (APPLE AND NOT IOS)
     target_sources(TestLibWebView PRIVATE TestWebDriverMachBootstrap.cpp)
@@ -225,7 +272,10 @@ if (NOT WIN32)
 endif()
 
 target_sources(TestLibWebView PRIVATE ${TEST_SOURCES})
-target_link_libraries(TestLibWebView PRIVATE LibAudio LibCompositing LibDatabase LibGamepad LibGC LibGfx LibHTTP LibIPC LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
+target_link_libraries(TestLibWebView PRIVATE
+    LibAudio LibCompositing LibCrypto LibDatabase LibDiff LibFileSystem LibGamepad LibGC LibGfx LibHTTP
+    LibImageDecoders LibImageDecoderClient LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView
+)
 
 if (APPLE)
     add_dependencies(TestLibWebView ProcessReaper)
@@ -289,9 +339,43 @@ if (NOT WIN32)
     if (APPLE)
         target_compile_definitions(TestLibWebView PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
     endif()
+
+    add_executable(TestCustomizationSnapshotIssueIntegration TestCustomizationSnapshotIssueIntegration.cpp)
+    add_dependencies(TestCustomizationSnapshotIssueIntegration ladybird_build_resource_files ${ladybird_helper_processes})
+    target_link_libraries(TestCustomizationSnapshotIssueIntegration PRIVATE AK LibCore LibDatabase LibDiff LibFileSystem LibGC LibGfx LibHTTP LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebCommon LibWebView)
+    if (APPLE)
+        target_compile_definitions(TestCustomizationSnapshotIssueIntegration PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
+    endif()
+
+    if (LINUX)
+        add_executable(TestUserCSSCompilerDispatcher TestUserCSSCompilerDispatcher.cpp)
+        add_dependencies(TestUserCSSCompilerDispatcher ladybird_build_resource_files Compositor RequestServer UserCSSCompiler)
+        target_link_libraries(TestUserCSSCompilerDispatcher PRIVATE AK LibCore LibFileSystem LibIPC LibMain LibWebView)
+    endif()
 endif()
 
 if (BUILD_TESTING AND NOT WIN32)
+
+
+
+
+
+
+    add_test(NAME TestCustomizationSnapshotIssueIntegration COMMAND $<TARGET_FILE:TestCustomizationSnapshotIssueIntegration>)
+    set_tests_properties(TestCustomizationSnapshotIssueIntegration PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
+
+
+
+
+
+
+
+
+
+    if (LINUX)
+        add_test(NAME TestUserCSSCompilerDispatcher COMMAND $<TARGET_FILE:TestUserCSSCompilerDispatcher>)
+        set_tests_properties(TestUserCSSCompilerDispatcher PROPERTIES TIMEOUT 120 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
+    endif()
     ladybird_python_test(test-build-information.py)
     ladybird_python_test(test-webdriver-bidi-cleanup.py TIMEOUT 30)
 endif()

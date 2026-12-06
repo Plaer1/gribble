@@ -12,6 +12,7 @@
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
+#include <UI/Qt/WindowBackdrop.h>
 
 #include <QChildEvent>
 #include <QPointer>
@@ -449,7 +450,7 @@ bool WebContentView::ensure_iosurface_layer_attached_to_native_view()
     update_iosurface_layer_frame();
     update_iosurface_layer_background_color();
     // Overlays are child widgets that Qt paints into the content layer, underneath this one.
-    layer.hidden = is_page_covered_by_overlay();
+    layer.hidden = is_page_covered_by_overlay() || (m_window_backdrop && (!current_paintable().has_value() || shows_loading_wallpaper()));
     update_whether_qt_paints_view();
     return true;
 }
@@ -560,10 +561,15 @@ void WebContentView::update_iosurface_layer_background_color()
     if (!m_iosurface_layer)
         return;
     auto* layer = as_layer(m_iosurface_layer);
-    // Before its first frame, the view shows the chrome's color.
-    auto page_color = page_background_color();
     bool shows_frame = layer.contents != nil || (m_remote_layer_host && current_paintable().has_value());
-    auto color = shows_frame ? QColor(page_color.red(), page_color.green(), page_color.blue()) : ChromeStyle::chrome_background(window()->palette());
+    if (!shows_frame) {
+        auto* clear = CGColorCreateSRGB(0, 0, 0, 0);
+        layer.backgroundColor = clear;
+        CGColorRelease(clear);
+        return;
+    }
+    auto page_color = page_background_color();
+    auto color = QColor(page_color.red(), page_color.green(), page_color.blue());
     auto* background_color = CGColorCreateSRGB(color.redF(), color.greenF(), color.blueF(), 1.0);
     layer.backgroundColor = background_color;
     CGColorRelease(background_color);
@@ -598,7 +604,7 @@ void WebContentView::update_whether_qt_paints_view()
 // The view paints nothing on screen. QWidget's own version returns no engine either, but warns.
 QPaintEngine* WebContentView::paintEngine() const
 {
-    return nullptr;
+    return testAttribute(Qt::WA_PaintOnScreen) ? nullptr : WebContentViewBase::paintEngine();
 }
 
 // Qt gives each child of a widget that paints on screen a native view of its own, which would stack the overlays and

@@ -83,6 +83,7 @@ public:
     void resume();
 
     PermissionPromptPopover* current() const { return m_current; }
+    bool has_pending() const { return m_current || !m_pending.is_empty(); }
 
 private:
     struct Pending {

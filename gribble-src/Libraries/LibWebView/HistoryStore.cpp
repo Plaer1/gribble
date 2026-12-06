@@ -6,6 +6,7 @@
 
 #include <AK/Array.h>
 #include <AK/Debug.h>
+#include <AK/JsonArray.h>
 #include <AK/Math.h>
 #include <AK/NumericLimits.h>
 #include <AK/QuickSort.h>
@@ -27,6 +28,7 @@ static constexpr u32 HISTORY_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 HISTORY_SCHEMA_RANKING_SIGNALS_VERSION = 2u;
 static constexpr u32 HISTORY_SCHEMA_OMNIBOX_ENGAGEMENTS_VERSION = 3u;
 static constexpr u32 HISTORY_SCHEMA_FAVICON_STORE_VERSION = 4u;
+static constexpr u32 HISTORY_SCHEMA_RECENT_VISITS_VERSION = 5u;
 
 static Optional<StringView> url_without_scheme(StringView url)
 {
@@ -200,6 +202,35 @@ ErrorOr<Database::MigrationOutcome> HistoryStore::migrate_schema(Database::Datab
                 ALTER TABLE History ADD COLUMN favicon_hash TEXT;
             )#"sv,
         },
+        {
+            .version = HISTORY_SCHEMA_RECENT_VISITS_VERSION,
+            .sql = R"#(
+                CREATE TABLE RecentHistoryVisits (
+                    visited_at INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    visit_count INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (visited_at, url)
+                ) WITHOUT ROWID;
+                CREATE INDEX RecentHistoryVisitsByURL ON RecentHistoryVisits(url);
+
+                -- Legacy history records only one known visit time per URL.
+                INSERT INTO RecentHistoryVisits (visited_at, url)
+                SELECT last_visited_time, url FROM History
+                WHERE last_visited_time >= 1000 * unixepoch('now', '-31 days');
+
+                CREATE TRIGGER HistoryRecordRecentVisit BEFORE INSERT ON History BEGIN
+                    DELETE FROM RecentHistoryVisits WHERE visited_at < 1000 * unixepoch('now', '-31 days');
+                    INSERT INTO RecentHistoryVisits (visited_at, url)
+                    SELECT NEW.last_visited_time, NEW.url
+                    WHERE NEW.last_visited_time >= 1000 * unixepoch('now', '-31 days')
+                    ON CONFLICT (visited_at, url) DO UPDATE SET visit_count = visit_count + 1;
+                END;
+
+                CREATE TRIGGER HistoryDeleteRecentVisits AFTER DELETE ON History BEGIN
+                    DELETE FROM RecentHistoryVisits WHERE url = OLD.url;
+                END;
+            )#"sv,
+        },
     });
 
     return database.migrate("History"sv, migrations, mode);
@@ -236,7 +267,7 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
                 ELSE History.title
             END,
             visit_count = excluded.visit_count,
-            last_visited_time = excluded.last_visited_time,
+            last_visited_time = MAX(History.last_visited_time, excluded.last_visited_time),
             direct_visit_count = excluded.direct_visit_count,
             last_qualifying_visit_time = excluded.last_qualifying_visit_time,
             last_direct_visit_time = excluded.last_direct_visit_time,
@@ -419,6 +450,22 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
         ) AS h
         LEFT JOIN Favicons AS f ON f.hash = h.favicon_hash
         ORDER BY h.last_visited_time DESC, h.url ASC;
+    )#"sv));
+    statements.top_visited_since = TRY(database.prepare_statement(R"#(
+        SELECT h.url, h.title, recent.visit_count, recent.last_visited_time, f.png_data
+        FROM (
+            SELECT url, SUM(visit_count) AS visit_count, MAX(visited_at) AS last_visited_time
+            FROM RecentHistoryVisits
+            WHERE visited_at >= ?1
+                AND LENGTH(CAST(url AS BLOB)) <= ?4
+                AND url NOT IN (SELECT value FROM json_each(?3))
+            GROUP BY url
+            ORDER BY visit_count DESC, last_visited_time DESC, url ASC
+            LIMIT ?2
+        ) AS recent
+        JOIN History AS h ON h.url = recent.url
+        LEFT JOIN Favicons AS f ON f.hash = h.favicon_hash
+        ORDER BY recent.visit_count DESC, recent.last_visited_time DESC, h.url ASC;
     )#"sv));
     statements.referenced_favicon_hashes = TRY(database.prepare_statement(R"#(
         SELECT DISTINCT favicon_hash
@@ -687,6 +734,22 @@ Vector<HistoryEntry> HistoryStore::list_entries(StringView query, size_t offset,
     return entries;
 }
 
+Vector<HistoryEntry> HistoryStore::top_visited_since(UnixDateTime since, size_t limit, HashTable<String> const& excluded_urls, size_t max_url_bytes)
+{
+    if (m_is_disabled || limit == 0)
+        return {};
+
+    auto entries = m_storage->top_visited_since(since, limit, excluded_urls, max_url_bytes);
+
+    dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] {} top visited since {} (limit={}): {}",
+        m_storage->name(),
+        since.seconds_since_epoch(),
+        limit,
+        log_history_entries(entries));
+
+    return entries;
+}
+
 Vector<String> HistoryStore::referenced_favicon_hashes()
 {
     return m_storage->referenced_favicon_hashes();
@@ -784,6 +847,18 @@ void HistoryStore::TransientStorage::record_visit(String const& url, Optional<St
     if (auto entry = m_entries.get(url); entry.has_value())
         existing_entry = *entry;
     m_entries.set(url, entry_after_visit(move(existing_entry), url, title, visited_at, transition));
+    auto now = UnixDateTime::now();
+    auto day = AK::Duration::from_seconds(24 * 60 * 60);
+    auto cutoff = now - AK::Duration::from_seconds(31 * 24 * 60 * 60);
+    if (now - m_last_recent_visit_prune >= day) {
+        m_recent_visits.remove_all_matching([&](auto const&, auto& visits) {
+            visits.remove_all_matching([&](auto time) { return time < cutoff; });
+            return visits.is_empty();
+        });
+        m_last_recent_visit_prune = now;
+    }
+    if (visited_at >= cutoff)
+        m_recent_visits.ensure(url).append(visited_at);
 }
 
 void HistoryStore::TransientStorage::update_title(String const& url, String const& title)
@@ -883,6 +958,41 @@ Vector<HistoryEntry> HistoryStore::TransientStorage::list_entries(StringView tit
     return entries;
 }
 
+Vector<HistoryEntry> HistoryStore::TransientStorage::top_visited_since(UnixDateTime since, size_t limit, HashTable<String> const& excluded_urls, size_t max_url_bytes)
+{
+    struct RankedEntry {
+        HistoryEntry const* entry;
+        i64 visit_count;
+    };
+    Vector<RankedEntry> matches;
+    for (auto const& visits : m_recent_visits) {
+        if (visits.key.bytes().size() > max_url_bytes || excluded_urls.contains(visits.key))
+            continue;
+        i64 visit_count = 0;
+        for (auto time : visits.value) {
+            if (time >= since)
+                ++visit_count;
+        }
+        if (visit_count > 0)
+            matches.append({ &m_entries.find(visits.key)->value, visit_count });
+    }
+    quick_sort(matches, [](auto const& left, auto const& right) {
+        if (left.visit_count != right.visit_count)
+            return left.visit_count > right.visit_count;
+        if (left.entry->last_visited_time != right.entry->last_visited_time)
+            return left.entry->last_visited_time > right.entry->last_visited_time;
+        return left.entry->url < right.entry->url;
+    });
+    Vector<HistoryEntry> entries;
+    entries.ensure_capacity(min(limit, matches.size()));
+    for (size_t i = 0; i < limit && i < matches.size(); ++i) {
+        auto entry = *matches[i].entry;
+        entry.visit_count = matches[i].visit_count;
+        entries.unchecked_append(move(entry));
+    }
+    return entries;
+}
+
 void HistoryStore::TransientStorage::record_omnibox_engagement(OmniboxEngagement const& engagement, UnixDateTime used_at)
 {
     auto normalized_input = normalize_omnibox_input(engagement.input, engagement.destination_kind);
@@ -947,6 +1057,7 @@ Vector<StoredOmniboxEngagement> HistoryStore::TransientStorage::omnibox_engageme
 
 void HistoryStore::TransientStorage::remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements remove_engagements)
 {
+    m_recent_visits.remove(url);
     m_entries.remove(url);
     if (remove_engagements == RemoveHistoryEntryEngagements::No)
         return;
@@ -961,6 +1072,9 @@ void HistoryStore::TransientStorage::remove_entry_for_url(String const& url, Rem
 
 void HistoryStore::TransientStorage::remove_entries_for_same_site(StringView site_key)
 {
+    m_recent_visits.remove_all_matching([&](auto const& url, auto const&) {
+        return history_entry_matches_site_key(url, site_key);
+    });
     m_entries.remove_all_matching([&](auto const&, auto const& entry) {
         return history_entry_matches_site_key(entry.url, site_key);
     });
@@ -974,6 +1088,9 @@ void HistoryStore::TransientStorage::remove_entries_accessed_since(UnixDateTime 
 {
     m_entries.remove_all_matching([&](auto const&, auto const& entry) {
         return entry.last_visited_time >= since;
+    });
+    m_recent_visits.remove_all_matching([&](auto const& url, auto const&) {
+        return !m_entries.contains(url);
     });
     m_omnibox_engagements.remove_all_matching([&](auto const& engagement) {
         return engagement.last_used_time >= since;
@@ -997,7 +1114,7 @@ void HistoryStore::PersistedStorage::record_visit(String const& url, Optional<St
         url,
         title.value_or(String {}),
         entry.visit_count,
-        entry.last_visited_time,
+        visited_at,
         entry.direct_visit_count,
         entry.last_qualifying_visit_time,
         entry.last_direct_visit_time,
@@ -1138,6 +1255,40 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::list_entries(StringView tit
         url_query_string,
         static_cast<i64>(limit),
         static_cast<i64>(offset));
+
+    return entries;
+}
+
+Vector<HistoryEntry> HistoryStore::PersistedStorage::top_visited_since(UnixDateTime since, size_t limit, HashTable<String> const& excluded_urls, size_t max_url_bytes)
+{
+    JsonArray excluded;
+    for (auto const& url : excluded_urls)
+        excluded.must_append(url);
+    Vector<HistoryEntry> entries;
+    entries.ensure_capacity(limit);
+
+    m_database->execute_statement(
+        m_statements.top_visited_since,
+        [&](auto statement_id) -> ErrorOr<void> {
+            auto title = m_database->result_column<String>(statement_id, 1);
+            auto visit_count = m_database->result_column<i64>(statement_id, 2);
+            auto favicon_png = m_database->result_column<ByteBuffer>(statement_id, 4);
+            entries.append(HistoryEntry {
+                .url = m_database->result_column<String>(statement_id, 0),
+                .title = title.is_empty() ? Optional<String> {} : Optional<String> { move(title) },
+                .favicon_png = favicon_png.is_empty() ? OptionalNone {} : Optional<ByteBuffer> { move(favicon_png) },
+                .visit_count = visit_count,
+                .last_visited_time = m_database->result_column<UnixDateTime>(statement_id, 3),
+                .last_qualifying_visit_time = {},
+                .last_direct_visit_time = {},
+                .score_updated_at = {},
+            });
+            return {};
+        },
+        since,
+        static_cast<i64>(limit),
+        excluded.serialized(),
+        static_cast<i64>(max_url_bytes));
 
     return entries;
 }

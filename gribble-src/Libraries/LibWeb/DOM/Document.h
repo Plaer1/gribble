@@ -117,6 +117,19 @@ class ImageStyleValueResource;
 
 }
 
+namespace Web::Customization {
+
+class DocumentScriptRuntime;
+enum class DocumentScriptRunStage : u8;
+
+}
+
+namespace Web::ContentBlocking {
+
+class DocumentCosmeticRuntime;
+
+}
+
 namespace Web::Painting {
 
 struct DisplayListDumpOptions;
@@ -356,6 +369,11 @@ class WEB_API AK_COMPACT_EMPTY_BASES Document
     WEB_WRAPPABLE(Document, ParentNode);
 
 public:
+    struct NativeAppearanceSvgFilter {
+        Utf16String id;
+        Array<float, 20> matrix;
+    };
+
     enum class Type {
         XML,
         HTML
@@ -448,6 +466,31 @@ public:
 
     void set_url(URL::URL const& url);
     URL::URL const& url() const { return m_url; }
+    bool is_pdf_viewer_document() const { return m_is_pdf_viewer_document; }
+    void set_is_pdf_viewer_document(bool value) { m_is_pdf_viewer_document = value; }
+    void set_native_appearance_svg_filters(Vector<NativeAppearanceSvgFilter> filters) { m_native_appearance_svg_filters = move(filters); }
+    Optional<bool> applied_light_skin() const { return m_applied_light_skin; }
+    void set_applied_light_skin(Optional<bool> light) { m_applied_light_skin = light; }
+    Utf16String const& native_appearance_user_style_sheet_text() const { return m_native_appearance_user_style_sheet_text; }
+    void set_native_appearance_user_style_sheet_text(Utf16String text) { m_native_appearance_user_style_sheet_text = move(text); }
+    Optional<bool> native_appearance_detected_dark_theme() const { return m_native_appearance_detected_dark_theme; }
+    void set_native_appearance_detected_dark_theme(Optional<bool> value) { m_native_appearance_detected_dark_theme = value; }
+    bool native_appearance_detector_pending() const { return m_native_appearance_detector_pending; }
+    void set_native_appearance_detector_pending(bool value) { m_native_appearance_detector_pending = value; }
+    bool native_appearance_detector_snapshot_in_progress() const { return m_native_appearance_detector_snapshot_in_progress; }
+    void set_native_appearance_detector_snapshot_in_progress(bool value) { m_native_appearance_detector_snapshot_in_progress = value; }
+    u8 native_appearance_detector_attempt_count() const { return m_native_appearance_detector_attempt_count; }
+    void set_native_appearance_detector_attempt_count(u8 value) { m_native_appearance_detector_attempt_count = value; }
+    NativeAppearanceSvgFilter const* native_appearance_svg_filter(Utf16View id) const
+    {
+        for (auto const& filter : m_native_appearance_svg_filters) {
+            if (filter.id.utf16_view() == id)
+                return &filter;
+        }
+        return nullptr;
+    }
+    RefPtr<Web::Identity::SharedDocumentIdentity const> const& document_identity() const { return m_document_identity; }
+    void set_document_identity(RefPtr<Web::Identity::SharedDocumentIdentity const> identity) { m_document_identity = move(identity); }
     URL::URL fallback_base_url() const;
     URL::URL base_url() const;
     Optional<URL::URL> get_the_base_url() const;
@@ -602,6 +645,9 @@ public:
         if (m_flown_style_update_inputs.has_value()) [[unlikely]]
             drain_style_update_that_flew(read);
     }
+    // Records what a style update records before it takes the document's style transaction, and lets the transaction
+    // fly beside the event loop where `blocker` is none. The next style update takes its reactions in. Answers whether
+    // the transaction flies.
     // Whether a style update flew whose reactions have not been drained yet.
     bool has_flown_style_update() const { return m_flown_style_update_inputs.has_value(); }
     // Records what update_style() records before it runs the document's style update, and lets the update fly
@@ -1165,6 +1211,8 @@ public:
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
     Optional<Utf16String> const& during_loading_navigation_id_for_webdriver_bidi() const { return m_navigation_id; }
+    Utf16String const& customization_navigation_id() const { return m_customization_navigation_id; }
+    void set_customization_navigation_id(Utf16String navigation_id) { m_customization_navigation_id = move(navigation_id); }
     void set_during_loading_navigation_id_for_webdriver_bidi(Optional<Utf16String> navigation_id) { m_navigation_id = move(navigation_id); }
     void set_is_initial_about_blank(bool b) { m_is_initial_about_blank = b; }
 
@@ -1848,6 +1896,8 @@ public:
     Utf16String const& content_blocker_style_sheet();
     void invalidate_content_blocker_style_sheet();
     bool content_blocker_style_sheet_may_need_refresh_for_class_or_id(Utf16FlyString const* id, ReadonlySpan<Utf16FlyString> class_names);
+    GC::Ptr<ContentBlocking::DocumentCosmeticRuntime> content_blocker_runtime() const { return m_content_blocker_runtime; }
+    void set_content_blocker_runtime(GC::Ptr<ContentBlocking::DocumentCosmeticRuntime> runtime) { m_content_blocker_runtime = runtime; }
 
     void exit_pointer_lock();
 
@@ -2017,12 +2067,18 @@ private:
     };
 
     GC::Ref<Page> m_page;
+    GC::Ptr<Web::Customization::DocumentScriptRuntime> m_customization_script_runtime;
+    u64 m_customization_lifecycle_generation { 0 };
+    bool m_customization_scripts_initialized { false };
+    bool m_customization_user_styles_initialized { false };
+    bool m_customization_idle_stage_queued { false };
     GC::Ptr<CSS::StyleComputer> m_style_computer;
     GC::Ptr<CSS::FontComputer> m_font_computer;
     GC::Ptr<CSS::StyleSheetList> m_style_sheets;
     GC::Ptr<Node> m_active_favicon;
     GC::Ptr<HTML::BrowsingContext> m_browsing_context;
     URL::URL m_url;
+    RefPtr<Web::Identity::SharedDocumentIdentity const> m_document_identity;
     mutable Optional<String> m_serialized_url;
     mutable Optional<String> m_serialized_base_url;
 
@@ -2318,6 +2374,9 @@ private:
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
     Optional<Utf16String> m_navigation_id;
+    // Stable across the document's loading lifecycle so bounded customization diagnostics can
+    // be correlated after the WebDriver-only loading navigation ID is cleared.
+    Utf16String m_customization_navigation_id;
 
     RefPtr<Fetch::Engine::NetworkTransportHandle> m_ongoing_navigation_fetch;
 
@@ -2538,6 +2597,8 @@ private:
     // Class/id tokens already covered by the cached content blocker stylesheet.
     HashTable<Utf16FlyString> m_content_blocker_style_sheet_checked_classes;
     HashTable<Utf16FlyString> m_content_blocker_style_sheet_checked_ids;
+    // Scriptlets, procedural filters and the element picker for this document; detached when it is destroyed.
+    GC::Ptr<ContentBlocking::DocumentCosmeticRuntime> m_content_blocker_runtime;
 
     Optional<AK::UnixDateTime> m_last_modified;
 

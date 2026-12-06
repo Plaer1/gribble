@@ -63,6 +63,10 @@ DOM::DocumentObserver* web_audio_context_observe_document(DOM::EventTarget* glob
     auto* window = as_if<HTML::Window>(*global);
     if (!window)
         return nullptr;
+    // BaseAudioContext is shared by realtime and offline contexts. Keep the owning document protected from process
+    // hibernation once either API is accessed; offline rendering is implemented entirely in Rust and has no C++
+    // renderer hook where this activity could otherwise be recorded.
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(window->relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::AudioContext);
     // FIXME: Also handle the document becoming active again, e.g. when restored from the back/forward cache.
     auto observer = DOM::DocumentObserver::create(window->associated_document());
     observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(*context), [](Bindings::RustInterfaceCell& context) { web_rust_audio_context_document_inactive(&context); }));

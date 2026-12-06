@@ -6,6 +6,7 @@
 
 #include <AK/Array.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Format.h>
 #include <AK/Time.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/HSTSStore.h>
@@ -93,7 +94,8 @@ HSTSStore::~HSTSStore()
         return;
 
     m_persisted_storage->synchronization_timer->stop();
-    m_persisted_storage->synchronization_timer->on_timeout();
+    if (auto result = m_persisted_storage->synchronize(m_transient_storage); result.is_error())
+        warnln("Unable to persist HSTS policies during shutdown; unsaved changes will be lost: {}", result.error());
 }
 
 // https://www.rfc-editor.org/rfc/rfc6797#section-8.1

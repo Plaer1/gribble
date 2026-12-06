@@ -1,6 +1,16 @@
 ladybird_test_suite(LibWebCommon)
 
 set(TEST_SOURCES
+    TestPageAppearance.cpp
+    TestDocumentIdentity.cpp
+    TestBrowserCommandCatalog.cpp
+    TestMouseConfiguration.cpp
+    TestBrowserNavigationRequestData.cpp
+    TestDocumentScriptDescriptors.cpp
+    TestPendingDocumentScriptSnapshotCache.cpp
+    TestFormStructureObservation.cpp
+    TestNavigationOwnedBody.cpp
+    TestDownloadFilename.cpp
     TestCSSPixels.cpp
     TestConsoleOutputBuffer.cpp
     TestDownloadFilename.cpp
@@ -15,9 +25,12 @@ set(TEST_SOURCES
     TestSiteCompatibility.cpp
     TestStorageEndpoint.cpp
     TestStorageKey.cpp
+    TestUserCSSVariables.cpp
+    TestUserCSSResourcePolicy.cpp
+    TestUserStyleBundle.cpp
     TestStrings.cpp
     TestWebDriverInputResponse.cpp
 )
 
 target_sources(TestLibWebCommon PRIVATE ${TEST_SOURCES})
-target_link_libraries(TestLibWebCommon PRIVATE LibHTTP LibIPC LibThreading LibURL LibWebCommon)
+target_link_libraries(TestLibWebCommon PRIVATE LibCrypto LibHTTP LibIPC LibThreading LibURL LibWebCommon)

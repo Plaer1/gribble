@@ -30,6 +30,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        if self.path == "/naturally-dark":
+            self.wfile.write(
+                b'<!doctype html><meta name="color-scheme" content="dark">'
+                b'<style>html,body { background: #14171c; color: #eeeeee }</style><body>Dark page'
+            )
+            return
         if self.path == "/frame":
             self.wfile.write(b"<!doctype html><body style='background: white'>")
             return
@@ -91,7 +97,10 @@ def run_test(default):
         (config / "Settings.json").write_text(
             json.dumps(
                 {
-                    "appearance": {"websiteColorScheme": "light"},
+                    "appearance": {
+                        "websiteColorScheme": "light",
+                        "newTabBackground": {"enabled": True, "pattern": "dots", "baseColor": "#191a1e"},
+                    },
                     "content": {"enableForceDark": default, "forceDarkPerHost": {"localhost": not default}},
                 }
             )
@@ -211,6 +220,107 @@ def run_test(default):
             status, _, raw = command("POST", "url", {"url": "about:settings"})
             assert status == 200, raw
             wait_for_page("about:settings")
+            wait_for_condition("return document.querySelector('#force-dark-controls') !== null")
+            assert evaluate("return document.querySelector('#force-dark-controls').open === false"), "Website appearance section should start collapsed"
+            assert evaluate("return document.querySelectorAll('#force-dark-theme-controls [data-force-dark-path]').length >= 15"), "Theme controls should be populated from the normalized options"
+            assert evaluate("return document.querySelector('#fd-theme-useBrowserBackground')?.checked === false")
+            assert evaluate("return document.querySelector('#fd-theme-useBrowserBackground').getBoundingClientRect().height > 0")
+            assert evaluate("return document.querySelector('#fd-theme-fontFamily').value === 'Comic Clank'")
+            assert evaluate("return document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=text]').value") == "#191a1e"
+            assert evaluate("return document.querySelector('[data-force-dark-path=\"theme.lightSchemeTextColor\"] input[type=text]').value") == "#17202a"
+
+            site_origin = f"http://localhost:{server.server_port}"
+            site_query = site_origin.replace(":", "%3A").replace("/", "%2F")
+            status, _, raw = command("POST", "url", {"url": f"about:settings?site={site_query}#force-dark-controls"})
+            assert status == 200, raw
+            wait_for_page(f"about:settings?site={site_query}#force-dark-controls")
+            wait_for_condition("return document.querySelector('#force-dark-controls').open && !document.querySelector('#force-dark-site-context').hidden")
+
+            wait_for_condition("return !!document.querySelector('#force-dark-controls #fd-theme-useBrowserBackground')")
+            assert evaluate("return document.querySelectorAll('#fd-theme-useBrowserBackground').length") == 1
+            original_brightness = int(evaluate("return document.querySelector('#fd-theme-brightness').value"))
+            changed_brightness = original_brightness - 1 if original_brightness >= 200 else original_brightness + 1
+            evaluate(f"const input=document.querySelector('#fd-theme-brightness'); input.value='{changed_brightness}'; input.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            evaluate("document.dispatchEvent(new CustomEvent('WebUIMessage',{detail:{name:'loadSettings',data:{appearance:{lowMotion:true}}}}))")
+            assert evaluate("return document.querySelector('#fd-theme-brightness').value") == str(changed_brightness), "An unrelated partial settings update must preserve the current Force Dark controls"
+
+            status, _, raw = command("POST", "url", {"url": f"about:settings?site={site_query}#force-dark-controls"})
+            assert status == 200, raw
+            wait_for_page(f"about:settings?site={site_query}#force-dark-controls")
+            wait_for_condition(f"return document.querySelector('#fd-theme-brightness')?.value === '{changed_brightness}'")
+            evaluate("const engine=document.querySelector('#fd-theme-engine'); engine.value='dynamicTheme'; engine.dispatchEvent(new Event('change',{bubbles:true}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            wait_for_condition("return [...document.querySelector('#fd-theme-darkColorScheme').options].some(option => option.value === 'Catppuccin')")
+
+            scheme_values = evaluate("""return (() => {
+                const select = document.querySelector('#fd-theme-darkColorScheme');
+                const option = [...select.options].find(candidate => candidate.value === 'Catppuccin');
+                if (!option) return null;
+                select.value = option.value;
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+                const background = document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=text]').value;
+                const text = document.querySelector('[data-force-dark-path=\"theme.darkSchemeTextColor\"] input[type=text]').value;
+                return [option.dataset.backgroundColor, option.dataset.textColor, background, text];
+            })()""")
+            assert scheme_values is not None, "The named Dark Reader color-scheme catalog should include Catppuccin"
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            assert scheme_values[0] == scheme_values[2] and scheme_values[1] == scheme_values[3], "Selecting a named scheme must update its color controls"
+            evaluate("const input=document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=text]'); input.value='#123456'; input.dispatchEvent(new Event('change',{bubbles:true}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            assert evaluate("return document.querySelector('#fd-theme-darkColorScheme').value") == "Default", "A manual palette color must switch the scheme selector back to Default"
+            assert evaluate("return document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=text]').value") == "#123456"
+            evaluate("const engine=document.querySelector('#fd-theme-engine'); engine.value='cssFilter'; engine.dispatchEvent(new Event('change',{bubbles:true}))")
+            wait_for_condition("return document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=color]').disabled && document.querySelector('[data-force-dark-path=\"theme.scrollbarColor\"] input[type=color]').disabled && document.querySelector('[data-force-dark-path=\"theme.selectionColor\"] input[type=color]').disabled")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            evaluate("const engine=document.querySelector('#fd-theme-engine'); engine.value='dynamicTheme'; engine.dispatchEvent(new Event('change',{bubbles:true}))")
+            wait_for_condition("return !document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=color]').disabled && !document.querySelector('[data-force-dark-path=\"theme.scrollbarColor\"] input[type=color]').disabled && !document.querySelector('[data-force-dark-path=\"theme.selectionColor\"] input[type=color]').disabled")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            status, _, raw = command("POST", "url", {"url": f"about:settings?site={site_query}#force-dark-controls"})
+            assert status == 200, raw
+            wait_for_page(f"about:settings?site={site_query}#force-dark-controls")
+            wait_for_condition("return document.querySelector('#fd-theme-darkColorScheme').value === 'Default' && document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=text]').value === '#123456'")
+
+            preset_name = "QA preset"
+            preset_urls = "https://first.example/*\nhttps://second.example/*"
+            evaluate(f"document.querySelector('#force-dark-preset-name').value='{preset_name}'; document.querySelector('#force-dark-preset-urls').value='https://first.example/*'; document.querySelector('#force-dark-save-preset').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            evaluate(f"const row=document.querySelector('#force-dark-presets-list .force-dark-preset-row'); row.querySelector('input').value='{preset_name} edited'; row.querySelector('textarea').value={json.dumps(preset_urls)}; [...row.querySelectorAll('button')].find(button=>button.textContent==='Save details').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            assert evaluate("return document.querySelector('#force-dark-presets-list .force-dark-preset-row input').value") == "QA preset edited", "Preset names should be editable in place"
+            assert evaluate("return document.querySelector('#force-dark-presets-list .force-dark-preset-row textarea').value.split(String.fromCharCode(10)).length") == 2, "Preset URL patterns should be editable in place"
+            evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Edit theme').click()")
+            wait_for_condition("return [...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].some(button=>button.textContent==='Save theme')")
+            preset_theme_brightness = changed_brightness - 1 if changed_brightness > 0 else changed_brightness + 1
+            evaluate(f"const input=document.querySelector('#fd-theme-brightness'); input.value='{preset_theme_brightness}'; input.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved theme draft')")
+            preset_stylesheet_before = evaluate("return document.querySelector('#force-dark-custom-stylesheet').value")
+            assert evaluate("return document.querySelector('#force-dark-custom-css .description').textContent.includes('@import is rejected')"), "The stylesheet editor should explain its @import restriction"
+            rejected_stylesheet = '@import url("https://example.invalid/blocked.css");'
+            evaluate(f"const field=document.querySelector('#force-dark-custom-stylesheet'); field.value={json.dumps(rejected_stylesheet)}; field.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Save theme').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').classList.contains('error')")
+            assert evaluate("return document.querySelector('#force-dark-custom-stylesheet').value") == rejected_stylesheet, "A rejected preset stylesheet must remain visible for correction"
+            assert evaluate("return [...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].some(button=>button.textContent==='Save theme')"), "A rejected preset save must leave its draft available"
+            evaluate(f"const field=document.querySelector('#force-dark-custom-stylesheet'); field.value={json.dumps(preset_stylesheet_before)}; field.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved theme stylesheet draft')")
+            evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Save theme').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved') && !document.querySelector('#force-dark-controls-status').classList.contains('error')")
+            evaluate("[...document.querySelector('#force-dark-presets-list .force-dark-preset-row').querySelectorAll('button')].find(button=>button.textContent==='Apply theme').click()")
+            wait_for_condition(f"return document.querySelector('#fd-theme-brightness').value === '{preset_theme_brightness}'")
+
+            global_before_profile = int(evaluate("return document.querySelector('#fd-theme-brightness').value"))
+            profile_url = "https://appearance-profile.example/*"
+            evaluate(f"document.querySelector('#force-dark-profile-url').value='{profile_url}'; document.querySelector('#force-dark-add-profile').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('settings saved')")
+            evaluate("document.querySelector('#force-dark-profiles-list .force-dark-profile-row button').click()")
+            wait_for_condition("return document.querySelector('#force-dark-profiles-list .force-dark-profile-row button').textContent === 'Save theme' && !document.querySelector('#force-dark-profiles-list .force-dark-profile-row button:nth-of-type(2)').hidden")
+            profile_draft_brightness = global_before_profile - 1 if global_before_profile > 0 else global_before_profile + 1
+            evaluate(f"const input=document.querySelector('#fd-theme-brightness'); input.value='{profile_draft_brightness}'; input.dispatchEvent(new Event('change',{{bubbles:true}}))")
+            wait_for_condition("return document.querySelector('#force-dark-controls-status').textContent.includes('Unsaved theme draft')")
+            evaluate("document.querySelector('#force-dark-profiles-list .force-dark-profile-row button:nth-of-type(2)').click()")
+            assert evaluate("return document.querySelector('#fd-theme-brightness').value") == str(global_before_profile), "Cancelling a profile draft must leave the global theme unchanged"
+
             evaluate("document.querySelector('#force-dark-settings').click()")
             wait_for_condition(
                 "return document.querySelector('#host-settings').open && document.querySelector('#host-settings-list button') !== null"
@@ -244,6 +354,41 @@ def run_test(default):
             saved = json.loads((config / "Settings.json").read_text())["content"]
             assert "localhost" not in saved["forceDarkPerHost"]
             print(f"PASS: settings toggle and per-host reset (default={default})")
+
+            if default:
+                has_effect = """return [...document.documentElement.children].some(node =>
+                    node.getAttribute('aria-hidden') === 'true' && node.style.pointerEvents === 'none' &&
+                    node.style.zIndex === '-1' && node.shadowRoot === null)"""
+                assert not evaluate(has_effect), "The browser pattern is opt-in"
+                switch_to(settings_handle)
+                evaluate("document.querySelector('#fd-theme-useBrowserBackground').click()")
+                switch_to(site_handle)
+                wait_for_condition(has_effect)
+                assert evaluate("return getComputedStyle(document.body).backgroundColor") == "rgba(0, 0, 0, 0)"
+                assert evaluate("return getComputedStyle(document.querySelector('iframe').contentDocument.body).backgroundColor") != "rgba(0, 0, 0, 0)"
+                switch_to(settings_handle)
+                evaluate("document.querySelector('#fd-theme-useBrowserBackground').click()")
+                switch_to(site_handle)
+                wait_for_condition(has_effect.replace("return ", "return !", 1))
+                assert evaluate("return getComputedStyle(document.body).backgroundColor") != "rgba(0, 0, 0, 0)"
+                print("PASS: the browser pattern replaces the top-level backdrop and updates in an open tab")
+
+                dark_url = f"http://127.0.0.1:{server.server_port}/naturally-dark"
+                switch_to(settings_handle)
+                assert evaluate("return document.querySelector('#fd-detectDarkTheme').checked") is False
+                evaluate("document.querySelector('#fd-theme-useBrowserBackground').click()")
+                switch_to(site_handle)
+                status, _, raw = command("POST", "url", {"url": dark_url})
+                assert status == 200, raw
+                wait_for_page(dark_url)
+                wait_for_condition(has_effect)
+                assert evaluate("return getComputedStyle(document.body).backgroundColor") == "rgba(0, 0, 0, 0)"
+                switch_to(settings_handle)
+                evaluate("document.querySelector('#fd-detectDarkTheme').click()")
+                switch_to(site_handle)
+                wait_for_condition(has_effect.replace("return ", "return !", 1))
+                assert evaluate("return getComputedStyle(document.body).backgroundColor") == "rgb(20, 23, 28)"
+                print("PASS: naturally dark site receives the skin by default and restores its palette on opt-out")
         finally:
             try:
                 if session is not None:

@@ -26,7 +26,7 @@ use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublaye
 use damage::{FrameDamage, PaintedFrame, StoreDamage};
 use layer_overlay::LayerOverlaySwitch;
 use layers::ContextLayers;
-use libcompositing_rust::display_list::commands::CompositorContextId;
+use libcompositing_rust::display_list::commands::{ClipMode, CompositorContextId, ReplayClip};
 use libcompositing_rust::display_list::layers::SpaceToFrame;
 use libcompositing_rust::display_list::replay::{
     CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayCanvas, ReplayFrame,
@@ -391,6 +391,10 @@ impl ContextPresenting {
 
     pub fn finish_window_resize(&mut self) {
         self.window_resize_in_progress = false;
+    }
+
+    pub fn viewport_size(&self) -> IntSize {
+        self.viewport_size
     }
 
     /// The viewport rect of the next frame, or of the frame presented last, at the viewport size.

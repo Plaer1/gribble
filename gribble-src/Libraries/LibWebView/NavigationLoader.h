@@ -28,6 +28,7 @@
 #include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/NavigationParams.h>
@@ -152,6 +153,7 @@ private:
     void complete_population(RefPtr<WebContentPage>);
     void abandon_populated_document();
 
+    WeakPtr<BrowsingSession> m_source_session;
     Web::HTML::NavigationPopulationRequest m_request;
     Optional<NavigationPopulationResult> m_result;
     Optional<Web::HTML::NavigationDocumentContent> m_document_content;

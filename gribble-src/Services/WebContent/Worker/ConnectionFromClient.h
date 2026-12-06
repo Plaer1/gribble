@@ -8,6 +8,8 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/HashMap.h>
+#include <AK/Optional.h>
+#include <AK/String.h>
 #include <AK/Utf16String.h>
 #include <LibGC/Root.h>
 #include <LibIPC/ConnectionFromClient.h>
@@ -79,6 +81,7 @@ private:
     virtual void set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) override;
     virtual void set_user_agent(String user_agent) override;
     virtual void set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode mode) override;
+    virtual void set_identity(String identity) override;
     virtual void set_preferred_languages(Vector<String> preferred_languages) override;
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
 
@@ -105,6 +108,8 @@ private:
 
     HashMap<int, Web::FileRequest> m_requested_files {};
     int last_id { 0 };
+    Optional<String> m_encoded_identity;
+    bool m_identity_invalid { false };
 
     RefPtr<DedicatedWorkerThreadLink> m_dedicated_worker_thread_link;
     HashMap<u64, GC::Root<Web::WebRTC::RTCRtpScriptTransformer>> m_transformers;

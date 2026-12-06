@@ -7,9 +7,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/JsonObjectSerializer.h>
+#include <AK/JsonParser.h>
 #include <AK/JsonValue.h>
 #include <AK/Math.h>
+#include <AK/NumericLimits.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16StringBuilder.h>
@@ -29,23 +33,30 @@
 #include <LibJS/Runtime/ConsoleObject.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibMediaClient/RemotePlaybackManager.h>
+#include <LibWeb/CSS/Serialize.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorHost.h>
+#include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
+#include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
+#include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
+#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -57,13 +68,16 @@
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
+#include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/TextDirectiveGenerator.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Namespace.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
@@ -71,6 +85,7 @@
 #include <LibWeb/WebDriver/InputState.h>
 #include <LibWeb/WebDriver/UserPrompt.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
@@ -194,6 +209,7 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
     , m_pending_root_navigable_id(pending_root_navigable_id)
     , m_network_activity_observers(Web::HTML::surrounding_agent().network_activity_observers)
 {
+    m_customization_user_styles = MUST(Web::Customization::PreparedUserStyleSet::create({}));
     setup_palette();
 
     // A hover of the render clock asks for its cursor on the Render thread, as the main thread does on its own: both
@@ -215,7 +231,31 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
     });
 }
 
-PageClient::~PageClient() = default;
+PageClient::~PageClient()
+{
+    // Stop every timer and drop its callback so a queued timer event cannot invoke
+    // a lambda that captures this after the PageClient is gone.
+    if (m_frame_timer) {
+        m_frame_timer->stop();
+        m_frame_timer->on_timeout = nullptr;
+    }
+    if (m_accessibility_focus_timer) {
+        m_accessibility_focus_timer->stop();
+        m_accessibility_focus_timer->on_timeout = nullptr;
+    }
+    if (m_accessibility_update_timer) {
+        m_accessibility_update_timer->stop();
+        m_accessibility_update_timer->on_timeout = nullptr;
+    }
+    if (m_content_blocking_log_flush_timer) {
+        m_content_blocking_log_flush_timer->stop();
+        m_content_blocking_log_flush_timer->on_timeout = nullptr;
+    }
+    if (m_reported_content_blocking_count_timer) {
+        m_reported_content_blocking_count_timer->stop();
+        m_reported_content_blocking_count_timer->on_timeout = nullptr;
+    }
+}
 
 // How many pages of this process have a DevTools client.
 static size_t s_pages_with_devtools_client = 0;
@@ -263,6 +303,16 @@ void PageClient::visit_edges(JS::Cell::Visitor& visitor)
 ConnectionFromClient& PageClient::client() const
 {
     return m_owner.client();
+}
+
+ErrorOr<void> PageClient::hold_content_blocker_validation_for_testing()
+{
+    return client().hold_content_blocker_validation_for_testing();
+}
+
+ErrorOr<bool> PageClient::content_blocker_validation_was_held_for_testing() const
+{
+    return client().content_blocker_validation_was_held_for_testing();
 }
 
 void PageClient::set_has_focus(bool has_focus)
@@ -503,6 +553,7 @@ void PageClient::page_did_set_opener_browsing_context(Web::HTML::CrossProcessId 
 
 void PageClient::page_did_completely_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::DOM::Document const& document)
 {
+    remove_pending_document_script_snapshot(document.id());
     client().async_did_completely_finish_loading(m_id, navigable_id, document.id());
 }
 
@@ -1850,6 +1901,25 @@ void PageClient::page_did_lose_request_server_connection(Optional<Utf16String> c
         client().on_request_server_connection(*handle, {}, top_level_site);
 }
 
+Web::Loader::BrowserNavigationResult PageClient::page_request_browser_navigation(Web::Loader::BrowserNavigationCorrelation const& correlation, String const& fingerprint)
+{
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestBrowserNavigation>(m_id, correlation.navigable_id, correlation.navigation_id, fingerprint);
+    if (!response)
+        return { .disposition = Web::Loader::BrowserNavigationDisposition::Failed };
+
+    auto disposition_value = response->disposition();
+    if (disposition_value > static_cast<u8>(Web::Loader::BrowserNavigationDisposition::Failed))
+        return { .disposition = Web::Loader::BrowserNavigationDisposition::Failed };
+
+    auto disposition = static_cast<Web::Loader::BrowserNavigationDisposition>(disposition_value);
+    auto client_id = response->request_server_client_id();
+    auto request_id = response->request_server_request_id();
+    if (disposition == Web::Loader::BrowserNavigationDisposition::Issued && client_id < 0)
+        return { .disposition = Web::Loader::BrowserNavigationDisposition::Failed };
+
+    return { .disposition = disposition, .request_server_client_id = client_id, .request_server_request_id = request_id };
+}
+
 void PageClient::page_did_simulate_worker_request_server_connection_loss()
 {
     auto* test_connection = client().test_connection();
@@ -1951,6 +2021,20 @@ void PageClient::page_did_close()
 
     // The heap sweeps a closed page in slices, so its timers can still fire once the cells they would use are gone.
     m_is_closed = true;
+    if (m_frame_timer)
+        m_frame_timer->stop();
+    if (m_accessibility_focus_timer)
+        m_accessibility_focus_timer->stop();
+    if (m_accessibility_update_timer)
+        m_accessibility_update_timer->stop();
+    if (m_content_blocking_log_flush_timer)
+        m_content_blocking_log_flush_timer->stop();
+    if (m_reported_content_blocking_count_timer)
+        m_reported_content_blocking_count_timer->stop();
+    m_content_blocking_log_pending_events.clear();
+    m_content_blocking_log_batch_budget.clear_pending();
+    m_content_blocking_log_batch_acknowledgement.reset();
+    m_content_blocking_log_capture_enabled = false;
 
     // A closed page has no DevTools client.
     if (exchange(m_has_devtools_client, false)) {
@@ -2536,6 +2620,20 @@ void PageClient::pump_gamepad_events()
     client().pump_and_dispatch_gamepad_events();
 }
 
+RefPtr<Web::Identity::SharedDocumentIdentity const> PageClient::resolve_identity(URL::URL const& top_level_url)
+{
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestIdentity>(m_id, top_level_url);
+    if (!response || response->identity().is_empty())
+        return nullptr;
+
+    auto identity = Web::Identity::DocumentIdentityCodec::decode(response->identity());
+    if (identity.is_error()) {
+        dbgln("Ignoring an invalid identity for {}: {}", top_level_url, identity.error());
+        return nullptr;
+    }
+    return adopt_ref(*new Web::Identity::SharedDocumentIdentity(identity.release_value()));
+}
+
 void PageClient::reset_gamepad_access_for_testing()
 {
     m_did_start_using_gamepads = false;
@@ -2652,6 +2750,11 @@ void PageClient::page_did_take_screenshot(Gfx::ShareableBitmap const& screenshot
     client().async_did_take_screenshot(m_id, screenshot);
 }
 
+void PageClient::page_did_prepare_svg_screenshot(Optional<Gfx::IntRect> const& document_rect, Optional<Core::AnonymousBuffer> document_html)
+{
+    client().async_did_prepare_svg_screenshot(m_id, document_rect, move(document_html));
+}
+
 WebDriverConnection& PageClient::ensure_webdriver_session()
 {
     if (!m_webdriver)
@@ -2751,6 +2854,415 @@ void PageClient::page_did_block_resource(URL::URL const& url, StringView kind)
     client().async_did_block_resource(id(), url, MUST(String::from_utf8(kind)));
 }
 
+static Optional<String> sanitized_content_blocking_log_url(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv) || url.serialized_host().is_empty())
+        return {};
+
+    auto path = url.serialize_path();
+    size_t size = url.scheme().bytes().size() + 3 + url.serialized_host().bytes().size() + path.bytes().size();
+    if (url.port().has_value()) {
+        size_t port_size = 1;
+        auto port = url.port().value();
+        do {
+            ++port_size;
+            port /= 10;
+        } while (port > 0);
+        size += port_size;
+    }
+    if (size > WebCommon::ContentBlockingLogTransportLimits::maximum_url_bytes)
+        return {};
+
+    StringBuilder builder;
+    builder.append(url.scheme());
+    builder.append("://"sv);
+    builder.append(url.serialized_host());
+    if (url.port().has_value())
+        builder.appendff(":{}", url.port().value());
+    builder.append(path);
+    auto result = builder.to_string();
+    if (result.is_error())
+        return {};
+    return result.release_value();
+}
+
+void PageClient::set_content_blocking_log_capture(bool enabled, u64 epoch)
+{
+    if (m_content_blocking_log_capture_enabled == enabled && m_content_blocking_log_capture_epoch == epoch)
+        return;
+
+    if (m_content_blocking_log_flush_timer)
+        m_content_blocking_log_flush_timer->stop();
+    m_content_blocking_log_pending_events.clear();
+    m_content_blocking_log_batch_budget.clear_pending();
+    m_content_blocking_log_batch_acknowledgement.reset();
+    m_content_blocking_log_capture_enabled = enabled;
+    m_content_blocking_log_capture_epoch = epoch;
+}
+
+void PageClient::set_content_blocking_statistics_epoch(u64 epoch)
+{
+    if (m_content_blocking_statistics_epoch == epoch)
+        return;
+
+    if (m_reported_content_blocking_count_timer)
+        m_reported_content_blocking_count_timer->stop();
+    m_content_blocking_statistics_epoch = epoch;
+    m_reported_blocked_decision_count = 0;
+    m_last_sent_reported_blocked_decision_count = 0;
+}
+
+void PageClient::set_browser_ui_presentation(
+    WebView::BrowserUIPresentation presentation)
+{
+    m_browser_ui_presentation = move(presentation);
+    page().set_website_background_preferences(m_browser_ui_presentation.browser_background_json, m_browser_ui_presentation.low_motion);
+    update_page_default_scrollbar_style();
+    if (!m_is_browser_ui_document || !m_browser_ui_document_id.has_value())
+        return;
+    if (!page().has_local_traversable())
+        return;
+    auto document = page().local_traversable()->active_document();
+    if (document && document->id() == *m_browser_ui_document_id)
+        update_browser_ui_document_presentation(*document);
+}
+
+void PageClient::update_page_default_scrollbar_style()
+{
+    auto const& current_user_style = page().user_style();
+    bool current_style_is_ours = m_page_user_style_with_open_clank_scrollbars.has_value()
+        && current_user_style.has_value()
+        && current_user_style.value() == m_page_user_style_with_open_clank_scrollbars.value();
+
+    // Page::set_user_style() is also used by debugging and user style controls. If another
+    // owner replaced or cleared our combined source, adopt that exact new value as the base
+    // instead of restoring an older source later.
+    if (m_page_user_style_with_open_clank_scrollbars.has_value() && !current_style_is_ours) {
+        m_page_user_style_before_open_clank_scrollbars = current_user_style;
+        m_page_user_style_with_open_clank_scrollbars.clear();
+    }
+
+    if (m_browser_ui_presentation.theme != WebView::BrowserUITheme::OpenClank) {
+        if (!m_page_user_style_with_open_clank_scrollbars.has_value()) {
+            m_page_user_style_before_open_clank_scrollbars.clear();
+            return;
+        }
+
+        // Only restore while the page still contains the exact string this client installed.
+        auto original_user_style = m_page_user_style_before_open_clank_scrollbars.value_or(Utf16String {});
+        page().set_user_style(move(original_user_style));
+        m_page_user_style_before_open_clank_scrollbars.clear();
+        m_page_user_style_with_open_clank_scrollbars.clear();
+        return;
+    }
+
+    if (!m_page_user_style_with_open_clank_scrollbars.has_value())
+        m_page_user_style_before_open_clank_scrollbars = current_user_style;
+
+    constexpr auto open_clank_scrollbar_layer_declaration = u"@layer gribble-scrollbar-default;\n"sv;
+    constexpr auto open_clank_scrollbar_rules =
+        u"@layer gribble-scrollbar-default {\n"
+        u"  :root { scrollbar-color: #A56B00 #F3EEDB; }\n"
+        u"  @media (prefers-color-scheme: dark) { :root { scrollbar-color: #F6BE48 #25272C; } }\n"
+        u"}\n"sv;
+    Utf16StringBuilder combined_style;
+    // CSS Cascade explicitly ignores @layer statement rules when checking @import placement.
+    // Declaring this layer before preserved user CSS makes it the lowest-priority named layer;
+    // unlayered user rules also outrank it. Place the rule block after the preserved source so
+    // any original @import rules remain valid. These are normal User-origin defaults, so author
+    // origin rules continue to win.
+    combined_style.append(open_clank_scrollbar_layer_declaration);
+    if (m_page_user_style_before_open_clank_scrollbars.has_value()) {
+        combined_style.append(m_page_user_style_before_open_clank_scrollbars->utf16_view());
+        combined_style.append_ascii('\n');
+    }
+    combined_style.append(open_clank_scrollbar_rules);
+    auto replacement = combined_style.to_string();
+    bool replacement_is_current = current_user_style.has_value() && current_user_style.value() == replacement;
+    if (!replacement_is_current)
+        page().set_user_style(replacement);
+    m_page_user_style_with_open_clank_scrollbars = move(replacement);
+}
+
+void PageClient::set_window_backdrop_supported(bool supported)
+{
+    page().set_window_backdrop_supported(supported);
+    if (m_is_browser_ui_document && page().has_local_traversable()) {
+        if (auto document = page().local_traversable()->active_document())
+            update_browser_ui_document_presentation(*document);
+    }
+}
+
+void PageClient::set_browser_ui_document_presentation(
+    Web::HTML::CrossProcessId document_id, bool is_browser_ui_document)
+{
+    m_browser_ui_document_id = document_id;
+    m_is_browser_ui_document = is_browser_ui_document;
+    if (!page().has_local_traversable())
+        return;
+    auto document = page().local_traversable()->active_document();
+    if (document && document->id() == document_id)
+        update_browser_ui_document_presentation(*document);
+}
+
+void PageClient::update_browser_ui_document_presentation(
+    Web::DOM::Document& document)
+{
+    if (!m_is_browser_ui_document || !m_browser_ui_document_id.has_value() || document.id() != *m_browser_ui_document_id || !document.document_element())
+        return;
+
+    auto style_id = MUST(String::formatted("__ladybird_browser_ui_{}_{}",
+        document.id().namespace_id, document.id().local_id));
+    auto style_id_utf16 = Utf16String::from_utf8(style_id);
+    auto module_id = MUST(String::formatted("__ladybird_browser_background_{}_{}",
+        document.id().namespace_id, document.id().local_id));
+    auto module_id_utf16 = Utf16String::from_utf8(module_id);
+
+    auto root = document.document_element();
+    auto style_element = document.get_element_by_id(style_id_utf16.utf16_view());
+    if (!style_element || style_element->namespace_uri() != Web::Namespace::HTML || style_element->local_name() != Web::HTML::TagNames::style) {
+        style_element = MUST(Web::DOM::create_element(
+            document, Web::HTML::TagNames::style, Web::Namespace::HTML));
+        style_element->set_attribute_value(Web::HTML::AttributeNames::id,
+            style_id_utf16);
+        MUST(document.document_element()->append_child(*style_element));
+    }
+
+    StringBuilder css;
+    css.append(":root {"sv);
+    switch (m_browser_ui_presentation.theme) {
+    case WebView::BrowserUITheme::Default:
+        break;
+    case WebView::BrowserUITheme::OpenClank:
+        css.append("color-scheme: light dark; --page: #F3EEDB; --surface: #FFF9E7; --surface-raised: #F8F1DC; --text: #17202A; --text-color: #17202A; --body: #34404A; --secondary-text-color: #34404A; --muted: #59626C; --border-color: #9C927D; --separator: #D7CBAE; --separator-color: #E8DEC5; --control: rgba(23, 32, 42, 0.06); --control-hover: rgba(23, 32, 42, 0.10); --control-pressed: rgba(23, 32, 42, 0.14); --segment: #FFF9E7; --link: #805800; --accent: #F4B827; --focus-edge: #805800; --focus-ring: rgba(128, 88, 0, 0.24); --brand: #EC635C; --accent-cyan: #23AFC4; --accent-lime: #8BBB41; --accent-coral: #EC635C; --accent-pink: #D85B9E; --switch-off: #A6A096; --card-background-color: #FFF9E7; --item-hover-color: rgba(23, 32, 42, 0.06); --menu-background-color: #FFF9E7; --primary: #805800; --primary-hover: #704D00; --primary-pressed: #603F00; --primary-text: #FFFFFF; --secondary-button-color: rgba(23, 32, 42, 0.06); --secondary-button-hover: rgba(23, 32, 42, 0.10); --secondary-button-active: rgba(23, 32, 42, 0.14);"sv);
+        break;
+    }
+    if (m_browser_ui_presentation.font_family.has_value()) {
+        css.append("--browser-ui-font-family: "sv);
+        auto font_family = Utf16String::from_utf8(*m_browser_ui_presentation.font_family);
+        Web::CSS::serialize_a_string(css, font_family.utf16_view());
+        css.append(";"sv);
+    }
+    if (m_browser_ui_presentation.font_size.has_value())
+        css.appendff("--browser-ui-font-size: {}px;",
+            *m_browser_ui_presentation.font_size);
+    auto card_radius = static_cast<double>(m_browser_ui_presentation.chrome_roundness) * 0.24;
+    auto control_radius = static_cast<double>(m_browser_ui_presentation.chrome_roundness) * 0.14;
+    css.appendff("--browser-ui-card-radius: {:.2f}px; --browser-ui-control-radius: {:.2f}px; --card-radius: {:.2f}px; --radius: {:.2f}px;", card_radius, control_radius, card_radius, card_radius);
+    css.append("--browser-ui-card-surface: color-mix(in srgb, var(--surface, Canvas) 90%, transparent); --browser-ui-card-border: color-mix(in srgb, var(--border-color, currentColor) 82%, transparent); --browser-ui-opaque-surface: var(--surface-raised, var(--page, Canvas));"sv);
+    css.append("}"sv);
+    if (m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank) {
+        css.append(":root, :root * { color-scheme: light dark; } @media (prefers-color-scheme: dark) { :root { --page: #191A1E; --surface: #25272C; --surface-raised: #30333A; --text: #FFF4D6; --text-color: #FFF4D6; --body: #D8D3C5; --secondary-text-color: #D8D3C5; --muted: #C1C5CB; --border-color: #686D75; --separator: #555A62; --separator-color: #3A3D43; --control: rgba(255, 255, 255, 0.08); --control-hover: rgba(255, 255, 255, 0.12); --control-pressed: rgba(255, 255, 255, 0.16); --segment: #25272C; --link: #F6BE48; --accent: #F6BE48; --focus-edge: #FFD97A; --focus-ring: rgba(246, 190, 72, 0.28); --brand: #F6BE48; --accent-cyan: #50C6D3; --accent-lime: #A8D65B; --accent-coral: #FF8176; --accent-pink: #F07DB6; --switch-off: #959BA4; --card-background-color: #25272C; --item-hover-color: rgba(255, 255, 255, 0.08); --menu-background-color: #25272C; --primary: #F6BE48; --primary-hover: #FFD166; --primary-pressed: #E9AC2D; --primary-text: #191A1E; --secondary-button-color: rgba(255, 255, 255, 0.08); --secondary-button-hover: rgba(255, 255, 255, 0.12); --secondary-button-active: rgba(255, 255, 255, 0.16); } }"sv);
+    }
+    if (m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank)
+        css.append("button.primary-button { color: var(--primary-text, #FFFFFF) !important; } .primary { color: var(--primary-text, #FFFFFF) !important; background: var(--primary); border-color: var(--primary); } .primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); } .primary:active:not(:disabled) { background: var(--primary-pressed); border-color: var(--primary-pressed); } #tab-appearance .new-tab-background-control { border-inline-start: 3px solid var(--accent-cyan); padding-inline-start: 0.65rem; } #tab-appearance .new-tab-background-control[data-accent=\"lime\"] { border-inline-start-color: var(--accent-lime); } #tab-appearance .new-tab-background-control[data-accent=\"coral\"] { border-inline-start-color: var(--accent-coral); } #tab-appearance .new-tab-background-control[data-accent=\"pink\"] { border-inline-start-color: var(--accent-pink); } #tab-appearance .new-tab-background-control[data-accent=\"gold\"] { border-inline-start-color: var(--accent); }"sv);
+    css.append("#ladybird-browser-background-host { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background-color: var(--dashboard-base-color, var(--page, Canvas)); } #ladybird-browser-background-host canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; } :root:is([data-ladybird-background-active], [data-ladybird-window-emoji-backdrop]), :root:is([data-ladybird-background-active], [data-ladybird-window-emoji-backdrop]) body { background-color: transparent !important; background-image: none !important; } body .card, body .widget, body .favorite-card, body .favorites-customize-panel, body .search-workbench, body .search-engine-choice, body .search-engine-row, body .search-engine-detail-pane { border-radius: var(--browser-ui-card-radius) !important; } button.primary-button, button.secondary-button, body button:not(.color-swatch):not(.system-swatch):not(.icon-button):not(.unread-indicator-style-preview):not(.favorite-quick-add), body select, body textarea, body input[type=\"text\"], body input[type=\"url\"], body input[type=\"number\"], body input[type=\"search\"], body input[type=\"email\"], body input[type=\"password\"] { border-radius: var(--browser-ui-control-radius) !important; }"sv);
+    css.append(":root[data-ladybird-low-motion=\"true\"] *, :root[data-ladybird-low-motion=\"true\"] *::before, :root[data-ladybird-low-motion=\"true\"] *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }"sv);
+    if (m_browser_ui_presentation.font_family.has_value())
+        css.append("body { font-family: var(--browser-ui-font-family), system-ui, sans-serif !important; }"sv);
+    if (m_browser_ui_presentation.font_size.has_value())
+        css.append("body { font-size: var(--browser-ui-font-size) !important; }"sv);
+    auto css_text = MUST(css.to_string());
+    MUST(style_element->set_text_content(Utf16String::from_utf8(css_text)));
+    root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-owned"sv), "true"_utf16);
+    auto backdrop_marker = Utf16FlyString::from_utf8("data-ladybird-window-emoji-backdrop"sv);
+    bool use_window_backdrop = document.url().scheme() == "about"sv && page().has_window_emoji_backdrop();
+    page().set_document_uses_window_backdrop(document, use_window_backdrop);
+    if (use_window_backdrop)
+        root->set_attribute_value(backdrop_marker, "true"_utf16);
+    else
+        root->remove_attribute(backdrop_marker);
+    if (m_browser_ui_presentation.browser_background_json.has_value())
+        root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-background"sv), Utf16String::from_utf8(*m_browser_ui_presentation.browser_background_json));
+    else
+        root->remove_attribute(Utf16FlyString::from_utf8("data-ladybird-browser-background"sv));
+    root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-browser-theme"sv), m_browser_ui_presentation.theme == WebView::BrowserUITheme::OpenClank ? "open-clank"_utf16 : "default"_utf16);
+    root->set_attribute_value(Utf16FlyString::from_utf8("data-ladybird-low-motion"sv), m_browser_ui_presentation.low_motion ? "true"_utf16 : "false"_utf16);
+
+    auto background_module = document.get_element_by_id(module_id_utf16.utf16_view());
+    if (!background_module || background_module->namespace_uri() != Web::Namespace::HTML || background_module->local_name() != Web::HTML::TagNames::script) {
+        background_module = MUST(Web::DOM::create_element(document, Web::HTML::TagNames::script, Web::Namespace::HTML));
+        background_module->set_attribute_value(Web::HTML::AttributeNames::id, module_id_utf16);
+        background_module->set_attribute_value(Web::HTML::AttributeNames::type, "module"_utf16);
+        background_module->set_attribute_value(Web::HTML::AttributeNames::src, "resource://ladybird/about-pages/browser-background.js"_utf16);
+        MUST(root->append_child(*background_module));
+    }
+
+    auto attribute = Utf16FlyString::from_utf8("data-browser-ui-density"sv);
+    auto value = m_browser_ui_presentation.density == WebView::BrowserUIDensity::Compact
+        ? "compact"_utf16
+        : "regular"_utf16;
+    document.document_element()->set_attribute_value(attribute, value);
+}
+
+ErrorOr<void> PageClient::start_content_blocker_element_picker(u8 picker_mode)
+{
+    auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page().top_level_traversable().ptr());
+    auto document = traversable ? traversable->active_document() : nullptr;
+    if (!document)
+        return Error::from_string_literal("No document to pick elements from");
+    using PickerMode = Web::ContentBlocking::DocumentCosmeticRuntime::PickerMode;
+    auto mode = PickerMode::Pick;
+    switch (picker_mode) {
+    case 1:
+        mode = PickerMode::Zap;
+        break;
+    case 2:
+        mode = PickerMode::Background;
+        break;
+    case 3:
+        mode = PickerMode::Invert;
+        break;
+    default:
+        mode = PickerMode::Pick;
+        break;
+    }
+    auto on_picked = GC::create_function<bool(PickerMode, String const&)>(GC::Heap::the(), GC::captures(GC::Weak<PageClient> { *this }), [](GC::Weak<PageClient>& page_client, PickerMode mode, String const& value) {
+        if (!page_client || !page_client->is_connection_open())
+            return false;
+        if (mode == PickerMode::Pick)
+            page_client->client().async_did_create_content_blocker_filter(page_client->id(), value);
+        else
+            page_client->client().async_did_create_site_element_style(page_client->id(), static_cast<u8>(mode), value);
+        return true;
+    });
+    auto browser_ui_presentation = this->browser_ui_presentation();
+    return Web::ContentBlocking::DocumentCosmeticRuntime::start_element_picker(*document, mode, browser_ui_presentation.font_family, browser_ui_presentation.font_size, move(on_picked));
+}
+
+void PageClient::set_site_element_styles(String css)
+{
+    page().set_user_style(Utf16String::from_utf8(css));
+}
+
+void PageClient::acknowledge_content_blocking_log_batch(u64 epoch, u64 batch_id)
+{
+    if (!m_content_blocking_log_capture_enabled || epoch != m_content_blocking_log_capture_epoch || !m_content_blocking_log_batch_acknowledgement.acknowledge(batch_id))
+        return;
+
+    if (m_content_blocking_log_batch_budget.needs_flush())
+        flush_content_blocking_log_batch();
+}
+
+void PageClient::page_did_capture_content_blocking_decision(WebCommon::ContentBlockingLogAction action, WebCommon::ContentBlockingLogRequestType request_type, u64 generation, URL::URL const& destination, URL::URL const& source, Optional<StringView> attribution)
+{
+    if (action == WebCommon::ContentBlockingLogAction::Block && m_content_blocking_statistics_epoch > 0) {
+        if (m_reported_blocked_decision_count < NumericLimits<u64>::max())
+            ++m_reported_blocked_decision_count;
+        if (m_reported_blocked_decision_count > m_last_sent_reported_blocked_decision_count)
+            schedule_reported_content_blocking_count();
+    }
+
+    if (!m_content_blocking_log_capture_enabled)
+        return;
+    if (to_underlying(action) > to_underlying(WebCommon::ContentBlockingLogAction::Noop) || to_underlying(request_type) > to_underlying(WebCommon::ContentBlockingLogRequestType::Other)) {
+        record_content_blocking_log_drop();
+        return;
+    }
+
+    auto sanitized_destination = sanitized_content_blocking_log_url(destination);
+    auto sanitized_source = sanitized_content_blocking_log_url(source);
+    if (!sanitized_destination.has_value()
+        || (attribution.has_value() && attribution->bytes().size() > WebCommon::ContentBlockingLogTransportLimits::maximum_attribution_bytes)) {
+        record_content_blocking_log_drop();
+        return;
+    }
+
+    auto attribution_bytes = attribution.has_value() ? attribution->bytes().size() : 0;
+    size_t event_bytes = WebCommon::content_blocking_log_event_byte_budget(sanitized_destination->bytes().size(), sanitized_source.has_value() ? sanitized_source->bytes().size() : 0, attribution_bytes);
+    if (!m_content_blocking_log_batch_budget.try_queue(event_bytes)) {
+        record_content_blocking_log_drop();
+        return;
+    }
+
+    JsonObject event;
+    event.set("action"sv, static_cast<u64>(action));
+    event.set("type"sv, static_cast<u64>(request_type));
+    event.set("generation"sv, generation);
+    event.set("destination"sv, sanitized_destination.release_value());
+    if (sanitized_source.has_value())
+        event.set("source"sv, sanitized_source.release_value());
+    if (attribution.has_value())
+        event.set("attribution"sv, MUST(String::from_utf8(attribution->bytes())));
+    m_content_blocking_log_pending_events.append(JsonValue(move(event)));
+    schedule_content_blocking_log_flush();
+}
+
+void PageClient::record_content_blocking_log_drop()
+{
+    m_content_blocking_log_batch_budget.record_drop();
+    schedule_content_blocking_log_flush();
+}
+
+void PageClient::schedule_content_blocking_log_flush()
+{
+    if (!m_content_blocking_log_capture_enabled || !m_content_blocking_log_batch_budget.needs_flush())
+        return;
+    if (!m_content_blocking_log_flush_timer) {
+        m_content_blocking_log_flush_timer = Core::Timer::create_single_shot(s_content_blocking_log_flush_delay, [this] {
+            if (!m_is_closed)
+                flush_content_blocking_log_batch();
+        });
+    }
+    if (!m_content_blocking_log_flush_timer->is_active())
+        m_content_blocking_log_flush_timer->start();
+}
+
+void PageClient::flush_content_blocking_log_batch()
+{
+    if (!m_content_blocking_log_capture_enabled || m_content_blocking_log_capture_epoch == 0 || m_content_blocking_log_batch_acknowledgement.in_flight_batch_id() != 0)
+        return;
+    if (!m_content_blocking_log_batch_budget.needs_flush())
+        return;
+
+    if (m_content_blocking_log_flush_timer)
+        m_content_blocking_log_flush_timer->stop();
+
+    if (m_content_blocking_log_next_batch_id == 0) {
+        m_content_blocking_log_pending_events.clear();
+        m_content_blocking_log_batch_budget.clear_pending();
+        return;
+    }
+    auto batch_id = m_content_blocking_log_next_batch_id;
+    if (m_content_blocking_log_next_batch_id == NumericLimits<u64>::max())
+        m_content_blocking_log_next_batch_id = 0;
+    else
+        ++m_content_blocking_log_next_batch_id;
+
+    JsonArray events;
+    for (auto& event : m_content_blocking_log_pending_events)
+        events.must_append(move(event));
+    m_content_blocking_log_pending_events.clear();
+    auto dropped_count = m_content_blocking_log_batch_budget.dropped_count();
+    m_content_blocking_log_batch_budget.clear_pending();
+    VERIFY(m_content_blocking_log_batch_acknowledgement.begin(batch_id));
+    client().async_did_capture_content_blocking_log_batch(id(), m_content_blocking_log_capture_epoch, batch_id, move(events), dropped_count);
+}
+
+void PageClient::schedule_reported_content_blocking_count()
+{
+    if (m_is_closed || m_content_blocking_statistics_epoch == 0 || m_reported_blocked_decision_count <= m_last_sent_reported_blocked_decision_count)
+        return;
+    if (!m_reported_content_blocking_count_timer) {
+        m_reported_content_blocking_count_timer = Core::Timer::create_single_shot(s_reported_content_blocking_count_delay, [this] {
+            if (!m_is_closed)
+                flush_reported_content_blocking_count();
+        });
+    }
+    if (!m_reported_content_blocking_count_timer->is_active())
+        m_reported_content_blocking_count_timer->start();
+}
+
+void PageClient::flush_reported_content_blocking_count()
+{
+    if (m_is_closed || !is_connection_open() || m_content_blocking_statistics_epoch == 0 || m_reported_blocked_decision_count <= m_last_sent_reported_blocked_decision_count)
+        return;
+
+    auto cumulative_count = m_reported_blocked_decision_count;
+    m_last_sent_reported_blocked_decision_count = cumulative_count;
+    client().async_did_report_content_blocking_count(id(), m_content_blocking_statistics_epoch, cumulative_count);
+}
+
 void PageClient::page_did_start_network_request(u64 request_id, URL::URL const& url, ByteString const& method, Vector<HTTP::Header> const& request_headers, ReadonlyBytes request_body, Optional<String> initiator_type, String const& referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::Request::Priority priority)
 {
     client().async_did_start_network_request(m_id, request_id, url, method, request_headers, request_body, move(initiator_type), referrer_policy, is_navigation_request, priority);
@@ -2768,6 +3280,167 @@ void PageClient::page_did_receive_network_response_body(u64 request_id, Readonly
     if (!has_devtools_client() && request_id < Web::HTML::first_ui_process_network_request_id)
         return;
     client().async_did_receive_network_response_body(m_id, request_id, data);
+}
+
+PageClient::HibernationCapture PageClient::capture_hibernation_state(i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity const& entry_identity)
+{
+    using Wire = Web::HTML::FormStructureObservation;
+    using Observer = Web::HTML::FormStateObservation;
+    Observer::Limits observer_limits;
+
+    HibernationCapture result;
+    if (session_window_id <= 0 || session_tab_id <= 0 || host_generation == 0 || operation_nonce == 0
+        || traversable_id.namespace_id == 0 || traversable_id.local_id == 0 || document_id.namespace_id == 0 || document_id.local_id == 0) {
+        return result;
+    }
+
+    // This initial capture format supports only one root page with no child navigables. Refuse without exposing any control values.
+    auto local_navigables = page().hosted_navigables();
+    bool exact_navigable_match = local_navigables.size() == 1 && local_navigables[0]->id() == traversable_id;
+    if (!exact_navigable_match) {
+        return result;
+    }
+    auto* local_navigable = local_navigables[0].ptr();
+    auto document = local_navigable->active_document();
+    auto entry = local_navigable->active_session_history_entry();
+    bool exact_document_match = document && document->id() == document_id;
+    bool exact_entry_match = entry && Web::HTML::session_history_entry_identity(*entry) == entry_identity;
+    if (!document || !entry || !exact_document_match || !exact_entry_match) {
+        return result;
+    }
+
+    auto& environment = document->relevant_settings_object();
+    using SensitiveActivity = Web::HTML::WindowEnvironmentSettingsObject::SensitiveActivity;
+    for (auto activity : { SensitiveActivity::WebSocket, SensitiveActivity::AudioContext, SensitiveActivity::WebLock,
+             SensitiveActivity::MediaCapture, SensitiveActivity::IndexedDB, SensitiveActivity::UnsafeRequest }) {
+        if (Web::HTML::WindowEnvironmentSettingsObject::has_sensitive_activity(environment, activity)) {
+            return result;
+        }
+    }
+    auto sensitive_activity_mask = static_cast<u8>(SensitiveActivity::WebSocket)
+        | static_cast<u8>(SensitiveActivity::AudioContext)
+        | static_cast<u8>(SensitiveActivity::WebLock)
+        | static_cast<u8>(SensitiveActivity::MediaCapture)
+        | static_cast<u8>(SensitiveActivity::IndexedDB)
+        | static_cast<u8>(SensitiveActivity::UnsafeRequest);
+    auto page_sensitive_activity_flags = page().hibernation_sensitive_activity_flags();
+    if ((page_sensitive_activity_flags & sensitive_activity_mask) != 0) {
+        return result;
+    }
+
+    // The exact document's fetch group must be quiescent. This is observation only; it does not cancel requests.
+    size_t fetch_records_seen = 0;
+    for (auto& fetch_record : environment.fetch_group()) {
+        ++fetch_records_seen;
+        if (fetch_records_seen > observer_limits.max_nodes) {
+            return result;
+        }
+        if (!fetch_record.request().done()) {
+            return result;
+        }
+    }
+
+    // Local roots do not include remote child navigables, so inspect the shadow-including document tree too.
+    size_t visited_nodes = 0;
+    bool has_child_navigable_or_exceeded_limit = false;
+    document->for_each_shadow_including_descendant([&](Web::DOM::Node& node) {
+        if (++visited_nodes > observer_limits.max_nodes) {
+            has_child_navigable_or_exceeded_limit = true;
+            return Web::TraversalDecision::Break;
+        }
+        if (is<Web::HTML::HTMLMediaElement>(node) || is<Web::HTML::HTMLCanvasElement>(node)) {
+            has_child_navigable_or_exceeded_limit = true;
+            return Web::TraversalDecision::Break;
+        }
+        if (auto* container = as_if<Web::HTML::NavigableContainer>(node); container && container->content_navigable()) {
+            has_child_navigable_or_exceeded_limit = true;
+            return Web::TraversalDecision::Break;
+        }
+        return Web::TraversalDecision::Continue;
+    });
+    if (has_child_navigable_or_exceeded_limit) {
+        return result;
+    }
+
+    auto document_url = local_navigable->active_document_url();
+    if (!document_url.has_value()) {
+        return result;
+    }
+
+    auto identity = Wire::FrameIdentity {
+        .page_id = m_id,
+        .navigable_id = traversable_id,
+        .document_id = document_id,
+        .history_entry_identity = entry_identity,
+        .document_url = document_url.release_value(),
+        .document_origin = document->origin(),
+        .traversal_ordinal = 0,
+    };
+
+    // Adopt compositor scroll state before observing it, then persist the identity-bound viewport snapshot.
+    local_navigable->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::Pushed);
+    auto viewport_state = Web::HTML::create_session_history_entry_persisted_state(*entry);
+    bool exact_viewport_entry_match = viewport_state.has_value() && viewport_state->entry_identity == entry_identity;
+    if (!exact_viewport_entry_match) {
+        return result;
+    }
+    viewport_state->scroll_position_data.viewport_scroll_position = local_navigable->viewport_scroll_offset();
+
+    result.activity = {
+        .session_window_id = session_window_id,
+        .session_scope_id = operation_nonce,
+        .session_tab_id = session_tab_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .source_page_id = m_id,
+        .frames = {},
+    };
+    auto activity = Observer::observe_activity(*document, document_id, observer_limits);
+    result.activity.frames.append({
+        .identity = identity,
+        .status = static_cast<Wire::Status>(to_underlying(activity.status)),
+        .unsupported_reason = static_cast<Wire::UnsupportedReason>(to_underlying(activity.unsupported_reason)),
+        .has_dirty_fields = activity.status == Observer::Status::Complete && activity.has_dirty_fields,
+    });
+    bool activity_reply_valid = !Wire::validate_activity_page_reply(result.activity, {}).is_error();
+    if (!activity_reply_valid || activity.status != Observer::Status::Complete || activity.has_dirty_fields) {
+        return result;
+    }
+
+    auto captured_form_state = Observer::capture_state(*document, { .id = document_id, .url = identity.document_url, .origin = identity.document_origin }, observer_limits);
+    bool form_url_matches = captured_form_state.document_url == identity.document_url;
+    bool form_origin_matches = captured_form_state.document_origin.has_value() && *captured_form_state.document_origin == identity.document_origin;
+    bool form_controls_default = false;
+    if (captured_form_state.status == Observer::Status::Complete && form_url_matches && form_origin_matches)
+        form_controls_default = Wire::all_controls_are_default_state(captured_form_state.controls);
+    if (captured_form_state.status != Observer::Status::Complete || !form_url_matches || !form_origin_matches || !form_controls_default) {
+        return result;
+    }
+
+    result.form_state = {
+        .session_window_id = session_window_id,
+        .session_scope_id = operation_nonce,
+        .session_tab_id = session_tab_id,
+        .host_generation = host_generation,
+        .operation_nonce = operation_nonce,
+        .source_page_id = m_id,
+        .frames = {},
+    };
+    result.form_state.frames.append({
+        .identity = identity,
+        .status = static_cast<Wire::Status>(to_underlying(captured_form_state.status)),
+        .unsupported_reason = static_cast<Wire::UnsupportedReason>(to_underlying(captured_form_state.unsupported_reason)),
+        .visited_node_count = captured_form_state.visited_node_count,
+        .controls = move(captured_form_state.controls),
+    });
+    if (Wire::validate_form_state_page_reply(result.form_state, {}).is_error()) {
+        return result;
+    }
+
+    result.viewport_state = viewport_state.release_value();
+    result.captured = true;
+    return result;
 }
 
 void PageClient::set_has_devtools_client(bool has_devtools_client)
@@ -3074,6 +3747,11 @@ Web::Compositor::CompositorHost const* PageClient::compositor_host() const
 void PageClient::queue_screenshot_task(Optional<Web::UniqueNodeID> node_id)
 {
     page().queue_screenshot_task(node_id);
+}
+
+void PageClient::queue_svg_screenshot_task(bool full_page, bool include_document, Vector<Gfx::IntRect> selection)
+{
+    page().queue_svg_screenshot_task(full_page, include_document, move(selection));
 }
 
 }

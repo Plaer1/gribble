@@ -30,9 +30,10 @@ public:
     static SystemAppearance& the();
 
     bool prefers_dark() const { return m_prefers_dark; }
-    // Whether the system asks for less motion. The chrome then moves nothing, though it still fades, and pages whose
-    // motion preference is Auto see prefers-reduced-motion: reduce.
+    // Whether the user or platform asks for less motion. The chrome settles finite animations and stops continuous ones.
     static bool prefers_reduced_motion();
+    static bool user_prefers_reduced_motion();
+    static void set_user_prefers_reduced_motion(bool);
 
     void apply_interface_theme(WebView::ThemePreference);
     void apply_color_theme(WebView::ColorTheme);

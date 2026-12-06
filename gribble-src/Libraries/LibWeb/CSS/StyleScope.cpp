@@ -8,6 +8,7 @@
 
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
+#include <AK/UnicodeUtils.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
@@ -36,6 +37,22 @@
 #include <LibWeb/ValueParserRustFFI.h>
 
 namespace Web::CSS {
+
+static constexpr size_t maximum_customization_user_style_sheet_count = 256;
+static constexpr size_t maximum_customization_user_style_sheet_id_bytes = 128;
+static constexpr size_t maximum_customization_user_style_source_bytes = 2 * MiB;
+static constexpr size_t maximum_customization_user_style_total_bytes = 16 * MiB;
+
+static bool is_valid_customization_installation_id(StringView id)
+{
+    if (id.is_empty() || id.bytes().size() > maximum_customization_user_style_sheet_id_bytes)
+        return false;
+    for (auto byte : id.bytes()) {
+        if (!is_ascii_alphanumeric(byte) && byte != '-' && byte != '_')
+            return false;
+    }
+    return true;
+}
 
 // https://www.w3.org/TR/cssom/#remove-a-css-style-sheet
 void StyleScope::remove_a_css_style_sheet(CSS::StyleSheetState& sheet, StyleEngineUpdate style_engine_update)
@@ -220,7 +237,10 @@ void StyleScope::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_node);
     visitor.visit(m_user_style_sheet);
+    visitor.visit(m_native_appearance_user_style_sheet);
     visitor.visit(m_style_sheets);
+    for (auto& customization_sheet : m_customization_user_style_sheets)
+        visitor.visit(customization_sheet.sheet);
 }
 
 StyleScope::StyleScope(GC::Ref<DOM::Node> node)
@@ -285,6 +305,150 @@ void StyleScope::invalidate_user_style_sheet()
     m_user_style_sheet = nullptr;
     invalidate_style_cache();
     invalidate_counter_style_cache();
+}
+
+// Parsing a rule list is inert. Creating a StyleSheetState can start import fetches,
+// so a batch must pass preflight in full before any member becomes a live sheet.
+struct PreparedUserOriginSheet {
+    RustRuleList rules;
+    GC::Ptr<DOM::Document> parsing_document;
+
+    NonnullRefPtr<StyleSheetState> create_sheet() &&
+    {
+        return StyleSheetState::create(move(rules), parsing_document, {}, {});
+    }
+};
+
+static ErrorOr<PreparedUserOriginSheet> prepare_user_origin_sheet(DOM::Document& document, Utf16View source)
+{
+    if (source.is_empty())
+        return PreparedUserOriginSheet { {}, nullptr };
+    auto rules = Parser::Parser { Parser::ParsingParams { document } }.parse_as_stylesheet_contents(source);
+    bool has_import = false;
+    rules.for_each_rule([&](RustRuleView const& rule) {
+        has_import = rule.type() == RustRule::Type::Import;
+        return !has_import;
+    });
+    if (has_import)
+        return Error::from_string_literal("User-origin stylesheets with @import are unsupported");
+    return PreparedUserOriginSheet { move(rules), &document };
+}
+
+static size_t user_style_source_bytes(Utf16View source, size_t limit)
+{
+    // Every UTF-16 code unit costs at least one UTF-8 byte. Most styles are already ASCII.
+    auto units = source.length_in_code_units();
+    if (source.has_ascii_storage() || units > limit)
+        return units;
+    size_t bytes = 0;
+    for (auto code_point : source) {
+        bytes += AK::UnicodeUtils::bytes_to_store_code_point_in_utf8(code_point);
+        if (bytes > limit)
+            break;
+    }
+    return bytes;
+}
+
+static void user_origin_sheets_changed(StyleScope& scope)
+{
+    scope.invalidate_style_cache();
+    scope.invalidate_counter_style_cache();
+    if (auto* style_computer = scope.document().style_computer_if_created()) {
+        style_computer->non_author_style_sheets_key() = {};
+        record_non_author_stylesheets(scope.document());
+    }
+}
+
+ErrorOr<void> StyleScope::replace_customization_user_style_sheets(ReadonlySpan<CustomizationUserStyleSheetInput> inputs)
+{
+    if (!m_node->is_document())
+        return Error::from_string_literal("Customization user styles can only be installed in a document scope");
+    if (inputs.size() > maximum_customization_user_style_sheet_count)
+        return Error::from_string_literal("Customization user style count exceeds limit");
+
+    size_t aggregate_source_bytes = 0;
+    HashTable<String> installation_ids;
+    Vector<PreparedUserOriginSheet> prepared;
+    prepared.ensure_capacity(inputs.size());
+    for (auto const& input : inputs) {
+        auto id = input.installation_id.bytes_as_string_view();
+        if (!is_valid_customization_installation_id(id))
+            return Error::from_string_literal("Customization user style installation ID is invalid");
+        if (input.revision == 0)
+            return Error::from_string_literal("Customization user style revision must be nonzero");
+        if (installation_ids.set(input.installation_id) != AK::HashSetResult::InsertedNewEntry)
+            return Error::from_string_literal("Customization user style installation IDs must be unique");
+
+        auto source_bytes = user_style_source_bytes(input.css_text.utf16_view(), maximum_customization_user_style_source_bytes);
+        if (source_bytes > maximum_customization_user_style_source_bytes)
+            return Error::from_string_literal("Customization user style source exceeds 2 MiB");
+        if (source_bytes > maximum_customization_user_style_total_bytes - min(aggregate_source_bytes, maximum_customization_user_style_total_bytes))
+            return Error::from_string_literal("Aggregate customization user style source exceeds 16 MiB");
+        aggregate_source_bytes += source_bytes;
+
+        prepared.append(TRY(prepare_user_origin_sheet(document(), input.css_text.utf16_view())));
+    }
+
+    Vector<CustomizationUserStyleSheet> replacement;
+    replacement.ensure_capacity(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        auto const& input = inputs[i];
+        replacement.append(CustomizationUserStyleSheet {
+            .installation_id = input.installation_id,
+            .revision = input.revision,
+            .order = input.order,
+            .sheet = move(prepared[i]).create_sheet(),
+        });
+    }
+
+    AK::quick_sort(replacement, [](auto const& left, auto const& right) {
+        if (left.order != right.order)
+            return left.order < right.order;
+        return left.installation_id < right.installation_id;
+    });
+
+    m_customization_user_style_sheets = move(replacement);
+    user_origin_sheets_changed(*this);
+    return {};
+}
+
+bool StyleScope::remove_customization_user_style_sheet(StringView installation_id, u32 expected_revision)
+{
+    if (!m_node->is_document())
+        return false;
+    Optional<size_t> index;
+    for (size_t i = 0; i < m_customization_user_style_sheets.size(); ++i) {
+        auto const& sheet = m_customization_user_style_sheets[i];
+        if (sheet.installation_id == installation_id && sheet.revision == expected_revision) {
+            index = i;
+            break;
+        }
+    }
+    if (!index.has_value())
+        return false;
+
+    m_customization_user_style_sheets.remove(*index);
+    user_origin_sheets_changed(*this);
+    return true;
+}
+
+ErrorOr<void> StyleScope::set_native_appearance_user_style_sheet(Utf16View css_text)
+{
+    if (!m_node->is_document())
+        return Error::from_string_literal("Native appearance styles can only be installed in a document scope");
+
+    constexpr size_t maximum_native_appearance_style_bytes = 256 * KiB;
+    if (css_text.is_empty()) {
+        m_native_appearance_user_style_sheet = nullptr;
+    } else {
+        if (user_style_source_bytes(css_text, maximum_native_appearance_style_bytes) > maximum_native_appearance_style_bytes)
+            return Error::from_string_literal("Native appearance stylesheet exceeds 256 KiB");
+        auto prepared = TRY(prepare_user_origin_sheet(document(), css_text));
+        m_native_appearance_user_style_sheet = move(prepared).create_sheet();
+    }
+
+    user_origin_sheets_changed(*this);
+    return {};
 }
 
 void StyleScope::build_user_style_sheet_if_needed()
@@ -442,6 +606,10 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
         style_scope.build_user_style_sheet_if_needed();
         if (style_scope.m_user_style_sheet)
             callback(*style_scope.m_user_style_sheet);
+        for (auto& customization_sheet : style_scope.m_customization_user_style_sheets)
+            callback(*customization_sheet.sheet);
+        if (style_scope.m_native_appearance_user_style_sheet)
+            callback(*style_scope.m_native_appearance_user_style_sheet);
     }
     if (cascade_origin == CascadeOrigin::Author) {
         for_each_active_css_style_sheet(move(callback));

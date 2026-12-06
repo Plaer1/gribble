@@ -33,7 +33,7 @@ def main():
     platform = Platform()
     (default_cc, default_cxx) = platform.default_compiler()
 
-    parser = argparse.ArgumentParser(description="Ladybird")
+    parser = argparse.ArgumentParser(description="Gribble browser build helper")
     subparsers = parser.add_subparsers(dest="command")
 
     preset_parser = argparse.ArgumentParser(add_help=False)
@@ -393,7 +393,10 @@ def find_main_ladybird_source_dir() -> Path:
     """
     Detects if this checkout is a git worktree and, if so, finds the main worktree to be used for a shared vcpkg build.
     """
-    git_path = LADYBIRD_SOURCE_DIR / ".git"
+    source_checkout = LADYBIRD_SOURCE_DIR
+    if not (source_checkout / ".git").exists():
+        source_checkout = source_checkout.parent
+    git_path = source_checkout / ".git"
     if not git_path.is_file():
         return LADYBIRD_SOURCE_DIR
 
@@ -410,7 +413,9 @@ def find_main_ladybird_source_dir() -> Path:
     # Detect whether the main worktree is a full clone or a bare clone. In full clones, the current main worktree path
     # should be the ".git" directory. If anyone has a very unusual git layout, we could instead parse the git config
     # file (main_worktree / "config") to detect if the main worktree is bare.
-    return main_worktree.parent if main_worktree.name == ".git" else main_worktree
+    main_checkout = main_worktree.parent if main_worktree.name == ".git" else main_worktree
+    main_source = main_checkout / LADYBIRD_SOURCE_DIR.relative_to(source_checkout)
+    return main_source if (main_source / "CMakeLists.txt").is_file() else main_checkout
 
 
 def is_running_under_coding_agent() -> bool:

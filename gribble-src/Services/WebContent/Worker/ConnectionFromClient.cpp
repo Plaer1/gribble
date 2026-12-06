@@ -26,6 +26,7 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
@@ -169,6 +170,22 @@ void ConnectionFromClient::set_navigator_compatibility_mode(Web::NavigatorCompat
 void ConnectionFromClient::set_preferred_languages(Vector<String> preferred_languages)
 {
     Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+}
+
+void ConnectionFromClient::set_content_blocking_policy(bool enabled, Vector<String> disabled_sites, u8 protections)
+{
+    if (m_page_host)
+        m_page_host->page().set_content_blocking_policy(enabled, disabled_sites, protections);
+}
+
+void ConnectionFromClient::set_identity(String identity)
+{
+    if (m_encoded_identity.has_value()) {
+        m_identity_invalid = true;
+        did_misbehave("set_identity"sv, "worker identity snapshot already set"sv);
+        return;
+    }
+    m_encoded_identity = move(identity);
 }
 
 void ConnectionFromClient::close_worker()
@@ -359,6 +376,31 @@ void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type
     // the client sent before the worker was closed. Then there's no page to run the worker in, and nobody waits for it.
     if (!m_page_host)
         return;
+
+    if (!m_encoded_identity.has_value() || m_identity_invalid) {
+        warnln("Refusing to start worker without its browser-selected identity snapshot");
+        async_did_fail_loading_worker_script();
+        begin_closing();
+        return;
+    }
+    RefPtr<Web::Identity::SharedDocumentIdentity const> identity;
+    if (!m_encoded_identity->is_empty()) {
+        auto decoded_identity = Web::Identity::DocumentIdentityCodec::decode(*m_encoded_identity);
+        if (decoded_identity.is_error()) {
+            warnln("Refusing to start worker with an invalid identity snapshot: {}", decoded_identity.error());
+            async_did_fail_loading_worker_script();
+            begin_closing();
+            return;
+        }
+        identity = adopt_ref(*new Web::Identity::SharedDocumentIdentity(decoded_identity.release_value()));
+    }
+    // The worker's initial script fetch uses its remote outside settings as the client, while the WorkerHost's local
+    // inside settings already exist. This thread-local resolver returns the one immutable browser-authorized identity
+    // for both that fetch and every environment created by this worker thread. A null identity is an explicit native
+    // identity snapshot.
+    Web::Identity::set_identity_resolver([identity = move(identity)](Web::Page&, URL::URL const&) {
+        return identity;
+    });
 
     m_worker_host = make_ref_counted<WorkerHost>(move(url), type, move(name));
 

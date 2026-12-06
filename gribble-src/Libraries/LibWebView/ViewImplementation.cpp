@@ -6,8 +6,12 @@
 
 #include <AK/AllOf.h>
 #include <AK/AnyOf.h>
+#include <AK/Base64.h>
 #include <AK/Debug.h>
 #include <AK/Error.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
+#include <AK/MemoryStream.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NumericLimits.h>
 #include <AK/Random.h>
@@ -17,11 +21,16 @@
 #include <LibCompositing/FrameFitting.h>
 #include <LibCompositing/PausedDebuggerOverlay.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Resource.h>
+#include <LibCore/TimeZone.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
+#include <LibGfx/ImageFormats/JPEGWriter.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
+#include <LibGfx/SystemTheme.h>
 #include <LibGfx/SharedImageBuffer.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/Infra/Strings.h>
@@ -29,12 +38,15 @@
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebCommon/WebDriver/Input.h>
 #include <LibWebCommon/WebView/Utilities.h>
+#include <LibUnicode/TimeZone.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportReview.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
+#include <LibWebView/HistoryStore.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
@@ -44,6 +56,7 @@
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/UserAgent.h>
+#include <LibWebView/LayoutVector.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebDriverBiDi.h>
@@ -70,6 +83,12 @@ static void fail_webdriver_content_commands_after_window_close(auto const& comma
 }
 
 static u64 s_view_count = 1; // This has to start at 1 for Firefox DevTools.
+
+void ViewImplementation::publish_site_customization_activity(u32 executed_script_count, u32 active_style_count, bool complete)
+{
+    if (on_site_customizations_activity_changed)
+        on_site_customizations_activity_changed(++m_site_customization_activity_revision, url(), executed_script_count, active_style_count, complete);
+}
 
 void ViewImplementation::for_each_view(Function<IterationDecision(ViewImplementation&)> callback)
 {
@@ -151,11 +170,17 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
 
 ViewImplementation::~ViewImplementation()
 {
+    // Gate: derived members are dead by the time this runs. No callback may serialize state from a partially
+    // destroyed view. This must be the first statement so every subsequent cleanup path sees it.
+    m_is_tearing_down = true;
+
     stop_counting_as_owned_view();
     Application::the().media_session_coordinator().remove_view(view_id());
     // The frontend may be torn down already, so clearing the ongoing navigation must not report a URL change to it, nor
     // cancelling the view's location requests or closing the view's page (which revokes its audio playback and capture)
     // a change in what the tab shows.
+    // Detach every frontend-facing callback before any cleanup that could invoke one. Derived frontends capture their
+    // own `this` in these; a single surviving lambda reaching into destroyed derived state is a use-after-free.
     on_url_change = nullptr;
     on_tab_indicator_change = nullptr;
     // Closing the page ends its WebAuthn ceremonies, which must not reach for a prompt of the frontend either.
@@ -478,6 +503,8 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
     cancel_paste_confirmation();
     report_permission_presence();
     m_permissions_requested_by_page.clear();
+    force_dark_compatibility_data_changed();
+    send_site_element_styles_to_pages();
     set_title(Utf16String::from_utf8(url().serialize()));
     set_favicon({});
     did_update_url();
@@ -1028,6 +1055,16 @@ URL::Origin ViewImplementation::permission_origin() const
     return url().origin();
 }
 
+void ViewImplementation::set_window_backdrop_supported(bool supported)
+{
+    if (m_window_backdrop_supported == supported)
+        return;
+    m_window_backdrop_supported = supported;
+    traversable().for_each_hosting_page([&](WebContentPage& page) {
+        page.async_set_window_backdrop_supported(supported);
+    });
+}
+
 void ViewImplementation::set_presents_from_cpu_memory(bool presents_from_cpu_memory)
 {
     if (m_presents_from_cpu_memory == presents_from_cpu_memory)
@@ -1044,7 +1081,7 @@ void ViewImplementation::set_has_system_focus(bool has_system_focus)
 
 void ViewImplementation::load_from_browser_ui(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
-    load(traversable().prepare_navigation(url, {}, history_handling));
+    load_impl(traversable().prepare_navigation(url, {}, history_handling), true);
 }
 
 static bool process_hosting_may_read_local_files(Web::HTML::EnvironmentId const& environment_id)
@@ -1063,11 +1100,18 @@ static bool process_hosting_may_read_local_files(Web::HTML::EnvironmentId const&
 // source is still that page.
 void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation)
 {
+    load_impl(move(navigation), false);
+}
+
+void ViewImplementation::load_impl(Web::HTML::PreparedNavigationDescriptor navigation, bool is_native_url_navigation)
+{
     // NB: A page can't have the browser's UI load a file: URL that its own navigation couldn't.
     if (auto const& fetch_client = navigation.source_snapshot_params.fetch_client; navigation.url.scheme() == "file"sv && fetch_client.has_value()) {
         if (!process_hosting_may_read_local_files(fetch_client->id))
             return;
     }
+    if (!should_begin_navigation(navigation, is_native_url_navigation))
+        return;
 
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
@@ -1094,6 +1138,17 @@ void ViewImplementation::open_url_in_new_tab(URL::URL const& url, Web::HTML::Act
     }
 
     Application::the().open_url_in_new_tab(url, activate_tab, this);
+}
+
+Optional<ViewImplementation&> ViewImplementation::open_url_in_new_tab_with_handle(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
+{
+    if (!is_url_handled_internally(url))
+        return {};
+    auto view = Application::the().open_blank_new_tab(activate_tab, this);
+    if (!view.has_value())
+        return {};
+    view->load(view->traversable().prepare_navigation(url));
+    return view;
 }
 
 void ViewImplementation::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
@@ -1502,6 +1557,15 @@ void ViewImplementation::send_system_theme_to_page(WebContentPage& page)
 {
     if (auto theme = system_theme(); theme.is_valid())
         page.async_update_system_theme(theme);
+}
+
+bool ViewImplementation::system_is_dark()
+{
+    auto theme = system_theme();
+    if (!theme.is_valid() || theme.size() < sizeof(Gfx::SystemTheme))
+        return Application::the().interface_color_scheme() == Web::CSS::PreferredColorScheme::Dark;
+    auto const* system_theme_data = theme.data<Gfx::SystemTheme>();
+    return system_theme_data->flag[static_cast<int>(Gfx::FlagRole::IsDark)];
 }
 
 // NB: The event is handled once it leaves the queue of pending input events, or when it never enters it.
@@ -2208,7 +2272,34 @@ static void send_offers_to_trust_certificates(WebContentPage const& page)
 static void send_force_dark(WebContentPage const& page)
 {
     auto const& settings = Application::settings().content_settings();
-    page.async_set_force_dark_settings(settings.enable_force_dark, settings.force_dark_per_host);
+    auto compatibility_buffer = Application::the().force_dark_compatibility_bundle();
+    if (!compatibility_buffer.has_value()) {
+        // Preserve the established boolean behavior if packaged compatibility data is unavailable.
+        page.async_set_force_dark_settings(settings.enable_force_dark, settings.force_dark_per_host);
+        return;
+    }
+
+    auto now = UnixDateTime::now();
+    auto time_zone = Core::TimeZone::current_time_zone();
+    auto offset = Unicode::time_zone_offset(time_zone.utf16_view(), now).value_or(Unicode::TimeZoneOffset {}).offset;
+    auto local_seconds = now.seconds_since_epoch() + offset.to_seconds();
+    auto local_day_seconds = ((local_seconds % 86400) + 86400) % 86400;
+
+    JsonObject options;
+    options.set("options"sv, settings.force_dark_options);
+    options.set("enabled"sv, settings.enable_force_dark);
+    auto host = page.view().current_host_for_settings();
+    options.set("hostOverride"sv, settings.force_dark_per_host.get(host).map([](bool value) { return JsonValue { value }; }).value_or(JsonValue {}));
+    JsonObject host_overrides;
+    for (auto const& [host, enabled] : settings.force_dark_per_host)
+        host_overrides.set(host, enabled);
+    options.set("hostOverrides"sv, move(host_overrides));
+    options.set("systemDark"sv, Application::the().system_prefers_dark());
+    options.set("localMinutes"sv, static_cast<i64>(local_day_seconds / 60));
+    options.set("utcMillis"sv, now.milliseconds_since_epoch());
+    options.set("timezoneOffsetMinutes"sv, offset.to_seconds() / 60);
+    options.set("topURL"sv, page.view().url().serialize());
+    page.async_set_force_dark_options(move(options), compatibility_buffer.release_value());
 }
 
 void ViewImplementation::send_preferences_to_page(WebContentPage& page)
@@ -2217,6 +2308,7 @@ void ViewImplementation::send_preferences_to_page(WebContentPage& page)
     page.async_set_preferred_color_scheme(preferred_color_scheme_for_page(page));
     page.async_set_preferred_contrast(contrast_for_pages(m_preferred_contrast));
     page.async_set_preferred_motion(motion_for_pages(m_preferred_motion));
+    page.async_set_window_backdrop_supported(m_window_backdrop_supported);
     page.async_set_preferred_languages(Application::settings().languages());
     page.async_set_zoom_level(m_zoom_level);
     send_browsing_behavior(page);
@@ -2636,10 +2728,10 @@ void ViewImplementation::request_node_picker_hit_test(NodePickerRequestType type
 
     auto request_id = m_next_node_hit_test_request_id++;
     m_pending_node_picker_requests.set(request_id, type);
-    page().async_get_node_id_at_position(request_id, position);
+    page().async_get_node_id_at_position(request_id, position, type == NodePickerRequestType::Picked);
 }
 
-void ViewImplementation::did_receive_node_hit_test(u64 request_id, Web::UniqueNodeID node_id)
+void ViewImplementation::did_receive_node_hit_test(u64 request_id, Web::UniqueNodeID node_id, Optional<Gfx::IntRect> bounds)
 {
     if (request_id == m_inspect_element_hit_test_request_id) {
         m_inspect_element_hit_test_request_id.clear();
@@ -2652,10 +2744,10 @@ void ViewImplementation::did_receive_node_hit_test(u64 request_id, Web::UniqueNo
         return;
     }
 
-    did_receive_node_picker_hit_test(request_id, node_id);
+    did_receive_node_picker_hit_test(request_id, node_id, bounds);
 }
 
-void ViewImplementation::did_receive_node_picker_hit_test(u64 request_id, Web::UniqueNodeID node_id)
+void ViewImplementation::did_receive_node_picker_hit_test(u64 request_id, Web::UniqueNodeID node_id, Optional<Gfx::IntRect> bounds)
 {
     auto request_type = m_pending_node_picker_requests.take(request_id);
     if (!request_type.has_value() || !m_node_picker_active)
@@ -2693,6 +2785,7 @@ void ViewImplementation::did_receive_node_picker_hit_test(u64 request_id, Web::U
     m_on_node_picker_event({
         .type = event_type,
         .node_id = node_id,
+        .bounds = bounds,
     });
 }
 
@@ -3486,7 +3579,7 @@ ContentBlockingSnapshot ViewImplementation::content_blocking_snapshot() const
     else if (!Application::settings().content_blocker_enabled_for_site(*snapshot.site))
         snapshot.state = ContentBlockingState::SiteDisabled;
     else
-        snapshot.state = Application::the().has_content_blocking_rules() ? ContentBlockingState::Enabled : ContentBlockingState::NoRules;
+        snapshot.state = Application::the().has_content_blocking_rules(session()) ? ContentBlockingState::Enabled : ContentBlockingState::NoRules;
 
     return snapshot;
 }
@@ -3749,21 +3842,48 @@ void ViewImplementation::insert_clipboard_item(Web::Clipboard::SystemClipboardIt
     Application::the().insert_clipboard_item(move(item));
 }
 
+void ViewImplementation::start_content_blocker_element_picker(u8 picker_mode)
+{
+    page().client().async_start_content_blocker_element_picker(page().id(), picker_mode);
+}
+
 void ViewImplementation::toggle_page_mute_state()
 {
     set_page_mute_state(Web::HTML::invert_mute_state(m_mute_state));
 }
 
+Web::HTML::MuteState ViewImplementation::effective_audio_mute_state() const
+{
+    if (m_audio_policy_suppressed || m_mute_state == Web::HTML::MuteState::Muted)
+        return Web::HTML::MuteState::Muted;
+    return Web::HTML::MuteState::Unmuted;
+}
+
 void ViewImplementation::set_page_mute_state(Web::HTML::MuteState mute_state)
 {
     m_mute_state = mute_state;
+    update_audio_mute_state_for_hosted_pages();
+}
+
+void ViewImplementation::update_audio_mute_state_for_hosted_pages()
+{
+    auto mute_state = effective_audio_mute_state();
     traversable().for_each_hosting_page([&](WebContentPage& page) {
-        page.client().set_audio_playback_mute_state(page.id(), m_mute_state);
+        page.client().set_audio_playback_mute_state(page.id(), mute_state);
     });
+}
+
+void ViewImplementation::set_audio_policy_suppressed(bool suppressed)
+{
+    if (m_audio_policy_suppressed == suppressed)
+        return;
+    m_audio_policy_suppressed = suppressed;
+    update_audio_mute_state_for_hosted_pages();
 }
 
 void ViewImplementation::update_audibility()
 {
+    auto was_audible = is_playing_audio();
     auto audible = false;
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         if (page.audibility() == Audio::Audibility::Audible)
@@ -3773,6 +3893,8 @@ void ViewImplementation::update_audibility()
     if (!audible && is_playing_audio())
         m_stopped_playing_audio_time = now;
     m_tab_indicators.set_active(TabIndicator::PlayingAudio, audible, now);
+    if (was_audible != audible && on_audio_activity_change)
+        on_audio_activity_change();
 }
 
 void ViewImplementation::update_microphone_capture()
@@ -4451,12 +4573,13 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
     if (m_debugger_is_attached)
         page.async_attach_debugger();
     // The page's sound plays while it hosts the tab's documents, unless the tab is muted.
-    page.client().set_audio_playback_mute_state(page.id(), m_mute_state);
+    page.client().set_audio_playback_mute_state(page.id(), effective_audio_mute_state());
     page.client().authorize_audio_playback(page.id());
     if (Application::browser_options().webdriver_browser_endpoint.has_value())
         Application::the().push_webdriver_session_config(page);
     Application::the().apply_view_options({}, *this, page);
     send_force_dark(page);
+    send_site_element_styles_to_pages();
     send_preferences_to_page(page);
     if (auto screens = screen_rects(); screens.has_value())
         send_screen_rects_to_page(page, *screens);
@@ -4495,6 +4618,8 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
     // Screenshot and page info requests went to the outgoing page, so only it could answer them.
     if (auto pending_screenshot = move(m_pending_screenshot))
         pending_screenshot->reject(Error::from_string_literal("The displayed page changed before taking the screenshot"));
+    if (auto pending_svg_screenshot = move(m_pending_svg_screenshot); pending_svg_screenshot.has_value())
+        pending_svg_screenshot->promise->reject(Error::from_string_literal("The displayed page changed before taking the SVG screenshot"));
     if (auto pending_info_request = move(m_pending_info_request))
         pending_info_request->reject(Error::from_string_literal("The displayed page changed before sending its info"));
 
@@ -4838,7 +4963,7 @@ void ViewImplementation::load_for_webdriver_navigation(URL::URL const& url)
 {
     auto navigation = traversable().prepare_navigation(url);
     prepare_for_navigation_after_crash(NavigationToRetry { url, prepare_navigation_to_retry(navigation) });
-    traversable().begin_navigation(move(navigation));
+    traversable().begin_navigation(move(navigation), {}, CanonicalNavigable::NativeURLNavigation::Yes);
 }
 
 void ViewImplementation::did_start_webdriver_navigation()
@@ -5225,6 +5350,11 @@ void ViewImplementation::dump_session_history(StringView reason, SessionHistoryD
 
 void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason crash_reason)
 {
+    // A child death during partial teardown has no live traversable or view state to recover. Reacting would
+    // touch dead surface/view state. Let the destructor finish its cleanup instead.
+    if (is_tearing_down() || !m_top_level_traversable)
+        return;
+
     auto failed_url = url();
     if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value())
         failed_url = *browser_ui_load_url;
@@ -5339,6 +5469,10 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
 
 bool ViewImplementation::respawn_web_content_process_after_crash()
 {
+    // Partial teardown: no traversable to host a replacement page, and no point launching one for a dying view.
+    if (is_tearing_down() || !m_top_level_traversable)
+        return;
+
     // Nothing answers the crashed page's requests.
     fail_pending_debugger_requests();
     reject_pending_selection_requests();
@@ -5472,11 +5606,26 @@ void ViewImplementation::content_settings_changed()
 {
     apply_zoom_for_current_host();
     did_change_state();
+    force_dark_compatibility_data_changed();
+    send_site_element_styles_to_pages();
+}
 
+void ViewImplementation::force_dark_compatibility_data_changed()
+{
     // The page displaying the tab, and any page chosen to host its next document, host the tab's traversable.
     send_force_dark(page());
     traversable().for_each_pending_host(send_force_dark);
     send_force_dark_to_embedded_pages();
+}
+
+void ViewImplementation::send_site_element_styles_to_pages() const
+{
+    auto css = is_private() == IsPrivate::Yes ? String {} : Application::settings().site_element_styles_css(current_host_for_settings());
+    auto send = [&](WebContentPage const& page) {
+        page.async_set_site_element_styles(css);
+    };
+    send(page());
+    traversable().for_each_pending_host(send);
 }
 
 // A page embedding out-of-process iframes of the tab has no local traversable to resolve force-dark for, so it takes the
@@ -5484,6 +5633,7 @@ void ViewImplementation::content_settings_changed()
 void ViewImplementation::send_force_dark_to_embedded_page(WebContentPage& page) const
 {
     page.async_set_force_dark_for_local_roots(Application::settings().force_dark_for_host(current_host_for_settings()));
+    send_force_dark(page);
 }
 
 void ViewImplementation::send_force_dark_to_embedded_pages() const
@@ -5802,27 +5952,20 @@ static ErrorOr<void> write_screenshot_to_path(ReadonlyBytes encoded, LexicalPath
     return {};
 }
 
-static NonnullRefPtr<Core::Promise<LexicalPath>> write_screenshot(Gfx::Bitmap const* bitmap)
+static NonnullRefPtr<Core::Promise<LexicalPath>> write_encoded_screenshot(ByteBuffer encoded, StringView default_extension)
 {
-    if (!bitmap)
-        return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("Failed to take a screenshot"));
-
-    // NB: The bitmap may be gone, or show something else, by the time a path is chosen.
-    auto encoded = Gfx::PNGWriter::encode(*bitmap);
-    if (encoded.is_error())
-        return Core::Promise<LexicalPath>::rejected(encoded.release_error());
-
-    auto destination = [] {
+    auto destination = [default_extension] {
         if (auto const& screenshot_path = Application::browser_options().screenshot_path; screenshot_path.has_value())
             return Core::Promise<LexicalPath>::resolved(LexicalPath { *screenshot_path });
 
-        auto file = AK::UnixDateTime::now().to_byte_string("screenshot-%Y-%m-%d-%H-%M-%S.png"sv);
+        auto timestamp = AK::UnixDateTime::now().to_byte_string("screenshot-%Y-%m-%d-%H-%M-%S"sv);
+        auto file = ByteString::formatted("{}.{}", timestamp, default_extension);
         return Application::the().path_for_downloaded_file(file);
     }();
 
     auto promise = Core::Promise<LexicalPath>::construct();
     destination
-        ->when_resolved([promise, encoded = encoded.release_value()](auto const& path) {
+        ->when_resolved([promise, encoded = move(encoded)](auto const& path) {
             if (auto result = write_screenshot_to_path(encoded, path); result.is_error())
                 promise->reject(result.release_error());
             else
@@ -5834,11 +5977,116 @@ static NonnullRefPtr<Core::Promise<LexicalPath>> write_screenshot(Gfx::Bitmap co
     return promise;
 }
 
-static void report_saved_screenshot(Core::Promise<LexicalPath>& screenshot)
+static ErrorOr<ByteBuffer> encode_jpeg_screenshot(Gfx::Bitmap const& bitmap)
+{
+    AllocatingMemoryStream stream;
+    TRY(Gfx::JPEGWriter::encode(stream, bitmap, { .icc_data = {}, .quality = 92 }));
+    return stream.read_until_eof();
+}
+
+static NonnullRefPtr<Core::Promise<LexicalPath>> write_screenshot(Gfx::Bitmap const* bitmap, ScreenshotFormat format)
+{
+    if (!bitmap)
+        return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("Failed to take a screenshot"));
+
+    // NB: The bitmap may be gone, or show something else, by the time a path is chosen.
+    bool jpeg = format == ScreenshotFormat::JPEG;
+    auto encoded = jpeg ? encode_jpeg_screenshot(*bitmap) : Gfx::PNGWriter::encode(*bitmap);
+    if (encoded.is_error())
+        return Core::Promise<LexicalPath>::rejected(encoded.release_error());
+
+    return write_encoded_screenshot(encoded.release_value(), jpeg ? "jpg"sv : "png"sv);
+}
+
+static ErrorOr<ByteBuffer> clip_svg_screenshot(ReadonlyBytes bytes, Vector<Gfx::IntRect> const& clip, Gfx::IntRect capture_rect, double scale)
+{
+    StringView svg { bytes };
+    auto root_open_end = svg.find('>');
+    auto root_close = svg.find_last("</svg>"sv);
+    if (!svg.starts_with("<svg "sv) || !root_open_end.has_value() || !root_close.has_value() || *root_close <= *root_open_end)
+        return Error::from_string_literal("Unexpected SVG screenshot document");
+
+    StringBuilder result;
+    TRY(result.try_append(svg.substring_view(0, *root_open_end + 1)));
+    TRY(result.try_append(R"~~~(<defs><clipPath id="gribble-selected-elements">)~~~"sv));
+    for (auto const& rect : clip) {
+        auto bounds = rect.intersected(capture_rect);
+        if (bounds.is_empty())
+            continue;
+        TRY(result.try_appendff(R"~~~(<rect x="{}" y="{}" width="{}" height="{}"/>)~~~"sv,
+            (bounds.x() - capture_rect.x()) / scale, (bounds.y() - capture_rect.y()) / scale,
+            bounds.width() / scale, bounds.height() / scale));
+    }
+    TRY(result.try_append(R"~~~(</clipPath></defs><g clip-path="url(#gribble-selected-elements)">)~~~"sv));
+    auto content_start = *root_open_end + 1;
+    TRY(result.try_append(svg.substring_view(content_start, *root_close - content_start)));
+    TRY(result.try_append("</g></svg>"sv));
+    return result.to_byte_buffer();
+}
+
+static ErrorOr<ByteBuffer> encode_mhtml_screenshot(ReadonlyBytes preview, Optional<Core::AnonymousBuffer> const& document_html, bool selection, int width, int height)
+{
+    if (!document_html.has_value() || !document_html->is_valid() || document_html->size() == 0 || document_html->size() > 64 * MiB)
+        return Error::from_string_literal("Failed to capture the live document for the archive");
+    TRY(document_html->validate_backing_size());
+    // The renderer retains a writable mapping. Copy it before letting Rust read the document.
+    auto document = TRY(ByteBuffer::copy(document_html->bytes()));
+    return LayoutVector::encode_layout_mhtml(preview, document.bytes(), selection, width, height);
+}
+
+static NonnullRefPtr<Core::Promise<LexicalPath>> write_selection_archive(Optional<Gfx::ShareableBitmap> const& snapshot, Gfx::IntRect capture_rect, Vector<Gfx::IntRect> const& clip, Optional<Core::AnonymousBuffer> const& document_html)
+{
+    auto encode = [&]() -> ErrorOr<ByteBuffer> {
+        if (!snapshot.has_value() || !snapshot->is_valid() || !snapshot->bitmap()->rect().contains(capture_rect))
+            return Error::from_string_literal("Failed to capture the visible selection");
+        auto const& source = *snapshot->bitmap();
+        auto cropped = clip.is_empty() ? TRY(source.cropped(capture_rect)) : TRY(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, capture_rect.size()));
+        if (!clip.is_empty()) {
+            memset(cropped->begin(), 0, cropped->data_size());
+            for (auto bounds : clip) {
+                bounds.intersect(capture_rect);
+                for (int y = bounds.top(); y < bounds.y() + bounds.height(); ++y) {
+                    for (int x = bounds.left(); x < bounds.x() + bounds.width(); ++x)
+                        cropped->set_pixel(x - capture_rect.x(), y - capture_rect.y(), source.get_pixel(x, y));
+                }
+            }
+        }
+        auto png = TRY(Gfx::PNGWriter::encode(*cropped));
+        return encode_mhtml_screenshot(png.bytes(), document_html, true, capture_rect.width(), capture_rect.height());
+    };
+    auto archive = encode();
+    if (archive.is_error())
+        return Core::Promise<LexicalPath>::rejected(archive.release_error());
+    return write_encoded_screenshot(archive.release_value(), "mhtml"sv);
+}
+
+static NonnullRefPtr<Core::Promise<LexicalPath>> write_svg_screenshot(Optional<Core::AnonymousBuffer> const& svg_data, ScreenshotFormat format, Vector<Gfx::IntRect> const& clip, Gfx::IntRect capture_rect, double scale, Optional<Core::AnonymousBuffer> const& document_html)
+{
+    if (!svg_data.has_value() || !svg_data->is_valid())
+        return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("Failed to take an SVG screenshot"));
+
+    if (auto validation = svg_data->validate_backing_size(); validation.is_error())
+        return Core::Promise<LexicalPath>::rejected(validation.release_error());
+
+    bool mhtml = format == ScreenshotFormat::MHTML;
+    auto encode = [&]() -> ErrorOr<ByteBuffer> {
+        auto svg = clip.is_empty() ? TRY(ByteBuffer::copy(svg_data->bytes())) : TRY(clip_svg_screenshot(svg_data->bytes(), clip, capture_rect, scale));
+        if (!mhtml)
+            return svg;
+        return encode_mhtml_screenshot(svg.bytes(), document_html, false, ceil(capture_rect.width() / scale), ceil(capture_rect.height() / scale));
+    };
+    auto copied = encode();
+    if (copied.is_error())
+        return Core::Promise<LexicalPath>::rejected(copied.release_error());
+
+    return write_encoded_screenshot(copied.release_value(), mhtml ? "mhtml"sv : "svg"sv);
+}
+
+static void report_saved_screenshot(Core::Promise<LexicalPath>& screenshot, StringView title = "Screenshot"sv)
 {
     screenshot
-        .when_resolved([](auto const& path) {
-            Application::the().display_download_confirmation_dialog("Screenshot"sv, path);
+        .when_resolved([title](auto const& path) {
+            Application::the().display_download_confirmation_dialog(title, path);
         })
         .when_rejected([](auto const& error) {
             if (error.is_errno() && error.code() == ECANCELED)
@@ -5849,7 +6097,7 @@ static void report_saved_screenshot(Core::Promise<LexicalPath>& screenshot)
         });
 }
 
-NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(ScreenshotType type)
+NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(ScreenshotType type, ScreenshotFormat format)
 {
     if (m_pending_screenshot) {
         // For simplicity, only allow taking one screenshot at a time for now. Revisit if we need
@@ -5863,7 +6111,7 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(Sc
         if (auto frame = m_backing_stores->displayed_frame(); frame.has_value() && frame->shared_image_buffer)
             visible_bitmap = frame->shared_image_buffer->bitmap_if_present();
         if (visible_bitmap)
-            return write_screenshot(visible_bitmap.ptr());
+            return write_screenshot(visible_bitmap.ptr(), format);
 
         // GPU-shared backing stores have no CPU-visible pixels, so ask WebContent to paint a screenshot for us.
         break;
@@ -5875,19 +6123,20 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_screenshot(Sc
 
     auto promise = Core::Promise<LexicalPath>::construct();
     m_pending_screenshot = promise;
+    m_pending_raster_format = format;
     page().async_take_document_screenshot();
     return promise;
 }
 
-void ViewImplementation::take_and_save_screenshot(ScreenshotType type)
+void ViewImplementation::take_and_save_screenshot(ScreenshotType type, ScreenshotFormat format)
 {
-    report_saved_screenshot(*take_screenshot(type));
+    report_saved_screenshot(*take_screenshot(type, format));
 }
 
 // A screenshot the UI took itself, such as of the part of the page the user selected.
-void ViewImplementation::save_screenshot(Gfx::Bitmap const& bitmap)
+void ViewImplementation::save_screenshot(Gfx::Bitmap const& bitmap, ScreenshotFormat format)
 {
-    report_saved_screenshot(*write_screenshot(&bitmap));
+    report_saved_screenshot(*write_screenshot(&bitmap, format));
 }
 
 NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_dom_node_screenshot(Web::UniqueNodeID node_id)
@@ -5902,6 +6151,7 @@ NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_dom_node_scre
     }
 
     m_pending_screenshot = promise;
+    m_pending_raster_format = ScreenshotFormat::PNG;
     page().async_take_dom_node_screenshot(node_id);
 
     return promise;
@@ -5915,7 +6165,7 @@ void ViewImplementation::did_receive_screenshot(Badge<WebContentPage>, Gfx::Shar
         return;
     }
 
-    write_screenshot(screenshot.bitmap())
+    write_screenshot(screenshot.bitmap(), m_pending_raster_format)
         ->when_resolved([pending_screenshot = m_pending_screenshot](auto const& path) {
             pending_screenshot->resolve(path);
         })
@@ -5924,6 +6174,103 @@ void ViewImplementation::did_receive_screenshot(Badge<WebContentPage>, Gfx::Shar
         });
 
     m_pending_screenshot = nullptr;
+}
+
+NonnullRefPtr<Core::Promise<LexicalPath>> ViewImplementation::take_svg_screenshot(ScreenshotType type, Optional<Gfx::IntRect> region, ScreenshotFormat format, Vector<Gfx::IntRect> clip)
+{
+    if (m_pending_svg_screenshot.has_value())
+        return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("An SVG screenshot request is already in progress"));
+
+    Vector<Gfx::IntRect> selection;
+    if (format == ScreenshotFormat::MHTML && type == ScreenshotType::Visible) {
+        auto viewport = Gfx::IntRect { {}, viewport_size().to_type<int>() };
+        auto bounds = region.has_value() ? region->intersected(viewport) : viewport;
+        if (clip.is_empty() && !bounds.is_empty())
+            selection.append(bounds);
+        for (auto rect : clip) {
+            rect.intersect(bounds);
+            if (!rect.is_empty())
+                selection.append(rect);
+        }
+        if (selection.is_empty())
+            return Core::Promise<LexicalPath>::rejected(Error::from_string_literal("The archive selection is outside the viewport"));
+    }
+
+    auto promise = Core::Promise<LexicalPath>::construct();
+    m_pending_svg_screenshot = PendingSVGScreenshot {
+        .promise = promise,
+        .type = type,
+        .region = region,
+        .context_id = page().compositor_context_id(),
+        .format = format,
+        .clip = move(clip),
+    };
+    // Security: Ask WebContent only to prepare/commit the display list and report the full-page rect.
+    // The SVG itself is fetched directly from Compositor over the trusted Presentation channel once ready,
+    // so untrusted WebContent can neither exfiltrate cross-origin OOPIF content nor forge active SVG files.
+    page().async_prepare_svg_screenshot(type == ScreenshotType::Full, format == ScreenshotFormat::MHTML, move(selection));
+    return promise;
+}
+
+void ViewImplementation::take_and_save_svg_screenshot(ScreenshotType type, Optional<Gfx::IntRect> region, ScreenshotFormat format, Vector<Gfx::IntRect> clip)
+{
+    report_saved_screenshot(*take_svg_screenshot(type, region, format, move(clip)));
+}
+
+void ViewImplementation::did_prepare_svg_screenshot(Badge<WebContentPage>, Optional<Gfx::IntRect> const& document_rect, Optional<Core::AnonymousBuffer> document_html)
+{
+    if (!m_pending_svg_screenshot.has_value()) {
+        page().client().did_misbehave("did_prepare_svg_screenshot"sv, "no SVG screenshot was requested"sv);
+        return;
+    }
+
+    auto pending = m_pending_svg_screenshot.release_value();
+
+    static constexpr int MAXIMUM_SVG_CAPTURE_DIMENSION = 65536;
+    Gfx::IntRect capture_rect;
+    if (pending.type == ScreenshotType::Full) {
+        if (!document_rect.has_value() || document_rect->is_empty()) {
+            pending.promise->reject(Error::from_string_literal("Failed to prepare full-page SVG screenshot"));
+            return;
+        }
+        // Security: Clamp untrusted full-page dimensions reported by WebContent before passing to Compositor.
+        capture_rect = Gfx::IntRect {
+            document_rect->x(),
+            document_rect->y(),
+            min(document_rect->width(), MAXIMUM_SVG_CAPTURE_DIMENSION),
+            min(document_rect->height(), MAXIMUM_SVG_CAPTURE_DIMENSION),
+        };
+    } else {
+        // Security: For visible/region captures, compute bounds from the browser's own trusted viewport size.
+        auto viewport_rect = Gfx::IntRect { {}, viewport_size().to_type<int>() };
+        capture_rect = pending.region.has_value() ? pending.region->intersected(viewport_rect) : viewport_rect;
+    }
+
+    if (capture_rect.is_empty()) {
+        pending.promise->reject(Error::from_string_literal("Failed to take an SVG screenshot"));
+        return;
+    }
+
+    if (pending.format == ScreenshotFormat::MHTML && pending.type == ScreenshotType::Visible) {
+        take_frame_snapshot([promise = pending.promise, clip = move(pending.clip), capture_rect, document_html = move(document_html)](auto snapshot) {
+            write_selection_archive(snapshot, capture_rect, clip, document_html)
+                ->when_resolved([promise](auto const& path) { promise->resolve(path); })
+                .when_rejected([promise](auto& error) { promise->reject(move(error)); });
+        });
+        return;
+    }
+
+    // Include browser zoom level so exported SVG width/height/viewBox match CSS pixels at any zoom level.
+    double effective_scale = clamp(device_pixel_ratio() * zoom_level(), 0.1, 16.0);
+    Application::the().take_svg_screenshot(pending.context_id, capture_rect, effective_scale, pending.type == ScreenshotType::Full, [promise = pending.promise, format = pending.format, clip = move(pending.clip), capture_rect, effective_scale, document_html = move(document_html)](Optional<Core::AnonymousBuffer> svg_data) {
+        write_svg_screenshot(svg_data, format, clip, capture_rect, effective_scale, document_html)
+            ->when_resolved([promise](auto const& path) {
+                promise->resolve(path);
+            })
+            .when_rejected([promise](auto& error) {
+                promise->reject(move(error));
+            });
+    });
 }
 
 NonnullRefPtr<Core::Promise<String>> ViewImplementation::request_internal_page_info(PageInfoType type)
@@ -6261,7 +6608,7 @@ void ViewImplementation::prepare_inspect_element(Gfx::IntPoint content_position)
 
     auto request_id = m_next_node_hit_test_request_id++;
     m_inspect_element_hit_test_request_id = request_id;
-    page().async_get_node_id_at_position(request_id, { content_position.x(), content_position.y() });
+    page().async_get_node_id_at_position(request_id, { content_position.x(), content_position.y() }, false);
 }
 
 void ViewImplementation::did_request_page_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id)
@@ -6333,13 +6680,21 @@ void ViewImplementation::download_url(URL::URL const& url, PromptForPath prompt_
     if (image_mime_type.has_value())
         suggested_filename = image_filename_with_extension(move(suggested_filename), *image_mime_type);
 
+    // Single-item downloads go through the download manager pipeline (queue, naming and transfer) and land
+    // in the downloads folder without the pipeline dialog. The direct transport below remains for the cases
+    // the manager cannot take (non-HTTP(S) URLs, an unavailable source tab, a full queue).
+    auto source_view_id = view_id();
     if (prompt_for_path == PromptForPath::No) {
+        if (Application::the().enqueue_managed_download(source_view_id, url, suggested_filename, {}))
+            return;
         if (auto download_path = Application::the().default_path_for_downloaded_file(suggested_filename); !download_path.is_error())
             Application::the().file_downloader().download_file(is_private(), url, download_path.release_value(), FileDownloader::MayReplaceDestination::No);
         return;
     }
 
-    Application::the().path_for_downloaded_file(suggested_filename)->when_resolved([is_private = is_private(), url](auto const& download_path) {
+    Application::the().path_for_downloaded_file(suggested_filename)->when_resolved([is_private = is_private(), source_view_id, url, suggested_filename](auto const& download_path) {
+        if (Application::the().enqueue_managed_download(source_view_id, url, suggested_filename, download_path))
+            return;
         // NB: A file at a path the user chose was there when the user chose to replace it, as saving asks before replacing.
         auto may_replace_destination = FileSystem::exists(download_path.string())
             ? FileDownloader::MayReplaceDestination::Yes
@@ -6386,6 +6741,19 @@ u64 ViewImplementation::add_navigation_listener(NavigationListener listener)
 void ViewImplementation::remove_navigation_listener(u64 listener_id)
 {
     m_navigation_listeners.remove(listener_id);
+}
+
+u64 ViewImplementation::add_close_listener(Function<void()> listener)
+{
+    VERIFY(!m_close_listeners_notified);
+    auto id = m_next_close_listener_id++;
+    m_close_listeners.set(id, move(listener));
+    return id;
+}
+
+void ViewImplementation::remove_close_listener(u64 listener_id)
+{
+    m_close_listeners.remove(listener_id);
 }
 
 void ViewImplementation::request_close()

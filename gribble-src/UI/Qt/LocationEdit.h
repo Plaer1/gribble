@@ -9,9 +9,12 @@
 
 #include <AK/Function.h>
 #include <AK/kmalloc.h>
+#include <LibWebView/Autocomplete.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Omnibox.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SessionIds.h>
 
 #include <QPointer>
 #include <QString>
@@ -32,6 +35,7 @@ namespace Ladybird {
 
 class Autocomplete;
 class InUseChip;
+class SiteCustomizationsButton;
 
 class LocationEdit final
     : public NativeTextEditingLineEdit
@@ -41,8 +45,11 @@ class LocationEdit final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
+    LocationEdit(QWidget*, WebView::IsPrivate, Optional<WebView::SessionWindowId> = {}, Optional<WebView::SessionTabId> = {});
+    // A test seam: the same field with the suggestions it asks handed to it.
     LocationEdit(QWidget*, WebView::Settings&, NonnullOwnPtr<WebView::OmniboxSuggestionProvider>);
 
+    void set_local_suggestion_context(Optional<WebView::SessionWindowId>, Optional<WebView::SessionTabId>);
     void set_trailing_action(QAction*);
     // The star pops as the page is bookmarked, and its fill fades as the bookmark is removed. It moves only for a change
     // the user makes, rather than as another page is shown, so such a change is made through here.
@@ -56,7 +63,6 @@ public:
     // The bookmark star and the translate button look pressed while the given popover or menu is open.
     void follow_bookmark_popover(QWidget&);
     void follow_translation_menu(QWidget&);
-    void set_zoom_action(QAction*);
     // The translate button stands in the field, before the bookmark star, while the page can be translated.
     void set_translate_action(QAction*);
     QWidget& translate_button() const;
@@ -71,10 +77,14 @@ public:
     void set_url_is_hidden(bool);
     // While idle, a website's address shows only up to its host, as where the field is narrow, in the sidebar.
     void set_shows_host_only(bool);
+    // A window-owned control can sit inside the address field without becoming a child of this per-tab widget.
+    void set_embedded_leading_control(QWidget*, bool enabled);
     // While a host is set, the suggestions are listed in it instead of in a popup below the field.
     void set_suggestions_host(QWidget*);
+    void set_suggestions_maximum_height(int);
     bool is_editing_location() const { return m_is_editing_location; }
     void show_autocomplete();
+    void submit_query(String);
     void park_editing_session();
     bool has_parked_editing_session() const { return m_parked_editing_session.has_value(); }
     // Shows the focus ring of a focused field at once, rather than fading it in, as the focus moves to it from another
@@ -83,19 +93,22 @@ public:
 
     // Asks for the site settings of the page whose address is shown.
     Function<void()> on_site_settings_requested;
-    // Asks for the page's zoom controls, shown when the zoom level in the field is clicked.
-    Function<void()> on_zoom_requested;
+    Function<void()> on_force_dark_requested;
+    Function<void()> on_content_blocking_requested;
     // Asks for the page's translation menu, shown when the translate button is clicked.
     Function<void()> on_translate_requested;
     QWidget& trailing_action_button() const;
     QWidget& site_settings_button() const;
-    Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind)> on_navigation;
+    Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>)> on_navigation;
+    Function<void(WebView::LocalTabSuggestionTarget const&)> on_local_tab_suggestion_activated;
+    Function<void()> on_local_scope_submitted_without_result;
 
 signals:
     void focus_return_requested();
     void editing_location_changed();
 
 private:
+    LocationEdit(QWidget*, WebView::Settings&, WebView::IsPrivate, NonnullOwnPtr<WebView::OmniboxSuggestionProvider>);
     virtual void changeEvent(QEvent* event) override;
     virtual bool event(QEvent* event) override;
     virtual bool eventFilter(QObject* watched, QEvent* event) override;
@@ -109,19 +122,20 @@ private:
     virtual QSize sizeHint() const override;
     virtual QSize minimumSizeHint() const override;
 
+    virtual void appearance_changed() override;
     virtual void search_engine_settings_changed() override;
 
-    void show_full_url_preserving_display_selection();
+    void show_full_url_preserving_display_selection(qreal click_x);
     int serialized_url_position_for_display_position(int) const;
     void update_text_margins();
     void fit_in_use_chips();
     int in_use_chips_width_beyond_icons() const;
     int trailing_text_margin() const;
     void update_trailing_item_positions();
+    void update_embedded_leading_control();
     void update_chrome_style();
     void update_location_icon();
     void update_editing_icon();
-    void update_zoom_indicator();
     void update_translate_button();
     void update_in_use_chip_icons();
     void update_focus_ring(qreal opacity);
@@ -139,10 +153,12 @@ private:
     QString display_url() const;
     void set_text_and_restart_editing(QString const& text);
 
-    WebView::Settings const& m_settings;
+    WebView::IsPrivate m_is_private;
     WebView::Omnibox m_omnibox;
     Autocomplete* m_autocomplete { nullptr };
     QToolButton* m_leading_icon_button { nullptr };
+    QPointer<QWidget> m_embedded_leading_control;
+    bool m_embedded_leading_control_enabled { false };
     bool m_shows_site_settings_button { false };
     bool m_shows_editing_icon { false };
     QPointer<QWidget> m_site_settings_popover;
@@ -154,9 +170,6 @@ private:
     QAction* m_translate_action { nullptr };
     QGraphicsOpacityEffect* m_translate_opacity { nullptr };
     QVariantAnimation* m_translate_pulse { nullptr };
-    QToolButton* m_zoom_indicator_button { nullptr };
-    QGraphicsOpacityEffect* m_zoom_indicator_opacity { nullptr };
-    QVariantAnimation* m_zoom_indicator_fade { nullptr };
     InUseChip* m_location_in_use_chip { nullptr };
     InUseChip* m_microphone_in_use_chip { nullptr };
     InUseChip* m_camera_in_use_chip { nullptr };
@@ -166,7 +179,6 @@ private:
     ByteBuffer m_editing_favicon_png;
     QVariantAnimation* m_focus_ring_animation { nullptr };
     QGraphicsEffect* m_focus_ring_effect { nullptr };
-    QAction* m_zoom_action { nullptr };
 
     Optional<URL::URL> m_url;
     bool m_url_is_hidden { false };

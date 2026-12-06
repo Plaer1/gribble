@@ -11,6 +11,8 @@ const byteFormatter = getByteFormatter(unit => {
 const browsingDataSettings = document.querySelector("#browsing-data-settings");
 const browsingDataSettingsClose = document.querySelector("#browsing-data-settings-close");
 const browsingDataSettingsDialog = document.querySelector("#browsing-data-settings-dialog");
+const browsingDataSettingsMaxDiskCacheSize = document.querySelector("#browsing-data-settings-max-disk-cache-size");
+const browsingDataSettingsMaxDiskCacheUnit = document.querySelector("#browsing-data-settings-max-disk-cache-unit");
 const browsingDataTotalSize = document.querySelector("#browsing-data-total-size");
 
 const clearBrowsingDataCachedFiles = document.querySelector("#clear-browsing-data-cached-files");
@@ -21,6 +23,7 @@ const clearBrowsingDataRemoveData = document.querySelector("#clear-browsing-data
 const clearBrowsingDataSiteData = document.querySelector("#clear-browsing-data-site-data");
 const clearBrowsingDataSiteDataSize = document.querySelector("#clear-browsing-data-site-data-size");
 const clearBrowsingDataTimeRange = document.querySelector("#clear-browsing-data-time-range");
+const clearBrowsingDataStatus = document.querySelector("#clear-browsing-data-status");
 
 const globalPrivacyControlToggle = document.querySelector("#global-privacy-control-toggle");
 
@@ -32,6 +35,16 @@ function loadSettings(settings) {
     if (Object.hasOwn(settings, "globalPrivacyControl")) {
         globalPrivacyControlToggle.checked = settings.globalPrivacyControl;
     }
+
+    if (Object.hasOwn(settings, "browsingData")) {
+        BROWSING_DATA = settings.browsingData;
+    }
+    const diskCache = settings.configVariableDefinitions?.find(variable => variable.name === "network.http_cache.maximum_size_mb");
+    if (diskCache && Number.isFinite(Number(diskCache.value))) {
+        BROWSING_DATA.diskCache = { maxSize: Number(diskCache.value) * MiB };
+        showBrowsingDataSettings();
+    }
+    estimateBrowsingDataSizes();
 }
 
 function updateBrowsingDataSizes(sizes) {
@@ -41,6 +54,14 @@ function updateBrowsingDataSizes(sizes) {
 
     clearBrowsingDataCachedFilesSize.innerText = ` (remove ${byteFormatter.formatBytes(sizes.cacheSizeSinceRequestedTime)})`;
     clearBrowsingDataSiteDataSize.innerText = ` (remove ${byteFormatter.formatBytes(sizes.siteDataSizeSinceRequestedTime)})`;
+}
+
+function formatDiskCacheSize(bytes) {
+    if (bytes >= GiB && bytes % GiB == 0) {
+        return { value: bytes / GiB, unit: "GiB" };
+    }
+
+    return { value: bytes / MiB, unit: "MiB" };
 }
 
 function computeTimeRange() {
@@ -69,6 +90,46 @@ function estimateBrowsingDataSizes() {
     });
 }
 
+function saveBrowsingDataSettings() {
+    browsingDataSettingsMaxDiskCacheSize.classList.remove("success");
+    browsingDataSettingsMaxDiskCacheSize.classList.remove("error");
+
+    if (
+        browsingDataSettingsMaxDiskCacheSize.value.length === 0 ||
+        !browsingDataSettingsMaxDiskCacheSize.checkValidity()
+    ) {
+        browsingDataSettingsMaxDiskCacheSize.classList.add("error");
+        return;
+    }
+
+    const maxSize = browsingDataSettingsMaxDiskCacheUnit.value === "MiB"
+        ? Number(browsingDataSettingsMaxDiskCacheSize.value)
+        : Number(browsingDataSettingsMaxDiskCacheSize.value) * 1024;
+    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+        browsingDataSettingsMaxDiskCacheSize.classList.add("error");
+        return;
+    }
+
+    BROWSING_DATA.diskCache = { maxSize: maxSize * MiB };
+    ladybird.sendMessage("setConfigVariable", {
+        name: "network.http_cache.maximum_size_mb",
+        value: maxSize,
+    });
+    browsingDataSettingsMaxDiskCacheSize.classList.add("success");
+
+    setTimeout(() => {
+        browsingDataSettingsMaxDiskCacheSize.classList.remove("success");
+    }, 1000);
+}
+
+function showBrowsingDataSettings() {
+    const maxDiskCacheSize = BROWSING_DATA.diskCache?.maxSize || 5 * GiB;
+
+    const { value, unit } = formatDiskCacheSize(maxDiskCacheSize);
+    browsingDataSettingsMaxDiskCacheSize.value = value;
+    browsingDataSettingsMaxDiskCacheUnit.value = unit;
+}
+
 registerDialogDeepLink({
     hash: "clearBrowsingData",
     tab: "privacy",
@@ -84,12 +145,20 @@ browsingDataSettingsClose.addEventListener("click", () => {
     browsingDataSettingsDialog.close();
 });
 
+browsingDataSettingsMaxDiskCacheSize.addEventListener("change", () => {
+    saveBrowsingDataSettings();
+});
+browsingDataSettingsMaxDiskCacheUnit.addEventListener("change", () => {
+    saveBrowsingDataSettings();
+});
+
 clearBrowsingDataTimeRange.addEventListener("change", () => {
     estimateBrowsingDataSizes();
 });
 
 function setRemoveDataEnabledState() {
     clearBrowsingDataRemoveData.disabled =
+        clearBrowsingDataPending ||
         !clearBrowsingDataCachedFiles.checked &&
         !clearBrowsingDataHistory.checked &&
         !clearBrowsingDataDownloadHistory.checked &&
@@ -102,6 +171,15 @@ clearBrowsingDataDownloadHistory.addEventListener("change", setRemoveDataEnabled
 clearBrowsingDataSiteData.addEventListener("change", setRemoveDataEnabledState);
 
 clearBrowsingDataRemoveData.addEventListener("click", () => {
+    if (clearBrowsingDataPending) {
+        return;
+    }
+
+    clearBrowsingDataPending = true;
+    clearBrowsingDataStatus.textContent = "Removing the selected data…";
+    clearBrowsingDataStatus.hidden = false;
+    setRemoveDataEnabledState();
+
     const since = computeTimeRange();
 
     ladybird.sendMessage("clearBrowsingData", {
@@ -111,8 +189,6 @@ clearBrowsingDataRemoveData.addEventListener("click", () => {
         downloadHistory: clearBrowsingDataDownloadHistory.checked,
         siteData: clearBrowsingDataSiteData.checked,
     });
-
-    browsingDataSettingsDialog.close();
 });
 
 // NB: The list is loaded only when the user asks for it, as the platform can ask the user before it gives the passkeys.
@@ -193,14 +269,17 @@ globalPrivacyControlToggle.addEventListener("change", () => {
     ladybird.sendMessage("setGlobalPrivacyControl", globalPrivacyControlToggle.checked);
 });
 
-document.addEventListener("WebUILoaded", estimateBrowsingDataSizes);
-
 document.addEventListener("WebUIMessage", event => {
     if (event.detail.name === "loadSettings") {
         loadSettings(event.detail.data);
     } else if (event.detail.name === "estimatedBrowsingDataSizes") {
         updateBrowsingDataSizes(event.detail.data);
     } else if (event.detail.name === "clearedBrowsingData") {
+        clearBrowsingDataPending = false;
+        clearBrowsingDataStatus.textContent = "";
+        clearBrowsingDataStatus.hidden = true;
+        setRemoveDataEnabledState();
+        browsingDataSettingsDialog.close();
         estimateBrowsingDataSizes();
     } else if (event.detail.name === "loadPasskeys") {
         updatePasskeys(event.detail.data);

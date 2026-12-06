@@ -4,6 +4,8 @@ set(TEST_SOURCES
     TestBitmapExport.cpp
     TestCanvas2DCommandPlayer.cpp
     TestCanvasSurfaceRegistry.cpp
+    TestSkiaSubmitDegrade.cpp
+    TestDisplayListPlayerSVG.cpp
     TestVideoFrameHolds.cpp
     TestVSyncScheduler.cpp
 )

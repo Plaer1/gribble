@@ -347,10 +347,15 @@ struct Harness {
 
 TEST_CASE(all_web_ui_pages_are_suggested)
 {
+    // This is the core WebUI registry. The native Qt dashboard owns about:newtab separately.
     static constexpr Array expected_urls {
         "about:about"sv,
         "about:certificate"sv,
+        "about:blocking"sv,
+        "about:customization"sv,
+        "about:identity"sv,
         "about:crashes"sv,
+        "about:devtools"sv,
         "about:licenses"sv,
         "about:newtab"sv,
         "about:settings"sv,
@@ -2201,4 +2206,31 @@ TEST_CASE(escape_closes_a_popup_that_shows_older_rows)
     EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::ClosedPopup);
     EXPECT(!harness.shown_popup.is_visible);
     EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::EndEditing);
+}
+
+TEST_CASE(local_tab_suggestions_activate_the_bound_session_target)
+{
+    Harness harness;
+    harness.begin_editing("tabs"sv);
+
+    WebView::LocalTabSuggestionTarget target {
+        .window_id = 12,
+        .tab_id = 34,
+        .tab_identity = { .tab_id = 34, .incarnation = "0123456789abcdef0123456789abcdef"_string },
+    };
+    Optional<WebView::LocalTabSuggestionTarget> activated_target;
+    harness.omnibox.on_local_tab_suggestion_activated = [&](auto const& activated) {
+        activated_target = activated;
+    };
+
+    auto suggestion = history_row("https://tabs.example/page"sv);
+    suggestion.source = WebView::AutocompleteSuggestionSource::Tab;
+    suggestion.local_tab_target = target;
+    harness.provider->deliver({ move(suggestion) });
+    harness.omnibox.suggestion_clicked(0);
+
+    EXPECT(activated_target.has_value());
+    if (activated_target.has_value())
+        EXPECT(*activated_target == target);
+    EXPECT(harness.commits.is_empty());
 }

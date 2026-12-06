@@ -725,6 +725,9 @@ void HTMLLinkElement::fetch_and_process_linked_modulepreload_resource()
 // https://html.spec.whatwg.org/multipage/links.html#link-type-prefetch:fetch-and-process-the-linked-resource-2
 void HTMLLinkElement::fetch_and_process_linked_prefetch_resource()
 {
+    if (document().page().content_blocking_protection_enabled(ContentBlocking::RequestProtection::DisablePrefetching, document().relevant_settings_object().top_level_creation_url))
+        return;
+
     // 1. If el's href attribute's value is the empty string, then return.
     if (attribute(AttributeNames::href).value_or({}).is_empty())
         return;
@@ -1651,10 +1654,18 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
         auto process_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) {
         });
 
-        // Check for failed favicon response
-        if (!Fetch::Infrastructure::is_ok_status(response->status()) || !response->body()) {
+        // Check for failed favicon response. Still consume an error response body:
+        // Fetch marks the request complete only after its response body reaches EOF.
+        if (!Fetch::Infrastructure::is_ok_status(response->status())) {
+            if (auto body = response->unsafe_response()->body()) {
+                auto discard_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
+                auto discard_end_of_body = GC::create_function(GC::Heap::the(), [] { });
+                (void)body->incrementally_read(realm, discard_chunk, discard_end_of_body, process_body_error, global);
+            }
             return;
         }
+        if (!response->body())
+            return;
 
         // 1. Use response's unsafe response as an icon as if it had been declared using the icon keyword.
         if (auto body = response->unsafe_response()->body())

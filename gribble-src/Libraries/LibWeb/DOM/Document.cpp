@@ -27,6 +27,7 @@
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/Heap.h>
+#include <LibGC/Root.h>
 #include <LibGC/HeapVector.h>
 #include <LibGC/RootHashMap.h>
 #include <LibGC/RootHashTable.h>
@@ -84,6 +85,7 @@
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
 #include <LibWeb/Crypto/Crypto.h>
+#include <LibWeb/Customization/DocumentScriptRuntime.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/AccessibilityTreeNode.h>
 #include <LibWeb/DOM/AdoptedStyleSheets.h>
@@ -590,6 +592,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     document->m_permissions_policy = initialization.permissions_policy;
     document->m_active_sandboxing_flag_set = initialization.sandboxing_flags;
     document->m_navigation_id = navigation_params.id;
+    document->m_customization_navigation_id = navigation_params.id.value_or(Utf16String::from_utf8(Crypto::generate_random_uuid()));
 
     // INTEROP: A document that a reload or a traversal populates has no navigation ID, and other engines give its load
     //          one for WebDriver BiDi.
@@ -600,6 +603,15 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     document->m_about_base_url = navigation_params.about_base_url;
     document->set_url(creation_url);
     document->set_id(initialization.document_id);
+
+    if (navigation_params.document_identity.has_value()) {
+        auto decoded_identity = Web::Identity::DocumentIdentityCodec::decode(*navigation_params.document_identity);
+        if (decoded_identity.is_error()) {
+            dbgln("Ignoring invalid browser-issued document identity: {}", decoded_identity.error());
+        } else {
+            document->set_document_identity(adopt_ref(*new Web::Identity::SharedDocumentIdentity(decoded_identity.release_value())));
+        }
+    }
 
     // AD-HOC: Record when the readiness becomes "loading" for PerformanceTiming's domLoading. The window is not yet
     //         associated with document, so relate the time to loadTimingInfo directly.
@@ -860,6 +872,142 @@ Document::~Document()
     Animations::RustFFI::animations_document_animations_destroy(m_animations);
 }
 
+void Document::start_customization_scripts()
+{
+    bool should_apply_user_styles = !m_customization_user_styles_initialized && is_html_document()
+        && !is_temporary_document_for_fragment_parsing() && !is_initial_about_blank()
+        && !has_been_destroyed() && is_fully_active();
+    if (should_apply_user_styles)
+        m_customization_user_styles_initialized = true;
+
+    if (m_customization_scripts_initialized || !is_html_document() || is_temporary_document_for_fragment_parsing() || is_initial_about_blank() || has_been_destroyed() || !is_fully_active()) {
+        if (should_apply_user_styles)
+            page().client().customization_apply_user_styles(*this);
+        return;
+    }
+
+    // Set this before consulting the client or running source: document.open() can reenter the parser
+    // and replace it while this call is on the stack.
+    m_customization_scripts_initialized = true;
+
+    auto wire_descriptors = page().client().document_script_descriptors_for_document(*this);
+    // Bind the exact browser navigation identity before reporting the successful style-sheet
+    // replacement. Styles still apply before the first author token and before any userscript.
+    if (should_apply_user_styles)
+        page().client().customization_apply_user_styles(*this);
+    if (wire_descriptors.is_empty())
+        return;
+
+    Vector<Web::Customization::DocumentScriptDescriptor> descriptors;
+    descriptors.ensure_capacity(wire_descriptors.size());
+    for (auto& wire_descriptor : wire_descriptors) {
+        Web::Customization::DocumentScriptRunStage stage;
+        switch (wire_descriptor.stage) {
+        case Web::Customization::WireDocumentScriptRunStage::Start:
+            stage = Web::Customization::DocumentScriptRunStage::Start;
+            break;
+        case Web::Customization::WireDocumentScriptRunStage::End:
+            stage = Web::Customization::DocumentScriptRunStage::End;
+            break;
+        case Web::Customization::WireDocumentScriptRunStage::Idle:
+            stage = Web::Customization::DocumentScriptRunStage::Idle;
+            break;
+        default:
+            dbgln("Ignoring invalid document customization snapshot stage");
+            return;
+        }
+        descriptors.append({
+            .installation_id = move(wire_descriptor.installation_id),
+            .revision = wire_descriptor.revision,
+            .source = move(wire_descriptor.source),
+            .patterns = move(wire_descriptor.patterns),
+            .stage = stage,
+            .order = wire_descriptor.order,
+            .gm = move(wire_descriptor.gm),
+            .needs_values = wire_descriptor.needs_values,
+            .values_snapshot_present = wire_descriptor.values_snapshot_present,
+            .values = move(wire_descriptor.values),
+        });
+    }
+
+    auto runtime = Web::Customization::DocumentScriptRuntime::create(*this, move(descriptors));
+    if (runtime.is_error()) {
+        dbgln("Ignoring invalid document customization snapshot: {}", runtime.error());
+        return;
+    }
+
+    m_customization_script_runtime = runtime.release_value();
+    run_customization_scripts(Web::Customization::DocumentScriptRunStage::Start);
+}
+
+void Document::run_customization_scripts(Web::Customization::DocumentScriptRunStage stage)
+{
+    if (!m_customization_script_runtime || has_been_destroyed() || !is_fully_active())
+        return;
+
+    auto runtime = GC::make_root(*m_customization_script_runtime);
+    auto result = runtime->run_stage(stage);
+    if (result.is_error())
+        dbgln("Document customization stage was not run: {}", result.error());
+
+    // Forward only bounded outcome codes. The browser correlates this diagnostic claim against
+    // the exact descriptor snapshot it issued for this page/document; it is never authorization.
+    if (result.is_error() || has_been_destroyed() || !is_fully_active())
+        return;
+    bool has_stage_diagnostic = false;
+    for (auto const& diagnostic : runtime->diagnostics()) {
+        if (diagnostic.stage == stage) {
+            has_stage_diagnostic = true;
+            break;
+        }
+    }
+    if (!has_stage_diagnostic)
+        return;
+    auto encoded = Web::Customization::serialize_document_script_execution_diagnostics(stage, runtime->diagnostics());
+    if (encoded.is_error())
+        return;
+    if (auto navigable = this->navigable())
+        page().client().report_document_script_execution_diagnostics(navigable->id(), m_customization_navigation_id, id(), encoded.release_value());
+}
+
+void Document::queue_customization_idle_stage()
+{
+    if (m_customization_idle_stage_queued || !m_customization_script_runtime || has_been_destroyed() || !is_fully_active() || !is_html_document())
+        return;
+
+    m_customization_idle_stage_queued = true;
+    auto generation = m_customization_lifecycle_generation;
+    HTML::queue_global_task(HTML::Task::Source::IdleTask, HTML::relevant_global_object(*this), GC::create_function(GC::Heap::the(), GC::captures(*this, generation), [](auto& document, auto& generation) {
+        if (document.m_customization_lifecycle_generation != generation)
+            return;
+        document.m_customization_idle_stage_queued = false;
+        if (document.has_been_destroyed() || !document.is_fully_active())
+            return;
+        document.run_customization_scripts(Web::Customization::DocumentScriptRunStage::Idle);
+    }),
+        HTML::Task::Priority::Idle);
+}
+
+void Document::detach_customization_scripts()
+{
+    ++m_customization_lifecycle_generation;
+    m_customization_idle_stage_queued = false;
+    m_customization_navigation_id = {};
+    if (!m_customization_script_runtime)
+        return;
+    auto runtime = GC::make_root(*m_customization_script_runtime);
+    runtime->detach();
+    m_customization_script_runtime = nullptr;
+}
+
+void Document::revoke_customization_installation(StringView installation_id, StringView installation_incarnation)
+{
+    if (m_customization_script_runtime) {
+        auto runtime = GC::make_root(*m_customization_script_runtime);
+        runtime->revoke_installation(installation_id, installation_incarnation);
+    }
+}
+
 void Document::create_style_computer()
 {
     m_style_computer = GC::Heap::the().allocate<CSS::StyleComputer>(*this);
@@ -1010,6 +1158,11 @@ bool Document::is_running_update_layout() const
 
 void Document::finalize()
 {
+    // Finalizers run before the GC sweeps/deallocates unmarked cells. Do GC-cell teardown here,
+    // never from the C++ destructor, whose peers may already have been swept.
+    detach_customization_scripts();
+    if (m_content_blocker_runtime)
+        m_content_blocker_runtime->detach();
     stop_compositor_animation_timers();
     cancel_active_refresh();
     if (m_layout_node_arena)
@@ -1192,13 +1345,21 @@ bool Document::content_blocking_enabled() const
 
 Utf16String const& Document::content_blocker_style_sheet()
 {
-    if (is_decoded_svg() || !content_blocking_enabled()) {
+    using ContentBlocking::RequestProtection;
+    auto const& site_url = relevant_settings_object().top_level_creation_url;
+    if (is_decoded_svg() || !content_blocking_enabled()
+        || page().content_blocking_protection_enabled(RequestProtection::DisableCosmetics, site_url)) {
         if (!m_content_blocker_style_sheet.has_value())
             m_content_blocker_style_sheet = Utf16String {};
         return m_content_blocker_style_sheet.value();
     }
 
     if (!m_content_blocker_style_sheet.has_value()) {
+        if (page().content_blocking_protection_enabled(RequestProtection::IgnoreGenericCosmetics, site_url)) {
+            m_content_blocker_style_sheet = ContentBlocker::the().cosmetic_style_sheet_for_url(fallback_base_url(), {}, {}, true);
+            return m_content_blocker_style_sheet.value();
+        }
+
         m_content_blocker_style_sheet_checked_classes.clear();
         m_content_blocker_style_sheet_checked_ids.clear();
 
@@ -1247,7 +1408,11 @@ bool Document::content_blocker_style_sheet_may_need_refresh_for_class_or_id(Utf1
     };
     auto has_new_token = (id && is_new_token(*id, m_content_blocker_style_sheet_checked_ids))
         || any_of(class_names, [&](auto const& class_name) { return is_new_token(class_name, m_content_blocker_style_sheet_checked_classes); });
-    if (!has_new_token || !content_blocking_enabled())
+    using ContentBlocking::RequestProtection;
+    auto const& site_url = relevant_settings_object().top_level_creation_url;
+    if (!has_new_token || !content_blocking_enabled()
+        || page().content_blocking_protection_enabled(RequestProtection::DisableCosmetics, site_url)
+        || page().content_blocking_protection_enabled(RequestProtection::IgnoreGenericCosmetics, site_url))
         return false;
 
     Vector<Utf16FlyString> classes_to_check;
@@ -5102,6 +5267,11 @@ void Document::update_readiness(HTML::DocumentReadyState readiness_value)
         }
     }
 
+    if (readiness_value == HTML::DocumentReadyState::Complete) {
+        if (auto local_navigable = navigable(); local_navigable && local_navigable->active_document().ptr() == this)
+            local_navigable->page().update_native_appearance_for(*local_navigable);
+    }
+
     // 4. Fire an event named readystatechange at document.
     dispatch_event(Event::create(
         HTML::EventNames::readystatechange,
@@ -6334,6 +6504,9 @@ void Document::destroy()
 
     // FIXME: 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
 
+    detach_customization_scripts();
+    if (m_content_blocker_runtime)
+        m_content_blocker_runtime->detach();
     // NB: Every way a page goes away ends up here: navigating, closing its tab, and discarding it. When the process
     //     lives on, nothing else would tell the heap that the page has just become garbage. Frames are left out, since
     //     they can come and go far more often than the cost of a collection is worth.
@@ -10435,7 +10608,7 @@ Optional<Painting::DisplayListRecording> Document::start_recording(Layout::Begun
     // https://drafts.csswg.org/css-color-adjust-1/#color-scheme-effect
     // On the root element, the used color scheme additionally must affect the surface color of the canvas, and the viewport’s scrollbars.
     if (navigable()->is_top_level_traversable()) {
-        auto canvas_background_color = this->canvas_background_color(read);
+        auto canvas_background_color = page().document_uses_window_backdrop(*this) ? Color::Transparent : this->canvas_background_color(read);
         surface_clear_color = canvas_background_color;
         page().client().page_did_change_background_color(canvas_background_color);
     }

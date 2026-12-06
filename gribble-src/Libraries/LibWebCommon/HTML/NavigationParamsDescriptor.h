@@ -54,7 +54,14 @@ struct NavigationResponseBodyHandle {
     Optional<u64> devtools_request_id;
 };
 
-using NavigationResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer>;
+// A browser-owned navigation response may be sniffed by the UI before its existing transfer lease is adopted by a
+// document host. The prefix is bounded separately and remains associated with the same underlying handle.
+struct BrowserOwnedNavigationResponseBodyHandle {
+    NavigationResponseBodyHandle handle;
+    ByteBuffer prefix;
+};
+
+using NavigationResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer, BrowserOwnedNavigationResponseBodyHandle>;
 
 struct NavigationResponseDescriptor {
     // https://fetch.spec.whatwg.org/#concept-response-url
@@ -170,6 +177,12 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseBodyHa
 
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder&);
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::BrowserOwnedNavigationResponseBodyHandle const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::BrowserOwnedNavigationResponseBodyHandle> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseDescriptor const&);

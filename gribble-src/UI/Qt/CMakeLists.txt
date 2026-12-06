@@ -19,23 +19,33 @@ add_library(ladybird_impl STATIC
     Autocomplete.cpp
     BookmarkDialog.cpp
     BookmarkStore.cpp
+    BookmarkStackImport.cpp
+    BookmarkStackPlan.cpp
     BookmarkPopover.cpp
     Bookmarks.cpp
     BookmarksBar.cpp
     BookmarksPage.cpp
     DownloadPresentation.cpp
+    DownloadCenterWindow.cpp
+    DownloadPickerDialog.cpp
     DownloadsPage.cpp
     BrowserWindow.cpp
+    BrowserCommandDispatcher.cpp
+    BuddyWidget.cpp
     ChromeStyle.cpp
+    WindowBackdrop.cpp
+    CloseFade.cpp
     CompositorLayersWindow.cpp
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
-    DevToolsBanner.cpp
+    DashboardMemoryDiagnostics.cpp
     ElidedLabel.cpp
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp
     FeedbackPopover.cpp
     FindInPageWidget.cpp
+    GestureInputFilter.cpp
+    GestureRecognizer.cpp
     HiddenPageSizing.cpp
     HistoryPage.cpp
     HubConnection.cpp
@@ -45,8 +55,10 @@ add_library(ladybird_impl STATIC
     LadybirdButton.cpp
     LocationEdit.cpp
     Menu.cpp
+    MagicBoxDialog.cpp
     NativeTextEditingLineEdit.cpp
     NativeWindowContainer.cpp
+    NewTabPage.cpp
     NotificationBar.cpp
     PageCard.cpp
     PerformanceMonitorWidget.cpp
@@ -57,19 +69,34 @@ add_library(ladybird_impl STATIC
     Popover.cpp
     ProcessManagerWindow.cpp
     RemoteDownloads.cpp
+    RadialHoldTimer.cpp
+    RadialMenuController.cpp
+    RadialMenuGeometry.cpp
+    RadialMenuStructure.cpp
+    RadialMenuWidget.cpp
     RemoteView.cpp
+    RemoteDownloadCenter.cpp
     ReportReview.cpp
     ScreenshotSelectionOverlay.cpp
     ScreenshotViewer.cpp
-    SessionHistorySnapshotStorage.cpp
     SessionStore.cpp
     SelectDropdown.cpp
+    SiteCustomizationsButton.cpp
+    SiteCustomizationsPopover.cpp
+    ContentBlockingPopover.cpp
+    ForceDarkPopover.cpp
     SiteSettingsPopover.cpp
     StringUtils.cpp
     SuggestionProvider.cpp
     SystemAppearance.cpp
     Tab.cpp
     TabBar.cpp
+    TileHost.cpp
+    TabStackDragIntent.cpp
+    TabStackStrip.cpp
+    TabStripView.cpp
+    TabStripAddressEditor.cpp
+    TabWindowDragRegistry.cpp
     Theme.cpp
     VersionPage.cpp
     WebCompatReportReview.cpp
@@ -88,7 +115,7 @@ if (NOT APPLE AND NOT WIN32 AND NOT ANDROID)
 endif()
 
 target_link_libraries(ladybird_impl PUBLIC Qt::Core Qt::Gui Qt::Widgets)
-target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibUnicode)
+target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibImageDecoders LibUnicode session_history_snapshot_storage)
 
 if (TARGET Qt6::Positioning)
     target_sources(ladybird_impl PRIVATE GeolocationProviderQt.cpp GeolocationProviderQt.h)
@@ -303,6 +330,10 @@ if (LINUX AND NOT BUILD_SHARED_LIBS AND NOT (ENABLE_ADDRESS_SANITIZER OR ENABLE_
 endif()
 
 create_ladybird_bundle(ladybird)
+
+if (BUILD_TESTING AND LINUX AND NOT BUILD_BROWSER_TESTS_ONLY)
+    include(BrowserWindowTabsTest.cmake)
+endif()
 
 if (WIN32)
     ladybird_windows_bin(ladybird MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird.manifest")

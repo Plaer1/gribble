@@ -32,13 +32,13 @@ get_number_of_processing_units() {
   ($number_of_processing_units)
 }
 
-get_top_dir() {
-    git rev-parse --show-toplevel
+get_source_dir() {
+    (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 }
 
 ensure_ladybird_source_dir() {
     if [ -z "$LADYBIRD_SOURCE_DIR" ] || [ ! -d "$LADYBIRD_SOURCE_DIR" ]; then
-        LADYBIRD_SOURCE_DIR="$(get_top_dir)"
+        LADYBIRD_SOURCE_DIR="$(get_source_dir)"
         export LADYBIRD_SOURCE_DIR
     fi
 }

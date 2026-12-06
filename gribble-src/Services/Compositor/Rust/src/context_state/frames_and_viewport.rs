@@ -315,6 +315,7 @@ impl ContextState {
             raster_scale: raster.raster_scale,
             presented_scroll_state_snapshot,
             scrollbars,
+            viewport_scroll_node_index: self.async_scroll_tree.viewport_scroll_node_index(),
             painted_at: now,
             overlays,
         }

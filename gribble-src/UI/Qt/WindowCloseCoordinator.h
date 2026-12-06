@@ -19,6 +19,7 @@ public:
     void cancel();
 
     bool is_running() const { return m_is_running; }
+    u64 generation() const { return m_generation; }
 
 private:
     void run_next_preflight();

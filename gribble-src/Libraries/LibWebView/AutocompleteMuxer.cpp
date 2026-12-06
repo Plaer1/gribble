@@ -246,7 +246,19 @@ Optional<size_t> index_of_suggestion_with_same_destination(AutocompleteSuggestio
     //               typed goes looks at the file system, so rows with the same text are looked for first. The muxer
     //               never gives two rows that go to the same place, so this is still the first that goes there.
     for (size_t index = 0; index < suggestions.size(); ++index) {
-        if (suggestions[index].source == needle.source && suggestions[index].text == needle.text)
+        auto const& candidate = suggestions[index];
+        if (candidate.local_tab_target.has_value() || needle.local_tab_target.has_value()) {
+            if (candidate.local_tab_target == needle.local_tab_target)
+                return index;
+            continue;
+        }
+        if (candidate.source == AutocompleteSuggestionSource::Search || needle.source == AutocompleteSuggestionSource::Search) {
+            if (candidate.search_target.has_value() != needle.search_target.has_value())
+                continue;
+            if (candidate.search_target.has_value() && (candidate.search_target->engine.id != needle.search_target->engine.id || candidate.search_target->engine.query_url != needle.search_target->engine.query_url))
+                continue;
+        }
+        if (candidate.source == needle.source && candidate.text == needle.text)
             return index;
     }
 
@@ -254,7 +266,19 @@ Optional<size_t> index_of_suggestion_with_same_destination(AutocompleteSuggestio
     if (!needle_destination.key.has_value())
         return {};
     for (size_t index = 0; index < suggestions.size(); ++index) {
-        if (suggestion_destinations_are_the_same(needle_destination, destination_of_suggestion(suggestions[index])))
+        auto const& candidate = suggestions[index];
+        if (candidate.local_tab_target.has_value() || needle.local_tab_target.has_value()) {
+            if (candidate.local_tab_target == needle.local_tab_target)
+                return index;
+            continue;
+        }
+        if (candidate.source == AutocompleteSuggestionSource::Search || needle.source == AutocompleteSuggestionSource::Search) {
+            if (candidate.search_target.has_value() != needle.search_target.has_value())
+                continue;
+            if (candidate.search_target.has_value() && (candidate.search_target->engine.id != needle.search_target->engine.id || candidate.search_target->engine.query_url != needle.search_target->engine.query_url))
+                continue;
+        }
+        if (suggestion_destinations_are_the_same(needle_destination, destination_of_suggestion(candidate)))
             return index;
     }
     return {};

@@ -52,6 +52,19 @@ install(TARGETS ladybird WebDriver
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
+if (WIN32)
+    # vcpkg and Qt already deploy DLLs and Qt platform plugins to this directory.
+    install(DIRECTORY "$<TARGET_FILE_DIR:ladybird>/"
+        DESTINATION ${ladybird_executable_install_dir}
+        COMPONENT ladybird_Runtime
+        FILES_MATCHING PATTERN "*.dll" PATTERN "qt.conf")
+    if (MSVC)
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION ${ladybird_executable_install_dir})
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_COMPONENT ladybird_Runtime)
+        include(InstallRequiredSystemLibraries)
+    endif()
+endif()
+
 install(TARGETS ${ladybird_helper_processes}
   EXPORT ladybirdTargets
   ${vcpkg_runtime_dependencies}
@@ -59,6 +72,15 @@ install(TARGETS ${ladybird_helper_processes}
     COMPONENT ladybird_Runtime
     DESTINATION ${ladybird_helper_install_dir}
 )
+
+# Explicit opt-in Linux developer controller. It uses the installed WebDriver and never starts unless invoked.
+if (LINUX)
+  install(PROGRAMS "${LADYBIRD_SOURCE_DIR}/Meta/gribble-dev.py"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/gribble"
+    RENAME gribble-dev.py
+    COMPONENT ladybird_Runtime
+  )
+endif()
 
 include("${LADYBIRD_SOURCE_DIR}/Meta/CMake/get_linked_lagom_libraries.cmake")
 foreach (application IN LISTS ladybird_applications)
@@ -360,8 +382,9 @@ endif()
 # copies in /usr that point at the installed command.
 if (ENABLE_INSTALL_FREEDESKTOP_FILES)
     install(FILES
-        "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.svg"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
+        "${LADYBIRD_SOURCE_DIR}/UI/Icons/gribble.png"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/512x512/apps"
+        RENAME org.ladybird.Ladybird.png
         COMPONENT ladybird_Freedesktop
     )
     install(FILES
@@ -410,8 +433,9 @@ if (LINUX)
         COMPONENT ladybird_SystemIntegration
         EXCLUDE_FROM_ALL
     )
-    install(FILES "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.svg"
-        DESTINATION /usr/share/icons/hicolor/scalable/apps
+    install(FILES "${LADYBIRD_SOURCE_DIR}/UI/Icons/gribble.png"
+        DESTINATION /usr/share/icons/hicolor/512x512/apps
+        RENAME org.ladybird.Ladybird.png
         COMPONENT ladybird_SystemIntegration
         EXCLUDE_FROM_ALL
     )

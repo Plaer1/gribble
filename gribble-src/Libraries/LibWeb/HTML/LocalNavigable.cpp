@@ -116,6 +116,8 @@
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicyEnforcement.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
@@ -612,6 +614,7 @@ void LocalNavigable::inherit_page_state_from(LocalNavigable const& parent)
     m_force_dark_enabled = parent.m_force_dark_enabled;
     m_force_dark_foreground_threshold = parent.m_force_dark_foreground_threshold;
     m_force_dark_background_threshold = parent.m_force_dark_background_threshold;
+    m_native_appearance_theme = parent.m_native_appearance_theme;
     m_should_show_caret_hit_test_debug_overlay = parent.m_should_show_caret_hit_test_debug_overlay;
 
     if (!m_is_svg_page && has_compositor_context() && parent.has_compositor_context())
@@ -1070,6 +1073,13 @@ HostedNavigableState LocalNavigable::hosted_state() const
 {
     VERIFY(m_active_document);
     return {
+        .skinned_top_level_document_id = is_top_level_traversable() && m_active_document->applied_light_skin().has_value()
+            ? Optional<CrossProcessId> { m_active_document->id() }
+            : Optional<CrossProcessId> {},
+        .site_skin_light = m_active_document->applied_light_skin().value_or(false),
+        .window_backdrop_document_id = is_top_level_traversable() && page().document_uses_window_backdrop(*m_active_document)
+            ? Optional<CrossProcessId> { m_active_document->id() }
+            : Optional<CrossProcessId> {},
         .active_document_is_fully_active = m_active_document->is_fully_active(),
         .is_closing = m_closing,
         .container = container_state(),
@@ -1134,6 +1144,7 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
     if (document)
         document->set_navigable(this);
     update_force_dark_for_active_document();
+    page().update_native_appearance_for(*this);
     set_needs_to_record_display_list();
 
     VERIFY(m_active_session_history_entry);
@@ -1303,7 +1314,7 @@ Optional<LocalNavigable::NavigationParkedForPopulation> LocalNavigable::take_nav
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab activate_tab, Optional<TokenizedFeature::Map const&> window_features)
+LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab activate_tab, Optional<TokenizedFeature::Map const&> window_features, Optional<URL::URL> popup_target_url, StringView popup_method)
 {
     // 1. Let chosen be null.
     GC::Ptr<Navigable> chosen;
@@ -1363,6 +1374,18 @@ LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View nam
         else if (has_flag(sandboxing_flag_set, SandboxingFlagSet::SandboxedAuxiliaryNavigation)) {
             // FIXME: The user agent may report to a developer console that a popup has been blocked.
             dbgln("Pop-up blocked!");
+        }
+
+        // This is intentionally limited to concrete HTTP(S) source/target URLs supplied by window.open().
+        // The decision is made after confirming there is no existing named target, and before
+        // requesting a new WebView from the browser process.
+        else if (popup_target_url.has_value()
+            && popup_target_url->scheme().is_one_of("http"sv, "https"sv)
+            && active_document_url().has_value()
+            && active_document_url()->scheme().is_one_of("http"sv, "https"sv)
+            && page().content_blocking_enabled_for_url(active_document_top_level_creation_url())
+            && ContentBlocker::the().matches_static_filter(*popup_target_url, *active_document_url(), ContentBlocker::ResourceType::Popup, popup_method)) {
+            // A blocked window.open returns null because no target navigable was chosen.
         }
 
         // --> If the user agent has been configured such that in this instance it will create a new top-level traversable
@@ -5121,6 +5144,9 @@ void LocalNavigable::set_should_show_line_box_borders(bool value)
 
 void LocalNavigable::set_force_dark_settings(bool enabled, HashMap<String, bool> per_host)
 {
+    // The legacy IPC is the compatibility fallback when the native appearance bundle is unavailable.
+    // Do not let a theme from a previous successful delivery override this fallback's legacy state.
+    set_native_appearance_theme({});
     m_force_dark_default = enabled;
     m_force_dark_per_host = move(per_host);
     update_force_dark_for_active_document();
@@ -5166,6 +5192,18 @@ void LocalNavigable::set_force_dark_thresholds(i32 foreground, i32 background)
 
     for (auto const& child_navigable : child_navigables())
         child_navigable->set_force_dark_thresholds(foreground, background);
+}
+
+void LocalNavigable::set_native_appearance_theme(Optional<NativeAppearancePaintTheme> theme)
+{
+    if (m_native_appearance_theme == theme)
+        return;
+
+    m_native_appearance_theme = move(theme);
+    set_needs_repaint();
+
+    for (auto const& child_navigable : child_navigables())
+        child_navigable->set_native_appearance_theme(m_native_appearance_theme);
 }
 
 void LocalNavigable::set_should_show_caret_hit_test_debug_overlay(bool value)
@@ -5324,7 +5362,10 @@ void LocalNavigable::commit_mismatched_visual_context_tree_for_testing()
 // screenshot path above all) can leave it behind; kept in the config so a change compares unequal.
 PaintConfig LocalNavigable::stamp_paint_config(PaintConfig paint_config) const
 {
-    paint_config.force_dark_enabled = force_dark_applies_to_active_document();
+    paint_config.native_appearance_theme = m_native_appearance_theme;
+    paint_config.force_dark_enabled = m_native_appearance_theme.has_value()
+        ? !active_document_opts_out_of_force_dark()
+        : force_dark_applies_to_active_document();
     paint_config.force_dark_foreground_threshold = m_force_dark_foreground_threshold;
     paint_config.force_dark_background_threshold = m_force_dark_background_threshold;
     paint_config.should_show_line_box_borders = m_should_show_line_box_borders;
@@ -5572,9 +5613,38 @@ void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintC
 void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
 {
     if (!has_compositor_context()) {
-        callback(Compositor::ScreenshotResult::Failed);
+        on_committed(nullptr);
         return;
     }
+
+    auto commit_and_notify = [paint_config, on_committed = move(on_committed)](LocalNavigable* self) mutable {
+        if (!self || self->has_been_destroyed() || !self->has_compositor_context()) {
+            on_committed(nullptr);
+            return;
+        }
+
+        // The compositor composes the display lists this process last published for the navigables of the subtree. A
+        // descendant that has not painted since it changed, such as one whose document has just loaded, would be missing
+        // from the screenshot, so paint it first as the rendering update would, after preparing the canvases.
+        // NB: The wait for the remote descendants lets tasks run, and one can change the document after the layout that
+        //     the screenshot was asked for with, so it's laid out again before it's painted.
+        if (auto document = self->active_document())
+            document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+        self->page().prepare_canvas_contexts_for_compositing();
+        auto navigables = self->hosted_inclusive_descendant_navigables();
+        for (auto& navigable : navigables.in_reverse()) {
+            if (navigable.ptr() != self)
+                navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
+        }
+
+        if (!self->commit_frame(paint_config)) {
+            on_committed(nullptr);
+            return;
+        }
+        // The screenshot is of what the compositor composes, so every frame committed before it is presented first.
+        main_thread_event_loop().take_committed_frames_in();
+        on_committed(self);
+    };
 
     // The compositor composes the display lists that the processes hosting the subtree's remote descendants last
     // published as well, so it has those processes paint their documents first, as this process does its own below.

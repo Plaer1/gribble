@@ -32,6 +32,7 @@
 #include <effects/SkDashPathEffect.h>
 #include <effects/SkGradient.h>
 #include <effects/SkImageFilters.h>
+#include <gpu/ganesh/SkImageGanesh.h>
 
 // NB: GPU canvases share the compositor's Skia context.
 struct Gfx::DecodedImageFrameRasterizerData final : public Gfx::RasterizerData {

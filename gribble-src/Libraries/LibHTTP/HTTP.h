@@ -13,6 +13,21 @@
 
 namespace HTTP {
 
+enum class ResponseHeaderLineKind {
+    Empty,
+    Status,
+    Header,
+};
+
+struct ResponseHeaderLine {
+    ResponseHeaderLineKind kind;
+    // Status lines expose the HTTP version and reason. Header lines expose the field name and value.
+    StringView first;
+    StringView second;
+};
+
+ResponseHeaderLine parse_response_header_line(StringView);
+
 // https://fetch.spec.whatwg.org/#http-tab-or-space
 // An HTTP tab or space is U+0009 TAB or U+0020 SPACE.
 constexpr inline auto HTTP_TAB_OR_SPACE = "\t "sv;

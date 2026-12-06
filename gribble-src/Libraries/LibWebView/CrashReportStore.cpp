@@ -20,6 +20,10 @@
 #include <LibCore/Process.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
+#if defined(AK_OS_LINUX)
+#    include <LibWebView/Application.h>
+#endif
+#include <LibFileSystem/FileSystem.h>
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/ProcessManager.h>

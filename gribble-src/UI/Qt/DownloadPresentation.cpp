@@ -12,8 +12,6 @@
 
 namespace Ladybird {
 
-static constexpr auto max_visible_downloads_in_popover = 5uz;
-
 static String download_count_text(u64 count, StringView singular, StringView plural)
 {
     return MUST(String::formatted("{} {}", count, count == 1 ? singular : plural));
@@ -131,12 +129,12 @@ String download_status_text(WebView::FileDownloader::Download const& download)
     VERIFY_NOT_REACHED();
 }
 
-Vector<WebView::FileDownloader::Download const*> recent_downloads_for_popover(ReadonlySpan<WebView::FileDownloader::Download> downloads)
+Vector<WebView::FileDownloader::Download const*> recent_downloads_for_popover(ReadonlySpan<WebView::FileDownloader::Download> downloads, size_t limit)
 {
     Vector<WebView::FileDownloader::Download const*> visible_downloads;
-    visible_downloads.ensure_capacity(AK::min(downloads.size(), max_visible_downloads_in_popover));
+    visible_downloads.ensure_capacity(AK::min(downloads.size(), limit));
 
-    for (size_t i = downloads.size(); i > 0 && visible_downloads.size() < max_visible_downloads_in_popover; --i)
+    for (size_t i = downloads.size(); i > 0 && visible_downloads.size() < limit; --i)
         visible_downloads.append(&downloads[i - 1]);
 
     return visible_downloads;
@@ -145,7 +143,6 @@ Vector<WebView::FileDownloader::Download const*> recent_downloads_for_popover(Re
 DownloadsButtonState downloads_button_state(ReadonlySpan<WebView::FileDownloader::Download> downloads)
 {
     DownloadsButtonState state;
-    state.has_downloads = !downloads.is_empty();
 
     size_t unknown_active_download_count = 0;
     double known_downloaded_size = 0.0;

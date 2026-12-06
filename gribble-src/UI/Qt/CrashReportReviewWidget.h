@@ -45,6 +45,7 @@ public:
     void show_failure(WebView::ReportSubmission::Failure, String const& reason);
 
     Function<void()> on_exit;
+    Function<void(URL::URL const&)> on_open_issue_draft;
     // The report was sent, declined or cannot be sent, so the screen around the review no longer needs to ask.
     Function<void()> on_answered;
     Function<void(bool)> on_report_text_visibility_change;
@@ -54,9 +55,7 @@ protected:
     virtual bool focusNextPrevChild(bool next) override;
 
 private:
-    void send();
-    void start_sending();
-    void show_already_sending();
+    void open_issue_draft();
     void update_chrome_style();
     void show_page(QWidget&);
     void show_report_text();

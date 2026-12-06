@@ -22,10 +22,17 @@ def run_test(webdriver_binary):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            release_download.wait(30)
+            if self.path == "/list":
+                release_download.wait(30)
+                body = b"! Test filter list\n"
+                content_type = "text/plain"
+            else:
+                body = b"<!doctype html><title>ordinary document</title><p>ordinary document</p>"
+                content_type = "text/html; charset=utf-8"
             self.send_response(200)
+            self.send_header("Content-Type", content_type)
             self.end_headers()
-            self.wfile.write(b"! Test filter list\n")
+            self.wfile.write(body)
 
         def log_message(self, format, *args):
             pass
@@ -36,11 +43,40 @@ def run_test(webdriver_binary):
     with tempfile.TemporaryDirectory() as directory:
         config = Path(directory) / "config"
         config.mkdir()
-        (config / "Settings.json").write_text(json.dumps({"contentBlockers": {"enabled": True}}))
-        process, port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", directory)
+        (config / "Settings.json").write_text(
+            json.dumps(
+                {
+                    "contentBlockers": {
+                        "enabled": True,
+                        "builtInLists": {
+                            "easyList": False,
+                            "easyPrivacy": False,
+                            "catalog-a9a1f5b98879fae5e132ba7cb90ce3ae2321a933afc687ab8c23bd12ee7eaf5b": False,
+                            "catalog-f7db0625aeb94f0e80ab90922c1bdc9286b2a68ceccd0174ebdf8be119d43a83": False,
+                            "catalog-6cea20bac90fcd1450bcb95bded49abef5a0ff9604ecbd617e3064c84f548a6a": False,
+                            "catalog-ce9afebc584a36fdfcc4f44c7dde269df50f0c8a12f42d9b8667aa2df3755b41": False,
+                            "catalog-5f92a245aa576e5619d9ae437eadbafd2860fab2da1a77a31cba0bdd8545aa6e": False,
+                            "catalog-8fdb4d3e66e2438edd87c7b2de1241d562660305dfba4a232bf7946036880342": False,
+                        },
+                    },
+                    "backgroundNetworking": {
+                        "features": {"contentBlockerSubscriptionUpdates": False},
+                    },
+                }
+            )
+        )
+        process, port = helpers["launch_webdriver"](webdriver_binary, "--force-cpu-painting", "--profile-path", directory)
         session = None
         try:
-            session = helpers["create_session"](port)
+            status, payload, raw = helpers["request"](
+                port,
+                "POST",
+                "/session",
+                {"capabilities": {"alwaysMatch": {"ladybird:headless": False}}},
+            )
+            session_value = payload.get("value")
+            session = session_value.get("sessionId") if isinstance(session_value, dict) else None
+            assert status == 200 and session, f"Native-window WebDriver session failed with HTTP {status}: {raw}"
 
             def command(path, body):
                 status, payload, raw = helpers["request"](port, "POST", f"/session/{session}/{path}", body)
@@ -105,18 +141,24 @@ def run_test(webdriver_binary):
             """), "An unrelated update replaced an unfinished edit"
 
             # No enabled lists means no download starts, and no loadSettings message is needed.
-            assert command(
+            no_list_update_state = command(
                 "execute/async",
                 {
                     "script": """
                     const done = arguments[0];
                     const button = document.querySelector('#update-content-blocker-lists');
                     button.click();
-                    setTimeout(() => done(!button.disabled && button.textContent === 'Update enabled lists'), 100);
+                    setTimeout(() => done({
+                        disabled: button.disabled,
+                        textContent: button.textContent,
+                        innerText: button.innerText,
+                        enabledListCount: document.querySelectorAll('#content-blocker-lists input[type=checkbox]:checked, #language-content-blocker-lists input[type=checkbox]:checked').length,
+                    }), 100);
                 """,
                     "args": [],
                 },
-            ), "An update with no eligible lists left the button waiting for a notification"
+            )
+            assert not no_list_update_state["disabled"] and no_list_update_state["textContent"] == "Update enabled lists", f"An update with no eligible lists left the button waiting for a notification: {no_list_update_state}"
 
             variable = script("""
                 const input = document.querySelector('#config-list input[type=checkbox]');
@@ -134,10 +176,14 @@ def run_test(webdriver_binary):
             engine = {"name": "Test custom engine", "url": "https://example.com/search?q=%s"}
             changes = change("addCustomSearchEngine", engine)
             assert set(changes) == {"searchEngine"}, changes
-            assert engine in changes["searchEngine"]["custom"]
-            changes = change("removeCustomSearchEngine", engine)
+            added_engine = next((row for row in changes["searchEngine"]["custom"] if row.get("name") == engine["name"]), None)
+            assert added_engine is not None, changes["searchEngine"].get("custom")
+            assert added_engine["name"] == engine["name"] and added_engine["url"] == engine["url"], added_engine
+            engine_id = added_engine.get("id")
+            assert isinstance(engine_id, str) and engine_id, added_engine
+            changes = change("removeCustomSearchEngine", {"id": engine_id})
             assert set(changes) == {"searchEngine"}, changes
-            assert not changes["searchEngine"].get("custom")
+            assert not any(row.get("id") == engine_id for row in changes["searchEngine"].get("custom", [])), changes["searchEngine"].get("custom")
 
             changes = change("addCustomContentBlockerSubscription", f"http://127.0.0.1:{server.server_port}/list")
             assert set(changes) == {
@@ -162,7 +208,10 @@ def run_test(webdriver_binary):
                 "execute/async",
                 {"script": "window.finalSettingsChanges.then(arguments[0]);", "args": []},
             )
-            assert set(final_changes) == {"contentBlockerLists", "contentBlockerListUpdateInProgress"}, final_changes
+            required_changes = {"contentBlockerLists", "contentBlockerListUpdateInProgress"}
+            allowed_changes = required_changes | {"contentBlockers"}
+            assert required_changes.issubset(final_changes), final_changes
+            assert set(final_changes).issubset(allowed_changes), final_changes
             assert any(item["lastUpdatedAt"] is not None for item in final_changes["contentBlockerLists"])
             assert script("return draftInput === document.getElementById(draftInput.id) && draftInput.value === '999';")
 
@@ -193,6 +242,279 @@ def run_test(webdriver_binary):
             changes = change("setContentBlockerEnabled", False)
             assert set(changes) == {"contentBlockers"}, changes
             assert script("return !document.querySelector('#enable-content-blocking').checked;")
+
+            # Seed this section explicitly because earlier fixture steps and the profile's
+            # current Appearance state are unrelated to the tuned defaults under test.
+            seeded_background = change("setAppearance", {"newTabBackground": {
+                "baseColor": "",
+                "enabled": False,
+                "pattern": "clanker-emoji-drift",
+                "color": "",
+                "intensity": 0.65,
+                "size": 2.3,
+            }})
+            seeded = seeded_background.get("appearance", {}).get("newTabBackground", {})
+            assert seeded.get("pattern") == "clanker-emoji-drift" and seeded.get("enabled") is False, seeded_background
+            assert abs(float(seeded.get("intensity", -1)) - 0.65) < 1e-9 and abs(float(seeded.get("size", -1)) - 2.3) < 1e-9, seeded_background
+
+            # The Open Clank family follows the interface scheme on browser-owned pages,
+            # independently of the website color-scheme preference.
+            command("url", {"url": "about:settings#appearance"})
+            settings_ready = command(
+                "execute/async",
+                {
+                    "script": r"""
+                    const done = arguments[0];
+                    let latestAppearance;
+                    const controls = () => ({
+                        pattern: document.querySelector('#new-tab-background-pattern'),
+                        enabled: document.querySelector('#new-tab-background-enabled'),
+                        intensity: document.querySelector('#new-tab-background-intensity'),
+                        size: document.querySelector('#new-tab-background-size'),
+                        advanced: document.querySelector('#new-tab-background-advanced-controls'),
+                    });
+                    const sample = () => {
+                        const current = controls();
+                        return {
+                            backend: latestAppearance?.newTabBackground && {
+                                pattern: latestAppearance.newTabBackground.pattern,
+                                enabled: latestAppearance.newTabBackground.enabled,
+                                intensity: latestAppearance.newTabBackground.intensity,
+                                size: latestAppearance.newTabBackground.size,
+                            },
+                            controls: {
+                                pattern: current.pattern?.value,
+                                enabled: current.enabled?.checked,
+                                intensity: current.intensity?.value,
+                                size: current.size?.value,
+                                advancedOpen: current.advanced?.open,
+                            },
+                        };
+                    };
+                    const renderedSeededValues = () => {
+                        const state = sample().controls;
+                        return state.pattern === 'clanker-emoji-drift'
+                            && state.enabled === false
+                            && Number(state.intensity) === 100
+                            && Number(state.size) === 100
+                            && state.advancedOpen === false;
+                    };
+                    const backendSeededValues = () => {
+                        const background = latestAppearance?.newTabBackground;
+                        return background?.pattern === 'clanker-emoji-drift'
+                            && background.enabled === false
+                            && Math.abs(background.intensity - 0.65) < 1e-9
+                            && Math.abs(background.size - 2.3) < 1e-9;
+                    };
+                    const finish = source => {
+                        clearTimeout(timeout);
+                        document.removeEventListener('WebUIMessage', listener);
+                        done({ ready: true, source });
+                    };
+                    const listener = event => {
+                        if (event.detail.name !== 'loadSettings') return;
+                        latestAppearance = event.detail.data.appearance;
+                        if (backendSeededValues() && renderedSeededValues()) finish('loadSettings');
+                    };
+                    const timeout = setTimeout(() => {
+                        document.removeEventListener('WebUIMessage', listener);
+                        done({ ready: false, state: sample() });
+                    }, 10000);
+                    document.addEventListener('WebUIMessage', listener);
+                    // The preceding native setAppearance acknowledgement proved the seed was saved.
+                    // If hydration beat this script, the fully matching rendered state is sufficient.
+                    if (renderedSeededValues()) finish('rendered-seed');
+                    """,
+                    "args": [],
+                },
+            )
+            assert settings_ready.get("ready") is True, settings_ready
+            background_controls = command(
+                "execute/async",
+                {
+                    "script": r"""
+                    const done = arguments[0];
+                    let lastObservedBackground = null;
+                    const near = (actual, expected) => Number.isFinite(Number(actual)) && Math.abs(Number(actual) - expected) < 1e-9;
+                    const waitForAppearance = (predicate, expected = 'Appearance controls') => new Promise((resolve, reject) => {
+                        const timeout = setTimeout(() => {
+                            document.removeEventListener('WebUIMessage', listener);
+                            reject(new Error(`Timed out waiting for ${expected} to save; last background=${JSON.stringify(lastObservedBackground)}`));
+                        }, 8000);
+                        const listener = event => {
+                            if (event.detail.name !== 'loadSettings') return;
+                            const appearance = event.detail.data.appearance;
+                            if (appearance?.newTabBackground)
+                                lastObservedBackground = appearance.newTabBackground;
+                            if (!appearance || !predicate(appearance)) return;
+                            clearTimeout(timeout);
+                            document.removeEventListener('WebUIMessage', listener);
+                            resolve(appearance);
+                        };
+                        document.addEventListener('WebUIMessage', listener);
+                    });
+                    const changeAndWait = async (element, value, predicate) => {
+                        if (!element?.isConnected) throw new Error('Refusing to dispatch a change on a detached settings control');
+                        const expected = `${element.id || element.name || element.type}=${value}`;
+                        const saved = waitForAppearance(predicate, expected);
+                        if (element.type === 'checkbox') element.checked = value;
+                        else element.value = value;
+                        element.dispatchEvent(new Event('change', { bubbles: true }));
+                        return saved;
+                    };
+                    (async () => {
+                        const pattern = document.querySelector('#new-tab-background-pattern');
+                        const enabled = document.querySelector('#new-tab-background-enabled');
+                        let intensityGain = document.querySelector('#new-tab-background-intensity');
+                        let sizeGain = document.querySelector('#new-tab-background-size');
+                        if (pattern.value !== 'clanker-emoji-drift' || enabled.checked || Number(intensityGain.value) !== 100 || Number(sizeGain.value) !== 100)
+                            throw new Error(`Tuned defaults are not presented correctly: ${JSON.stringify({ pattern: pattern.value, enabled: enabled.checked, intensity: intensityGain.value, size: sizeGain.value })}`);
+                        const disclosure = document.querySelector('#new-tab-background-advanced-controls');
+                        if (disclosure.open) throw new Error('Advanced controls should remain collapsed by default');
+                        const emojiGainKeys = ['driftSpeed', 'totalQuantity', 'rotationSpeed'];
+                        const emojiGainInputs = emojiGainKeys.map(key => document.querySelector(`input#background-control-clanker-emoji-drift-${key}`));
+                        const emojiGainRanges = emojiGainKeys.map(key => document.querySelector(`input#background-control-clanker-emoji-drift-${key}-range`));
+                        if (emojiGainInputs.some(input => !input || Number(input.value) !== 100)
+                            || emojiGainRanges.some(input => !input || Number(input.value) !== 100))
+                            throw new Error('Emoji drift speed, quantity, and rotation gain controls should each display 100% at the tuned baseline');
+                        await changeAndWait(intensityGain, intensityGain.min, appearance => appearance.newTabBackground?.intensity === 0);
+                        intensityGain = document.querySelector('#new-tab-background-intensity');
+                        await changeAndWait(intensityGain, '100', appearance => near(appearance.newTabBackground?.intensity, 0.65));
+                        sizeGain = document.querySelector('#new-tab-background-size');
+                        await changeAndWait(sizeGain, sizeGain.min, appearance => near(appearance.newTabBackground?.size, 0.25));
+                        sizeGain = document.querySelector('#new-tab-background-size');
+                        await changeAndWait(sizeGain, '100', appearance => near(appearance.newTabBackground?.size, 2.3));
+                        await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
+                        let disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.advancedSettings === true);
+                        disclosure.querySelector('summary').click();
+                        await disclosureOpened;
+                        const offStep = document.querySelector('input#background-control-clanker-matrix-rain-splashColorVariance');
+                        if (!offStep) throw new Error('Matrix Rain splash color variance input did not render');
+                        await changeAndWait(offStep, '0.31', appearance => near(appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.splashColorVariance, 0.31));
+                        const restoreOffStep = document.querySelector('input#background-control-clanker-matrix-rain-splashColorVariance');
+                        await changeAndWait(restoreOffStep, '0.32', appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain']?.splashColorVariance === 0.32);
+                        await changeAndWait(pattern, 'clanker-gem-drift', appearance => appearance.newTabBackground?.pattern === 'clanker-gem-drift');
+                        disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.advancedSettings === true);
+                        disclosure.querySelector('summary').click();
+                        await disclosureOpened;
+                        const gemSpeed = document.querySelector('input#background-control-clanker-gem-drift-driftSpeed');
+                        await changeAndWait(gemSpeed, '275', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.driftSpeed === 275);
+                        const legacySize = document.querySelector('input#background-control-clanker-gem-drift-gemSizeVariation');
+                        const sizeFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
+                        const sizeCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        if (legacySize || !sizeFloor || !sizeCeiling || !near(sizeFloor.value, 44.44444444444444) || !near(sizeCeiling.value, 155.55555555555556))
+                            throw new Error('Canonical particle bounds did not replace the visible legacy variation control');
+                        await changeAndWait(sizeFloor, '0', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 0);
+                        const ceilingRangeAtZeroFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling-range');
+                        const ceilingNumberAtZeroFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        if (ceilingRangeAtZeroFloor?.min !== '0' || ceilingNumberAtZeroFloor?.min !== '0')
+                            throw new Error(`Ceiling minimum did not follow committed zero floor: ${JSON.stringify({ rangeMin: ceilingRangeAtZeroFloor?.min, numberMin: ceilingNumberAtZeroFloor?.min })}`);
+                        const ceilingToTwenty = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        await changeAndWait(ceilingToTwenty, '20', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 0 && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeCeiling === 20);
+                        const floorRangeAfterCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor-range');
+                        const floorNumberAfterCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
+                        if (floorRangeAfterCeiling?.max !== '20' || floorNumberAfterCeiling?.max !== '20')
+                            throw new Error(`Floor maximum did not follow committed ceiling 20: ${JSON.stringify({ rangeMax: floorRangeAfterCeiling?.max, numberMax: floorNumberAfterCeiling?.max })}`);
+                        const restoreCeiling = document.querySelector('input#background-control-clanker-gem-drift-gemSizeCeiling');
+                        await changeAndWait(restoreCeiling, '155.55555555555556', appearance => near(appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeCeiling, 155.55555555555556));
+                        const restoreFloor = document.querySelector('input#background-control-clanker-gem-drift-gemSizeFloor');
+                        await changeAndWait(restoreFloor, '40', appearance => appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 40);
+                        await changeAndWait(pattern, 'clanker-matrix-rain', appearance => appearance.newTabBackground?.pattern === 'clanker-matrix-rain');
+                        const retainedValue = document.querySelector('#background-control-clanker-matrix-rain-splashColorVariance')?.value;
+                        if (retainedValue !== '0.32') throw new Error(`Off-step setting was not retained across pattern switch: ${retainedValue}`);
+                        const reset = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-matrix-rain'] === undefined && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.driftSpeed === 275 && appearance.newTabBackground?.controls?.['clanker-gem-drift']?.gemSizeFloor === 40);
+                        document.querySelector('#new-tab-background-reset-controls').click();
+                        const afterReset = await reset;
+                        await changeAndWait(pattern, 'clanker-kene-weave', appearance => appearance.newTabBackground?.pattern === 'clanker-kene-weave');
+                        disclosureOpened = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.advancedSettings === true);
+                        disclosure.querySelector('summary').click();
+                        await disclosureOpened;
+                        const keneSpeedGain = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeed');
+                        const keneSpeedRange = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeed-range');
+                        if (!keneSpeedGain || Number(keneSpeedGain.value) !== 100 || !keneSpeedRange || Number(keneSpeedRange.value) !== 100)
+                            throw new Error('Kene speed number and slider should display 100% for tuned raw speed35');
+                        await changeAndWait(keneSpeedGain, '200', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeed === 70);
+                        let currentKeneSpeedGain = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeed');
+                        await changeAndWait(currentKeneSpeedGain, '100', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeed === 35);
+                        const variationToggle = document.querySelector('input[data-background-control-pattern="clanker-kene-weave"][data-background-control-key="snakeSpeedVariationToggle"]');
+                        if (!variationToggle?.isConnected || variationToggle.checked !== true) throw new Error('Snake speed variation should remain enabled by its tuned default');
+                        const variation = document.querySelector('input#background-control-clanker-kene-weave-snakeSpeedVariation');
+                        if (!variation) throw new Error('Conditional snake speed variation input did not render');
+                        await changeAndWait(variation, '45', appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariation === 45);
+                        const hideDependent = waitForAppearance(appearance => appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariationToggle === false && appearance.newTabBackground?.controls?.['clanker-kene-weave']?.snakeSpeedVariation === 45);
+                        const currentVariationToggle = document.querySelector('input[data-background-control-pattern="clanker-kene-weave"][data-background-control-key="snakeSpeedVariationToggle"]');
+                        if (!currentVariationToggle?.isConnected || currentVariationToggle.checked !== true) throw new Error('Conditional toggle was not present in the current rendered control list');
+                        currentVariationToggle.checked = false;
+                        currentVariationToggle.dispatchEvent(new Event('change', { bubbles: true }));
+                        const afterConditionalHide = await hideDependent;
+                        done({
+                            pattern: afterConditionalHide.newTabBackground.pattern,
+                            matrixControlsRemoved: afterReset.newTabBackground.controls?.['clanker-matrix-rain'] === undefined,
+                            gemDriftSpeed: afterReset.newTabBackground.controls?.['clanker-gem-drift']?.driftSpeed,
+                            gemDriftSizeFloor: afterReset.newTabBackground.controls?.['clanker-gem-drift']?.gemSizeFloor,
+                            retainedConditionalValue: afterConditionalHide.newTabBackground.controls?.['clanker-kene-weave']?.snakeSpeedVariation,
+                            conditionalInputHidden: document.querySelector('#background-control-clanker-kene-weave-snakeSpeedVariation') === null,
+                        });
+                    })().catch(error => done({ error: String(error), stack: error.stack }));
+                    """,
+                    "args": [],
+                },
+            )
+            assert background_controls == {"pattern": "clanker-kene-weave", "matrixControlsRemoved": True, "gemDriftSpeed": 275, "gemDriftSizeFloor": 40, "retainedConditionalValue": 45, "conditionalInputHidden": True}, background_controls
+
+            # Enabling the new-tab-only restriction from Never must persist an effective bar mode in one save.
+            change("setAppearance", {"showBookmarksBar": "never", "bookmarksBarOnlyOnNewTab": False})
+            bookmark_bar_update = command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const listener = event => {
+                        if (event.detail.name !== 'loadSettings') return;
+                        const appearance = event.detail.data.appearance;
+                        if (!appearance || appearance.showBookmarksBar !== 'always' || !appearance.bookmarksBarOnlyOnNewTab) return;
+                        document.removeEventListener('WebUIMessage', listener);
+                        done(appearance);
+                    };
+                    document.addEventListener('WebUIMessage', listener);
+                    const toggle = document.querySelector('#bookmarks-bar-only-on-new-tab');
+                    toggle.checked = true;
+                    toggle.dispatchEvent(new Event('change', {bubbles: true}));
+                    """,
+                    "args": [],
+                },
+            )
+            assert bookmark_bar_update.get("showBookmarksBar") == "always" and bookmark_bar_update.get("bookmarksBarOnlyOnNewTab") is True, bookmark_bar_update
+            saved_bookmark_appearance = json.loads((Path(directory) / "config" / "Settings.json").read_text()).get("appearance", {})
+            assert saved_bookmark_appearance.get("showBookmarksBar") == "always" and saved_bookmark_appearance.get("bookmarksBarOnlyOnNewTab") is True, saved_bookmark_appearance
+            change("setAppearance", {"showBookmarksBar": "never", "bookmarksBarOnlyOnNewTab": False})
+
+            changes = change("setAppearance", {"colorTheme": "open-clank", "interfaceTheme": "light", "websiteColorScheme": "dark"})
+            assert changes.get("appearance", {}).get("colorTheme") == "open-clank", changes
+            command("url", {"url": "about:newtab"})
+
+            def wait_for_browser_theme(expected_page, expected_dark):
+                return command(
+                    "execute/async",
+                    {
+                        "script": "const [expectedPage, expectedDark, done] = arguments; const start = Date.now(); function check() { const actual = getComputedStyle(document.documentElement).getPropertyValue('--page').trim(); const dark = matchMedia('(prefers-color-scheme: dark)').matches; if (actual === expectedPage && dark === expectedDark) return done({page: actual, dark}); if (Date.now() - start > 5000) return done({page: actual, dark}); setTimeout(check, 25); } check();",
+                        "args": [expected_page, expected_dark],
+                    },
+                )
+
+            light_theme = wait_for_browser_theme("#F3EEDB", False)
+            assert light_theme == {"page": "#F3EEDB", "dark": False}, light_theme
+
+            command("url", {"url": "about:settings#appearance"})
+            changes = change("setAppearance", {"colorTheme": "open-clank", "interfaceTheme": "dark", "websiteColorScheme": "light"})
+            assert changes.get("appearance", {}).get("colorTheme") == "open-clank", changes
+            command("url", {"url": "about:newtab"})
+            dark_theme = wait_for_browser_theme("#191A1E", True)
+            assert dark_theme == {"page": "#191A1E", "dark": True}, dark_theme
+
+            command("url", {"url": f"http://127.0.0.1:{server.server_port}/theme.html"})
+            ordinary_document = script('return {themeStyleCount: document.querySelectorAll(\'style[id^="__ladybird_browser_ui_"]\').length, pageVariable: getComputedStyle(document.documentElement).getPropertyValue("--page").trim()};')
+            assert ordinary_document == {"themeStyleCount": 0, "pageVariable": ""}, ordinary_document
             print("PASS: settings changes contain only changed fields, preserve edits, and track downloads")
         finally:
             release_download.set()

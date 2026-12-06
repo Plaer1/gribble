@@ -85,6 +85,9 @@ public:
             .high_dynamic_range_headroom = m_screen_observer->high_dynamic_range_headroom(),
             .owner_view_id = owner_view.view_id(),
             .is_tab = false,
+            .logical_tab_identity = {},
+            .logical_window_id = {},
+            .restore_failure_message = {},
         };
         m_view = new WebContentView(this, view_id, view_initial_state);
         m_screen_observer->on_device_pixel_ratio_change = [this] {

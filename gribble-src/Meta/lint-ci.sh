@@ -5,6 +5,16 @@ set -e
 script_path=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
 cd "${script_path}/.." || exit 1
 
+# Git hooks pass paths relative to the Git root.
+if (( $# > 0 )); then
+    source_prefix=$(git rev-parse --show-prefix)
+    source_paths=()
+    for path in "$@"; do
+        source_paths+=("${path#"$source_prefix"}")
+    done
+    set -- "${source_paths[@]}"
+fi
+
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     export CARGO_TARGET_DIR="${script_path}/../Build/release/cargo/build"
 fi

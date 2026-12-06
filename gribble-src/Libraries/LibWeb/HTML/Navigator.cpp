@@ -118,6 +118,7 @@ void Navigator::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_clipboard);
     visitor.visit(m_geolocation);
     visitor.visit(m_user_activation);
+    visitor.visit(m_user_agent_data);
     visitor.visit(m_service_worker_container);
     visitor.visit(m_media_capabilities);
     visitor.visit(m_media_session);
@@ -153,6 +154,15 @@ GC::Ref<Geolocation::Geolocation> Navigator::geolocation()
         m_geolocation = Geolocation::Geolocation::create(*m_window);
     return *m_geolocation;
 }
+
+// https://wicg.github.io/ua-client-hints/#dom-navigatorua-useragentdata
+GC::Ref<NavigatorUAData> Navigator::user_agent_data()
+{
+    if (!m_user_agent_data)
+        m_user_agent_data = NavigatorUAData::create(navigator_id_settings_object());
+    return *m_user_agent_data;
+}
+
 
 GC::Ref<UserActivation> Navigator::user_activation()
 {

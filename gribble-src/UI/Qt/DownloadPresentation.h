@@ -16,7 +16,6 @@
 namespace Ladybird {
 
 struct DownloadsButtonState {
-    bool has_downloads { false };
     size_t active_download_count { 0 };
     size_t paused_download_count { 0 };
     size_t completed_download_count { 0 };
@@ -27,7 +26,9 @@ struct DownloadsButtonState {
 
 String download_status_text(WebView::FileDownloader::Download const&);
 String download_time_remaining_text(AK::Duration time_remaining);
-Vector<WebView::FileDownloader::Download const*> recent_downloads_for_popover(ReadonlySpan<WebView::FileDownloader::Download>);
+constexpr size_t compact_download_count = 4;
+constexpr size_t expanded_download_count = 33;
+Vector<WebView::FileDownloader::Download const*> recent_downloads_for_popover(ReadonlySpan<WebView::FileDownloader::Download>, size_t limit);
 DownloadsButtonState downloads_button_state(ReadonlySpan<WebView::FileDownloader::Download>);
 
 }

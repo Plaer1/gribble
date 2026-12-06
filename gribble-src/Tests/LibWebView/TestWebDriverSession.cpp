@@ -51,7 +51,7 @@ struct SessionTest {
         peer = TRY(Core::TCPSocket::connect("127.0.0.1", server->local_port().value()));
         auto socket = TRY(server->accept());
         auto buffered_socket = TRY(Core::BufferedTCPSocket::create(move(socket)));
-        auto client = TRY(WebDriver::Client::try_create(move(buffered_socket), [this, connect_browser](auto const& endpoint, bool, auto const&) -> ErrorOr<Core::Process> {
+        auto client = TRY(WebDriver::Client::try_create(move(buffered_socket), [this, connect_browser](auto const& endpoint, bool, bool, auto const&) -> ErrorOr<Core::Process> {
             Array arguments { "60"sv };
             auto process = TRY(Core::Process::spawn("/bin/sleep"sv, arguments));
             browser_pid = process.pid();

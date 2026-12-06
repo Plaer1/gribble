@@ -28,6 +28,9 @@ ladybird_test("TestFullscreenDebounce.cpp" UI/Qt
 
 set(TEST_SOURCES
     TestBackingStoreRelease.cpp
+    TestBookmarkStackImport.cpp
+    TestBookmarkStoreBulk.cpp
+    TestBookmarkStackPlan.cpp
     TestChromeIcons.cpp
     TestClipboardItem.cpp
     TestDownloadPresentation.cpp
@@ -48,8 +51,53 @@ set(TEST_SOURCES
     TestStringUtils.cpp
     TestWebCompatReportReview.cpp
     TestWebContentViewInputMethod.cpp
+    TestWindowControlButton.cpp
     TestWindowCloseCoordinator.cpp
 )
+
+ladybird_test("TestRadialMenuStructure.cpp" UI/Qt)
+target_sources(TestRadialMenuStructure PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/RadialMenuStructure.cpp")
+
+ladybird_test("TestRadialMenuGeometry.cpp" UI/Qt LIBS LibWebCommon Qt::Core Qt::Gui)
+target_sources(TestRadialMenuGeometry PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/RadialMenuGeometry.cpp")
+
+ladybird_test("TestGestureRecognizer.cpp" UI/Qt LIBS LibWebCommon Qt::Core)
+target_sources(TestGestureRecognizer PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp")
+
+ladybird_test("TestGestureInputFilter.cpp" UI/Qt
+    CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
+    LIBS LibURL LibWebCommon Qt::Core Qt::Gui Qt::Widgets
+)
+target_sources(TestGestureInputFilter PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureRecognizer.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/GestureInputFilter.cpp"
+)
+ladybird_import_qt_plugin(TestGestureInputFilter QOffscreenIntegrationPlugin)
+
+ladybird_test("TestTabStripView.cpp" UI/Qt
+    CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
+    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets ladybird_impl
+)
+target_sources(TestTabStripView PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp")
+ladybird_import_qt_plugin(TestTabStripView QOffscreenIntegrationPlugin)
+
+ladybird_test("TestTabStackStrip.cpp" UI/Qt
+    CUSTOM_MAIN "$<TARGET_OBJECTS:QtTestMain>"
+    LIBS LibURL LibWebView Qt::Core Qt::Gui Qt::Widgets ladybird_impl
+)
+target_sources(TestTabStackStrip PRIVATE
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStripView.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackStrip.cpp"
+    "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabWindowDragRegistry.cpp"
+)
+ladybird_import_qt_plugin(TestTabStackStrip QOffscreenIntegrationPlugin)
+
+ladybird_test("TestTabStackDragIntent.cpp" UI/Qt LIBS LibWebView)
+target_sources(TestTabStackDragIntent PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/TabStackDragIntent.cpp")
+
+ladybird_test("TestDashboardMemoryDiagnostics.cpp" UI/Qt)
+target_sources(TestDashboardMemoryDiagnostics PRIVATE "${LADYBIRD_SOURCE_DIR}/UI/Qt/DashboardMemoryDiagnostics.cpp")
 
 # Crash reports are only saved on macOS and Linux.
 if (APPLE OR LINUX)

@@ -7,8 +7,11 @@
 #pragma once
 
 #include <AK/ByteString.h>
+#include <AK/Error.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
@@ -28,6 +31,18 @@ class FetchExecutor;
 
 namespace WebView {
 
+namespace Customization {
+
+class Manager;
+
+}
+
+namespace Identity {
+
+class IdentityService;
+
+}
+
 enum class IsPrivate : u8 {
     No,
     Yes,
@@ -39,10 +54,67 @@ class WEBVIEW_API BrowsingSession
     : public RefCounted<BrowsingSession>
     , public Weakable<BrowsingSession> {
 public:
+    struct TemporaryDynamicBlockingRule {
+        String handle;
+        Web::DynamicBlockingRule rule;
+    };
+
+    struct PreparedTemporaryDynamicBlockingRuleChange {
+        u64 session_id { 0 };
+        u64 next_id { 0 };
+        u64 expected_revision { 0 };
+        u64 expected_policy_revision { 0 };
+        Vector<TemporaryDynamicBlockingRule> rules;
+        String effective_rules;
+        String action_handle;
+        bool did_change { false };
+        bool replaced_temporary_cell { false };
+        bool overrides_permanent_cell { false };
+    };
+
     static NonnullRefPtr<BrowsingSession> create(IsPrivate);
     ~BrowsingSession();
 
+    // The owning browser shell may keep session-scoped, in-memory state outside this object. It must discard that state
+    // when the actual session lifetime ends, without assigning a second persistent identity to private sessions.
+    Function<void(BrowsingSession&)> on_destroy;
+
     IsPrivate is_private() const { return m_is_private; }
+    u64 session_id() const { return m_session_id; }
+    ContentBlockingLog& content_blocking_log() { return m_content_blocking_log; }
+    ContentBlockingLog const& content_blocking_log() const { return m_content_blocking_log; }
+    u64 content_blocking_log_capture_epoch() const { return m_content_blocking_log_capture_epoch; }
+    u64 content_blocking_statistics_epoch() const { return m_content_blocking_statistics_epoch; }
+    u64 reported_blocked_decision_count() const { return m_reported_blocked_decision_count; }
+    void add_reported_blocked_decision_count(u64 delta);
+    u64 content_blocking_policy_revision() const { return m_content_blocking_policy_revision; }
+    u64 content_blocking_policy_degraded_revision() const { return m_content_blocking_policy_degraded_revision; }
+    void set_content_blocking_policy_revision(u64 revision)
+    {
+        VERIFY(revision > m_content_blocking_policy_revision);
+        m_content_blocking_policy_revision = revision;
+        m_content_blocking_policy_degraded_revision = 0;
+    }
+    void mark_content_blocking_policy_degraded(u64 revision)
+    {
+        if (revision == m_content_blocking_policy_revision)
+            m_content_blocking_policy_degraded_revision = revision;
+    }
+    Optional<Core::AnonymousBuffer> const& effective_dynamic_blocking_rules_buffer() const { return m_effective_dynamic_blocking_rules_buffer; }
+    ErrorOr<String> content_blocking_log_action_handle(u64 sequence) const;
+    Optional<ContentBlockingLogEntry> content_blocking_log_entry_for_action_handle(StringView) const;
+    ErrorOr<void> set_content_blocking_log_enabled(bool);
+    ErrorOr<void> clear_content_blocking_log();
+
+    Vector<TemporaryDynamicBlockingRule> const& temporary_dynamic_blocking_rules() const { return m_temporary_dynamic_blocking_rules; }
+    ErrorOr<String> effective_dynamic_blocking_rules(StringView permanent_rules) const;
+    ErrorOr<PreparedTemporaryDynamicBlockingRuleChange> prepare_temporary_dynamic_blocking_rule(StringView source, StringView destination, StringView type, Web::DynamicBlockingAction, StringView permanent_rules) const;
+    ErrorOr<PreparedTemporaryDynamicBlockingRuleChange> prepare_revert_temporary_dynamic_blocking_rule(StringView handle, StringView permanent_rules) const;
+    ErrorOr<void> commit_temporary_dynamic_blocking_rule_change(PreparedTemporaryDynamicBlockingRuleChange&&, Core::AnonymousBuffer effective_rules_buffer, u64 policy_revision);
+    void commit_effective_dynamic_blocking_rules_buffer(Optional<Core::AnonymousBuffer>, u64 policy_revision);
+
+    ErrorOr<Customization::Manager*> ensure_customization_manager(ByteString const& profile_data_directory);
+    Customization::Manager* customization_manager_if_initialized() { return m_customization_manager.ptr(); }
 
     // No two sessions of the application share an ID.
     u64 id() const { return m_id; }
@@ -55,6 +127,14 @@ public:
     // NB: Null if the store could not be created, which leaves the session without an origin private file system.
     OwnPtr<FileSystemStore> file_system_store;
     OwnPtr<HSTSStore> hsts_store;
+    OwnPtr<FaviconStore> favicon_store;
+    OwnPtr<HistoryStore> history_store;
+    OwnPtr<DashboardStore> dashboard_store;
+
+    Identity::IdentityService& identity_service();
+    Identity::IdentityService const& identity_service() const;
+    Identity::IdentityService* identity_service_if_initialized() { return m_identity_service.ptr(); }
+    void set_identity_service(NonnullOwnPtr<Identity::IdentityService>);
     OwnPtr<PermissionManager> permission_manager;
     RefPtr<Web::Fetch::Engine::FetchExecutor> fetch_executor;
     HashMap<u64, NonnullRefPtr<FetchController>> pending_download_fetches;
@@ -82,10 +162,25 @@ public:
     Vector<CertificateException> trusted_certificates;
 
 private:
-    explicit BrowsingSession(IsPrivate);
+    explicit BrowsingSession(IsPrivate, u64 session_id);
 
     u64 m_id { 0 };
     IsPrivate m_is_private { IsPrivate::No };
+    u64 m_session_id { 0 };
+    u64 m_content_blocking_policy_revision { 0 };
+    u64 m_content_blocking_policy_degraded_revision { 0 };
+    String m_content_blocking_log_action_nonce;
+    String m_temporary_dynamic_blocking_rule_nonce;
+    u64 m_next_temporary_dynamic_blocking_rule_id { 0 };
+    u64 m_temporary_dynamic_blocking_rule_revision { 1 };
+    Vector<TemporaryDynamicBlockingRule> m_temporary_dynamic_blocking_rules;
+    Optional<Core::AnonymousBuffer> m_effective_dynamic_blocking_rules_buffer;
+    ContentBlockingLog m_content_blocking_log;
+    u64 m_content_blocking_log_capture_epoch { 1 };
+    u64 m_content_blocking_statistics_epoch { 1 };
+    u64 m_reported_blocked_decision_count { 0 };
+    OwnPtr<Identity::IdentityService> m_identity_service;
+    OwnPtr<Customization::Manager> m_customization_manager;
 };
 
 }

@@ -168,6 +168,8 @@ bool WaylandPageSurface::ensure_subsurface(QWindow& parent)
         return false;
 
     m_subsurface = wl_subcompositor_get_subsurface(m_globals.subcompositor, m_surface, parent_surface);
+    if (!m_subsurface)
+        return false;
     // NB: A desynchronized subsurface shows each frame as soon as it is committed, without waiting for the browser
     //     window to commit too.
     if (m_is_synchronized)
@@ -221,11 +223,12 @@ WaylandPageSurface::Buffer* WaylandPageSurface::buffer_for(Frame const& frame)
     if (fstat(frame.dmabuf.objects[0].fd(), &object_stat) < 0)
         return nullptr;
 
+    auto format = frame.preserve_alpha ? frame.dmabuf.drm_format : opaque_drm_format(frame.dmabuf.drm_format);
     for (size_t i = 0; i < m_buffers.size(); ++i) {
         auto& buffer = *m_buffers[i];
         if (buffer.shared_image_buffer != &frame.shared_image_buffer)
             continue;
-        if (buffer.device == object_stat.st_dev && buffer.inode == object_stat.st_ino) {
+        if (buffer.device == object_stat.st_dev && buffer.inode == object_stat.st_ino && buffer.drm_format == format) {
             // NB: A view keeps showing a frame after its backing stores are gone, and it no longer has an ID for it
             //     then. The compositor's release of the buffer is still the release of the backing store it held.
             if (frame.bitmap_id >= 0 || !buffer.is_held_by_compositor) {
@@ -245,7 +248,7 @@ WaylandPageSurface::Buffer* WaylandPageSurface::buffer_for(Frame const& frame)
     buffer->inode = object_stat.st_ino;
     buffer->page_id = frame.page_id;
     buffer->bitmap_id = frame.bitmap_id;
-    buffer->drm_format = opaque_drm_format(frame.dmabuf.drm_format);
+    buffer->drm_format = format;
     buffer->modifier = frame.modifier;
 
     buffer->params = zwp_linux_dmabuf_v1_create_params(m_globals.dmabuf);
@@ -420,6 +423,8 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
 
     if (!ensure_subsurface(parent))
         return PresentResult::Pending;
+    if (!m_subsurface)
+        return PresentResult::Pending;
 
     // NB: The browser window's layout places the view several times for one resize, mostly at the same place.
     if (!frame.has_new_content && m_is_attached && m_presented_buffer == buffer && !would_change_placement(frame)) {
@@ -437,10 +442,14 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     wp_viewport_set_source(m_viewport, wl_fixed_from_int(source.x()), wl_fixed_from_int(source.y()), wl_fixed_from_int(source.width()), wl_fixed_from_int(source.height()));
     wp_viewport_set_destination(m_viewport, frame.destination.width(), frame.destination.height());
 
-    auto* opaque_region = wl_compositor_create_region(m_globals.compositor);
-    wl_region_add(opaque_region, 0, 0, frame.destination.width(), frame.destination.height());
-    wl_surface_set_opaque_region(m_surface, opaque_region);
-    wl_region_destroy(opaque_region);
+    if (frame.preserve_alpha) {
+        wl_surface_set_opaque_region(m_surface, nullptr);
+    } else {
+        auto* opaque_region = wl_compositor_create_region(m_globals.compositor);
+        wl_region_add(opaque_region, 0, 0, frame.destination.width(), frame.destination.height());
+        wl_surface_set_opaque_region(m_surface, opaque_region);
+        wl_region_destroy(opaque_region);
+    }
 
     wl_surface_attach(m_surface, buffer->buffer, 0, 0);
     wl_surface_damage_buffer(m_surface, 0, 0, INT32_MAX, INT32_MAX);
@@ -482,6 +491,8 @@ void WaylandPageSurface::set_synchronized(bool synchronized)
 bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoint position)
 {
     if (image.isNull() || !ensure_subsurface(parent))
+        return false;
+    if (!m_overlay_subsurface)
         return false;
 
     // NB: Wayland's ARGB8888 is Qt's premultiplied ARGB32 on a little-endian machine.

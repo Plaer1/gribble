@@ -683,6 +683,7 @@ impl CompositorCore {
         target: &Rc<PaintingSurface>,
         origin: IntPoint,
         now: MonotonicTime,
+        capture_viewport_device_offset: Option<FloatPoint>,
     ) -> bool {
         let _entered = self.enter();
 

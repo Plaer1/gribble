@@ -243,6 +243,13 @@ impl<'a> LonghandSource<'a> {
         }
     }
 
+    fn native_appearance_ignore_image_analysis(&self) -> bool {
+        match self {
+            Self::Longhands { longhands, .. } => longhands.native_appearance_ignore_image_analysis(),
+            Self::Values { values, .. } => values.facts().native_appearance_ignore_image_analysis(),
+        }
+    }
+
     /// The physical sides whose margins the user agent's style sheet sets, in a quirks-mode document, and no animation
     /// of the element overrides.
     fn user_agent_margin_sides(&self) -> u8 {
@@ -2658,11 +2665,17 @@ fn build_misc_layout_group(
     parent: GroupShares<'_>,
 ) -> *const c_void {
     let native_appearance_disabled = values.native_appearance_disabled();
+    let native_appearance_ignore_image_analysis = values.native_appearance_ignore_image_analysis();
+    let parent_ignores_image_analysis = parent.parent.is_some_and(|payload| payload.native_appearance_ignore_image_analysis());
     let user_agent_margin_sides = values.user_agent_margin_sides();
 
-    // NB: The generic builder only decodes property values, which leaves native_appearance_disabled and
-    //     user_agent_margin_sides at their defaults.
-    if !native_appearance_disabled && user_agent_margin_sides == 0 {
+    // NB: The generic builder only decodes property values, which leaves the native appearance facts and the
+    //     user-agent margin sides at their defaults.
+    if !native_appearance_disabled
+        && !native_appearance_ignore_image_analysis
+        && !parent_ignores_image_analysis
+        && user_agent_margin_sides == 0
+    {
         let generic = build_generic_group(group_index::MISC_LAYOUT, values, input, used_color_scheme, parent);
         if !generic.is_null() {
             return generic;
@@ -2767,6 +2780,7 @@ fn build_misc_layout_group(
             payload.appearance = normalized_appearance;
             payload.computed_appearance = computed_appearance;
             payload.native_appearance_disabled = native_appearance_disabled;
+            payload.native_appearance_ignore_image_analysis = native_appearance_ignore_image_analysis;
             payload.user_agent_margin_sides = user_agent_margin_sides;
             payload.column_height = ComputedSize::from_data(values.handle(property_id::COLUMN_HEIGHT));
             payload.outline_color = outline_color;

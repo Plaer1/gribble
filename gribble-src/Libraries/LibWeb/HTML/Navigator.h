@@ -41,6 +41,7 @@ public:
     [[nodiscard]] GC::Ref<Clipboard::Clipboard> clipboard();
     [[nodiscard]] GC::Ref<Geolocation::Geolocation> geolocation();
     [[nodiscard]] GC::Ref<UserActivation> user_activation();
+    [[nodiscard]] GC::Ref<NavigatorUAData> user_agent_data();
     [[nodiscard]] GC::Ref<CredentialManagement::CredentialsContainer> credentials();
     [[nodiscard]] GC::Ref<PermissionsAPI::Permissions> permissions();
 
@@ -78,6 +79,9 @@ private:
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-navigator-useractivation
     GC::Ptr<UserActivation> m_user_activation;
+
+    // https://wicg.github.io/ua-client-hints/#dom-navigatorua-useragentdata
+    GC::Ptr<NavigatorUAData> m_user_agent_data;
 
     // https://w3c.github.io/ServiceWorker/#navigator-serviceworker
     GC::Ptr<ServiceWorker::ServiceWorkerContainer> m_service_worker_container;

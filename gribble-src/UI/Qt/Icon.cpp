@@ -282,6 +282,10 @@ static constexpr auto SECURITY_KEY_ICON_PATH = "M5.5 5.5h4a1 1 0 0 1 1 1v7a1 1 0
 static constexpr auto CHECK_CIRCLE_ICON_PATH = "M14.5 8a6.5 6.5 0 1 1-13 0a6.5 6.5 0 1 1 13 0M5.2 8.2l2 2 3.8-4.2"sv;
 static constexpr auto STAR_ICON_PATH = "M7.5 1l2 4.4 4.8.6-3.5 3.3.9 4.8-4.2-2.4-4.2 2.4.9-4.8L.7 6l4.8-.6z"sv;
 static constexpr auto CONTENT_BLOCKING_ICON_PATH = "M7.5 1.5l5 2v4.5c0 3-2 5-5 6.5-3-1.5-5-3.5-5-6.5V3.5z"sv;
+    // From the scripts-and-styles toolbar tile: the code chevron of its top-left half, finished as </>.
+    static constexpr auto USER_SCRIPT_ICON_PATH = "M5.5 3.5L2 8l3.5 4.5M10.5 3.5L14 8l-3.5 4.5M9 3L7 13"sv;
+    // The paired CSS rules of the same tile’s bottom-right half.
+    static constexpr auto USER_STYLE_ICON_PATH = "M2.5 4.5h11M2.5 7h7.5M2.5 11.5h11M2.5 14h7.5"sv;
 static constexpr auto NEW_TAB_ICON_PATH = "M7.5 2.5v10M2.5 7.5h10"sv;
 // A stack of cards: a wide one in front, with the edges of two shorter ones above it.
 static constexpr auto ALL_TABS_ICON_PATH = "M2.5 6.5h11a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM3.5 4.5h9M5.5 2.5h5"sv;
@@ -374,8 +378,14 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return DOUBLE_CHEVRON_RIGHT_ICON_PATH;
     case ChromeIcon::ContentBlocking:
         return CONTENT_BLOCKING_ICON_PATH;
+    case ChromeIcon::UserScript:
+        return USER_SCRIPT_ICON_PATH;
+    case ChromeIcon::UserStyle:
+        return USER_STYLE_ICON_PATH;
     case ChromeIcon::Moon:
         return MOON_ICON_PATH;
+    case ChromeIcon::Sun:
+        return "M11 8a3 3 0 1 1-6 0 3 3 0 1 1 6 0z M8 1.5v1.4 M8 13.1v1.4 M1.5 8h1.4 M13.1 8h1.4 M3.4 3.4l1 1 M11.6 11.6l1 1 M3.4 12.6l1-1 M11.6 4.4l1-1"sv;
     case ChromeIcon::SiteSettings:
         return SITE_SETTINGS_ICON_PATH;
     case ChromeIcon::Microphone:
@@ -910,6 +920,8 @@ static ChromeIconEngine::Colors chrome_icon_colors(ChromeIcon icon, QPalette con
     case ChromeIcon::Close:
     case ChromeIcon::TabClose:
     case ChromeIcon::ContentBlocking:
+    case ChromeIcon::Sun:
+    case ChromeIcon::Moon:
     case ChromeIcon::Star:
     case ChromeIcon::StarFilled:
     case ChromeIcon::SiteSettings:

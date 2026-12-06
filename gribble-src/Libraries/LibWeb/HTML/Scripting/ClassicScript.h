@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <AK/Error.h>
+#include <AK/String.h>
 #include <AK/Utf16String.h>
+#include <AK/Utf16View.h>
 #include <LibJS/Script.h>
 #include <LibJS/ScriptCompilation.h>
 #include <LibWeb/Export.h>
@@ -28,6 +31,7 @@ public:
         Yes,
     };
     static GC::Ref<ClassicScript> create(ByteString filename, Utf16String source, EnvironmentSettingsObject&, URL::URL base_url, size_t source_line_number = 1, MutedErrors = MutedErrors::No, ScriptRegistry::IsInlineSource = ScriptRegistry::IsInlineSource::No);
+    static ErrorOr<GC::Ref<ClassicScript>, String> create_in_isolated_world(ByteString filename, Utf16View source, EnvironmentSettingsObject&, JS::Realm& isolated_realm, URL::URL base_url, size_t source_line_number = 1, MutedErrors = MutedErrors::No, ScriptRegistry::IsInlineSource = ScriptRegistry::IsInlineSource::No);
     static GC::Ref<ClassicScript> create_from_pre_parsed(ByteString filename, NonnullRefPtr<JS::SourceCode const> source_code, EnvironmentSettingsObject&, URL::URL base_url, JS::ParsedProgram, MutedErrors = MutedErrors::No);
     static GC::Ref<ClassicScript> create_from_pre_compiled(ByteString filename, NonnullRefPtr<JS::SourceCode const> source_code, EnvironmentSettingsObject&, URL::URL base_url, JS::CompiledProgram, MutedErrors = MutedErrors::No);
 
@@ -49,6 +53,7 @@ public:
     MutedErrors muted_errors() const { return m_muted_errors; }
 
 private:
+    static GC::Ref<ClassicScript> create_with_realm(ByteString filename, Utf16String source, EnvironmentSettingsObject&, JS::Realm&, URL::URL base_url, size_t source_line_number, MutedErrors, ScriptRegistry::IsInlineSource);
     ClassicScript(URL::URL base_url, ByteString filename, EnvironmentSettingsObject&);
     ClassicScript(URL::URL base_url, ByteString filename, Utf16String display_filename, EnvironmentSettingsObject&);
 

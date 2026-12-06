@@ -14,6 +14,7 @@
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/PathFontProvider.h>
 #include <LibGfx/Font/WOFF/Loader.h>
+#include <LibGfx/Font/WOFF2/Loader.h>
 
 namespace Gfx {
 
@@ -161,6 +162,7 @@ RefPtr<Gfx::Font> PathFontProvider::get_font(Utf16FlyString const& family, float
         return shape_features;
     };
 
+    ensure_bundled_family(family);
     auto it = m_typeface_by_family.find(family);
     if (it == m_typeface_by_family.end())
         return nullptr;
@@ -174,6 +176,7 @@ RefPtr<Gfx::Font> PathFontProvider::get_font(Utf16FlyString const& family, float
 
 void PathFontProvider::for_each_typeface_with_family_name(Utf16FlyString const& family_name, Function<void(Typeface const&)> callback)
 {
+    ensure_bundled_family(family_name);
     auto it = m_typeface_by_family.find(family_name);
     if (it == m_typeface_by_family.end())
         return;

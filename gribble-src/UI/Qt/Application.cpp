@@ -5,6 +5,9 @@
  */
 
 #include <AK/Hex.h>
+#include <AK/Vector.h>
+#include <AK/Utf16String.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/Environment.h>
@@ -21,6 +24,10 @@
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
+#include <LibURL/Parser.h>
+#include <Hub/IdentityMenu.h>
+#include <LibWebView/BrowsingSession.h>
+#include <UI/Qt/SessionStore.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
 #include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebView/AutocompleteService.h>
@@ -62,10 +69,12 @@
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/CompositorLayersWindow.h>
 #include <UI/Qt/DownloadsPage.h>
+#include <UI/Qt/DownloadCenterWindow.h>
 #include <UI/Qt/EventLoopImplementationQt.h>
 #include <UI/Qt/ExternalURLHandler.h>
 #include <UI/Qt/HistoryPage.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/NewTabPage.h>
 #include <UI/Qt/PageCard.h>
 #include <UI/Qt/PictureInPictureWindow.h>
 #include <UI/Qt/PlainText.h>
@@ -116,6 +125,8 @@
 #include <QFileDialog>
 #include <QFileOpenEvent>
 #include <QFont>
+#include <QFontDatabase>
+#include <QIcon>
 #include <QKeySequence>
 #include <QLocale>
 #include <QLoggingCategory>
@@ -125,6 +136,7 @@
 #include <QMimeData>
 #include <QMimeDatabase>
 #include <QPointer>
+#include <QSharedPointer>
 #include <QSaveFile>
 #include <QScreen>
 #include <QShortcut>
@@ -511,8 +523,8 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
     application->m_hub = TRY(Hub::Application::create(arguments, static_cast<Hub::ApplicationHost*>(application.ptr())));
     s_browser_has_started = true;
 
-    // Headless mode has no UI to connect to the Hub.
-    if (browser_options().headless_mode.has_value())
+    // Headless runs and launches forwarded to an existing browser never create a UI connection.
+    if (application->m_hub->should_exit_after_profile_coordination() || browser_options().headless_mode.has_value())
         return application;
 
     auto transports = TRY(IPC::TransportHandle::create_pair());
@@ -552,8 +564,10 @@ Hub::UIInfo Application::current_ui_info() const
 {
     Hub::UIInfo info;
     info.ui_font_family = ui_font_family();
+    info.available_ui_font_families = available_ui_font_families();
     info.system_font_family = system_font_family();
     info.interface_color_scheme = interface_color_scheme();
+    info.system_prefers_dark = SystemAppearance::the().prefers_dark();
     info.supports_picture_in_picture = supports_picture_in_picture();
     info.has_location_source = Core::GeolocationProvider::is_available();
     // NB: The Hub reads this before it first asks for a position, which is long before the UI's provider could tell it.
@@ -735,9 +749,11 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_hub_connection->did_initialize();
 
     m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
+    m_data_directory = state.data_directory;
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
     m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
+    DownloadCenterWindow::initialize_completion_notifications();
 
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
     WebView::CrashReport::set_sandbox_is_disabled(m_browser_options.disable_sandbox);
@@ -771,15 +787,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
         .devtools_enabled = state.devtools_enabled,
     });
 
-    WebView::ReportSubmission::set_post_function([](auto const& url, auto headers, auto body, auto on_response) -> Function<void()> {
-        auto request_id = HubConnection::the().post_report(url, move(headers), move(body), [on_response = move(on_response)](auto response) {
-            on_response({ .had_network_error = response.had_network_error, .response_code = response.response_code, .headers = move(response.headers), .body = move(response.body) });
-        });
-        return [request_id] {
-            if (auto* hub = HubConnection::the_if_connected())
-                hub->stop_request(request_id);
-        };
-    });
+    // Crash reports are kept locally in this fork; no production report transport is installed.
 
 #    if defined(AK_OS_MACOS)
     // NB: The system tells of this through the run loop, and only this process has one.
@@ -1111,8 +1119,8 @@ void Application::create_platform_actions()
 {
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
     auto& hub = WebView::Application::the();
-
     m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(WebView::Application::settings().serialize_json()));
+    m_data_directory = hub.profile().paths().data;
     m_profile_is_temporary = WebView::Application::profile().is_temporary();
     create_session_store(WebView::Application::profile().paths().data, hub.persists_sessions());
     create_history_store(WebView::Application::profile().paths().data, WebView::Application::browser_options().disable_sql_database == WebView::DisableSQLDatabase::No);
@@ -1159,11 +1167,14 @@ void Application::initialize_platform_actions(PageOptions const& options)
     m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private) -> NonnullOwnPtr<WebUIPage> {
         return make<HistoryPage>(web_ui_id, is_private);
     });
-    m_web_ui_pages->register_page("downloads"_string, "Downloads"_string, [](u64 web_ui_id, WebView::IsPrivate is_private) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("downloads"_string, "Downloads"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<DownloadsPage>(web_ui_id, is_private);
     });
-    m_web_ui_pages->register_page("version"_string, "Version"_string, [](u64 web_ui_id, WebView::IsPrivate) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("version"_string, "Version"_string, [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<VersionPage>(web_ui_id);
+    });
+    m_web_ui_pages->register_page("newtab"_string, "New Tab"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
+        return make<NewTabPage>(web_ui_id, is_private, owner_view_id);
     });
 
     if (m_application) {
@@ -1207,7 +1218,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     new PNGMimeConverter;
 #endif
 #if defined(AK_OS_LINUX)
-    QGuiApplication::setDesktopFileName(QStringLiteral("org.ladybird.Ladybird"));
+    QGuiApplication::setDesktopFileName(QStringLiteral("gribble"));
     Ladybird::clip_translucent_windows_that_cannot_blend();
 #endif
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
@@ -1238,6 +1249,40 @@ Optional<String> Application::ui_font_family() const
     if (!m_application)
         return {};
     return ak_string_from_qstring(QGuiApplication::font().family());
+}
+
+Vector<String> Application::available_ui_font_families() const
+{
+    Vector<String> families;
+    auto qt_families = QFontDatabase::families();
+    qt_families.removeDuplicates();
+    qt_families.sort(Qt::CaseInsensitive);
+    families.ensure_capacity(qt_families.size());
+    for (auto const& family : qt_families)
+        families.append(ak_string_from_qstring(family));
+    return families;
+}
+
+void Application::apply_browser_ui_appearance()
+{
+    if (!m_application || !m_platform_ui_font.has_value())
+        return;
+
+    auto font = *m_platform_ui_font;
+    auto const& appearance = settings().appearance();
+    if (appearance.browser_font_family.has_value()) {
+        auto family = qstring_from_ak_string(*appearance.browser_font_family);
+        if (QFontDatabase::families().contains(family, Qt::CaseInsensitive))
+            font.setFamily(family);
+    }
+    if (appearance.browser_font_size.has_value())
+        font.setPixelSize(*appearance.browser_font_size);
+    QApplication::setFont(font);
+
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_ui_info_changed(current_ui_info());
+#endif
 }
 
 // The widgets' palette follows the interface theme, and the system's appearance when the theme follows the system.
@@ -1332,7 +1377,9 @@ Optional<String> Application::system_font_family() const
 #if defined(AK_OS_MACOS)
     return {};
 #else
-    return ui_font_family();
+    if (!m_platform_ui_font.has_value())
+        return {};
+    return ak_string_from_qstring(m_platform_ui_font->family());
 #endif
 }
 
@@ -1385,6 +1432,16 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
         window.activateWindow();
         window.raise();
 
+        // Private windows use a separate transient session by design. Warn
+        // about a failed regular-profile store only after a regular window is
+        // visible, and leave the message in the status bar until another
+        // status message replaces it.
+        if (!m_session_store_fallback_warning_shown
+            && window.is_private() == WebView::IsPrivate::No
+            && !window.session().is_persistent()) {
+            window.statusBar()->showMessage("Session saving is unavailable for this run. Tabs may not be restored next time.");
+            m_session_store_fallback_warning_shown = true;
+        }
         if (m_openssl_mismatch_awaiting_window.has_value())
             show_openssl_mismatch_card(window);
     }
@@ -1407,7 +1464,7 @@ void Application::create_session_store(ByteString const& data_directory, bool pe
         // Fall back without modifying the existing Sessions database.
         auto session_database = TRY(Database::Database::create(data_directory, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
         if (TRY(SessionStore::migrate_schema(session_database)) != Database::MigrationOutcome::Success)
-            return Error::from_string_literal("Sessions database was created by a newer Ladybird version");
+            return Error::from_string_literal("Sessions database was created by a newer Gribble version");
         return SessionStore::create(session_database, launch_restore_policy());
     }();
     if (session_store.is_error()) {
@@ -1474,7 +1531,7 @@ void Application::create_history_store(ByteString const& data_directory, bool us
     if (created.is_error())
         dbgln("Unable to open the History database: {}", created.error());
     else
-        dbgln("History database was created by a newer Ladybird version; favicons and history will not be persisted this session");
+        dbgln("History database was created by a newer Gribble version; favicons and history will not be persisted this session");
     m_favicon_store = WebView::FaviconStore::create();
     m_history_store = WebView::HistoryStore::create(*m_favicon_store);
     create_autocomplete_service({});
@@ -1482,7 +1539,7 @@ void Application::create_history_store(ByteString const& data_directory, bool us
 
 Function<void()> Application::fetch_remote_suggestions(WebView::SearchEngine const& engine, String const& query, WebView::IsPrivate is_private, Function<void(RemoteResponse)> on_response)
 {
-    auto request_id = HubConnection::the().fetch_search_suggestions(engine.name, query, is_private,
+    auto request_id = HubConnection::the().fetch_search_suggestions(engine.id, query, is_private,
         [on_response = move(on_response)](HubConnection::RequestResponse response) {
             auto content_type = HTTP::HeaderList::create(move(response.headers))->get("Content-Type"sv);
             on_response({
@@ -1529,6 +1586,24 @@ SessionStore& Application::session_store(WebView::IsPrivate is_private)
     if (!s_the->m_private_session_store)
         s_the->m_private_session_store = SessionStore::create();
     return *s_the->m_private_session_store;
+}
+
+ErrorOr<WebView::DashboardStore*> Application::dashboard_store(WebView::IsPrivate is_private)
+{
+    auto& application = *s_the;
+    auto& store = is_private == WebView::IsPrivate::Yes ? application.m_private_dashboard_store : application.m_dashboard_store;
+    if (!store) {
+        auto database = is_private == WebView::IsPrivate::Yes
+            ? Database::Database::create_memory_backed()
+            : Database::Database::create(application.m_data_directory, "Dashboard"sv);
+        if (database.is_error())
+            return database.release_error();
+        auto migration = TRY(WebView::DashboardStore::migrate_schema(*database.value()));
+        if (migration != Database::MigrationOutcome::Success)
+            return Error::from_string_literal("Dashboard database was created by a newer version");
+        store = TRY(WebView::DashboardStore::create(database.release_value()));
+    }
+    return store.ptr();
 }
 
 void Application::did_clear_history_since(UnixDateTime since)
@@ -1599,14 +1674,17 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
 // After Ladybird quit unexpectedly, a card over the top of the page offers to restore the tabs that were open.
 void Application::offer_to_restore_unexpectedly_closed_tabs()
 {
+    if (window.is_private() == WebView::IsPrivate::Yes)
+        return;
+
     auto& store = session_store(WebView::IsPrivate::No);
-    if (store.consecutive_unclean_exits() == 0)
+    if (store.consecutive_unclean_exits() == 0 && launch_restore_policy() != SessionLaunchPolicy::Everything)
         return;
 
     Vector<SessionWindowId> unit_ids;
     size_t tab_count = 0;
     for (auto const& unit : store.recently_closed_units(NumericLimits<size_t>::max())) {
-        if (!unit.from_startup_recovery)
+        if (!unit.was_window || !unit.from_startup_recovery)
             continue;
         unit_ids.append(unit.id);
         tab_count += unit.tab_count;
@@ -1640,14 +1718,14 @@ void Application::offer_to_restore_unexpectedly_closed_tabs()
             Application::the().reopen_recently_closed_tab(window, unit_ids[i - 1], reopen_closed_window);
         }
 
-        if (new_tab_page && window->tab_count() > 1)
+        if (window && new_tab_page && window->tab_count() > 1)
             window->close_tab_without_keeping_it(window->tab_index(new_tab_page));
     };
     auto question = tab_count == 1 ? QStringLiteral("Restore the tab you had open?") : qformatted("Restore the {} tabs you had open?", tab_count);
     Vector<PageCard::Button> buttons;
     buttons.append({ "Not now", PageCard::ButtonRole::Secondary, {} });
     buttons.append({ "Restore tabs", PageCard::ButtonRole::Primary, AK::move(restore_tabs) });
-    window.show_page_card(BrowserWindow::PageCardSlot::RestoreSession, "Ladybird quit unexpectedly", question, AK::move(buttons));
+    window.show_page_card(BrowserWindow::PageCardSlot::RestoreSession, "Gribble quit unexpectedly", question, AK::move(buttons));
 }
 
 void Application::open_startup_tabs(BrowserWindow& window, Vector<URL::URL> const& urls)
@@ -1783,7 +1861,8 @@ void Application::finish_private_session_restart()
         if (view.is_private() == WebView::IsPrivate::Yes)
             view.clear_session_tab_id();
     });
-    m_private_session_store = nullptr;
+    retain_private_session_store_until_windows_destroyed(windows);
+    m_private_dashboard_store = nullptr;
     m_private_favicon_store = nullptr;
     open_new_window(WebView::IsPrivate::Yes);
 
@@ -1793,6 +1872,44 @@ void Application::finish_private_session_restart()
     }
 
     m_private_session_restart_in_progress = false;
+}
+
+void Application::retain_private_session_store_until_windows_destroyed(Vector<QPointer<BrowserWindow>> const& windows)
+{
+    if (!m_private_session_store)
+        return;
+
+    size_t windows_remaining = 0;
+    for (auto const& window : windows) {
+        if (window)
+            ++windows_remaining;
+    }
+    if (windows_remaining == 0) {
+        m_private_session_store = nullptr;
+        return;
+    }
+
+    auto* retired_store = m_private_session_store.ptr();
+    m_retired_private_session_stores.append({ .store = move(m_private_session_store), .windows_remaining = windows_remaining });
+    for (auto const& window : windows) {
+        if (!window)
+            continue;
+        QObject::connect(window, &QObject::destroyed, m_application.ptr(), [this, retired_store] {
+            auto store = m_retired_private_session_stores.find_if([&](auto const& retired) { return retired.store.ptr() == retired_store; });
+            if (store == m_retired_private_session_stores.end())
+                return;
+            VERIFY(store->windows_remaining > 0);
+            if (--store->windows_remaining == 0) {
+                // QObject::destroyed runs before the window's child widgets. Keep
+                // the model alive until TabWidget/TabStackStrip observers are gone.
+                QTimer::singleShot(0, m_application.ptr(), [this, retired_store] {
+                    auto retired = m_retired_private_session_stores.find_if([&](auto const& candidate) { return candidate.store.ptr() == retired_store; });
+                    if (retired != m_retired_private_session_stores.end() && retired->windows_remaining == 0)
+                        m_retired_private_session_stores.remove(retired.index());
+                });
+            }
+        });
+    }
 }
 
 void Application::cancel_private_session_restart()
@@ -1821,9 +1938,36 @@ void Application::focus_location_editor()
 
 void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
+    // Preserve a unit in the close stack if restoring it would activate a tab
+    // that is already in a per-tab handoff.
+    if (target_window && target_window->current_tab() && target_window->hibernation_tab_is_blocked(target_window->current_tab()->logical_tab_id())) {
+        target_window->statusBar()->showMessage("Recently closed tabs are paused while this tab is being safely released", 5000);
+        return;
+    }
+
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
     auto& session = target_window ? target_window->session() : session_store(WebView::IsPrivate::No);
-    auto closed_unit = unit_id.has_value() ? session.take_closed_unit(*unit_id) : session.take_most_recently_closed();
+    if (!unit_id.has_value()) {
+        auto most_recent = session.recently_closed_units(1);
+        if (most_recent.is_empty())
+            return;
+        unit_id = most_recent[0].id;
+    }
+    auto recovery = session.reopen_recovery_window(*unit_id);
+    if (recovery.is_error()) {
+        dbgln("Unable to reopen saved recovery window: {}", recovery.error());
+        return;
+    }
+    if (recovery.value().has_value()) {
+        auto const& saved = *recovery.value();
+        auto* restored = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, is_private, {}, saved.window_id);
+        restored->restore_tabs(saved.tabs, saved.active_tab_index);
+        present_window(*restored, saved.geometry.has_value() ? window_configuration_for(*saved.geometry) : configuration_for_new_window(), ShowWindow::Yes);
+        if (target_window && reopen_closed_window == ReopenClosedWindow::InTargetWindow && target_window->tab_count() == 1)
+            target_window->close_tab_without_keeping_it(0);
+        return;
+    }
+    auto closed_unit = session.reserve_closed_unit(*unit_id);
     if (closed_unit.is_error()) {
         dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());
         return;
@@ -1845,6 +1989,13 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
             break;
         }
     }
+    // A source window can independently acquire a per-tab handoff while the
+    // closed unit is being resolved. Avoid activating into that tab.
+    if (window && window->current_tab() && window->hibernation_tab_is_blocked(window->current_tab()->logical_tab_id())) {
+        window->statusBar()->showMessage("Recently closed tabs are being restored in a new window", 5000);
+        window = nullptr;
+        restoring_to_source_window = false;
+    }
     if ((unit.was_window && reopen_closed_window == ReopenClosedWindow::InNewWindow) || !window) {
         auto configuration = unit.geometry.has_value() ? window_configuration_for(*unit.geometry) : configuration_for_new_window();
         window = &new_window({}, configuration, BrowserWindow::IsPopupWindow::No, is_private);
@@ -1855,18 +2006,87 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
         next_insertion_index = static_cast<int>(clamp(*unit.source_tab_index, 0, static_cast<i64>(window->tab_count())));
 
     QPointer<Tab> tab_to_activate;
+    auto pending_tab_restores = QSharedPointer<size_t>::create(unit.tabs.size());
+    auto restored_session_tab_ids = QSharedPointer<Vector<SessionTabId>>::create();
+    auto reservation_finished = QSharedPointer<bool>::create(false);
+    auto* session_store = &session;
+    auto reserved_unit_id = unit.id;
+    QTimer::singleShot(60'000, QApplication::instance(), [this, session_store, reserved_unit_id, reservation_finished] {
+        if (*reservation_finished)
+            return;
+        *reservation_finished = true;
+        session_store->cancel_closed_unit_restore(reserved_unit_id);
+        update_reopen_recently_closed_actions();
+    });
     i64 restored_tab_index = 0;
     for (auto& closed_tab : unit.tabs) {
         auto location = next_insertion_index.has_value() ? BrowserWindow::TabLocation::at_index(*next_insertion_index) : BrowserWindow::TabLocation::end();
-        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location);
+        auto* tab_ptr = window->try_create_new_tab(Web::HTML::ActivateTab::No, location);
+        if (!tab_ptr) {
+            auto configuration = unit.geometry.has_value() ? window_configuration_for(*unit.geometry) : configuration_for_new_window();
+            window = &new_window({}, configuration, BrowserWindow::IsPopupWindow::No, is_private);
+            restoring_to_source_window = false;
+            next_insertion_index.clear();
+            tab_ptr = window->try_create_new_tab(Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+            if (!tab_ptr) {
+                dbgln("Unable to create an unfenced window for recently closed tabs");
+                *reservation_finished = true;
+                session.cancel_closed_unit_restore(unit.id);
+                return;
+            }
+        }
+        auto& tab = *tab_ptr;
+        if (auto session_tab_id = tab.session_tab_id(); session_tab_id.has_value())
+            restored_session_tab_ids->append(*session_tab_id);
         if (next_insertion_index.has_value())
             ++*next_insertion_index;
 
         if (restored_tab_index == unit.active_tab_index)
             tab_to_activate = &tab;
 
-        if (!closed_tab.history.has_value() || tab.view().restore_session_history_from_snapshot(closed_tab.history.release_value()).is_error())
+        auto completion_seen = QSharedPointer<bool>::create(false);
+        QPointer<Tab> restored_tab = &tab;
+        auto expected_url = closed_tab.active_url;
+        auto on_tab_restored = [this, session_store, reserved_unit_id, pending_tab_restores, restored_session_tab_ids, reservation_finished, completion_seen, restored_tab, expected_url]() mutable {
+            if (*reservation_finished || *completion_seen || !restored_tab || restored_tab->view().url() != expected_url)
+                return;
+            *completion_seen = true;
+            VERIFY(*pending_tab_restores > 0);
+            if (--*pending_tab_restores == 0) {
+                *reservation_finished = true;
+                if (auto result = session_store->complete_closed_unit_restore(reserved_unit_id, *restored_session_tab_ids); result.is_error()) {
+                    dbgln("Unable to consume restored closed session unit: {}", result.error());
+                    session_store->cancel_closed_unit_restore(reserved_unit_id);
+                }
+                update_reopen_recently_closed_actions();
+            }
+        };
+        bool restored_history = closed_tab.history.has_value();
+        auto waiting_for_history_restore = QSharedPointer<bool>::create(restored_history);
+        if (restored_history) {
+            auto previous = move(tab.view().on_browser_history_traversal_complete);
+            tab.view().on_browser_history_traversal_complete = [previous = move(previous), on_tab_restored, waiting_for_history_restore]() mutable {
+                if (previous)
+                    previous();
+                if (*waiting_for_history_restore)
+                    on_tab_restored();
+            };
+            restored_history = !tab.view().restore_session_history_from_snapshot(closed_tab.history.release_value()).is_error();
+            if (!restored_history)
+                *waiting_for_history_restore = false;
+        }
+        if (!restored_history) {
+            auto fallback_navigation_started = QSharedPointer<bool>::create(false);
+            auto previous = move(tab.view().on_load_finish);
+            tab.view().on_load_finish = [previous = move(previous), on_tab_restored, fallback_navigation_started](auto const& url) mutable {
+                if (previous)
+                    previous(url);
+                if (*fallback_navigation_started)
+                    on_tab_restored();
+            };
             tab.navigate(closed_tab.active_url);
+            *fallback_navigation_started = true;
+        }
 
         if (closed_tab.pinned) {
             // Back in its own window, a pinned tab goes back to its place in the pinned group.
@@ -2036,7 +2256,7 @@ bool Application::confirm_stop_active_downloads(QWidget* parent)
 
     if (downloader.has_unresumable_downloads()) {
         QMessageBox dialog(parent ? parent : active_window_if_any());
-        dialog.setWindowTitle("Ladybird");
+        dialog.setWindowTitle("Gribble");
         dialog.setIcon(QMessageBox::Warning);
         dialog.setText("Downloads are still in progress.");
         dialog.setInformativeText("Quitting will cancel downloads that cannot be resumed.");
@@ -2189,10 +2409,22 @@ Vector<BookmarkItem::Bookmark> Application::bookmarks_for_all_tabs_in_active_win
     if (!window)
         return {};
 
-    // Every tab gets a bookmark, so this walks the tabs directly: for_each_tab() skips the ones that haven't loaded.
+    // Bookmark every logical leaf; dormant tabs retain URL/title in their native placeholder.
     Vector<BookmarkItem::Bookmark> bookmarks;
     for (int i = 0; i < window->tab_count(); ++i) {
-        auto& tab = *window->tab_at(i);
+        auto* tab_ptr = window->tab_at(i);
+        if (!tab_ptr) {
+            auto url = window->logical_tab_url_at(i);
+            auto title = window->logical_tab_title_at(i);
+            auto has_title = !title.is_empty() && title != url.serialize();
+            bookmarks.append(BookmarkItem::Bookmark {
+                .url = url,
+                .title = has_title ? Optional<String> { title } : Optional<String> {},
+                .favicon_hash = {},
+            });
+            continue;
+        }
+        auto& tab = *tab_ptr;
         if (tab.is_loaded()) {
             auto const& view = tab.view();
             bookmarks.append(BookmarkItem::Bookmark {
@@ -2273,10 +2505,26 @@ BrowserWindow* Application::window_for_new_tab(Optional<u64> source_view_id, Web
     return nullptr;
 }
 
+static BrowserWindow::TabLocation tab_location_for_opening_source(BrowserWindow& window, Optional<u64> source_view_id)
+{
+    if (source_view_id.has_value()) {
+        if (auto* source_view = RemoteView::find(source_view_id.value())) {
+            if (auto* source_tab = window.tab_for_view(*source_view); source_tab && source_tab->session_tab_id().has_value())
+                return BrowserWindow::TabLocation::related_to(source_tab->logical_tab_id());
+        }
+        // Keep the privacy-compatible fallback window, but never infer a related tab from its current selection.
+        return BrowserWindow::TabLocation::end();
+    }
+    if (auto* current = window.current_tab())
+        return BrowserWindow::TabLocation::related_to(current->logical_tab_id());
+    return BrowserWindow::TabLocation::end();
+}
+
 void Application::open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab)
 {
-    if (auto* window = window_for_new_tab(source_view_id, is_private))
-        window->create_new_tab(activate_tab, view_id);
+    if (auto* window = window_for_new_tab(source_view_id, is_private)) {
+        window->create_new_tab(activate_tab, view_id, tab_location_for_opening_source(*window, source_view_id));
+    }
     else
         new_window({}, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, view_id);
 }
@@ -2289,7 +2537,8 @@ void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTa
         return;
     }
 
-    window->new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_current_tab());
+    if (!window->try_new_tab_from_url(url, activate_tab, tab_location_for_opening_source(*window, source_view_id)))
+        const_cast<Application&>(*this).new_window({ url }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private);
 }
 
 void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
@@ -2310,12 +2559,21 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
     auto& window = active_window();
     auto deferred_tab_updates = window.tab_widget().defer_tab_updates();
     auto* previous_tab = window.current_tab();
-    for (auto const& url : urls) {
+    for (size_t index = 0; index < urls.size(); ++index) {
+        auto const& url = urls[index];
         auto location = previous_tab
             ? BrowserWindow::TabLocation::after_tab(*previous_tab)
             : BrowserWindow::TabLocation::end();
-        auto& tab = window.new_tab_from_url(url, Web::HTML::ActivateTab::No, location);
-        previous_tab = &tab;
+        auto* tab = window.try_new_tab_from_url(url, Web::HTML::ActivateTab::No, location);
+        if (!tab) {
+            Vector<URL::URL> remaining_urls;
+            remaining_urls.ensure_capacity(urls.size() - index);
+            for (size_t remaining = index; remaining < urls.size(); ++remaining)
+                remaining_urls.append(urls[remaining]);
+            const_cast<Application&>(*this).new_window(remaining_urls, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, window.is_private());
+            return;
+        }
+        previous_tab = tab;
     }
 }
 
@@ -2333,8 +2591,13 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
         return;
     }
 
-    auto& tab = window->create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
-    tab.view().load(move(navigation));
+    auto* tab = window->try_create_new_tab(activate_tab, tab_location_for_opening_source(*window, source_view_id));
+    if (!tab) {
+        auto url = navigation.url;
+        const_cast<Application&>(*this).new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
+        return;
+    }
+    tab->view().load(move(navigation));
 }
 
 void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
@@ -2365,7 +2628,7 @@ static QMessageBox* create_message_box(QMessageBox::Icon icon, StringView text, 
 {
     auto* dialog = new QMessageBox(parent);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle("Ladybird");
+    dialog->setWindowTitle(QStringLiteral(BROWSER_PRODUCT_NAME));
     dialog->setIcon(icon);
     dialog->setTextFormat(Qt::PlainText);
     dialog->setText(qstring_from_ak_string(text));
@@ -2390,6 +2653,10 @@ void Application::display_download_confirmation_dialog(StringView download_name,
 
 void Application::display_error_dialog(StringView error_message) const
 {
+    if (browser_options().headless_mode.has_value()) {
+        warnln("{}", error_message);
+        return;
+    }
     create_message_box(QMessageBox::Warning, error_message, active_window_if_any())->open();
 }
 
@@ -2940,6 +3207,41 @@ WebView::NotificationBackend& Application::notification_backend()
     return *m_notification_backend;
 }
 
+void Application::show_download_completion_notification(u32 completed_count, bool is_private, bool sound_enabled)
+{
+    if (completed_count == 0)
+        return;
+    if (!m_download_notification_backend) {
+        m_download_notification_backend = create_notification_backend();
+        if (!m_download_notification_backend)
+            m_download_notification_backend = make<WebView::NoOpNotificationBackend>();
+    }
+
+    Web::NotificationsAPI::NotificationData data;
+    auto title = is_private ? "Private downloads finished"sv : "Downloads finished"sv;
+    String body;
+    if (completed_count == 1)
+        body = "1 download completed"_string;
+    else
+        body = MUST(String::formatted("{} downloads completed", completed_count));
+    data.title = Utf16String::from_utf8(title);
+    data.body = Utf16String::from_utf8(body);
+    data.tag = Utf16String::from_utf8("browser-download-completion"sv);
+    data.silent = !sound_enabled;
+
+    auto notification_id = m_next_download_notification_id++;
+    if (notification_id == 0)
+        notification_id = m_next_download_notification_id++;
+    WebView::PlatformNotification notification;
+    notification.id = notification_id;
+    auto& previous_notification_id = is_private ? m_last_private_download_notification_id : m_last_normal_download_notification_id;
+    notification.replaces = previous_notification_id;
+    previous_notification_id = notification_id;
+    notification.data = move(data);
+    notification.attribution = "Gribble"_string;
+    m_download_notification_backend->show(notification);
+}
+
 void Application::resolve_external_url_handler_for_hub(u64 request_id, URL::URL const& url)
 {
     resolve_external_url_handler(url, [this, request_id](RefPtr<WebView::ExternalURLHandler> handler) {
@@ -2991,6 +3293,46 @@ void Application::report_active_view() const
     hub->async_active_view_changed(tab && tab->is_loaded() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
 }
 
+static bool is_devtools_panel_tab(Tab const& tab)
+{
+    return tab.url().serialize().starts_with_bytes("about:devtools"sv);
+}
+
+// The title rides along in the panel URL so the tab picker can show the bound tab on first paint,
+// before any bridge round-trip completes.
+static Optional<URL::URL> devtools_panel_url(u64 target_view_id, StringView title)
+{
+    auto url = URL::Parser::basic_parse("about:devtools"sv);
+    if (!url.has_value())
+        return {};
+    if (target_view_id == 0)
+        return url;
+    if (auto with_target = URL::Parser::basic_parse(MUST(String::formatted("about:devtools?tab={}&title={}", target_view_id, URL::percent_encode(title)))); with_target.has_value())
+        return with_target;
+    return url;
+}
+
+// One lifecycle for DevTools: the toggle opens the panel tab, and closing the panel tab toggles DevTools
+// off. The flag keeps the disable-driven close from toggling a second time.
+static bool s_devtools_enabled = false;
+
+// Set by open_devtools_inspector before DevTools is enabled, so the panel binds to the tab the user asked
+// for rather than whichever tab is active when the enable round-trip lands.
+static Optional<u64> s_pending_inspector_view_id;
+
+static void hook_panel_tab_for_auto_disable(Tab* panel_tab)
+{
+    if (!panel_tab)
+        return;
+    QObject::connect(panel_tab, &QObject::destroyed, [] {
+        if (!s_devtools_enabled)
+            return;
+        s_devtools_enabled = false;
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_toggle_devtools_enabled();
+    });
+}
+
 void Application::did_enable_devtools(u16 port)
 {
     m_devtools_port = port;
@@ -2999,10 +3341,38 @@ void Application::did_enable_devtools(u16 port)
         if (auto* window = as_if<BrowserWindow>(widget))
             window->on_devtools_enabled();
     }
+
+    // The panel opens as a new tab tiled to the right of the tab it will inspect.
+    auto* previous_tab = m_active_window->current_tab();
+    u64 target_view_id = 0;
+    if (s_pending_inspector_view_id.has_value()) {
+        target_view_id = *s_pending_inspector_view_id;
+        s_pending_inspector_view_id.clear();
+    } else if (previous_tab && previous_tab->is_loaded()) {
+        target_view_id = previous_tab->view().view_id();
+    }
+    String target_title;
+    m_active_window->for_each_tab([&](Tab& tab) {
+        if (target_title.is_empty() && tab.is_loaded() && tab.view().view_id() == target_view_id)
+            target_title = ak_string_from_qstring(tab.title());
+    });
+    if (target_title.is_empty() && previous_tab)
+        target_title = ak_string_from_qstring(previous_tab->title());
+
+    auto panel_url = devtools_panel_url(target_view_id, target_title);
+    if (!panel_url.has_value())
+        return;
+
+    auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
+    hook_panel_tab_for_auto_disable(panel_tab);
+    if (panel_tab && previous_tab && panel_tab != previous_tab)
+        m_active_window->tab_widget().add_tab_to_tile_group(*panel_tab, Qt::Horizontal, previous_tab);
 }
 
 void Application::did_disable_devtools()
 {
+    // Cleared before closing the panel tab so the tab's destruction does not toggle DevTools back on.
+    s_devtools_enabled = false;
     m_devtools_port = {};
     update_devtools_action(false);
     for (auto* widget : QApplication::topLevelWidgets()) {
@@ -3037,6 +3407,53 @@ void Application::update_cpu_painting_bars() const
         if (auto* window = as_if<BrowserWindow>(widget))
             window->tab_widget().update_cpu_painting_bar();
     }
+}
+
+void Application::open_devtools_inspector(Optional<u64> target_view_id) const
+{
+    if (!m_active_window)
+        return;
+
+    u64 target = target_view_id.value_or(0);
+    if (target == 0) {
+        if (auto* tab = m_active_window->current_tab(); tab && tab->is_loaded())
+            target = tab->view().view_id();
+    }
+
+    if (!s_devtools_enabled) {
+        // Enable DevTools; did_enable_devtools opens the panel bound to the stashed target.
+        if (target != 0)
+            s_pending_inspector_view_id = target;
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_toggle_devtools_enabled();
+        return;
+    }
+
+    // Reuse the existing panel tab (never a second one): focus it and reload it to the Inspector landing
+    // state — the Inspector tool tab active, bound to the target tab, no node preselected.
+    String target_title;
+    Tab* panel = nullptr;
+    m_active_window->for_each_tab([&](Tab& tab) {
+        if (!panel && is_devtools_panel_tab(tab))
+            panel = &tab;
+        if (target_title.is_empty() && tab.is_loaded() && tab.view().view_id() == target)
+            target_title = ak_string_from_qstring(tab.title());
+    });
+
+    auto panel_url = devtools_panel_url(target, target_title);
+    if (!panel_url.has_value())
+        return;
+
+    if (panel) {
+        if (auto index = m_active_window->tab_index(panel); index >= 0)
+            m_active_window->activate_tab(index);
+        panel->navigate(*panel_url);
+        return;
+    }
+
+    // No panel tab even though DevTools is on (unexpected with auto-close): open one.
+    auto* panel_tab = m_active_window->try_new_tab_from_url(*panel_url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+    hook_panel_tab_for_auto_disable(panel_tab);
 }
 
 void Application::on_recently_closed_entries_changed() const

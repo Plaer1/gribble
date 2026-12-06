@@ -86,3 +86,16 @@ TEST_CASE(newer_hsts_schema_reports_database_too_new)
     EXPECT_EQ(TRY_OR_FAIL(WebView::HSTSStore::migrate_schema(*database)), Database::MigrationOutcome::DatabaseTooNew);
     EXPECT_EQ(TRY_OR_FAIL(WebView::HSTSStore::migrate_schema(*database, Database::MigrationMode::CheckOnly)), Database::MigrationOutcome::DatabaseTooNew);
 }
+
+TEST_CASE(dropped_policy_table_does_not_abort_store_destruction)
+{
+    auto database = TRY_OR_FAIL(Database::Database::create_memory_backed());
+    EXPECT_EQ(TRY_OR_FAIL(WebView::HSTSStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+
+    {
+        auto store = TRY_OR_FAIL(WebView::HSTSStore::create(*database));
+        store->store_policy("example.test"_string, HTTP::HSTS::ParsedHSTSPolicy { AK::Duration::from_seconds(3600), false });
+        TRY_OR_FAIL(database->execute_raw("DROP TABLE HSTSPolicies;"));
+        // Destruction reports the persistence failure instead of aborting the application.
+    }
+}

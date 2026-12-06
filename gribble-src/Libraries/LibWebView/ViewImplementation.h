@@ -41,6 +41,7 @@
 #include <LibRequests/Forward.h>
 #include <LibRequests/NetworkError.h>
 #include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestPriority.h>
@@ -79,10 +80,12 @@
 #include <LibWebView/DiscardBlockers.h>
 #include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/SessionIds.h>
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/PageBackingStores.h>
 #include <LibWebView/PasskeyPrompts.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/ScreenshotFormat.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/SpellChecker.h>
@@ -158,6 +161,7 @@ public:
     static Optional<ViewImplementation&> find_view_by_id(u64);
 
     IsPrivate is_private() const { return m_is_private; }
+    bool is_tearing_down() const { return m_is_tearing_down; }
     BrowsingSession& session() const { return *m_session; }
 
     // Asks the user, unless an identical prompt is already up, in which case its answer goes to every request for it.
@@ -275,6 +279,8 @@ public:
     void did_decline_discard();
     void did_save_session_history_entry_states(Badge<WebContentPage>, WebContentPage&);
 
+    void set_window_backdrop_supported(bool);
+
     // Whether the view shows its frames from CPU memory for now, so that the Compositor shares them there rather than
     // in GPU memory that the view would have to read back for every frame.
     void set_presents_from_cpu_memory(bool);
@@ -325,6 +331,9 @@ public:
     Optional<CertificateWarning> const& certificate_warning() const { return m_certificate_warning; }
     void answer_certificate_warning(Badge<CertificateUI>, URL::URL const& url, StringView fingerprint, bool trust);
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab);
+    // Opens an in-session tab and returns its native identity for tightly scoped browser-owned APIs.
+    // The default supports embedders whose create_view_for_new_tab_or_window returns the actual view.
+    virtual Optional<ViewImplementation&> open_url_in_new_tab_with_handle(URL::URL const&, Web::HTML::ActivateTab);
     void open_url_in_new_window(URL::URL const&, IsPrivate);
     void load(Web::HTML::PreparedNavigationDescriptor);
     void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab);
@@ -361,6 +370,10 @@ public:
     [[nodiscard]] SessionHistorySnapshot session_history_snapshot() const;
     [[nodiscard]] ErrorOr<void> restore_session_history_from_snapshot(SessionHistorySnapshot);
 
+    Optional<SessionTabId> session_tab_id() const { return m_session_tab_id; }
+    void set_session_tab_id(SessionTabId session_tab_id) { m_session_tab_id = session_tab_id; }
+    void clear_session_tab_id() { m_session_tab_id = {}; }
+
     // The UI keeps the session history of a discarded tab. The Hub keeps what else the tab should have once it is
     // loaded again, until the UI restores or forgets it. The UI asks the Hub to keep it as it discards the tab.
     Optional<u64> keep_state_for_discarding();
@@ -370,6 +383,11 @@ public:
 
     // A view whose windows and tabs the application keeps tells it of each change to its session history.
     void set_reports_session_history(bool);
+
+    // Native UI metadata exposed to browser-owned consumers. Engine/headless views without a native tab binding return
+    // no identity; Hub overrides these accessors with the exact SessionStore-owned value.
+    virtual Optional<LogicalTabIdentity> logical_tab_identity() const { return {}; }
+    virtual Optional<SessionWindowId> logical_window_id() const { return {}; }
 
     void zoom_in();
     void zoom_out();
@@ -442,8 +460,10 @@ public:
     }
 
     String current_host_for_settings() const;
+    bool system_is_dark();
 
     bool force_dark_enabled() const;
+    void force_dark_compatibility_data_changed();
     bool can_set_force_dark() const;
     void set_force_dark_enabled(bool);
 
@@ -560,6 +580,7 @@ public:
     void set_listen_for_dom_mutations(bool);
     void did_connect_devtools_client();
     void did_disconnect_devtools_client();
+    bool has_devtools_client() const { return m_devtools_connected; }
     void start_sending_console_output(bool messages, bool errors);
     void get_dom_node_inner_html(Web::UniqueNodeID node_id);
     void get_dom_node_outer_html(Web::UniqueNodeID node_id);
@@ -621,6 +642,11 @@ public:
 
     Web::HTML::MuteState page_mute_state() const { return m_mute_state; }
     void toggle_page_mute_state();
+    bool audio_policy_suppressed() const { return m_audio_policy_suppressed; }
+    void set_audio_policy_suppressed(bool);
+    // Shows the content blocker's element picker, or with `zapper` its temporary element remover, on the page.
+    void start_content_blocker_element_picker(u8 picker_mode);
+    void send_site_element_styles_to_pages() const;
     void set_page_mute_state(Web::HTML::MuteState);
 
     // The tab plays audio while the AudioServer has recently heard any page of it.
@@ -685,11 +711,14 @@ public:
         Visible,
         Full,
     };
-    NonnullRefPtr<Core::Promise<LexicalPath>> take_screenshot(ScreenshotType);
-    void take_and_save_screenshot(ScreenshotType);
-    void save_screenshot(Gfx::Bitmap const&);
+    NonnullRefPtr<Core::Promise<LexicalPath>> take_screenshot(ScreenshotType, ScreenshotFormat = ScreenshotFormat::PNG);
+    void take_and_save_screenshot(ScreenshotType, ScreenshotFormat = ScreenshotFormat::PNG);
+    void save_screenshot(Gfx::Bitmap const&, ScreenshotFormat = ScreenshotFormat::PNG);
     NonnullRefPtr<Core::Promise<LexicalPath>> take_dom_node_screenshot(Web::UniqueNodeID);
     virtual void did_receive_screenshot(Badge<WebContentPage>, Gfx::ShareableBitmap const&);
+    NonnullRefPtr<Core::Promise<LexicalPath>> take_svg_screenshot(ScreenshotType, Optional<Gfx::IntRect> region = {}, ScreenshotFormat = ScreenshotFormat::SVG, Vector<Gfx::IntRect> clip = {});
+    void take_and_save_svg_screenshot(ScreenshotType, Optional<Gfx::IntRect> region = {}, ScreenshotFormat = ScreenshotFormat::SVG, Vector<Gfx::IntRect> clip = {});
+    void did_prepare_svg_screenshot(Badge<WebContentPage>, Optional<Gfx::IntRect> const& document_rect, Optional<Core::AnonymousBuffer> document_html);
 
     NonnullRefPtr<Core::Promise<String>> request_internal_page_info(PageInfoType);
     void did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<Core::AnonymousBuffer> const&);
@@ -712,12 +741,16 @@ public:
     };
     u64 add_navigation_listener(NavigationListener);
     void remove_navigation_listener(u64 listener_id);
+    u64 add_close_listener(Function<void()>);
+    void remove_close_listener(u64 listener_id);
 
     Function<void()> on_ready_to_paint;
     Function<void(TabPerformanceStats const&)> on_performance_stats;
     Function<void(Compositing::CompositorLayersDescription const&)> on_compositor_layers_change;
     Function<String(Web::HTML::ActivateTab, Web::HTML::WebViewHints, CanonicalTraversable&)> on_new_web_view;
     Function<void()> on_activate_tab;
+    Function<bool(BrowsingSession const&, SessionWindowId, SessionTabId)> on_activate_session_tab;
+    Function<ErrorOr<void>(BrowsingSession const&, SessionWindowId, SessionTabId, String const&, bool)> on_open_bookmark_folder_as_stack;
     Function<void()> on_close;
     Function<void(URL::URL const&)> on_link_hover;
     Function<void()> on_link_unhover;
@@ -735,6 +768,9 @@ public:
     Function<void(ByteString const&)> on_enter_tooltip_area;
     Function<void()> on_leave_tooltip_area;
     Function<void(ContentBlockingSnapshot const&)> on_content_blocking_change;
+    Function<void(u64 revision, URL::URL const&, u32 executed_script_count, u32 active_style_count, bool complete)> on_site_customizations_activity_changed;
+    void publish_site_customization_activity(u32 executed_script_count, u32 active_style_count, bool complete);
+    u64 site_customization_activity_revision() const { return m_site_customization_activity_revision; }
     Function<void(Utf16String const& message)> on_request_alert;
     Function<void(String const& source, Function<void(bool)> on_complete)> on_request_before_unload;
     Function<void(Utf16String const& message)> on_request_confirm;
@@ -812,6 +848,7 @@ public:
     Function<void(PinPromptReason, String const& rp_id, Function<void(Optional<String>)> on_pin)> on_request_pin;
     Function<void(PasskeyMessage, String const& rp_id)> on_show_passkey_message;
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
+    Function<void()> on_audio_activity_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;
     Function<void(Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
@@ -890,7 +927,16 @@ public:
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const = 0;
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const = 0;
 
+ private:
+    void load_impl(Web::HTML::PreparedNavigationDescriptor, bool is_native_url_navigation);
+
 protected:
+    // A native UI host may need to attach browser-owned tab identity before a prepared navigation
+    // can begin. Returning false consumes the descriptor without starting it; the subclass must
+    // retain or reject it explicitly.
+    virtual bool should_begin_navigation(Web::HTML::PreparedNavigationDescriptor&, bool is_native_url_navigation) { (void)is_native_url_navigation; return true; }
+    void resume_navigation_after_admission(Web::HTML::PreparedNavigationDescriptor navigation, bool is_native_url_navigation) { load_impl(move(navigation), is_native_url_navigation); }
+
     virtual void did_request_context_menu(ContextMenuRequest) { }
     virtual void did_make_link_to_highlight(Optional<URL::URL>) { }
 
@@ -1010,6 +1056,8 @@ protected:
     WebContentPage& focused_navigable_host() const;
     void reset_page_media_state();
     void update_audibility();
+    Web::HTML::MuteState effective_audio_mute_state() const;
+    void update_audio_mute_state_for_hosted_pages();
     void update_microphone_capture();
     void update_camera_capture();
 
@@ -1051,6 +1099,7 @@ protected:
     String m_window_handle;
     NonnullOwnPtr<PageBackingStores> m_backing_stores { make<PageBackingStores>() };
     bool m_pinch_gesture_was_canceled { false };
+    bool m_window_backdrop_supported { false };
     bool m_presents_from_cpu_memory { false };
     bool m_hosts_remote_layer { false };
     Optional<u64> m_remote_layer_id;
@@ -1061,6 +1110,7 @@ protected:
     bool m_accessibility_tree_requested { false };
 
     IsPrivate m_is_private { IsPrivate::No };
+    bool m_is_tearing_down { false };
     NonnullRefPtr<BrowsingSession> m_session;
 
     // A load the browser's UI started, whose URL the address bar shows while it is the ongoing navigation.
@@ -1248,7 +1298,18 @@ protected:
     size_t m_crash_count = 0;
     RefPtr<Core::Timer> m_repeated_crash_timer;
 
+    struct PendingSVGScreenshot {
+        NonnullRefPtr<Core::Promise<LexicalPath>> promise;
+        ScreenshotType type { ScreenshotType::Visible };
+        Optional<Gfx::IntRect> region;
+        Web::CompositorContextId context_id;
+        ScreenshotFormat format;
+        Vector<Gfx::IntRect> clip;
+    };
+
     RefPtr<Core::Promise<LexicalPath>> m_pending_screenshot;
+    ScreenshotFormat m_pending_raster_format { ScreenshotFormat::PNG };
+    Optional<PendingSVGScreenshot> m_pending_svg_screenshot;
     RefPtr<Core::Promise<String>> m_pending_info_request;
 
     u64 m_next_webdriver_user_prompt_request_id { 0 };
@@ -1313,8 +1374,10 @@ protected:
     Web::ScreenWakeLockState m_screen_wake_lock_state { Web::ScreenWakeLockState::Released };
 
     Web::HTML::MuteState m_mute_state { Web::HTML::MuteState::Unmuted };
+    bool m_audio_policy_suppressed { false };
 
     CanonicalTraversable* m_top_level_traversable { nullptr };
+    Optional<SessionTabId> m_session_tab_id;
     bool m_reports_session_history { false };
     struct ReportedSessionHistory {
         SessionHistorySnapshot history;
@@ -1434,7 +1497,11 @@ protected:
     WeakPtr<CanonicalDocument const> m_owner_document;
 
     HashMap<u64, NavigationListener> m_navigation_listeners;
+    HashMap<u64, Function<void()>> m_close_listeners;
+    u64 m_next_close_listener_id { 1 };
+    bool m_close_listeners_notified { false };
     u64 m_next_navigation_listener_id { 1 };
+    u64 m_site_customization_activity_revision { 0 };
 
     Vector<BlockedResource> m_blocked_resources;
 
@@ -1444,8 +1511,8 @@ protected:
         Previewed,
     };
     void request_node_picker_hit_test(NodePickerRequestType, Web::DevicePixelPoint);
-    void did_receive_node_hit_test(u64 request_id, Web::UniqueNodeID);
-    void did_receive_node_picker_hit_test(u64 request_id, Web::UniqueNodeID);
+    void did_receive_node_hit_test(u64 request_id, Web::UniqueNodeID, Optional<Gfx::IntRect> bounds);
+    void did_receive_node_picker_hit_test(u64 request_id, Web::UniqueNodeID, Optional<Gfx::IntRect> bounds);
     void did_receive_indexed_database_inspection(u64 request_id, JsonObject);
 
     bool m_node_picker_active { false };

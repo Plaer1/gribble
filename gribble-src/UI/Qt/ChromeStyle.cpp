@@ -22,6 +22,7 @@
 #include <QPainterPath>
 #include <QPalette>
 #include <QProxyStyle>
+#include <QRegularExpression>
 #include <QStyleHints>
 #include <QStyleOption>
 #include <QWidget>
@@ -31,6 +32,148 @@
 #endif
 
 namespace Ladybird::ChromeStyle {
+
+bool compact_density()
+{
+    return Application::is_initialized() && Application::settings().appearance().density == WebView::BrowserUIDensity::Compact;
+}
+
+int density_metric(int regular, int compact)
+{
+    return compact_density() ? compact : regular;
+}
+
+bool compact_tab_titles_enabled()
+{
+    // The setting remains persisted for compatibility, but its UI control is hidden until this style is ready.
+    return false;
+}
+
+int font_size_metric(int default_pixel_size)
+{
+    if (!Application::is_initialized())
+        return default_pixel_size;
+    auto requested_size = Application::settings().appearance().browser_font_size;
+    if (!requested_size.has_value())
+        return default_pixel_size;
+    return max(1, qRound(static_cast<double>(default_pixel_size) * requested_size.value() / 13.0));
+}
+
+static int text_control_height_metric(int base_font_size)
+{
+    auto font = QGuiApplication::font();
+    font.setPixelSize(font_size_metric(base_font_size));
+    return QFontMetrics(font).height() + 10;
+}
+
+static QString apply_browser_font_metrics(QString style_sheet)
+{
+    if (!Application::is_initialized())
+        return style_sheet;
+    auto requested_size = Application::settings().appearance().browser_font_size;
+    if (!requested_size.has_value())
+        return style_sheet;
+
+    qsizetype cursor = 0;
+    while (true) {
+        auto opening_brace = style_sheet.indexOf('{', cursor);
+        if (opening_brace < 0)
+            break;
+        auto closing_brace = style_sheet.indexOf('}', opening_brace + 1);
+        if (closing_brace < 0)
+            break;
+
+        auto selector = style_sheet.mid(cursor, opening_brace - cursor);
+        auto declarations = style_sheet.mid(opening_brace + 1, closing_brace - opening_brace - 1);
+        auto font_start = declarations.indexOf(QStringLiteral("font-size: "));
+        int base_font_size = 13;
+        if (font_start >= 0) {
+            auto value_start = font_start + qsizetype(sizeof("font-size: ") - 1);
+            auto value_end = declarations.indexOf(QStringLiteral("px;"), value_start);
+            bool parsed = false;
+            if (value_end >= 0)
+                base_font_size = declarations.mid(value_start, value_end - value_start).toInt(&parsed);
+            if (!parsed || base_font_size <= 0) {
+                cursor = closing_brace + 1;
+                continue;
+            }
+            auto scaled_font_size = QString::number(font_size_metric(base_font_size));
+            declarations.replace(value_start, value_end - value_start, scaled_font_size);
+        } else if (!selector.contains(QStringLiteral("QLineEdit"))
+            && !selector.contains(QStringLiteral("QComboBox"))
+            && !selector.contains(QStringLiteral("QCheckBox"))
+            && (!selector.contains(QStringLiteral("QPushButton")) || selector.contains(QStringLiteral("LadybirdZoomButton")))) {
+            cursor = closing_brace + 1;
+            continue;
+        }
+
+        // Grow only text-bearing control boxes. Icon-only rules without font sizes remain unchanged.
+        auto minimum_text_height = text_control_height_metric(base_font_size);
+        for (auto property : { QStringLiteral("min-height: "), QStringLiteral("max-height: ") }) {
+            qsizetype property_cursor = 0;
+            while ((property_cursor = declarations.indexOf(property, property_cursor)) >= 0) {
+                auto value_start = property_cursor + property.size();
+                auto value_end = declarations.indexOf(QStringLiteral("px;"), value_start);
+                if (value_end < 0)
+                    break;
+                bool parsed = false;
+                auto base_height = declarations.mid(value_start, value_end - value_start).toInt(&parsed);
+                if (!parsed || base_height <= 0) {
+                    property_cursor = value_end + 3;
+                    continue;
+                }
+                if (minimum_text_height > base_height) {
+                    auto scaled_height = QString::number(minimum_text_height);
+                    declarations.replace(value_start, value_end - value_start, scaled_height);
+                    property_cursor = value_start + scaled_height.size() + 3;
+                } else {
+                    property_cursor = value_end + 3;
+                }
+            }
+        }
+
+        auto old_body_length = closing_brace - opening_brace - 1;
+        style_sheet.replace(opening_brace + 1, old_body_length, declarations);
+        cursor = opening_brace + declarations.size() + 2;
+    }
+    return style_sheet;
+}
+
+template<typename... Parameters>
+static QString browser_scaled_style_sheet(CheckedFormatString<Parameters...>&& format, Parameters const&... parameters)
+{
+    return apply_browser_font_metrics(qformatted(move(format), parameters...));
+}
+
+static QString apply_chrome_corner_radius(QString style_sheet)
+{
+    if (Theme::chrome_roundness() == 50)
+        return style_sheet;
+
+    static QRegularExpression const radius_declaration(R"((border-(?:[a-z]+-)*radius:\s*)(\d+(?:\.\d+)?)px)");
+    auto matches = radius_declaration.globalMatch(style_sheet);
+    if (!matches.hasNext())
+        return style_sheet;
+
+    QString scaled_style_sheet;
+    qsizetype cursor = 0;
+    while (matches.hasNext()) {
+        auto match = matches.next();
+        auto value_start = match.capturedStart(2);
+        scaled_style_sheet += style_sheet.mid(cursor, value_start - cursor);
+        auto default_radius = match.captured(2).toDouble();
+        scaled_style_sheet += QString::number(qRound(Theme::chrome_corner_radius(default_radius)));
+        cursor = match.capturedEnd(2);
+    }
+    scaled_style_sheet += style_sheet.mid(cursor);
+    return scaled_style_sheet;
+}
+
+template<typename... Parameters>
+static QString browser_scaled_chrome_style_sheet(CheckedFormatString<Parameters...>&& format, Parameters const&... parameters)
+{
+    return apply_chrome_corner_radius(browser_scaled_style_sheet(move(format), parameters...));
+}
 
 bool is_dark(QPalette const& palette)
 {
@@ -221,7 +364,7 @@ static QString text_selection_style_sheet(QStringList const& selectors, Theme::T
     QStringList active_selectors;
     for (auto const& selector : selectors)
         active_selectors.append(selector + ":active");
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 {} {{
     selection-background-color: {};
     selection-color: {};
@@ -249,7 +392,7 @@ QString menu_zoom_row_style_sheet()
 
     // NB: Menus drawn by Qt are drawn by the application style, so that their rows line up on one right edge, which the
     //     style sheet cannot do. Only the widgets put into menus are styled here.
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdMenuZoomRow QLabel {{
     color: {0};
     background: transparent;
@@ -299,10 +442,11 @@ QString toolbar_container_style_sheet(QPalette const& palette)
     auto close_hover = style_sheet_color(chrome_destructive_hover());
     auto close_text = style_sheet_color(chrome_destructive_text());
 
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdToolbarContainer {{
     background: {0};
     border: 0;
+    border-top: 1px solid transparent;
     border-bottom: 1px solid {3};
 }}
 
@@ -313,6 +457,7 @@ QWidget#LadybirdToolbarContainer[verticalTabs="true"] {{
 
 QWidget#LadybirdToolbarContainer[inSidebar="true"] {{
     background: transparent;
+    border-top: 0;
     border-bottom: 0;
 }}
 
@@ -322,7 +467,7 @@ QWidget#LadybirdSidebarFooter QToolButton {{
     color: {4};
     background: transparent;
     border: 0;
-    border-radius: 6px;
+    border-radius: {9}px;
     min-width: 30px;
     min-height: 28px;
     padding: 0;
@@ -410,13 +555,12 @@ QWidget#LadybirdNavigationToolbar QToolButton#LadybirdCloseWindowButton[pressedO
 }}
 )",
         background, surface_hover, surface_pressed, separator, text, disabled_text, close_hover, close_text,
-        window_controls_separator);
+        window_controls_separator, 6);
 }
 
 QString menu_bar_style_sheet(QPalette const& palette)
 {
     auto background = style_sheet_color(chrome_tab_strip_background(palette));
-    auto background_bottom = background;
     auto hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto pressed = style_sheet_color(chrome_control_surface_pressed(palette));
     auto control_border = style_sheet_color(chrome_control_border(palette));
@@ -425,17 +569,17 @@ QString menu_bar_style_sheet(QPalette const& palette)
     auto close_hover = style_sheet_color(chrome_destructive_hover());
     auto close_text = style_sheet_color(chrome_destructive_text());
 
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QMenuBar#LadybirdMenuBar {{
-    color: {5};
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {0}, stop:1 {1});
+    color: {4};
+    background: {0};
     border: 0;
     padding: 0 4px 0 0;
     spacing: 2px;
 }}
 
 QMenuBar#LadybirdMenuBar::item {{
-    color: {5};
+    color: {4};
     background: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
@@ -443,17 +587,17 @@ QMenuBar#LadybirdMenuBar::item {{
 }}
 
 QMenuBar#LadybirdMenuBar::item:selected {{
-    background: {2};
-    border-color: {4};
+    background: {1};
+    border-color: {3};
 }}
 
 QMenuBar#LadybirdMenuBar::item:pressed {{
-    background: {3};
-    border-color: {4};
+    background: {2};
+    border-color: {3};
 }}
 
 QMenuBar#LadybirdMenuBar::item:disabled {{
-    color: {6};
+    color: {5};
 }}
 
 QMenuBar#LadybirdMenuBar QWidget#LadybirdMenuBarWindowControls {{
@@ -462,7 +606,7 @@ QMenuBar#LadybirdMenuBar QWidget#LadybirdMenuBarWindowControls {{
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton,
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton {{
-    color: {5};
+    color: {4};
     background: transparent;
     border: 0;
     border-radius: 0;
@@ -470,30 +614,30 @@ QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton {{
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton:hover {{
-    background: {2};
+    background: {1};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton:pressed {{
-    background: {3};
+    background: {2};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton:hover {{
-    color: {8};
-    background: {7};
+    color: {7};
+    background: {6};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton:pressed {{
-    color: {8};
-    background: {7};
+    color: {7};
+    background: {6};
 }}
 
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdWindowButton[pressedOutside="true"],
 QMenuBar#LadybirdMenuBar QToolButton#LadybirdCloseWindowButton[pressedOutside="true"] {{
-    color: {5};
+    color: {4};
     background: transparent;
 }}
 )",
-        background, background_bottom, hover, pressed, control_border, text, disabled_text, close_hover, close_text);
+        background, hover, pressed, control_border, text, disabled_text, close_hover, close_text);
 }
 
 QString location_edit_style_sheet(QPalette const& palette)
@@ -527,12 +671,12 @@ QString location_edit_style_sheet(QPalette const& palette)
     auto not_secure_background = style_sheet_color(chrome.warning_fill);
     auto not_secure_hover = style_sheet_color(warning_hover);
     auto not_secure_pressed = style_sheet_color(warning_pressed);
-    auto zoom_text = style_sheet_color(chrome.muted);
-    auto zoom_background = style_sheet_color(over(panel.control, surface_color));
-    auto zoom_hover = style_sheet_color(over(panel.pressed, surface_color));
-    auto zoom_pressed = style_sheet_color(over(panel.pressed, over(panel.control, surface_color)));
+    auto chip_text = style_sheet_color(chrome.muted);
+    auto chip_background = style_sheet_color(over(panel.control, surface_color));
+    auto chip_hover = style_sheet_color(over(panel.pressed, surface_color));
+    auto chip_pressed = style_sheet_color(over(panel.pressed, over(panel.control, surface_color)));
 
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QLineEdit#LadybirdLocationEdit {{
     color: {4};
     background: {0};
@@ -598,23 +742,6 @@ QToolButton#LadybirdLocationIcon[notSecure="true"][panelOpen="true"] {{
     background: {10};
 }}
 
-QToolButton#LadybirdLocationZoomIndicator {{
-    color: {11};
-    background: {12};
-    border: 0;
-    border-radius: 5px;
-    padding: 0 8px;
-    font-size: 12px;
-}}
-
-QToolButton#LadybirdLocationZoomIndicator:hover {{
-    background: {13};
-}}
-
-QToolButton#LadybirdLocationZoomIndicator:pressed {{
-    background: {14};
-}}
-
 QToolButton#LadybirdInUseChip {{
     color: {11};
     background: {12};
@@ -632,7 +759,30 @@ QToolButton#LadybirdInUseChip:pressed {{
     background: {14};
 }}
 
-QToolButton#LadybirdLocationAction,
+/* The bookmark star rides with the moon and shield chips, so it carries their chip background. */
+QToolButton#LadybirdPinnedLocationAction,
+QToolButton#LadybirdLocationAction {{
+    color: {11};
+    background: {12};
+    border: 0;
+    border-radius: 5px;
+}}
+
+QToolButton#LadybirdPinnedLocationAction[shaded="true"] {{
+    background: {15};
+}}
+QToolButton#LadybirdPinnedLocationAction:hover,
+QToolButton#LadybirdLocationAction:hover {{
+    background: {13};
+}}
+
+QToolButton#LadybirdPinnedLocationAction:pressed,
+QToolButton#LadybirdPinnedLocationAction[panelOpen="true"],
+QToolButton#LadybirdLocationAction:pressed,
+QToolButton#LadybirdLocationAction[panelOpen="true"] {{
+    background: {14};
+}}
+
 QToolButton#LadybirdLocationTranslate {{
     background: transparent;
     border: 0;
@@ -645,9 +795,13 @@ QLineEdit#LadybirdLocationEdit QToolButton {{
     min-width: 0;
     min-height: 0;
 }}
+QLineEdit#LadybirdLocationEdit QToolButton#LadybirdPinnedLocationAction {{
+    min-height: 22px;
+    padding: 0;
+}}
 )",
                surface, hover, border, focus_border, text, placeholder, hover_border,
-               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, zoom_text, zoom_background, zoom_hover, zoom_pressed, focus, LOCATION_EDIT_CORNER_RADIUS,
+               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, chip_text, chip_background, chip_hover, chip_pressed, focus, LOCATION_EDIT_CORNER_RADIUS,
                style_sheet_color(chrome.hover), style_sheet_color(panel.pressed))
         + text_selection_style_sheet({ "QLineEdit#LadybirdLocationEdit" }, Theme::address_field_text_selection(palette, QPalette::Active),
             Theme::address_field_text_selection(palette, QPalette::Inactive));
@@ -663,7 +817,7 @@ QString bookmarks_bar_style_sheet(QPalette const& palette, int corner_radius)
     auto border = style_sheet_color(chrome_content_separator(palette));
 
     // NB: The bar is 30 px tall, its 24 px bookmarks two points off its top.
-    return qformatted(R"(
+    return browser_scaled_style_sheet(R"(
 QToolBar#LadybirdBookmarksBar {{
     color: {2};
     background: {4};
@@ -705,7 +859,7 @@ QString find_in_page_style_sheet(QPalette const&)
     // Without a match, the field is tinted red, and its count says so in red.
     auto no_match_fill = Theme::is_dark() ? QColor(0x3a2225) : QColor(0xfde8e8);
     auto no_match_text = Theme::is_dark() ? QColor(0xff9a8f) : QColor(0xb3261e);
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdFindInPageField {{
     background: {0};
     border-radius: 7px;
@@ -764,7 +918,7 @@ QString javascript_dialog_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdJavaScriptDialogOverlay {{
     background: rgba(0, 0, 0, 56);
 }}
@@ -873,7 +1027,7 @@ QString bookmark_dialog_style_sheet(QPalette const& palette)
     auto accent = style_sheet_color(chrome_accent());
     auto text = style_sheet_color(chrome_text(palette));
 
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QDialog#LadybirdBookmarkDialog {{
     color: {6};
     background: {0};
@@ -975,7 +1129,7 @@ QString report_review_style_sheet(QPalette const& palette)
     auto text = style_sheet_color(chrome_text(palette));
     auto muted = style_sheet_color(chrome_muted_text(palette));
 
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdReportReview QLineEdit,
 QWidget#LadybirdReportReview QPlainTextEdit {{
     color: {3};
@@ -1124,11 +1278,12 @@ QString tab_widget_style_sheet(QPalette const& palette)
     // The sidebar's edge shows up clearly while it can be dragged, to show that the sidebar can be resized.
     auto sidebar_separator_hover = style_sheet_color(mix(tab_strip_background, chrome_text(palette), dark ? 0.30 : 0.28));
 
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QWidget#LadybirdTabStrip {{
     color: {4};
     background: {0};
     border: 0;
+    border-top: 2px solid transparent;
 }}
 
 QWidget#LadybirdVerticalTabBar {{
@@ -1180,7 +1335,7 @@ QPushButton#LadybirdTabButton {{
     color: {4};
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 11px;
+    border-radius: {10}px;
     padding: 0;
 }}
 
@@ -1259,13 +1414,14 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
 #endif
         ,
         background, hover, pressed, control_border, text, close_hover, close_text, sidebar_separator, sidebar_separator_hover,
-        style_sheet_color(chrome_sidebar_background(palette)));
+        style_sheet_color(chrome_sidebar_background(palette)),
+        11);
 }
 
 QString autocomplete_popup_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QListView#LadybirdAutocompleteList {{
     color: {0};
     background: transparent;
@@ -1279,7 +1435,7 @@ QListView#LadybirdAutocompleteList {{
 QString downloads_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdDownloadsPopover {{
     color: {0};
     background: {1};
@@ -1391,7 +1547,7 @@ QString message_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdMessagePopover {{
     color: {0};
     background: {1};
@@ -1455,7 +1611,7 @@ QString bookmark_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
     auto primary = Theme::primary();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdBookmarkPopover {{
     color: {0};
     background: {1};
@@ -1553,7 +1709,7 @@ QPushButton#LadybirdBookmarkPopoverDone:pressed {{
 QString permission_prompt_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdPermissionPrompt {{
     color: {0};
     background: {1};
@@ -1753,7 +1909,7 @@ QFrame#LadybirdPasskeyPrompt QScrollBar::sub-page:vertical {{
 QString screenshot_selection_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#ScreenshotSelectionInstructions {{
     color: {0};
     background: {1};
@@ -1788,6 +1944,38 @@ QFrame#ScreenshotSelectionInstructions QPushButton:focus {{
     padding: 0 10px;
 }}
 
+QFrame#ScreenshotSelectionInstructions QFrame#ScreenshotSelectionFormatToggle {{
+    background: {3};
+    border: 0;
+    border-radius: 7px;
+}}
+
+QFrame#ScreenshotSelectionInstructions QFrame#ScreenshotSelectionFormatToggle QPushButton {{
+    color: {6};
+    background: transparent;
+    border: 0;
+    border-radius: 5px;
+    min-height: 24px;
+    max-height: 24px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QFrame#ScreenshotSelectionInstructions QFrame#ScreenshotSelectionFormatToggle QPushButton:hover {{
+    background: {4};
+}}
+
+QFrame#ScreenshotSelectionInstructions QFrame#ScreenshotSelectionFormatToggle QPushButton:checked {{
+    color: #ffffff;
+    background: {7};
+}}
+
+QFrame#ScreenshotSelectionInstructions QFrame#ScreenshotSelectionFormatToggle QPushButton:focus {{
+    border: 2px solid {5};
+    padding: 0 8px;
+}}
+
 QFrame#ScreenshotSelectionInstructions QPushButton#ScreenshotSelectionCancelButton {{
     background: transparent;
     border: 2px solid transparent;
@@ -1803,7 +1991,7 @@ QFrame#ScreenshotSelectionInstructions QPushButton#ScreenshotSelectionCancelButt
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.control),
-        style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()));
+        style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()), style_sheet_color(panel.body), style_sheet_color(Theme::accent_fill()));
 }
 
 // The viewer darkens the whole tab whatever the theme, so its controls are light on dark like a photo viewer's.
@@ -1839,7 +2027,7 @@ QPushButton#ScreenshotViewerCloseButton:pressed {
 QString site_settings_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdSiteSettingsPopover {{
     color: {0};
     background: {1};
@@ -1863,6 +2051,92 @@ QLabel#LadybirdSiteSettingsHost {{
 QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsDetail {{
     color: {3};
     font-size: 12px;
+}}
+
+QWidget#LadybirdSiteCustomizationRow {{
+    background: {6};
+    border: 1px solid {10};
+    border-radius: 6px;
+}}
+
+QWidget#LadybirdSiteCustomizationRow[kind="script"] {{
+    border-left: 3px solid {11};
+}}
+QWidget#LadybirdSiteCustomizationRow[kind="style"] {{
+    border-left: 3px solid {12};
+}}
+QWidget#LadybirdSiteScriptsSection,
+QWidget#LadybirdSiteStylesSection {{
+    background: {9};
+    border: 1px solid {2};
+    border-radius: 9px;
+}}
+
+QLabel#LadybirdSiteCustomizationSectionTitle {{
+    color: {0};
+    font-size: 13px;
+    font-weight: 700;
+}}
+
+QLabel#LadybirdSiteCustomizationTitle {{
+    color: {0};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#LadybirdSiteCustomizationTab {{
+    color: {0};
+    background: {6};
+    border: 1px solid {2};
+    border-radius: 7px;
+    min-height: 27px;
+    max-height: 27px;
+    padding: 0 11px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+QPushButton#LadybirdSiteCustomizationTab[active="true"] {{
+    color: white;
+    background: {8};
+    border-color: {8};
+}}
+
+QPushButton#LadybirdSiteCustomizationTab:hover {{
+    border-color: {8};
+}}
+
+QComboBox#LadybirdSiteCustomizationLayoutSwitch {{
+    color: {0};
+    background: {6};
+    border: 1px solid {8};
+    border-radius: 7px;
+    min-height: 28px;
+    max-height: 28px;
+    padding: 0 10px;
+    font-size: 11px;
+    font-weight: 650;
+}}
+
+QComboBox#LadybirdSiteCustomizationLayoutSwitch:hover {{
+    background: {7};
+}}
+
+QPushButton#LadybirdSiteSectionAction {{
+    color: {0};
+    background: {6};
+    border: 1px solid {2};
+    border-radius: 5px;
+    min-height: 23px;
+    max-height: 23px;
+    padding: 0 7px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#LadybirdSiteSectionAction:hover {{
+    border-color: {8};
+    background: {7};
 }}
 
 QFrame#LadybirdSiteSettingsPopover QLabel#LadybirdSiteSettingsSecurity {{
@@ -1932,13 +2206,63 @@ QToolButton#LadybirdPopoverIconButton {{
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed));
+        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed),
+        style_sheet_color(Theme::selected_row()), style_sheet_color(panel.page), style_sheet_color(panel.separator_soft),
+        style_sheet_color(panel.information), style_sheet_color(Theme::accent()));
+}
+
+QString open_clank_scrollbar_style_sheet()
+{
+    auto const& panel = Theme::panel();
+    auto accent = Theme::accent_fill();
+    auto thumb = style_sheet_color(accent);
+    auto hover = style_sheet_color(accent.lighter(112));
+    auto pressed = style_sheet_color(panel.text);
+
+    // Keep this fragment self-identifying: SystemAppearance removes exactly this rule
+    // when the user changes to another chrome theme, preserving every other app rule.
+    return QStringLiteral(R"(
+/* Ladybird Open Clank scrollbar colors */
+QScrollBar:vertical {
+    background: transparent;
+    width: 12px;
+    margin: 2px 1px;
+    border: 0;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 12px;
+    margin: 1px 2px;
+    border: 0;
+}
+QScrollBar::handle:vertical {
+    background: %1;
+    min-height: 28px;
+    margin: 1px 2px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal {
+    background: %1;
+    min-width: 28px;
+    margin: 2px 1px;
+    border-radius: 4px;
+}
+QScrollBar::handle:hover { background: %2; }
+QScrollBar::handle:pressed { background: %3; }
+QScrollBar::add-line, QScrollBar::sub-line,
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: transparent;
+    border: 0;
+    width: 0;
+    height: 0;
+}
+)").arg(thumb, hover, pressed);
 }
 
 QString feedback_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdFeedbackPopover {{
     color: {0};
     background: {1};
@@ -1982,7 +2306,7 @@ QPushButton#LadybirdPopoverRow:pressed {{
 QString all_tabs_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdAllTabsPopover {{
     color: {0};
     background: {1};
@@ -2026,7 +2350,7 @@ QString zoom_popover_style_sheet(QPalette const&)
     auto const& panel = Theme::panel();
     auto button_background = over(panel.control, panel.surface);
 
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QFrame#LadybirdZoomPopover {{
     color: {0};
     background: {1};
@@ -2164,7 +2488,7 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
         path.lineTo(6, 12.5);
         painter.save();
         painter.translate(chevron.topLeft());
-        painter.scale(MENU_CHEVRON_SIZE / 16.0, MENU_CHEVRON_SIZE / 16.0);
+        painter.scale(chevron_size / 16.0, chevron_size / 16.0);
         painter.setPen(QPen(secondary_color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter.setBrush(Qt::NoBrush);
         painter.drawPath(path);
@@ -2207,7 +2531,8 @@ public:
             painter->setRenderHint(QPainter::Antialiasing, !widget || !shows_opaque_pixels_only(*widget));
             painter->setPen(QPen(over(panel.edge, panel.surface), 1));
             painter->setBrush(panel.surface);
-            painter->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5), MENU_RADIUS - 0.5, MENU_RADIUS - 0.5);
+            auto radius = Theme::chrome_corner_radius(MENU_RADIUS);
+            painter->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5), qMax<qreal>(0, radius - 0.5), qMax<qreal>(0, radius - 0.5));
             painter->restore();
             return;
         }
@@ -2221,7 +2546,7 @@ public:
         if (metric == PM_MenuPanelWidth)
             return 1;
         if (metric == PM_MenuHMargin || metric == PM_MenuVMargin)
-            return MENU_PADDING - 1;
+            return density_metric(MENU_PADDING - 1, 2);
         return QProxyStyle::pixelMetric(metric, option, widget);
     }
 
@@ -2243,16 +2568,25 @@ public:
         if (type == CT_MenuItem) {
             if (auto const* item = qstyleoption_cast<QStyleOptionMenuItem const*>(option)) {
                 if (item->menuItemType == QStyleOptionMenuItem::Separator)
-                    return { contents_size.width(), MENU_SEPARATOR_HEIGHT };
+                    return { contents_size.width(), density_metric(MENU_SEPARATOR_HEIGHT, 8) };
                 // A select's options have no shortcuts, and sit in compact rows like the options of a list box.
                 bool const is_select_dropdown = widget && widget->objectName() == QLatin1StringView("LadybirdSelectDropdown");
                 // NB: Qt measures the label and the shortcut column into the contents' width.
-                auto width = contents_size.width() + (2 * MENU_ROW_INSET) + (is_select_dropdown ? 0 : MENU_SHORTCUT_GAP);
+                auto const row_inset = density_metric(MENU_ROW_INSET, 7);
+                auto const icon_size = density_metric(MENU_ICON_SIZE, 14);
+                auto const icon_gap = density_metric(MENU_ICON_GAP, 4);
+                auto const chevron_size = density_metric(MENU_CHEVRON_SIZE, 10);
+                auto const shortcut_gap = density_metric(MENU_SHORTCUT_GAP, 18);
+                auto width = contents_size.width() + (2 * row_inset) + (is_select_dropdown ? 0 : shortcut_gap);
                 if (menu_item_has_leading_column(*item))
-                    width += MENU_ICON_SIZE + MENU_ICON_GAP;
+                    width += icon_size + icon_gap;
                 if (item->menuItemType == QStyleOptionMenuItem::SubMenu)
-                    width += MENU_CHEVRON_SIZE + MENU_SHORTCUT_GAP;
-                return { width, is_select_dropdown ? SELECT_DROPDOWN_ROW_HEIGHT : MENU_ROW_HEIGHT };
+                    width += chevron_size + shortcut_gap;
+                auto const base_height = is_select_dropdown ? density_metric(SELECT_DROPDOWN_ROW_HEIGHT, 19) : density_metric(MENU_ROW_HEIGHT, 22);
+                auto const text_height = qMax(contents_size.height(), item->fontMetrics.height());
+                auto const vertical_padding = density_metric(5, 3);
+                auto const height = qMax(base_height, text_height + (2 * vertical_padding));
+                return { width, height };
             }
         }
         return QProxyStyle::sizeFromContents(type, option, contents_size, widget);
@@ -2288,7 +2622,7 @@ void install_application_style()
 QString primary_button_style_sheet()
 {
     auto primary = Theme::primary();
-    return qformatted(R"(
+    return browser_scaled_chrome_style_sheet(R"(
 QPushButton {{
     color: #ffffff;
     background: {0};
@@ -2477,7 +2811,8 @@ void paint_control_frame(QPainter& painter, QAbstractButton const& button, Contr
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setPen(Qt::NoPen);
     painter.setBrush(colors->background);
-    painter.drawRoundedRect(QRectF(button.rect()), CONTROL_FRAME_RADIUS, CONTROL_FRAME_RADIUS);
+    auto radius = Theme::chrome_corner_radius(CONTROL_FRAME_RADIUS);
+    painter.drawRoundedRect(QRectF(button.rect()), radius, radius);
     painter.restore();
 }
 

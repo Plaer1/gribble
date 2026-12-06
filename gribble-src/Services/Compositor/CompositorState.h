@@ -13,6 +13,7 @@
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
+#include <AK/Variant.h>
 #include <Compositor/AnimatedImage.h>
 #include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/CompositorCoreRustFFI.h>
@@ -222,6 +223,7 @@ private:
     // A context nested in another is painted while the frame of the other is, by a player of its own.
     Vector<NonnullOwnPtr<DisplayListPlayerSkia>> m_display_list_players;
     size_t m_painting_depth { 0 };
+    DisplayListPlayerSVG* m_active_svg_player { nullptr };
     HashMap<Optional<u64>, OwnPtr<VSyncScheduler>> m_vsync_schedulers_by_display;
     double m_maximum_display_refresh_rate { 60.0 };
     HashTable<u64> m_gpu_work_in_flight;
@@ -256,16 +258,29 @@ private:
         bool was_asked_to_catch_up { false };
         bool is_drawn { false };
     };
-    // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not.
-    struct PendingScreenshot {
+    struct RasterTarget {
         WebContentClientId requester;
-        Web::CompositorContextId context_id;
         Compositing::ScreenshotRequestId request_id;
         Gfx::ShareableBitmap target_bitmap;
         Gfx::IntPoint origin;
         Vector<ScreenshotSink> sinks;
         RefPtr<Core::Timer> deadline;
     };
+    struct PresentationSVGTarget {
+        PresentationId presentation_id;
+        u64 request_id { 0 };
+        Gfx::IntRect capture_rect;
+        double device_pixel_ratio { 1.0 };
+        bool full_page { false };
+    };
+    // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not.
+    struct PendingScreenshot {
+        Web::CompositorContextId context_id;
+        Variant<RasterTarget, PresentationSVGTarget> target;
+        Vector<ScreenshotSink> sinks {};
+        RefPtr<Core::Timer> deadline {};
+    };
+    void enqueue_pending_screenshot(PendingScreenshot);
     void catch_up_newly_drawn_screenshot_sinks(PendingScreenshot&);
     VideoSinkState* screenshot_sink_state(ScreenshotSink const&);
     bool screenshot_sinks_have_caught_up(PendingScreenshot const&);

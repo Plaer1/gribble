@@ -11,19 +11,21 @@
 #include <UI/Qt/Theme.h>
 
 #include <QFrame>
+#include <QComboBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
 #include <QSignalBlocker>
-#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace Ladybird {
 
 static constexpr int POPOVER_WIDTH = 344;
 static constexpr int ROW_HEIGHT = 36;
-static constexpr int BLOCKED_RESOURCE_ROW_HEIGHT = 26;
 // NB: The heading of a page without a site leaves its text the card's width less the card's border, the page's and the
 //     heading's side margins, and the favicon and the space after it.
 static constexpr int NO_SITE_TITLE_WIDTH = POPOVER_WIDTH - 2 * 1 - 2 * 6 - 2 * 10 - 28 - 10;
@@ -152,8 +154,13 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     pages->setContentsMargins(0, 0, 0, 0);
     pages->setSpacing(0);
 
-    // The site.
-    m_site_page = new QWidget(&card());
+    // The site page scrolls as a whole when its controls exceed the available screen height.
+    m_site_page_scroll_area = new QScrollArea(&card());
+    m_site_page_scroll_area->setWidgetResizable(true);
+    m_site_page_scroll_area->setFrameShape(QFrame::NoFrame);
+    m_site_page_scroll_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_site_page = new QWidget;
+    m_site_page_scroll_area->setWidget(m_site_page);
     auto* layout = new QVBoxLayout(m_site_page);
     layout->setContentsMargins(6, 14, 6, 8);
     layout->setSpacing(0);
@@ -171,55 +178,52 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     m_host_label = new QLabel(m_site_page);
     m_host_label->setObjectName("LadybirdSiteSettingsHost");
     m_host_label->setTextFormat(Qt::PlainText);
+    m_host_label->setMinimumWidth(0);
+    m_host_label->setMaximumWidth(NO_SITE_TITLE_WIDTH);
+    m_host_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     heading_text->addWidget(m_host_label);
     m_security_label = new QLabel(m_site_page);
     m_security_label->setObjectName("LadybirdSiteSettingsSecurity");
     m_security_label->setTextFormat(Qt::PlainText);
+    m_security_label->setWordWrap(true);
     heading_text->addWidget(m_security_label);
     heading->addLayout(heading_text, 1);
     layout->addLayout(heading);
 
     add_separator(*m_site_page, *layout, 12, 6);
 
-    // The permissions the user decided for the site, or the page asked for. The rows are made for each site shown.
     m_permission_rows = new QWidget(m_site_page);
-    auto* permission_rows_layout = new QVBoxLayout(m_permission_rows);
-    permission_rows_layout->setContentsMargins(0, 0, 0, 0);
-    permission_rows_layout->setSpacing(0);
+    m_permission_rows->setLayout(new QVBoxLayout(m_permission_rows));
+    m_permission_rows->layout()->setContentsMargins(0, 0, 0, 0);
+    m_permission_rows->layout()->setSpacing(0);
     layout->addWidget(m_permission_rows);
 
-    // Whether media may play on its own.
     auto* autoplay_row = new QHBoxLayout;
     autoplay_row->setContentsMargins(10, 0, 10, 0);
     autoplay_row->setSpacing(10);
     m_autoplay_icon = create_icon(*m_site_page);
     autoplay_row->addWidget(m_autoplay_icon);
     auto* autoplay_label = new QLabel("Autoplay", m_site_page);
-    autoplay_label->setFixedHeight(ROW_HEIGHT);
+    autoplay_label->setMinimumWidth(0);
     autoplay_row->addWidget(autoplay_label, 1);
-    m_autoplay_button = create_value_button(*m_site_page);
+    m_autoplay_button = new QPushButton(m_site_page);
+    m_autoplay_button->setObjectName("LadybirdPopoverValueButton");
+    m_autoplay_button->setCursor(Qt::PointingHandCursor);
+    autoplay_row->addWidget(m_autoplay_button);
     QObject::connect(m_autoplay_button, &QPushButton::clicked, this, [this] {
-        auto const& autoplay = m_settings.autoplay_settings();
-        auto site_policy = autoplay.site_filters.get(m_origin);
         QMenu menu(this);
-
+        auto* use_default = menu.addAction("Use global rule");
         for (auto policy : { Web::HTML::AutoplayPolicy::AllowAudioAndVideo, Web::HTML::AutoplayPolicy::BlockAudio, Web::HTML::AutoplayPolicy::BlockAudioAndVideo }) {
             auto* action = menu.addAction(autoplay_policy_name(policy));
             action->setData(static_cast<int>(policy));
-            action->setCheckable(true);
-            action->setChecked(site_policy == policy);
         }
-
-        auto* use_default = menu.addAction(qformatted("Default ({})", autoplay_policy_name(autoplay.policy)));
-        use_default->setCheckable(true);
+        auto site_policy = m_settings.autoplay_settings().site_filters.get(m_origin);
         use_default->setChecked(!site_policy.has_value());
-
         auto* chosen = menu.exec(m_autoplay_button->mapToGlobal(QPoint(0, m_autoplay_button->height())));
         if (chosen == use_default)
             m_settings.remove_autoplay_site_filter(m_origin);
         else if (chosen)
             m_settings.add_autoplay_site_filter(m_origin, static_cast<Web::HTML::AutoplayPolicy>(chosen->data().toInt()));
-
         update_autoplay();
     });
     autoplay_row->addWidget(m_autoplay_button);
@@ -227,73 +231,15 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
 
     add_separator(*m_site_page, *layout, 6, 6);
 
-    // Whether pages on the site are darkened, overriding the default for every site.
-    auto* force_dark_row = new QHBoxLayout;
-    force_dark_row->setContentsMargins(10, 0, 10, 0);
-    force_dark_row->setSpacing(10);
-    m_force_dark_icon = create_icon(*m_site_page);
-    force_dark_row->addWidget(m_force_dark_icon);
-    auto* force_dark_label = new QLabel("Force dark mode", m_site_page);
-    force_dark_label->setFixedHeight(ROW_HEIGHT);
-    force_dark_row->addWidget(force_dark_label, 1);
-    m_force_dark_switch = new PopoverSwitch(m_site_page);
-    m_force_dark_switch->setAccessibleName("Force dark mode on this site");
-    QObject::connect(m_force_dark_switch, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (!m_is_private && !m_host.is_empty())
-            m_settings.set_force_dark_for_host(m_host, enabled);
-    });
-    force_dark_row->addWidget(m_force_dark_switch);
-    layout->addLayout(force_dark_row);
-
-    // Whether content blocking is on for the site, and what it blocked on the page.
-    auto* blocking_row = new QHBoxLayout;
-    blocking_row->setContentsMargins(10, 0, 10, 0);
-    blocking_row->setSpacing(10);
-    m_content_blocking_icon = create_icon(*m_site_page);
-    blocking_row->addWidget(m_content_blocking_icon);
-    auto* blocking_label = new QLabel("Content blocking", m_site_page);
-    blocking_label->setFixedHeight(ROW_HEIGHT);
-    blocking_row->addWidget(blocking_label, 1);
-    m_content_blocking_switch = new PopoverSwitch(m_site_page);
-    m_content_blocking_switch->setAccessibleName("Content blocking on this site");
-    QObject::connect(m_content_blocking_switch, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (on_content_blocking_toggle)
-            on_content_blocking_toggle(enabled);
-    });
-    blocking_row->addWidget(m_content_blocking_switch);
-    layout->addLayout(blocking_row);
-
-    m_blocked_row = new QPushButton(m_site_page);
-    m_blocked_row->setObjectName("LadybirdPopoverRow");
-    m_blocked_row->setAccessibleName("Blocked on this page");
-    m_blocked_row->setFixedHeight(ROW_HEIGHT);
-    m_blocked_row->setAttribute(Qt::WA_LayoutUsesWidgetRect);
-    auto* blocked_row_layout = new QHBoxLayout(m_blocked_row);
-    blocked_row_layout->setContentsMargins(10, 0, 10, 0);
-    blocked_row_layout->setSpacing(10);
-    // NB: A box layout puts no spacing after a spacer, so this spacer covers the icon and its spacing in the rows above.
-    blocked_row_layout->addSpacing(26);
-    auto* blocked_label = new QLabel("Blocked on this page", m_blocked_row);
-    blocked_label->setAttribute(Qt::WA_TransparentForMouseEvents);
-    blocked_row_layout->addWidget(blocked_label, 1);
-    m_blocked_count = new QLabel(m_blocked_row);
-    m_blocked_count->setObjectName("LadybirdSiteSettingsDetail");
-    m_blocked_count->setAttribute(Qt::WA_TransparentForMouseEvents);
-    blocked_row_layout->addWidget(m_blocked_count);
-    m_blocked_row_chevron = new QLabel(m_blocked_row);
-    m_blocked_row_chevron->setFixedSize(12, 12);
-    m_blocked_row_chevron->setAttribute(Qt::WA_TransparentForMouseEvents);
-    blocked_row_layout->addWidget(m_blocked_row_chevron);
-    QObject::connect(m_blocked_row, &QPushButton::clicked, this, [this] { show_blocked_resources(true); });
-    layout->addWidget(m_blocked_row);
-
-    add_separator(*m_site_page, *layout, 6, 2);
-
-    auto* links = new QHBoxLayout;
+    auto* links = new QVBoxLayout;
     links->setContentsMargins(4, 0, 4, 0);
+    links->setSpacing(2);
     // What can be set for the site is reset to the defaults.
     m_reset_permissions_link = create_link(*m_site_page, "Reset permissions");
+    m_reset_permissions_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_reset_permissions_link, &QPushButton::clicked, this, [this] {
+        if (!m_site_specific_settings_available)
+            return;
         m_settings.remove_autoplay_site_filter(m_origin);
         if (!m_is_private)
             m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
@@ -302,8 +248,8 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
             on_reset_permissions();
     });
     links->addWidget(m_reset_permissions_link);
-    links->addStretch(1);
     auto* site_settings_link = create_link(*m_site_page, "All site settings");
+    site_settings_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(site_settings_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_open_all_site_settings)
@@ -311,63 +257,10 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     });
     links->addWidget(site_settings_link);
     layout->addLayout(links);
-    pages->addWidget(m_site_page);
+    pages->addWidget(m_site_page_scroll_area);
 
     // What was blocked on the page.
-    m_blocked_page = new QWidget(&card());
-    auto* blocked_layout = new QVBoxLayout(m_blocked_page);
-    blocked_layout->setContentsMargins(6, 8, 6, 8);
-    blocked_layout->setSpacing(0);
 
-    auto* blocked_heading = new QHBoxLayout;
-    blocked_heading->setContentsMargins(4, 0, 10, 0);
-    blocked_heading->setSpacing(4);
-    m_back_button = new QToolButton(m_blocked_page);
-    m_back_button->setObjectName("LadybirdPopoverIconButton");
-    m_back_button->setAccessibleName("Back to site settings");
-    m_back_button->setFixedSize(28, 28);
-    m_back_button->setIconSize({ 14, 14 });
-    QObject::connect(m_back_button, &QToolButton::clicked, this, [this] { show_blocked_resources(false); });
-    blocked_heading->addWidget(m_back_button);
-    auto* blocked_title = new QLabel("Blocked on this page", m_blocked_page);
-    blocked_title->setObjectName("LadybirdSiteSettingsHost");
-    blocked_title->setFixedHeight(32);
-    blocked_heading->addWidget(blocked_title, 1);
-    m_blocked_page_count = new QLabel(m_blocked_page);
-    m_blocked_page_count->setObjectName("LadybirdSiteSettingsDetail");
-    blocked_heading->addWidget(m_blocked_page_count);
-    blocked_layout->addLayout(blocked_heading);
-    blocked_layout->addSpacing(6);
-
-    add_separator(*m_blocked_page, *blocked_layout, 0, 6);
-
-    m_blocked_list = new QVBoxLayout;
-    m_blocked_list->setContentsMargins(10, 0, 10, 0);
-    m_blocked_list->setSpacing(0);
-    blocked_layout->addLayout(m_blocked_list);
-
-    add_separator(*m_blocked_page, *blocked_layout, 8, 6);
-
-    auto* blocked_links = new QHBoxLayout;
-    blocked_links->setContentsMargins(4, 2, 4, 0);
-    auto* report_link = create_link(*m_blocked_page, "Report a broken site");
-    QObject::connect(report_link, &QPushButton::clicked, this, [this] {
-        close();
-        if (on_report_broken_site)
-            on_report_broken_site();
-    });
-    blocked_links->addWidget(report_link);
-    blocked_links->addStretch(1);
-    auto* filter_lists_link = create_link(*m_blocked_page, "Filter lists");
-    QObject::connect(filter_lists_link, &QPushButton::clicked, this, [this] {
-        close();
-        if (on_open_filter_lists)
-            on_open_filter_lists();
-    });
-    blocked_links->addWidget(filter_lists_link);
-    blocked_layout->addLayout(blocked_links);
-    pages->addWidget(m_blocked_page);
-    m_blocked_page->hide();
 
     // A page that is not from a website.
     m_no_site_page = new QWidget(&card());
@@ -421,6 +314,9 @@ void SiteSettingsPopover::set_site(Site site)
     m_origin = site.origin.serialize();
     m_host = AK::move(site.host_for_settings);
     m_is_private = site.is_private;
+    m_site_specific_settings_available = site.site_specific_settings_available;
+    m_is_browser_page = site.is_browser_page;
+    m_page_url = AK::move(site.page_url);
     content_settings_changed();
     m_host_label->setText(qstring_from_ak_string(site.origin.host().serialize()));
     // A secure connection is the norm, so only an insecure one is mentioned.
@@ -430,10 +326,12 @@ void SiteSettingsPopover::set_site(Site site)
 
     m_favicon->setPixmap(heading_favicon_pixmap(site.favicon, devicePixelRatioF()));
 
-    set_permissions(site.permissions);
+    if (m_site_specific_settings_available)
+        set_permissions(site.permissions);
+    else
+        set_permissions({});
     update_autoplay();
     m_no_site_page->hide();
-    show_blocked_resources(false);
     set_content_blocking(site.content_blocking);
 }
 
@@ -448,7 +346,6 @@ void SiteSettingsPopover::set_page_without_site(QString const& title, QString co
 
     // NB: The page shown before is hidden first, so that the popover never has to fit two pages at once.
     m_site_page->hide();
-    m_blocked_page->hide();
     m_no_site_page->show();
     fit_to_page();
 }
@@ -519,61 +416,35 @@ void SiteSettingsPopover::set_permissions(Vector<WebView::SitePermissionRow> con
 
 void SiteSettingsPopover::set_content_blocking(WebView::ContentBlockingSnapshot const& blocking)
 {
-    QSignalBlocker blocker(m_content_blocking_switch);
-    m_content_blocking_switch->setChecked(blocking.enabled());
-    m_content_blocking_switch->setEnabled(blocking.can_toggle());
-
-    // What was blocked is only listed while content blocking is on.
-    auto count = qformatted("{}", blocking.blocked_resources.size());
-    m_blocked_count->setText(count);
-    m_blocked_page_count->setText(count);
-    m_blocked_row->setVisible(blocking.enabled());
-    if (!blocking.enabled())
-        show_blocked_resources(false);
-
-    while (auto* item = m_blocked_list->takeAt(0)) {
-        delete item->widget();
-        delete item;
-    }
-    if (blocking.blocked_resources.is_empty()) {
-        auto* empty = new QLabel("Nothing has been blocked on this page.", m_blocked_page);
-        empty->setObjectName("LadybirdSiteSettingsDetail");
-        empty->setFixedHeight(BLOCKED_RESOURCE_ROW_HEIGHT);
-        m_blocked_list->addWidget(empty);
-    }
-    for (auto const& resource : blocking.blocked_resources) {
-        auto* row = new QWidget(m_blocked_page);
-        row->setFixedHeight(BLOCKED_RESOURCE_ROW_HEIGHT);
-        auto* row_layout = new QHBoxLayout(row);
-        row_layout->setContentsMargins(0, 0, 0, 0);
-        row_layout->setSpacing(10);
-        auto* host = new QLabel(row);
-        host->setTextFormat(Qt::PlainText);
-        host->setText(host->fontMetrics().elidedText(qstring_from_ak_string(resource.host), Qt::ElideRight, POPOVER_WIDTH - 120));
-        row_layout->addWidget(host, 1);
-        auto* kind = new QLabel(qstring_from_ak_string(resource.kind), row);
-        kind->setObjectName("LadybirdSiteSettingsDetail");
-        row_layout->addWidget(kind);
-        m_blocked_list->addWidget(row);
-    }
-    fit_to_page();
+    // Content blocking lives in the shield chip's own popup now.
+    (void)blocking;
 }
 
-void SiteSettingsPopover::show_blocked_resources(bool show)
+void SiteSettingsPopover::show_blocked_resources(bool)
 {
-    // NB: The page shown before is hidden first, so that the popover never has to fit both pages at once.
-    (show ? m_site_page : m_blocked_page)->hide();
-    (show ? m_blocked_page : m_site_page)->show();
-    fit_to_page();
 }
 
 void SiteSettingsPopover::fit_to_page()
 {
-    // NB: The page's and the card's layouts take in a row that shows or hides only once they are activated, so they are
-    //     activated before the popover's own, which would otherwise keep the card at its old height.
-    for (auto* page : { m_site_page, m_blocked_page, m_no_site_page }) {
-        if (!page->isHidden())
-            page->layout()->activate();
+    // The Popover reserves 126px vertically for transparent shadow margins. Leave a little extra room for placement.
+    auto* available_screen = parentWidget() ? parentWidget()->screen() : nullptr;
+    if (!available_screen)
+        available_screen = QGuiApplication::primaryScreen();
+    int maximum_page_height = QWIDGETSIZE_MAX;
+    if (available_screen) {
+        constexpr int shadow_and_edge_space = 142;
+        maximum_page_height = qMax(80, available_screen->availableGeometry().height() - shadow_and_edge_space);
+        m_site_page_scroll_area->setMaximumHeight(maximum_page_height);
+    }
+    // Activate only the page container that is shown, so the hidden page cannot affect the card's requested height.
+    if (!m_site_page_scroll_area->isHidden()) {
+        m_site_page->layout()->activate();
+        // QScrollArea's default size hint is smaller than its contents. Give the visible page its natural height
+        // when it fits, capped to the screen so the single scroll area takes over on short displays or long lists.
+        auto preferred_page_height = m_site_page->sizeHint().height();
+        m_site_page_scroll_area->setMinimumHeight(qMin(preferred_page_height, maximum_page_height));
+    } else {
+        m_site_page_scroll_area->setMinimumHeight(0);
     }
     card().layout()->activate();
     layout()->activate();
@@ -582,9 +453,6 @@ void SiteSettingsPopover::fit_to_page()
 
 void SiteSettingsPopover::content_settings_changed()
 {
-    QSignalBlocker blocker(m_force_dark_switch);
-    m_force_dark_switch->setChecked(m_settings.force_dark_for_host(m_host));
-    m_force_dark_switch->setEnabled(!m_is_private && !m_host.is_empty());
     update_reset_link();
 }
 
@@ -592,7 +460,8 @@ void SiteSettingsPopover::update_autoplay()
 {
     auto const& autoplay = m_settings.autoplay_settings();
     auto name = autoplay_policy_name(autoplay.site_filters.get(m_origin).value_or(autoplay.policy));
-    m_autoplay_button->setText(name);
+    m_autoplay_button->setText(m_site_specific_settings_available ? name : QStringLiteral("Unavailable"));
+    m_autoplay_button->setEnabled(m_site_specific_settings_available);
     m_autoplay_button->setIcon(create_chrome_icon(ChromeIcon::ChevronDown, Theme::panel().muted));
     update_reset_link();
 }
@@ -603,8 +472,8 @@ void SiteSettingsPopover::update_reset_link()
     if (!m_reset_permissions_link)
         return;
     auto const& autoplay = m_settings.autoplay_settings();
-    auto has_force_dark_choice = !m_is_private && m_settings.content_settings().force_dark_per_host.contains(m_host);
-    m_reset_permissions_link->setEnabled(m_has_decided_permissions || autoplay.site_filters.contains(m_origin) || has_force_dark_choice);
+    auto has_force_dark_choice = m_site_specific_settings_available && !m_is_private && m_settings.content_settings().force_dark_per_host.contains(m_host);
+    m_reset_permissions_link->setEnabled(m_site_specific_settings_available && (m_has_decided_permissions || autoplay.site_filters.contains(m_origin) || has_force_dark_choice));
 }
 
 void SiteSettingsPopover::update_chrome_style(QPalette const& palette)
@@ -623,10 +492,6 @@ void SiteSettingsPopover::update_icons()
         permission.button->setIcon(create_chrome_icon(ChromeIcon::ChevronDown, panel.muted));
     }
     m_autoplay_icon->setPixmap(create_chrome_icon(ChromeIcon::Volume, panel.body).pixmap(QSize(16, 16), devicePixelRatioF()));
-    m_force_dark_icon->setPixmap(create_chrome_icon(ChromeIcon::Moon, panel.body).pixmap(QSize(16, 16), devicePixelRatioF()));
-    m_content_blocking_icon->setPixmap(create_chrome_icon(ChromeIcon::ContentBlocking, panel.body).pixmap(QSize(16, 16), devicePixelRatioF()));
-    m_blocked_row_chevron->setPixmap(create_chrome_icon(ChromeIcon::Forward, panel.muted).pixmap(QSize(12, 12), devicePixelRatioF()));
-    m_back_button->setIcon(create_chrome_icon(ChromeIcon::Back, panel.body));
 }
 
 }

@@ -12,6 +12,11 @@
 #include <LibWebView/Export.h>
 
 namespace WebView {
+class DashboardStore;
+
+namespace Customization {
+class Manager;
+}
 
 class Application;
 class ApplyHistoryStep;
@@ -21,6 +26,7 @@ class Autocomplete;
 class AutocompleteService;
 class BlobURLStore;
 class BrowsingSession;
+class BrowserOwnedNavigation;
 class CanonicalBrowsingContext;
 class CanonicalBrowsingContextGroup;
 class CanonicalDocument;

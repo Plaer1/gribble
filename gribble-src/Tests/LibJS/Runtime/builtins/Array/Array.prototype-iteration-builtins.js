@@ -122,6 +122,77 @@ describe("arguments", () => {
     });
 });
 
+describe("holes and the prototype chain", () => {
+    test("holes of a clean array skip the callback", () => {
+        const seen = [];
+        [1, , 3].map(value => seen.push(value));
+        expect(seen).toEqual([1, 3]);
+        expect([1, , 3].filter(() => true)).toEqual([1, 3]);
+    });
+
+    test("a hole the prototype answers is present and its value is gotten", () => {
+        const prototype = Object.create(Array.prototype);
+        prototype[1] = "proto";
+        const array = [1, , 3];
+        Object.setPrototypeOf(array, prototype);
+        const seen = [];
+        array.map(value => seen.push(value));
+        expect(seen).toEqual([1, "proto", 3]);
+    });
+
+    test("has and get agree for indices of clean arrays", () => {
+        const array = [1, , 3];
+        expect(0 in array).toBeTrue();
+        expect(1 in array).toBeFalse();
+        expect(2 in array).toBeTrue();
+        expect(3 in array).toBeFalse();
+        expect(100 in array).toBeFalse();
+        expect(0 in new Array(4)).toBeFalse();
+    });
+
+    test("has consults the prototype for holes and past the length", () => {
+        const prototype = Object.create(Array.prototype);
+        prototype[1] = "proto";
+        prototype[100] = "far";
+        const array = [1, , 3];
+        Object.setPrototypeOf(array, prototype);
+        expect(1 in array).toBeTrue();
+        expect(2 in array).toBeTrue();
+        expect(50 in array).toBeFalse();
+        expect(100 in array).toBeTrue();
+    });
+
+    test("an accessor of an index is present without running its getter for has", () => {
+        let reads = 0;
+        const array = [1, 2];
+        Object.defineProperty(array, 1, {
+            get() {
+                ++reads;
+                return 20;
+            },
+            configurable: true,
+        });
+        expect(1 in array).toBeTrue();
+        expect(reads).toBe(0);
+        expect(array.map(x => x)).toEqual([1, 20]);
+        expect(reads).toBe(1);
+    });
+
+    test("has finds an accessor of the prototype on a hole", () => {
+        const prototype = Object.create(Array.prototype);
+        Object.defineProperty(prototype, 1, {
+            get() {
+                return "proto";
+            },
+            configurable: true,
+        });
+        const array = [1, , 3];
+        Object.setPrototypeOf(array, prototype);
+        expect(1 in array).toBeTrue();
+        expect(array.map(x => x)).toEqual([1, "proto", 3]);
+    });
+});
+
 describe("species", () => {
     test("map and filter create the species of the receiver", () => {
         class MyArray extends Array {}

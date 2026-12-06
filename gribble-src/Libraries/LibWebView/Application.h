@@ -9,6 +9,7 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
@@ -79,7 +80,19 @@ struct PinchEvent;
 
 namespace WebView {
 
+struct IdentityRemoteSourceSettings;
+namespace Customization {
+
+class NetworkFetch;
+
+}
+
+enum class ContentBlockerSnapshotAcknowledgement;
+enum class ContentBlockerSnapshotSyncState;
+enum class ContentBlockerProceduralCosmeticStatus;
+
 struct ApplicationSettingsObserver;
+class WebContentClient;
 struct ApplicationPermissionManagerObserver;
 
 class WEBVIEW_API Application : public DevTools::DevToolsDelegate {
@@ -128,6 +141,9 @@ public:
 
     virtual Optional<String> system_font_family() const { return {}; }
     virtual Optional<String> ui_font_family() const { return {}; }
+    // Installed families that may be selected for browser-owned UI. Empty means the platform provides no picker.
+    virtual Vector<String> available_ui_font_families() const { return {}; }
+    BrowserUIPresentation browser_ui_presentation() const;
     // The browser's own pages, such as about:settings, are part of its interface, so they follow the interface theme
     // rather than the website color scheme.
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const;
@@ -206,19 +222,47 @@ public:
     // The canonical hosts of the sites the user turned content blocking off for.
     HashTable<String> sites_without_content_blocking() const;
     bool has_content_blocking_rules() const;
+    bool has_content_blocking_rules(BrowsingSession const&) const;
+    ContentBlockerSnapshotSyncState content_blocker_snapshot_sync_state(BrowsingSession&) const;
+    ContentBlockerProceduralCosmeticStatus content_blocker_procedural_cosmetic_status(BrowsingSession&) const;
     void apply_content_blocking_policy(WebContentPage&);
+    void refresh_content_blocker_debug_attribution(BrowsingSession&);
+    void refresh_content_blocker_debug_attribution(WebContentClient&);
+    void did_set_content_blocker_snapshot(WebContentClient&, ContentBlockerSnapshotAcknowledgement, u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, u64 engine_generation, u8 applied_tag_mask, String error);
+    void content_blocker_snapshot_timed_out(WebContentClient&, u64 request_id);
+    void retry_content_blocker_snapshot(WebContentClient&);
     void content_blocker_settings_changed(Badge<ApplicationSettingsObserver>);
+    void customization_site_settings_changed(Badge<ApplicationSettingsObserver>);
+    u64 content_blocker_policy_revision() const { return m_content_blocker_policy_revision; }
+    ErrorOr<void> set_dynamic_content_blocking_rules(String);
+    ErrorOr<void> apply_temporary_dynamic_blocking_rule_change(BrowsingSession&, BrowsingSession::PreparedTemporaryDynamicBlockingRuleChange&&);
+    u64 ensure_content_blocker_snapshot_revision(BrowsingSession&);
+
+    JsonObject force_dark_data_status() const { return m_force_dark_data_status; }
+    void update_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status);
+    void force_dark_settings_changed(Badge<ApplicationSettingsObserver>);
+    void run_force_dark_maintenance(bool force_republish = false, bool allow_republish = true);
+    void maybe_start_automatic_force_dark_data_update();
+    void reset_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status);
+    bool system_prefers_dark() const { return m_system_prefers_dark; }
+    void set_system_prefers_dark(bool);
+    Optional<Core::AnonymousBuffer> force_dark_compatibility_bundle() const { return m_force_dark_compatibility_bundle; }
 
     bool content_blocker_list_update_in_progress() const;
-    void update_content_blocker_lists(Badge<SettingsUI>);
+    void update_content_blocker_lists(Badge<SettingsUI>, Optional<StringView> identifier = {});
     void download_content_blocker_list_if_needed(Badge<Application, SettingsUI>, StringView identifier);
-    ErrorOr<void> import_local_content_blocker_list(String name, String contents);
+    void import_local_content_blocker_list(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion);
     void remove_content_blocker_list(Badge<SettingsUI>, StringView identifier);
     Optional<UnixDateTime> content_blocker_list_last_updated_at(StringView identifier) const;
+    Optional<String> content_blocker_list_update_error(StringView identifier) const;
+    Optional<String> content_blocker_list_compatibility_warning(StringView identifier) const;
+    void did_validate_content_blocker_list_candidate(WebContentClient&, u64 request_id, bool accepted, String error);
+    void content_blocker_validator_did_lose(WebContentClient const&);
 
     static BrowsingSession& default_session() { return *the().m_default_session; }
-
+    ErrorOr<void> save_identity_remote_source_settings(BrowsingSession&, IdentityRemoteSourceSettings, u64 expected_generation);
     static NonnullRefPtr<BrowsingSession> session_for_new_view(IsPrivate);
+    static RefPtr<BrowsingSession> existing_session(IsPrivate);
 
     // Whether the windows and tabs of this run are kept for the next one. A headless run, a browser that WebDriver drives,
     // and one that logs process statistics never join a browser already running on their profile, so they keep none.
@@ -253,13 +297,16 @@ public:
 
     TabProcesses tab_processes() const;
     bool tabs_may_share_processes() const;
-    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
+    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage = {});
     struct ChildFrameWebContentProcess {
         NonnullRefPtr<WebContentClient> client;
         Web::PageId page_id { 0 };
     };
     // For what may share a process with no page. It ends once nothing keeps it.
+    ErrorOr<NonnullRefPtr<WebContentClient>> launch_web_content_process_without_page(IsPrivate);
+    ErrorOr<NonnullRefPtr<WebContentClient>> launch_web_content_process_without_page(NonnullRefPtr<BrowsingSession>);
     ErrorOr<NonnullRefPtr<WebContentClient>> launch_web_content_process_without_page(BrowsingSession&);
+    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(NonnullRefPtr<BrowsingSession>, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
     ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
 
     MediaSessionCoordinator& media_session_coordinator() { return m_media_session_coordinator; }
@@ -312,6 +359,7 @@ public:
     void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize);
     void commit_synchronized_resize(u64 remote_layer_id, u64 token);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    void take_svg_screenshot(Web::CompositorContextId, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page, Function<void(Optional<Core::AnonymousBuffer>)>);
     bool handle_and_dispatch_key_event_in_compositor(Web::CompositorContextId, Web::KeyEvent const&, bool allow_keyboard_scroll);
     bool handle_and_dispatch_pinch_event_in_compositor(Web::CompositorContextId, Web::PinchEvent const&);
     bool handle_and_dispatch_mouse_event_in_compositor(Web::CompositorContextId, Web::MouseEvent const&);
@@ -344,6 +392,12 @@ public:
 
     virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
     NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
+
+    // Routes a user-initiated single-file download through the download manager pipeline when one is
+    // available. An empty user_chosen_destination means "the downloads folder"; a set one is the exact
+    // path the user picked in the save dialog. Returns false when the caller must use the direct
+    // transport (no manager, non-HTTP(S) URL, or the manager refused the item).
+    virtual bool enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination);
 
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const;
     virtual void display_error_dialog(StringView error_message) const;
@@ -417,7 +471,6 @@ public:
     void apply_view_options(Badge<ViewImplementation>, ViewImplementation&, WebContentPage&);
 
     ErrorOr<void> toggle_devtools_enabled();
-    ErrorOr<void> launch_devtools_client();
     void refresh_tab_list();
 
     Optional<Core::TimeZoneWatcher&> time_zone_watcher();
@@ -457,6 +510,7 @@ protected:
     ErrorOr<void> initialize(Main::Arguments const&);
 
     virtual void process_did_exit(Process&&, Optional<int> exit_status);
+    virtual bool is_expected_hibernation_process_exit(ChildIdentity) { return false; }
 
     virtual void create_platform_arguments(Core::ArgsParser&) { }
     virtual void create_platform_options(BrowserOptions&, RequestServerOptions&, WebContentOptions&) { }
@@ -474,6 +528,14 @@ protected:
     virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const;
 
     virtual void update_tabs_display() const { }
+
+    // A Hub-backed browser may keep recoverable sessionStorage snapshots for suspended tabs. Redact those
+    // snapshots before the ordinary live jars are cleared.
+    virtual ErrorOr<void> clear_hibernated_session_storage_accessed_since(BrowsingSession&, UnixDateTime) { return {}; }
+
+    // DevTools edits require the live jar to be authoritative. A browser with a provisional recovery operation
+    // may refuse them until that operation is settled.
+    virtual ErrorOr<void> ensure_devtools_session_storage_mutation_allowed(ViewImplementation const&) const { return {}; }
 
     // The user cleared the history from this time on, so the application's records of it go too.
     virtual void did_clear_history_since(UnixDateTime) const { }
@@ -496,6 +558,8 @@ private:
     ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(BrowsingSession&, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt = {}, Optional<Web::HTML::CrossProcessId> initial_document_state_id = {}, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables = {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry = {}, Web::HTML::VisibilityState system_visibility_state = Web::HTML::VisibilityState::Hidden);
 
     ErrorOr<void> launch_services();
+    void start_automatic_identity_remote_refresh();
+    void cancel_automatic_identity_remote_refresh();
     void launch_spare_web_content_process();
     enum class CompositorLaunch {
         Now,
@@ -527,11 +591,44 @@ private:
         Automatic,
         UserInitiated,
     };
+    struct ForceDarkDataUpdate;
+    struct PreparedForceDarkData {
+        JsonObject files;
+        String source;
+        String commit;
+        Optional<UnixDateTime> updated_at;
+        Core::AnonymousBuffer compatibility_bundle;
+        JsonObject status;
+    };
+    ErrorOr<PreparedForceDarkData> prepare_force_dark_data(JsonObject, String, String, Optional<UnixDateTime>);
+    void publish_force_dark_data(PreparedForceDarkData&&);
+    ErrorOr<void> load_force_dark_compatibility_data();
+    ErrorOr<void> load_profile_force_dark_overrides(JsonObject&) const;
+    ErrorOr<void> load_bundled_force_dark_data_files(JsonObject& files) const;
+    ErrorOr<void> persist_force_dark_data_last_checked(UnixDateTime);
+    void load_force_dark_last_checked_at();
+    void start_force_dark_data_update(Optional<String>, Function<void(JsonObject)>, bool automatic);
+    void start_force_dark_data_update_attempt(u64 generation);
+    bool is_current_force_dark_data_update(u64 generation) const;
+    void did_receive_force_dark_data_update_data(u64 generation, ReadonlyBytes);
+    void finish_force_dark_data_update(u64 generation, Optional<String> error = {});
+    void notify_force_dark_data_status();
+    void cancel_force_dark_data_update(StringView reason = "The update was cancelled by a reset"sv, bool notify_status = true);
+    ErrorOr<void> activate_force_dark_data(JsonObject files, String source, String commit, Optional<UnixDateTime> updated_at);
+    ErrorOr<void> persist_force_dark_data(JsonObject const& files, StringView commit, UnixDateTime updated_at, UnixDateTime last_checked_at);
     void start_content_blocker_list_update(ContentBlockerListUpdateTrigger, Optional<StringView> requested_identifier = {});
     void start_next_content_blocker_list_update();
-    void did_receive_content_blocker_list_update_data(ReadonlyBytes);
-    void stop_current_content_blocker_list_update_and_continue();
-    void finish_current_content_blocker_list_update();
+    void start_content_blocker_list_update_attempt();
+    bool is_current_content_blocker_list_update_attempt(u64 generation) const;
+    void did_receive_content_blocker_list_update_data(u64 generation, ReadonlyBytes);
+    void retry_content_blocker_list_update_attempt(u64 generation, String reason);
+    void cancel_current_content_blocker_list_update();
+    void finish_current_content_blocker_list_update(u64 generation);
+    ErrorOr<Core::AnonymousBuffer> create_content_blocker_source_bundle(Optional<StringView> replacement_identifier = {}, ReadonlyBytes replacement = {}, bool allow_new_list = false) const;
+    void begin_content_blocker_list_candidate_validation(u64 generation, ReadonlyBytes payload);
+    void begin_local_content_blocker_list_import_validation(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion);
+    void fail_content_blocker_list_candidate_validation(u64 request_id, u64 generation, String error, bool retry_mirror);
+    void clear_content_blocker_list_candidate_validation();
     ErrorOr<NonnullRawPtr<Core::GeolocationProvider>> ensure_geolocation_provider();
     void update_permission_defaults();
     void update_os_location_authorization();
@@ -631,7 +728,6 @@ private:
     virtual void stop_listening_for_inspect_element_requests(DevTools::TabDescription const&) const override;
     virtual void did_connect_devtools_client(DevTools::TabDescription const&) const override;
     virtual void did_disconnect_devtools_client(DevTools::TabDescription const&) const override;
-    virtual void did_close_devtools_connection() override;
 
     static Application* s_the;
 
@@ -647,6 +743,7 @@ private:
     MediaSessionCoordinator m_media_session_coordinator;
 
     Main::Arguments m_arguments;
+    Optional<String> m_managed_identity_policy_path;
     OwnPtr<Core::StatsLog> m_stats_log;
     BrowserOptions m_browser_options;
     Optional<Core::Process> m_cpu_profiler_process;
@@ -661,6 +758,29 @@ private:
     OwnPtr<FontServiceHost> m_font_service_host;
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
+    Optional<Core::AnonymousBuffer> m_content_blocker_resource_pack_buffer;
+    Optional<Core::AnonymousBuffer> m_force_dark_compatibility_bundle;
+    JsonObject m_force_dark_data_status;
+    JsonObject m_force_dark_data_files;
+    String m_force_dark_data_commit;
+    Optional<UnixDateTime> m_force_dark_data_updated_at;
+    Optional<UnixDateTime> m_force_dark_data_last_checked_at;
+    OwnPtr<ForceDarkDataUpdate> m_force_dark_data_update;
+    u64 m_force_dark_data_update_generation { 0 };
+    bool m_system_prefers_dark { false };
+    bool m_applying_force_dark_automation_theme { false };
+    bool m_force_dark_automation_initialized { false };
+    Optional<bool> m_last_force_dark_automation_active;
+    u32 m_last_force_dark_automation_mode { 1 };
+    RefPtr<Core::Timer> m_force_dark_maintenance_timer;
+    Optional<Core::AnonymousBuffer> m_dynamic_content_blocking_rules_buffer;
+    struct PreparedSessionDynamicRuleRebase {
+        NonnullRefPtr<BrowsingSession> session;
+        Optional<Core::AnonymousBuffer> effective_buffer;
+    };
+    Optional<Vector<PreparedSessionDynamicRuleRebase>> m_pending_session_dynamic_rule_rebase;
+    Optional<Core::AnonymousBuffer> m_pending_dynamic_rule_base_buffer;
+    u64 m_next_content_blocker_snapshot_revision { 0 };
     RefPtr<Core::Timer> m_content_blocker_list_update_timer;
     ByteString m_instance_data_directory;
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
@@ -669,20 +789,52 @@ private:
     struct PendingContentBlockerListUpdate {
         String identifier;
         String name;
+        URL::URL primary_url;
+        Vector<URL::URL> candidate_urls;
+        size_t candidate_index { 0 };
         URL::URL url;
         ByteString path;
         ContentBlockerListUpdateTrigger trigger;
         u8 redirect_count { 0 };
+        u64 generation { 0 };
+        String last_error;
+        bool finishing { false };
     };
     Vector<ByteString> m_explicit_content_blocker_list_paths;
     ByteString m_content_blocker_lists_directory;
     Vector<PendingContentBlockerListUpdate> m_pending_content_blocker_list_updates;
     Optional<PendingContentBlockerListUpdate> m_active_content_blocker_list_update;
+    struct PendingContentBlockerListCandidate {
+        u64 request_id { 0 };
+        u64 update_generation { 0 };
+        u64 policy_revision { 0 };
+        u8 active_tag_mask { 0 };
+        u64 validator_child_id { 0 };
+        String identifier;
+        String local_name;
+        bool local_import { false };
+        Function<void(Optional<String>, Optional<String>)> local_import_completion;
+        ByteString path;
+        ByteBuffer payload;
+        Core::AnonymousBuffer base_rules;
+        Core::AnonymousBuffer candidate_rules;
+        Core::AnonymousBuffer resource_pack;
+        Core::AnonymousBuffer dynamic_rules;
+        RefPtr<Core::Timer> timeout;
+    };
+    Optional<PendingContentBlockerListCandidate> m_pending_content_blocker_list_candidate;
+    u64 m_next_content_blocker_validation_request_id { 0 };
+    u64 m_content_blocker_policy_revision { 0 };
     ByteBuffer m_content_blocker_list_update_payload;
     bool m_content_blocker_list_update_response_ok { false };
+    bool m_content_blocker_list_update_is_html { false };
+    u64 m_content_blocker_list_update_generation { 0 };
     RefPtr<Requests::Request> m_content_blocker_list_update_request;
-    bool m_content_blocker_list_update_cancelled { false };
     bool m_content_blocker_list_update_had_success { false };
+    bool m_committing_content_blocker_list_candidate { false };
+    HashMap<String, String> m_content_blocker_list_update_errors;
+    HashMap<String, String> m_content_blocker_list_compatibility_warnings;
+    bool m_content_blocker_list_compatibility_warnings_loaded { false };
 
     RefPtr<WebDriverBrowserConnection> m_webdriver_browser_connection;
     bool m_webdriver_browser_connection_failed { false };
@@ -731,6 +883,9 @@ private:
 
     OwnPtr<DownloadStore> m_download_store;
     RefPtr<BrowsingSession> m_default_session;
+    RefPtr<Customization::NetworkFetch> m_automatic_identity_remote_fetch;
+    RefPtr<Core::Timer> m_automatic_identity_remote_timeout;
+    u64 m_automatic_identity_remote_serial { 0 };
     WeakPtr<BrowsingSession> m_private_session;
     HashMap<int, WeakPtr<BrowsingSession>> m_request_server_client_sessions;
 
@@ -778,7 +933,6 @@ private:
 #endif
 
     OwnPtr<DevTools::DevToolsServer> m_devtools;
-    OwnPtr<DevTools::FirefoxClient> m_devtools_client;
 
     mutable HashMap<u64, u64> m_navigation_listener_ids;
 };

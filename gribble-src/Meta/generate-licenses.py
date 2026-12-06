@@ -771,6 +771,9 @@ def generate(args: argparse.Namespace) -> str:
 
     output = ["\n".join(introduction) + "\n"]
     output.append(section("Ladybird", read_text(args.source_dir / "LICENSE")))
+    layout2vector_license = args.source_dir / "Libraries" / "LibWebView" / "LICENSE.layout2vector"
+    if layout2vector_license.is_file():
+        output.append(section("layout2vector (IR and HTML writer model)", read_text(layout2vector_license)))
 
     for port in ports:
         output.append(section(f"{port.name} {port.version}", port.copyright))

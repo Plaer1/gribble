@@ -53,6 +53,8 @@ private:
         using Policies = HashMap<String, StoredPolicy>;
 
         void set_policies(Policies);
+        Policies const& dirty_policies() const { return m_dirty_policies; }
+        void clear_dirty_policies() { m_dirty_policies.clear(); }
         void set_policy(String const& domain, StoredPolicy const& policy);
         Optional<StoredPolicy const&> get_policy(StringView domain) const;
         void update_last_observed_time(StringView domain);

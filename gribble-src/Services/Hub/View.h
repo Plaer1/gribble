@@ -28,6 +28,12 @@ public:
         bool websites_prefer_dark { false };
         // The view of a tab can open others and ask the user about things, unlike that of a Picture-in-Picture window.
         bool is_tab { true };
+        Optional<WebView::LogicalTabIdentity> logical_tab_identity;
+        Optional<WebView::SessionWindowId> logical_window_id;
+        bool requires_logical_tab_identity_binding { false };
+        WebView::TabRestoreDisposition tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
+        String restore_failure_message;
+        Optional<NonnullOwnPtr<WebView::StorageJar>> initial_session_storage;
         bool scales_frames_to_fit { false };
     };
 
@@ -37,6 +43,19 @@ public:
     InitialState initial_state_for_related_view() const;
 
     ViewState current_state() const;
+    virtual Optional<WebView::LogicalTabIdentity> logical_tab_identity() const override { return m_logical_tab_identity; }
+    virtual Optional<WebView::SessionWindowId> logical_window_id() const override { return m_logical_window_id; }
+    bool bind_logical_tab_identity(WebView::LogicalTabIdentity const&, WebView::SessionWindowId, WebView::TabRestoreDisposition, String restore_failure_message = {});
+    bool update_logical_tab_window(WebView::LogicalTabIdentity const&, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id);
+    void set_tab_restore_disposition(WebView::TabRestoreDisposition, String restore_failure_message);
+    void set_candidate_wake_retry_ready(bool);
+    void start_native_node_picker(u64 generation);
+    void stop_native_node_picker(u64 generation);
+    void cancel_native_node_capture(u64 generation);
+    void capture_native_node_screenshot(u64 generation, Web::UniqueNodeID);
+    void set_initial_session_storage(NonnullOwnPtr<WebView::StorageJar> storage) { m_initial_session_storage = move(storage); }
+    void set_hibernation_status(Optional<u64> operation_nonce, HibernationStatus, String message = {});
+    bool allows_session_storage_mutation() const { return m_hibernation_status == HibernationStatus::Idle && m_tab_restore_disposition != WebView::TabRestoreDisposition::FailedClosed && !m_candidate_wake_retry_ready; }
 
     // Tells the UI where the view has changed, which it must hear of before anything that makes it look.
     void push_state_to_ui();
@@ -70,6 +89,7 @@ private:
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const override { return widget_position; }
     virtual Gfx::IntPoint to_widget_position(Gfx::IntPoint content_position) const override { return content_position; }
     virtual void did_request_context_menu(WebView::ContextMenuRequest) override;
+    virtual bool should_begin_navigation(Web::HTML::PreparedNavigationDescriptor&, bool is_native_url_navigation) override;
     virtual void did_make_link_to_highlight(Optional<URL::URL>) override;
     virtual void did_change_session_history(WebView::SessionHistorySnapshot const&, URL::URL const&) override;
     virtual void did_visit_page(URL::URL const&, Optional<String> const& title, WebView::HistoryVisitTransition) override;
@@ -89,6 +109,19 @@ private:
     Optional<ScreenRects> m_screen_rects;
     Web::DevicePixelSize m_viewport_size;
     bool m_websites_prefer_dark { false };
+    Optional<WebView::LogicalTabIdentity> m_logical_tab_identity;
+    Optional<WebView::SessionWindowId> m_logical_window_id;
+    bool m_requires_logical_tab_identity_binding { false };
+    Optional<Web::HTML::PreparedNavigationDescriptor> m_navigation_waiting_for_logical_identity;
+    bool m_waiting_navigation_is_native_url_navigation { false };
+    WebView::TabRestoreDisposition m_tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
+    String m_restore_failure_message;
+    Optional<NonnullOwnPtr<WebView::StorageJar>> m_initial_session_storage;
+    Optional<u64> m_hibernation_operation_nonce;
+    HibernationStatus m_hibernation_status { HibernationStatus::Idle };
+    String m_hibernation_status_message;
+    bool m_candidate_wake_retry_ready { false };
+    u64 m_native_node_capture_generation { 0 };
     bool m_is_tab { true };
     ByteBuffer m_last_state_pushed_to_ui;
     bool m_wants_frame_notifications { false };

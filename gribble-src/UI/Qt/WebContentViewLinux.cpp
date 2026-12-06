@@ -83,11 +83,13 @@ struct PresentationGpu {
     Gfx::GpuDeviceIdentity identity;
     // The layouts the window system can import frames in, or empty if it does not say.
     Vector<u64> drm_format_modifiers;
+    Vector<u64> alpha_drm_format_modifiers;
 };
 
 struct PresentationDrmDevice {
     dev_t device { 0 };
     Vector<u64> drm_format_modifiers;
+    Vector<u64> alpha_drm_format_modifiers;
 };
 
 static bool device_has_extension(VkPhysicalDevice physical_device, char const* extension_name)
@@ -109,7 +111,7 @@ static Optional<PresentationDrmDevice> presentation_drm_device()
 {
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     if (auto device = wayland_compositor_main_device(); device.has_value())
-        return PresentationDrmDevice { .device = device->device, .drm_format_modifiers = move(device->xrgb8888_modifiers) };
+        return PresentationDrmDevice { .device = device->device, .drm_format_modifiers = move(device->xrgb8888_modifiers), .alpha_drm_format_modifiers = move(device->argb8888_modifiers) };
 #endif
     if (auto const* path = getenv("LADYBIRD_RENDER_DEVICE"); path && *path) {
         struct stat device_stat;
@@ -117,7 +119,7 @@ static Optional<PresentationDrmDevice> presentation_drm_device()
             warnln("LADYBIRD_RENDER_DEVICE does not name a device: {}", path);
             return {};
         }
-        return PresentationDrmDevice { .device = device_stat.st_rdev, .drm_format_modifiers = {} };
+        return PresentationDrmDevice { .device = device_stat.st_rdev, .drm_format_modifiers = {}, .alpha_drm_format_modifiers = {} };
     }
     return {};
 }
@@ -161,6 +163,7 @@ static Optional<PresentationGpu> const& presentation_gpu()
                     .physical_device_index = static_cast<int>(i),
                     .identity = Gfx::gpu_device_identity_of(physical_device),
                     .drm_format_modifiers = main_device->drm_format_modifiers,
+                    .alpha_drm_format_modifiers = main_device->alpha_drm_format_modifiers,
                 };
             }
         }
@@ -1259,7 +1262,7 @@ void WebContentView::schedule_vulkan_window_update()
         //     the page all its backing stores, so a hidden view keeps them, and so does one under a floating surface
         //     such as a hover card, which comes and goes quickly. Qt reads the frame back from GPU memory then.
         if (isVisible())
-            set_presents_from_cpu_memory(is_page_covered_by_overlay());
+            set_presents_from_cpu_memory((uses_window_backdrop() && m_page_surface_cannot_show_backdrop) || is_page_covered_by_overlay());
         update_page_surface(PageSurfaceContent::MayHaveChanged);
         return;
     }
@@ -1267,7 +1270,14 @@ void WebContentView::schedule_vulkan_window_update()
 
     // NB: Qt paints the page itself while something covers it. Reading every frame back from GPU memory for that would
     //     be slow, so the Compositor shares the frames in CPU memory until the page is uncovered.
-    set_presents_from_cpu_memory(!m_vulkan_window || m_vulkan_window_cannot_import_frames || is_page_covered_by_overlay());
+    set_presents_from_cpu_memory(!m_vulkan_window || m_vulkan_window_cannot_import_frames || uses_window_backdrop() || is_page_covered_by_overlay());
+
+    // The native child window forces page pixels opaque. Composite eligible frames with the window scene in Qt.
+    if (uses_window_backdrop() || shows_loading_wallpaper()) {
+        set_vulkan_window_container_visible(false);
+        update();
+        return;
+    }
 
     if (is_page_covered_by_overlay()) {
         QTimer::singleShot(0, this, [this] {
@@ -1334,14 +1344,17 @@ bool WebContentView::create_page_surface()
         release_backing_store_to_page(store.page_id, store.bitmap_id);
     };
     m_page_surface->on_ready_to_present = [this] {
-        schedule_vulkan_window_update();
+        QTimer::singleShot(0, this, [this] {
+            if (m_page_surface)
+                schedule_vulkan_window_update();
+        });
     };
     return true;
 }
 
 bool WebContentView::page_surface_can_show_frames() const
 {
-    if (!m_page_surface || m_page_surface_failed || !isVisible())
+    if (!m_page_surface || m_page_surface_failed || !isVisible() || shows_loading_wallpaper() || (uses_window_backdrop() && m_page_surface_cannot_show_backdrop))
         return false;
     // NB: Whatever Qt paints over the page has to be under the page surface, so Qt paints the page then.
     if (is_page_covered_by_overlay() || has_floating_surface_over_page())
@@ -1385,8 +1398,25 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
 
     // NB: Some compositors take a dma-buf in a layout that they cannot import, and show garbage.
     auto const& gpu = presentation_gpu();
-    auto modifier = wayland_modifier_for_layout(dmabuf->modifier, gpu.has_value() ? gpu->drm_format_modifiers.span() : ReadonlySpan<u64> {});
+    auto preserve_alpha = uses_window_backdrop();
+    Optional<u64> modifier;
+    if (preserve_alpha) {
+        if (dmabuf->drm_format == DRM_FORMAT_ARGB8888 && gpu.has_value() && !gpu->alpha_drm_format_modifiers.is_empty())
+            modifier = wayland_modifier_for_layout(dmabuf->modifier, gpu->alpha_drm_format_modifiers);
+    } else {
+        modifier = wayland_modifier_for_layout(dmabuf->modifier, gpu.has_value() ? gpu->drm_format_modifiers.span() : ReadonlySpan<u64> {});
+    }
+    auto fall_back_to_qt = [&] {
+        m_page_surface_cannot_show_backdrop = true;
+        hide_page_surface();
+        set_presents_from_cpu_memory(true);
+        update();
+    };
     if (!modifier.has_value()) {
+        if (preserve_alpha) {
+            fall_back_to_qt();
+            return;
+        }
         dbgln("WebContentView: The compositor cannot import a page frame with modifier {:#x}", dmabuf->modifier);
         give_up_on_page_surface();
         return;
@@ -1427,6 +1457,7 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
         .shared_image_buffer = *paintable->shared_image_buffer,
         .dmabuf = *dmabuf,
         .modifier = *modifier,
+        .preserve_alpha = preserve_alpha,
         .page_id = paintable->page_id,
         .bitmap_id = paintable->bitmap_id,
         .source = source,
@@ -1446,6 +1477,10 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
     m_page_surface->forget_buffers_except(backing_stores().shared_image_buffers());
     auto result = m_page_surface->present(*parent, frame);
     if (result == WaylandPageSurface::PresentResult::Failed) {
+        if (preserve_alpha) {
+            fall_back_to_qt();
+            return;
+        }
         give_up_on_page_surface();
         return;
     }

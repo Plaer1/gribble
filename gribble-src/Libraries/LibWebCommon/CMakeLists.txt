@@ -1,4 +1,20 @@
 set(SOURCES
+    Appearance/DashboardSettings.cpp
+    Appearance/EmojiPack.cpp
+    Appearance/PageAppearance.cpp
+    Downloads/DownloadPlanner.cpp
+    Interaction/GestureConfiguration.cpp
+    Interaction/MouseConfiguration.cpp
+    Interaction/BrowserCommandCatalog.cpp
+    Customization/DocumentScriptDescriptors.cpp
+    Customization/PendingDocumentScriptSnapshotCache.cpp
+    Customization/MetadataHeader.cpp
+    Customization/URLMatcher.cpp
+    Customization/UserCSSMetadata.cpp
+    Customization/UserCSSResourcePolicy.cpp
+    Customization/UserCSSSections.cpp
+    Customization/UserCSSVariables.cpp
+    Customization/UserStyleBundle.cpp
     Clipboard/SystemClipboard.cpp
     ContentSecurityPolicy/Directives/Directive.cpp
     ContentSecurityPolicy/Directives/KeywordSources.cpp
@@ -34,6 +50,7 @@ set(SOURCES
     HTML/DocumentLoading.cpp
     HTML/EmbedderPolicy.cpp
     HTML/FileFilter.cpp
+    HTML/FormStructureObservation.cpp
     HTML/HistoryOperation.cpp
     HTML/NavigationParamsDescriptor.cpp
     HTML/NavigationPopulationRequest.cpp
@@ -61,6 +78,11 @@ set(SOURCES
     HTML/XFrameOptions.cpp
     Infra/Strings.cpp
     Loader/ContentBlocking.cpp
+    Loader/ContentBlockingSourceBundle.cpp
+    Loader/DynamicContentBlockingRules.cpp
+    Loader/DocumentIdentity.cpp
+    Loader/IdentityClientHints.cpp
+    Loader/BrowserNavigationRequest.cpp
     Loader/DownloadFilename.cpp
     Loader/FileResponseHeaders.cpp
     Loader/LoaderConfigSnapshot.cpp
@@ -197,7 +219,13 @@ get_target_property(_libwebcommon_rust_lib libwebcommon_rust IMPORTED_LOCATION)
 set_property(SOURCE Fetch/Infrastructure/DataURL.cpp IndexedDB/Backend.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust)
 
+install(FILES Rust/DOWNLOAD_MANAGER_NOTICE.txt Rust/PAGE_APPEARANCE_NOTICE.txt
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/ladybird"
+    COMPONENT ladybird_Runtime
+)
+
 if (ENABLE_INSTALL_HEADERS)
+    install(FILES Appearance/PageAppearance.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWebCommon/Appearance")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CSS/PropertyList.h" "${CMAKE_CURRENT_BINARY_DIR}/CSS/PseudoElement.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWebCommon/CSS")
 
     foreach(header ${GENERATED_SOURCES})

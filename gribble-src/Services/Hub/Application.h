@@ -7,6 +7,10 @@
 #pragma once
 
 #include <Hub/View.h>
+#include <Hub/HibernationJournal.h>
+#include <Hub/HibernationCoordinator.h>
+#include <Hub/IdentityMenu.h>
+#include <Hub/MenuCommand.h>
 #include <LibCore/Promise.h>
 #include <LibMain/Main.h>
 #include <LibWebView/Application.h>
@@ -27,6 +31,7 @@ public:
 
     virtual void create_platform_actions() = 0;
     virtual Optional<String> ui_font_family() const = 0;
+    virtual Vector<String> available_ui_font_families() const = 0;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const = 0;
     virtual Optional<String> system_font_family() const = 0;
     virtual bool supports_picture_in_picture() const = 0;
@@ -51,12 +56,29 @@ class Application final : public WebView::Application {
     WEB_VIEW_APPLICATION(Application)
 
 public:
+    virtual ~Application() override;
+
+    // Hub adds its operation observers after the base application has installed its native ProcessManager handlers.
+    ErrorOr<void> initialize(Main::Arguments const&);
+
     // The host is going away, and takes no more calls.
     void detach_from_host() { m_host = nullptr; }
 
     View& create_view(View::InitialState, WebView::CanonicalTraversable&);
     View* create_view_for_new_tab(View::InitialState);
     void destroy_view(u64 view_id);
+    bool bind_view_logical_tab_identity(u64 view_id, WebView::LogicalTabIdentity const&, WebView::SessionWindowId);
+    bool update_view_logical_tab_window(u64 view_id, WebView::LogicalTabIdentity const&, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id);
+    bool forget_logical_tab_identity(WebView::IsPrivate, WebView::LogicalTabIdentity const&);
+    bool logical_tab_identity_is_bound(WebView::LogicalTabIdentity const&, WebView::BrowsingSession const&, Optional<u64> except_view_id = {}) const;
+    ErrorOr<u64> begin_hibernation(u64 view_id, Function<void(HibernationCoordinator::Result)> on_complete);
+    void fast_forward_view(u64 view_id);
+    void start_element_picker(u64 view_id, u8 picker_mode);
+    MenuCommandList menu_commands(u64 view_id);
+    MenuCommandInvokeResult invoke_menu_command(u64 view_id, String token, String command_id);
+    IdentityMenuState identity_menu_state(u64 view_id) const;
+    IdentityMenuApplyResult apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id);
+    HibernationCoordinator& hibernation_coordinator();
     void destroy_all_views() { m_views.clear(); }
 
     void set_active_view(Optional<u64> view_id);
@@ -77,7 +99,19 @@ public:
     void did_get_download_path(u64 request_id, Optional<ByteString>);
 
 private:
+    friend class HibernationCoordinator;
+
+    virtual void process_did_exit(WebView::Process&&, Optional<int> exit_status) override;
+    virtual bool is_expected_hibernation_process_release(WebView::ChildIdentity) const override;
+    virtual bool is_expected_hibernation_process_exit(WebView::ChildIdentity) override;
+    virtual ErrorOr<void> clear_hibernated_session_storage_accessed_since(WebView::BrowsingSession&, UnixDateTime) override;
+    virtual ErrorOr<void> ensure_devtools_session_storage_mutation_allowed(WebView::ViewImplementation const&) const override;
+
     explicit Application(ApplicationHost*);
+    ErrorOr<NonnullRefPtr<HibernationJournal>> hibernation_journal_for_session(WebView::BrowsingSession&);
+    View* find_view(u64 view_id);
+    View const* find_view(u64 view_id) const;
+    bool identity_menu_is_available(View const&) const;
 
     // ^WebView::Application
     virtual Core::EventLoop& create_platform_event_loop() override;
@@ -92,6 +126,7 @@ private:
     virtual void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, WebView::ViewImplementation const* source_view = nullptr) const override;
     virtual void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate) override;
     virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const override;
+    virtual bool enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination) override;
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const override;
     virtual void display_error_dialog(StringView error_message) const override;
     virtual void display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&) override;
@@ -115,6 +150,7 @@ private:
     virtual void on_compositor_gpu_painting_changed() const override;
     virtual void create_platform_actions() override;
     virtual Optional<String> ui_font_family() const override;
+    virtual Vector<String> available_ui_font_families() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     virtual Optional<String> system_font_family() const override;
     virtual void focus_page_from_notification(WebView::WebContentPage& page) override;
@@ -143,6 +179,13 @@ private:
     StringView m_ui_pid;
     mutable Optional<Hub::UIInfo> m_ui_info;
     HashMap<u64, NonnullOwnPtr<View>> m_views;
+    struct SessionHibernationJournal {
+        WeakPtr<WebView::BrowsingSession> session;
+        NonnullRefPtr<HibernationJournal> journal;
+    };
+    HashMap<WebView::BrowsingSession*, SessionHibernationJournal> m_hibernation_journals;
+    RefPtr<HibernationCoordinator> m_hibernation_coordinator;
+    HashMap<u64, WebView::HibernationVerifiedProcessIdentity> m_expected_hibernation_source_exits;
     Optional<u64> m_active_view_id;
     bool m_ui_did_start { false };
     Vector<String> m_webdriver_windows_awaiting_ui;

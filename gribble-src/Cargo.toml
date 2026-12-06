@@ -52,6 +52,7 @@ members = [
 ]
 exclude = [
     "Libraries/LibJS/Flap",
+    "Libraries/LibWeb/ContentBlocker/Rust/vendor/adblock-0.13.3",
 ]
 resolver = "2"
 

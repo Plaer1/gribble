@@ -6,6 +6,7 @@ set(ladybird_helper_processes
     ImageDecoder
     MediaServer
     RequestServer
+    UserCSSCompiler
     SystemProbe
     VideoDecoderServer
     WebContent

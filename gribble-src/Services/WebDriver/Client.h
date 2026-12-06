@@ -17,7 +17,7 @@
 
 namespace WebDriver {
 
-using LaunchBrowserCallback = Function<ErrorOr<Core::Process>(ByteString const& socket_path, bool headless, Optional<ByteString> const& proxy_autoconfig_url)>;
+using LaunchBrowserCallback = Function<ErrorOr<Core::Process>(ByteString const& socket_path, bool headless, bool enable_content_blocker_validator_test_hook, Optional<ByteString> const& proxy_autoconfig_url)>;
 
 class Client final : public Web::WebDriver::Client {
     C_OBJECT_ABSTRACT(Client);
@@ -57,9 +57,12 @@ private:
     virtual ResponsePromise fullscreen_window(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise consume_user_activation(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise crash_current_page(Web::WebDriver::Parameters parameters, JsonValue payload) override;
+    virtual ResponsePromise hold_content_blocker_validation_for_testing(Web::WebDriver::Parameters parameters, JsonValue payload) override;
+    virtual ResponsePromise content_blocker_validation_was_held_for_testing(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise load_url_from_ui(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise traverse_history_from_ui(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise get_session_history(Web::WebDriver::Parameters parameters, JsonValue payload) override;
+    virtual ResponsePromise start_element_picker(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise find_element(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise find_elements(Web::WebDriver::Parameters parameters, JsonValue payload) override;
     virtual ResponsePromise find_element_from_element(Web::WebDriver::Parameters parameters, JsonValue payload) override;

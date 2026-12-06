@@ -1020,3 +1020,19 @@ pub unsafe extern "C" fn bmp_rust_decode(
         decoder.decode(data, output, stride).is_some()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bmp_v4_decodes_the_legacy_red_pixel() {
+        let bytes = include_bytes!("../../../../Tests/LibGfx/test-inputs/bmp/2x2x32_v4.bmp");
+        let (decoder, info) = decode_dib(bytes, false).expect("legacy BMP fixture");
+        assert_eq!((info.width, info.height), (2, 2));
+
+        let mut pixels = [0; 16];
+        decoder.decode(bytes, &mut pixels, 8).expect("pixel data");
+        assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+    }
+}

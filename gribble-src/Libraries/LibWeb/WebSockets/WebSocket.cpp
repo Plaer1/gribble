@@ -24,6 +24,7 @@
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
@@ -253,8 +254,6 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
     if (may_connect == MayConnect::Disappeared)
         return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
 
-    auto* window_or_worker = HTML::window_or_worker_global_scope_from_global_object(client.global_object());
-    VERIFY(window_or_worker);
     auto origin_string = window_or_worker->origin().to_byte_string();
 
     Vector<ByteString> protocol_byte_strings;
@@ -262,6 +261,9 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
         TRY(protocol_byte_strings.try_append(protocol.to_utf8().to_byte_string()));
 
     auto user_agent = Fetch::Infrastructure::default_user_agent_value(loader_config->config, request);
+    // AD-HOC: A WebSocket opens with the identity of the environment that opens it, as its fetches do.
+    if (auto identity = Identity::identity_for_environment(client); identity && identity->identity.user_agent.has_value())
+        user_agent = *identity->identity.user_agent;
     request->header_list()->append({ "User-Agent"sv, user_agent.to_byte_string() });
 
     if (ResourceLoader::proxy_autoconfig_url().has_value()) {
@@ -277,8 +279,8 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
         return Error::from_string_literal("RequestServer is currently unavailable");
 
     // NB: As for its requests, a worker's page has no top-level traversable or browser page ID.
-    auto& page = Bindings::principal_host_defined_page(client.realm());
-    auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
+    auto& originating_page = Bindings::principal_host_defined_page(client.realm());
+    auto originating_page_id = originating_page.has_top_level_traversable() ? originating_page.client().id().value() : 0;
 
     m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true });
 

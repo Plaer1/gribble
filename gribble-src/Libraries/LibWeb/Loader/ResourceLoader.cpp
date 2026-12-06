@@ -21,6 +21,7 @@
 #include <LibGC/Function.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/HSTSPreloadData.h>
+#include <LibHTTP/Header.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
@@ -30,6 +31,10 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
+#include <LibWeb/WebDriver/BiDi/Network.h>
+#include <LibWebCommon/Appearance/EmojiPack.h>
+#include <LibWebCommon/Fetch/Infrastructure/DataURL.h>
+#include <LibWebCommon/Loader/BrowserNavigationRequest.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 
@@ -188,6 +193,10 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
     if (url.scheme().is_one_of("file"sv, "data"sv))
         return;
 
+    using ContentBlocking::RequestProtection;
+    if (document && document->page().content_blocking_protection_enabled(RequestProtection::DisablePrefetching, document->relevant_settings_object().top_level_creation_url))
+        return;
+
     if (!document || document->content_blocking_enabled()) {
         if (ContentBlocker::the().is_filtered(url, source_url, ContentBlocker::ResourceType::Other)) {
             dbgln_if(SPAM_DEBUG, "ResourceLoader: Refusing to prefetch DNS for '{}': \033[31;1mURL was filtered\033[0m", url);
@@ -207,6 +216,10 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
 void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const& url, URL::URL const& source_url)
 {
     if (url.scheme().is_one_of("file"sv, "data"sv))
+        return;
+
+    using ContentBlocking::RequestProtection;
+    if (document && document->page().content_blocking_protection_enabled(RequestProtection::DisablePrefetching, document->relevant_settings_object().top_level_creation_url))
         return;
 
     if (!document || document->content_blocking_enabled()) {
@@ -276,6 +289,11 @@ static void log_failure(Fetch::Engine::NetworkLoadRequest const& request, ErrorT
     dbgln("ResourceLoader: Failed load of: \"{}\", \033[31;1mError: {}\033[0m, Duration: {}ms", url_for_logging, error, load_time_ms);
 }
 
+static void log_filtered_request()
+{
+    dbgln("ResourceLoader: Filtered request");
+}
+
 // What kind of resource a blocked request was for, as the browser names it to the user.
 static StringView blocked_resource_kind(Fetch::Engine::NetworkLoadRequest const& request)
 {
@@ -337,7 +355,8 @@ static bool should_block_request(Fetch::Engine::NetworkLoadRequest const& reques
 
     if (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
         auto source_url = request.source_url().value_or(url);
-        if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode())) {
+        if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode(), request.method().view())) {
+            log_filtered_request();
             if (page)
                 page->client().page_did_block_resource(url, blocked_resource_kind(request));
             return true;
@@ -345,6 +364,39 @@ static bool should_block_request(Fetch::Engine::NetworkLoadRequest const& reques
     }
 
     return false;
+}
+
+static bool is_safe_content_blocker_redirect_mime(Web::Fetch::Infrastructure::DataURL const& data_url)
+{
+    auto const& essence = data_url.mime_type.essence();
+    if (essence.is_one_of("image/png"sv, "image/gif"sv,
+            "audio/mp3"sv, "audio/mpeg"sv, "video/mp4"sv,
+            "text/plain"sv, "text/css"sv))
+        return true;
+    return essence.is_one_of("application/javascript"sv, "text/javascript"sv) && data_url.body.is_empty();
+}
+
+static Optional<URL::URL> validated_content_blocker_rewrite(URL::URL const& original_url, StringView rewritten_url)
+{
+    if (rewritten_url.is_empty() || rewritten_url.bytes().size() > 16 * KiB)
+        return {};
+    auto parsed_url = URL::Parser::basic_parse(rewritten_url);
+    if (!parsed_url.has_value())
+        return {};
+
+    auto const& target_url = parsed_url.value();
+    if (!target_url.scheme().is_one_of("http"sv, "https"sv)
+        || target_url.scheme() != original_url.scheme()
+        || target_url.serialized_host() != original_url.serialized_host()
+        || target_url.port() != original_url.port()
+        || target_url.username() != original_url.username()
+        || target_url.password() != original_url.password()
+        || target_url.serialize_path() != original_url.serialize_path()
+        || target_url.fragment() != original_url.fragment()
+        || target_url.query() == original_url.query())
+        return {};
+
+    return parsed_url.release_value();
 }
 
 template<typename FileHandler, typename ErrorHandler>
@@ -532,6 +584,133 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
         return nullptr;
     }
 
+    Optional<ContentBlocker::NetworkDecision> content_blocker_decision;
+    auto page = request.page();
+    auto resource_type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
+    bool content_blocking_applies = !page || page->content_blocking_enabled_for_url(request.content_blocking_site_url());
+    if (content_blocking_applies) {
+        using ContentBlocking::RequestProtection;
+        auto source_url = request.source_url().value_or(url);
+        auto blocks = [&](RequestProtection protection) {
+            return page && page->content_blocking_protection_enabled(protection, request.content_blocking_site_url());
+        };
+        bool const blocked_by_preference = (resource_type == ContentBlocker::ResourceType::Font && blocks(RequestProtection::BlockRemoteFonts))
+            || (resource_type == ContentBlocker::ResourceType::Script && blocks(RequestProtection::BlockScripting))
+            || (request.destination() == Fetch::Infrastructure::Request::Destination::Report && blocks(RequestProtection::BlockCspReports));
+        if (blocked_by_preference) {
+            content_blocker_decision.emplace();
+            auto& decision = content_blocker_decision.value();
+            decision.valid = true;
+            decision.should_block = true;
+            decision.generation = ContentBlocker::the().generation();
+        } else {
+            content_blocker_decision = ContentBlocker::the().query(url, source_url, resource_type, request.method().view());
+        }
+
+        auto log_decision = [&](WebCommon::ContentBlockingLogAction action, Optional<StringView> attribution) {
+            if (!page)
+                return;
+            WebCommon::ContentBlockingLogRequestType log_request_type;
+            switch (resource_type) {
+            case ContentBlocker::ResourceType::Document:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Document;
+                break;
+            case ContentBlocker::ResourceType::Subdocument:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Subdocument;
+                break;
+            case ContentBlocker::ResourceType::Script:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Script;
+                break;
+            case ContentBlocker::ResourceType::Image:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Image;
+                break;
+            case ContentBlocker::ResourceType::Stylesheet:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Stylesheet;
+                break;
+            case ContentBlocker::ResourceType::Font:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Font;
+                break;
+            case ContentBlocker::ResourceType::Media:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Media;
+                break;
+            case ContentBlocker::ResourceType::XMLHttpRequest:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::XMLHttpRequest;
+                break;
+            default:
+                log_request_type = WebCommon::ContentBlockingLogRequestType::Other;
+                break;
+            }
+            page->client().page_did_capture_content_blocking_decision(action, log_request_type, content_blocker_decision->generation, url, source_url, attribution);
+        };
+
+        auto const& decision = *content_blocker_decision;
+        Optional<StringView> static_attribution;
+        if (!decision.matched_filter.is_empty())
+            static_attribution = decision.matched_filter.bytes_as_string_view();
+        if (decision.valid && decision.should_block) {
+            log_filtered_request();
+            if (page)
+                page->client().page_did_block_resource(url, blocked_resource_kind(request));
+
+            if (!decision.redirect_data_url.is_empty()) {
+                auto redirect_url = URL::Parser::basic_parse(decision.redirect_data_url);
+                if (redirect_url.has_value() && redirect_url->scheme() == "data"sv) {
+                    auto data_url = Fetch::Infrastructure::process_data_url(*redirect_url);
+                    if (!data_url.is_error() && is_safe_content_blocker_redirect_mime(data_url.value())) {
+                        log_decision(WebCommon::ContentBlockingLogAction::Redirect, static_attribution);
+                        auto response_headers = HTTP::HeaderList::create();
+                        auto mime_type = data_url.value().mime_type.serialized();
+                        response_headers->append(HTTP::Header::isomorphic_encode("Content-Type"sv, mime_type.bytes()));
+                        if (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument) {
+                            auto policies = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
+                            for (auto const& policy : policies)
+                                response_headers->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, policy.bytes()));
+                        }
+                        on_headers_received->function()(nullptr, response_headers, 200u, "OK"_string, Requests::CacheState::NotCached);
+                        on_data_received->function()(nullptr, Requests::ResponseData::from_bytes(data_url.value().body.bytes()));
+                        on_complete->function()(true, {}, {}, {});
+                        return nullptr;
+                    }
+                }
+                warnln("Ignoring unsupported content-blocker redirect resource for {}", sanitized_url_for_logging(*request.url()));
+            }
+
+            log_decision(WebCommon::ContentBlockingLogAction::Block, static_attribution);
+
+            on_complete->function()(false, {}, "Request was blocked"sv, {});
+            return nullptr;
+        }
+
+        if (decision.valid && !decision.rewritten_url.is_empty()) {
+            if (auto rewritten_url = validated_content_blocker_rewrite(url, decision.rewritten_url); rewritten_url.has_value()) {
+                log_decision(WebCommon::ContentBlockingLogAction::Rewrite, static_attribution);
+                auto response_headers = HTTP::HeaderList::create();
+                response_headers->append(HTTP::Header::isomorphic_encode("Location"sv, rewritten_url->serialize().bytes()));
+                on_headers_received->function()(nullptr, response_headers, 307u, "Temporary Redirect"_string, Requests::CacheState::NotCached);
+                on_data_received->function()(nullptr, Requests::ResponseData::from_bytes({}));
+                on_complete->function()(true, {}, {}, {});
+                return nullptr;
+            }
+            warnln("Ignoring unsafe content-blocker URL rewrite for {}", sanitized_url_for_logging(*request.url()));
+        }
+
+        Optional<StringView> attribution;
+        if (!decision.matched_exception.is_empty())
+            attribution = decision.matched_exception.bytes_as_string_view();
+        else if (!decision.matched_filter.is_empty())
+            attribution = decision.matched_filter.bytes_as_string_view();
+        auto explicit_allow = decision.dynamic_action == DynamicBlockingAction::Allow || !decision.matched_exception.is_empty();
+        log_decision(explicit_allow ? WebCommon::ContentBlockingLogAction::Allow : WebCommon::ContentBlockingLogAction::Noop, attribution);
+    }
+
+    Vector<String> document_csp_policies;
+    if ((!page || page->content_blocking_enabled_for_url(request.content_blocking_site_url()))
+        && (!content_blocker_decision.has_value() || content_blocker_decision->dynamic_action != DynamicBlockingAction::Allow)
+        && (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument)) {
+        auto source_url = request.source_url().value_or(url);
+        document_csp_policies = ContentBlocker::the().query_document_csp(url, source_url, request.method().view(), resource_type);
+    }
+
     auto protocol_request = start_network_request(request, transfer_lease);
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
@@ -580,13 +759,6 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
 
 RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::NetworkLoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
 {
-    // FIXME: We could put this request in a queue until the client connection is re-established.
-    auto request_client = request_client_for(request.network_isolation_key());
-    if (!request_client) {
-        log_failure(request, "RequestServer is currently unavailable"sv);
-        return nullptr;
-    }
-
     auto cache_miss_notification = request.destination() == Fetch::Infrastructure::Request::Destination::Font
         ? Requests::RequestClient::CacheMissNotification::Yes
         : Requests::RequestClient::CacheMissNotification::No;

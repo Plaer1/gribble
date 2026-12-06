@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
 #include <LibGC/Function.h>
@@ -78,7 +79,9 @@ public:
         No,
         Yes,
     };
-    static Utf16String serialize_html_fragment(DOM::Node const&, SerializableShadowRoots, ReadonlySpan<GC::Ref<DOM::ShadowRoot>>, DOM::FragmentSerializationMode = DOM::FragmentSerializationMode::Inner);
+    using SerializedAttributeOverrides = HashMap<Utf16FlyString, Optional<Utf16String>>;
+    using OverrideSerializedAttributes = Function<SerializedAttributeOverrides(DOM::Element const&)>;
+    static Utf16String serialize_html_fragment(DOM::Node const&, SerializableShadowRoots, ReadonlySpan<GC::Ref<DOM::ShadowRoot>>, DOM::FragmentSerializationMode = DOM::FragmentSerializationMode::Inner, OverrideSerializedAttributes const* = nullptr);
 
     HTMLTokenizer& tokenizer() { return m_tokenizer; }
     bool streaming_body_is_exhausted() const { return m_streaming_body_is_exhausted; }
@@ -165,6 +168,8 @@ private:
     RustFfiHtmlParserHandle* m_rust_parser { nullptr };
 
     bool m_parsing_fragment { false };
+    bool m_document_start_hook_called { false };
+    bool m_document_start_hook_aborted { false };
 
     // https://html.spec.whatwg.org/multipage/parsing.html#scripting-mode
     ParserScriptingMode m_scripting_mode {};

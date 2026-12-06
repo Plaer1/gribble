@@ -71,6 +71,9 @@ struct ReplicatedContainerState {
 // What the process hosting a navigable's active document reports of it to the UI process, which composes the
 // navigable's replicated state from this and the session history, browsing contexts and documents it holds.
 struct HostedNavigableState {
+    Optional<CrossProcessId> skinned_top_level_document_id {};
+    bool site_skin_light { false };
+    Optional<CrossProcessId> window_backdrop_document_id {};
     bool active_document_is_fully_active { false };
     bool is_closing { false };
     ReplicatedContainerState container;

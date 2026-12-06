@@ -263,6 +263,8 @@ CompositorConnection::~CompositorConnection()
 struct ScreenshotRequestForPaintThread {
     AK_ALLOC_WITH_KMALLOC;
 
+    struct FrameFlush { };
+
     Web::CompositorContextId context_id;
     Compositing::ScreenshotRequestId request_id;
     Gfx::ShareableBitmap target;
@@ -868,14 +870,22 @@ void CompositorConnection::did_complete_screenshot(Compositing::ScreenshotReques
         pending_screenshot->callback(ScreenshotResult::Taken);
 }
 
+void CompositorConnection::did_flush_screenshot_frame(Compositing::ScreenshotRequestId request_id)
+{
+    if (auto callback = m_screenshot_frame_flushes.take(request_id); callback.has_value() && *callback)
+        (*callback)(true);
+}
+
 void CompositorConnection::did_fail_screenshot(Compositing::ScreenshotRequestId request_id)
 {
-    auto pending_screenshot = take_screenshot(request_id);
-    if (!pending_screenshot.has_value())
+    if (auto pending_screenshot = take_screenshot(request_id); pending_screenshot.has_value()) {
+        if (pending_screenshot->callback)
+            pending_screenshot->callback(ScreenshotResult::Failed);
         return;
+    }
 
-    if (pending_screenshot->callback)
-        pending_screenshot->callback(ScreenshotResult::Failed);
+    if (auto callback = m_screenshot_frame_flushes.take(request_id); callback.has_value() && *callback)
+        (*callback)(false);
 }
 
 void CompositorConnection::did_lose_compositor()
@@ -895,6 +905,12 @@ void CompositorConnection::did_lose_compositor()
             entry.value.callback(ScreenshotResult::CompositorLost);
     }
     m_screenshots.clear();
+
+    for (auto& entry : m_screenshot_frame_flushes) {
+        if (entry.value)
+            entry.value(false);
+    }
+    m_screenshot_frame_flushes.clear();
 
     // Nothing will answer the preparations now, and a screenshot that waits for one goes on without a compositor.
     for (auto& entry : exchange(m_remote_descendant_preparations, {}))

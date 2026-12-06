@@ -289,7 +289,6 @@ void JavaScriptDialog::complete(bool accepted)
     QApplication::instance()->removeEventFilter(this);
     auto prompt_text = m_prompt_text->text();
     restore_focus_after_close();
-
     if (on_complete)
         on_complete(type, accepted, prompt_text);
 }

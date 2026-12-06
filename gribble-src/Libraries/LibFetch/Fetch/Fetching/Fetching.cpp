@@ -10,6 +10,7 @@
  */
 
 #include <AK/Base64.h>
+#include <AK/Atomic.h>
 #include <AK/Debug.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/QuickSort.h>
@@ -61,6 +62,8 @@
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::Fetch::Fetching {
+
+static void append_user_agent_client_hints_for_request(Infrastructure::Request&, Identity::SharedDocumentIdentity const*);
 
 static Atomic<bool, AK::MemoryOrder::memory_order_relaxed> g_http_memory_cache_enabled { false };
 
@@ -1177,6 +1180,9 @@ NonnullRefPtr<PendingResponse> http_fetch(Infrastructure::FetchParams const& fet
     if (request->service_workers_mode() == Infrastructure::Request::ServiceWorkersMode::All) {
         // 1. Let requestForServiceWorker be a clone of request.
         auto request_for_service_worker = request->clone();
+        // Service-worker fetches are independent renderer requests, not the
+        // browser-owned navigation fetch whose correlation the clone inherits.
+        request_for_service_worker->set_browser_navigation_correlation({});
 
         // 2. If requestForServiceWorker’s body is non-null, then:
         if (!request_for_service_worker->body().has<Empty>()) {
@@ -1882,11 +1888,23 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
         if (http_request->initiator() == Infrastructure::Request::Initiator::Prefetch)
             http_request->header_list()->set({ "Sec-Purpose"sv, "prefetch"sv });
 
+        // AD-HOC: The HTTP cache is keyed by the network partition key and HTTP Vary fields, neither of which
+        //         necessarily includes the browser-selected identity. Until identity is part of the cache key,
+        //         resolved non-native identities bypass both lookup and storage. This applies before the request
+        //         reaches the memory or RequestServer cache and therefore covers redirects and identity-derived
+        //         Client Hints as well.
+        if (request_identity && request_identity->identity.mode == Identity::DocumentIdentityMode::Resolved)
+            http_request->set_cache_mode(HTTP::CacheMode::NoStore);
+
         // 15. If httpRequest’s header list does not contain `User-Agent`, then user agents should:
         if (!http_request->header_list()->contains("User-Agent"sv)) {
             // 1. Let userAgent be httpRequest’s client’s environment default `User-Agent` value.
             // FIXME: Honor WebDriver BiDi emulated User-Agent.
-            auto user_agent = Infrastructure::default_user_agent_value(fetch_params.loader_config(), *http_request).to_byte_string();
+            // Honor an explicit identity override; otherwise retain Fetch's request-aware default, including its
+            // top-level-origin policy for subresources and nested navigations.
+            auto user_agent = request_identity && request_identity->identity.user_agent.has_value()
+                ? request_identity->identity.user_agent->to_byte_string()
+                : Infrastructure::default_user_agent_value(fetch_params.loader_config(), *http_request).to_byte_string();
 
             // 2. Append (`User-Agent`, userAgent) to httpRequest’s header list.
             http_request->header_list()->append({ "User-Agent"sv, move(user_agent) });
@@ -1955,7 +1973,7 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
         if (fetch_params.loader_config().enable_global_privacy_control && !http_request->header_list()->contains("Sec-GPC"sv))
             http_request->header_list()->append({ "Sec-GPC"sv, "1"sv });
 
-        append_user_agent_client_hints_for_request(*http_request);
+        append_user_agent_client_hints_for_request(*http_request, request_identity.ptr());
 
         // 21. If includeCredentials is true, then:
         if (include_credentials == HTTP::Cookie::IncludeCredentials::Yes) {
@@ -2264,13 +2282,19 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     load_request.set_cache_mode(request->cache_mode());
     load_request.set_include_credentials(include_credentials);
     load_request.set_same_site_context(request->same_site_context());
+    load_request.set_reload_navigation(request->reload_navigation());
+    if (request->reload_navigation())
+        load_request.set_reloaded_document_same_site_status(request->same_site_status());
     load_request.set_initiator_type(request->initiator_type());
     load_request.set_destination(request->destination());
     load_request.set_request_mode(request->mode());
     load_request.set_referrer_policy(request->referrer_policy());
     load_request.set_is_navigation_request(request->is_navigation_request());
+    load_request.set_browser_navigation_correlation(request->browser_navigation_correlation());
     load_request.set_priority(request->priority());
     load_request.set_source_url(content_blocker_source_url_for_request(*request));
+    if (auto const& client = request->client_snapshot())
+        load_request.set_requesting_document_url(client->requesting_document_url);
     load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
 
     if (auto const& reserved_client = request->reserved_client_snapshot())
@@ -2877,64 +2901,8 @@ void set_sec_fetch_user_header(Infrastructure::Request& request)
     request.header_list()->append({ "Sec-Fetch-User"sv, value });
 }
 
-static Optional<StringView> product_major_version(StringView user_agent, StringView product)
-{
-    auto index = user_agent.find(product);
-    if (!index.has_value())
-        return {};
-
-    auto version = user_agent.substring_view(*index + product.length());
-    size_t length = 0;
-    while (length < version.length() && is_ascii_digit(version[length]))
-        ++length;
-    if (length == 0)
-        return {};
-
-    return version.substring_view(0, length);
-}
-
-// The GREASE brand Chrome generates for a major version, so that nothing can hardcode the brand list. Both the
-// punctuation and the version fall out of the major version alone. Blink GetGreasedUserAgentBrandVersion in
-// components/embedder_support/user_agent_utils.cc.
-// https://wicg.github.io/ua-client-hints/#create-arbitrary-brands-section
-static ByteString greased_brand_version(u32 seed)
-{
-    static constexpr Array greasey_chars { " "sv, "("sv, ":"sv, "-"sv, "."sv, "/"sv, ")"sv, ";"sv, "="sv, "?"sv, "_"sv };
-    static constexpr Array greased_versions { "8"sv, "99"sv, "24"sv };
-
-    return ByteString::formatted("\"Not{}A{}Brand\";v=\"{}\"",
-        greasey_chars[seed % greasey_chars.size()],
-        greasey_chars[(seed + 1) % greasey_chars.size()],
-        greased_versions[seed % greased_versions.size()]);
-}
-
-// Where each brand lands once the list is permuted by the major version, so the GREASE entry doesn't sit in a
-// fixed slot. Blink GetRandomOrder/ShuffleBrandList in components/embedder_support/user_agent_utils.cc.
-static Vector<size_t> brand_list_order(u32 seed, size_t size)
-{
-    VERIFY(size == 2 || size == 3);
-
-    static constexpr Array<Array<size_t, 3>, 6> orders { { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } } };
-
-    Vector<size_t> order;
-    if (size == 2) {
-        order.append(seed % size);
-        order.append((seed + 1) % size);
-    } else {
-        for (auto slot : orders[seed % orders.size()])
-            order.append(slot);
-    }
-
-    // Blink writes list[i] into slot order[i], so invert that to read the list in output order.
-    Vector<size_t> indices;
-    indices.resize(size);
-    for (size_t i = 0; i < size; ++i)
-        indices[order[i]] = i;
-    return indices;
-}
-
 // https://wicg.github.io/ua-client-hints/
-void append_user_agent_client_hints_for_request(Infrastructure::Request& request)
+static void append_user_agent_client_hints_for_request(Infrastructure::Request& request, Identity::SharedDocumentIdentity const* identity)
 {
     if (SecureContexts::is_url_potentially_trustworthy(request.current_url()) != SecureContexts::Trustworthiness::PotentiallyTrustworthy)
         return;
@@ -2943,52 +2911,25 @@ void append_user_agent_client_hints_for_request(Infrastructure::Request& request
     if (!user_agent.has_value())
         return;
 
-    auto chrome_version = product_major_version(*user_agent, "Chrome/"sv);
-    if (!chrome_version.has_value())
+    // AD-HOC: The identity a request is made with says whether it sends hints at all, and which; by default they are
+    //         what a Chromium-based browser sending this User-Agent string would send.
+    auto hints = Identity::user_agent_client_hints(identity, *user_agent);
+    if (!hints.has_value() || hints->brands.is_empty())
         return;
 
-    auto seed = chrome_version->to_number<u32>();
-    if (!seed.has_value())
-        return;
-
-    // A Chromium-based browser at this major version sends exactly this list, in this order, so a server that
-    // checks the GREASE entry against the version it claims sees what it expects.
-    Vector<ByteString> brand_list;
-    brand_list.append(greased_brand_version(*seed));
-    brand_list.append(ByteString::formatted("\"Chromium\";v=\"{}\"", *chrome_version));
-    if (auto version = product_major_version(*user_agent, BROWSER_NAME "/"sv); version.has_value())
-        brand_list.append(ByteString::formatted("\"{}\";v=\"{}\"", BROWSER_NAME, *version));
-
-    StringBuilder brands;
-    bool first = true;
-    for (auto index : brand_list_order(*seed, brand_list.size())) {
-        if (!first)
-            brands.append(", "sv);
-        brands.append(brand_list[index]);
-        first = false;
-    }
-
-    auto platform = [&]() -> StringView {
-        if (user_agent->contains("Android"sv))
-            return "Android"sv;
-        if (user_agent->contains("iPhone"sv) || user_agent->contains("iPad"sv))
-            return "iOS"sv;
-        if (user_agent->contains("Macintosh"sv))
-            return "macOS"sv;
-        if (user_agent->contains("Windows"sv))
-            return "Windows"sv;
-        if (user_agent->contains("X11"sv) || user_agent->contains("Linux"sv))
-            return "Linux"sv;
-        return "Unknown"sv;
-    }();
-
+    // FIXME: Send the high-entropy hints a site asks for with Accept-CH.
     auto& headers = *request.header_list();
     if (!headers.contains("Sec-CH-UA"sv))
-        headers.append({ "Sec-CH-UA"sv, brands.to_byte_string() });
+        headers.append({ "Sec-CH-UA"sv, Identity::serialize_client_hint_brand_list(hints->brands) });
     if (!headers.contains("Sec-CH-UA-Mobile"sv))
-        headers.append({ "Sec-CH-UA-Mobile"sv, user_agent->contains("Mobile"sv) ? "?1"sv : "?0"sv });
+        headers.append({ "Sec-CH-UA-Mobile"sv, hints->mobile ? "?1"sv : "?0"sv });
     if (!headers.contains("Sec-CH-UA-Platform"sv))
-        headers.append({ "Sec-CH-UA-Platform"sv, ByteString::formatted("\"{}\"", platform) });
+        headers.append({ "Sec-CH-UA-Platform"sv, ByteString::formatted("\"{}\"", hints->platform) });
+}
+
+void append_user_agent_client_hints_for_request(Infrastructure::Request& request)
+{
+    append_user_agent_client_hints_for_request(request, nullptr);
 }
 
 // https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-append-the-fetch-metadata-headers-for-a-request

@@ -1,0 +1,148 @@
+{
+  "format": 1,
+  "purpose": "Redirect-only inert resource pack. No scriptlet permissions are granted.",
+  "pack_file": "redirect-resources.json",
+  "pack_sha256": "ff7fd81524c3d254b3df142c30af830574f88cd4f14df435ab14ba8d111d4f70",
+  "sources": [
+    {
+      "repository": "https://github.com/gorhill/uBlock.git",
+      "revision": "aaefbdb76ed367da08d8aec193d6e8fa1b84485d",
+      "upstream_path": "src/js/redirect-resources.js",
+      "sha256": "870666664a8cc95a4d55566c440d71a5ee00e0f3f4326a15287aa55f138b547a",
+      "license": "GPL-3.0-or-later",
+      "license_file": "redirect-resources-ublock-origin-LICENSE.txt",
+      "resources": [
+        {
+          "name": "empty",
+          "aliases": [],
+          "kind": {
+            "mime": "application/javascript"
+          },
+          "source_path": "src/web_accessible_resources/empty",
+          "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "source_bytes": 0,
+          "packaged_mime": "application/javascript",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "noop.css",
+          "aliases": [],
+          "kind": {
+            "mime": "text/css"
+          },
+          "source_path": "src/web_accessible_resources/noop.css",
+          "source_sha256": "cccc5e8a9a7ad608a04f242530345694bd7150bd73315513284142b6a39ba4b7",
+          "source_bytes": 6,
+          "packaged_mime": "text/css",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "noop.txt",
+          "aliases": [
+            "nooptext"
+          ],
+          "kind": {
+            "mime": "text/plain"
+          },
+          "source_path": "src/web_accessible_resources/noop.txt",
+          "source_sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+          "source_bytes": 1,
+          "packaged_mime": "text/plain",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "1x1.gif",
+          "aliases": [
+            "1x1-transparent.gif"
+          ],
+          "kind": {
+            "mime": "image/gif"
+          },
+          "source_path": "src/web_accessible_resources/1x1.gif",
+          "source_sha256": "afe0dcfca292a0fae8bce08a48c14d3e59c9d82c6052ab6d48a22ecc6c48f277",
+          "source_bytes": 43,
+          "packaged_mime": "image/gif",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "2x2.png",
+          "aliases": [
+            "2x2-transparent.png"
+          ],
+          "kind": {
+            "mime": "image/png"
+          },
+          "source_path": "src/web_accessible_resources/2x2.png",
+          "source_sha256": "adfa0c7de03bc3bea3de80b4a4514881c8b6296568f43a5acd5cd7a16fffd1c9",
+          "source_bytes": 68,
+          "packaged_mime": "image/png",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "3x2.png",
+          "aliases": [
+            "3x2-transparent.png"
+          ],
+          "kind": {
+            "mime": "image/png"
+          },
+          "source_path": "src/web_accessible_resources/3x2.png",
+          "source_sha256": "c3fdb994f265ca41374d5aeeafefe0e0fe79b74508c7f09d26f6767971317eed",
+          "source_bytes": 68,
+          "packaged_mime": "image/png",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "32x32.png",
+          "aliases": [
+            "32x32-transparent.png"
+          ],
+          "kind": {
+            "mime": "image/png"
+          },
+          "source_path": "src/web_accessible_resources/32x32.png",
+          "source_sha256": "36e10c1f70cbc992f98a0e75950e29f3de9b7fd21becd41a3fcba3751c9423b9",
+          "source_bytes": 83,
+          "packaged_mime": "image/png",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "noop-0.1s.mp3",
+          "aliases": [
+            "noopmp3-0.1s"
+          ],
+          "kind": {
+            "mime": "audio/mp3"
+          },
+          "source_path": "src/web_accessible_resources/noop-0.1s.mp3",
+          "source_sha256": "fc84c6967318b8ade681bf82ca93e63ecd62e2a8430e1a6d2e12390e8017eaa8",
+          "source_bytes": 813,
+          "packaged_mime": "audio/mp3",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        },
+        {
+          "name": "noop-1s.mp4",
+          "aliases": [
+            "noopmp4-1s"
+          ],
+          "kind": {
+            "mime": "video/mp4"
+          },
+          "source_path": "src/web_accessible_resources/noop-1s.mp4",
+          "source_sha256": "a27edba0e34b2648a90a800ae94fdef3e39016d1b9bd6e54a31ede1f1cddfed0",
+          "source_bytes": 3753,
+          "packaged_mime": "video/mp4",
+          "license": "GPL-3.0-or-later (uBlock Origin; see redirect-resources-ublock-origin-LICENSE.txt)"
+        }
+      ]
+    }
+  ],
+  "excluded_sources": [
+    {
+      "repository": "https://github.com/brave/adblock-resources.git",
+      "revision": "6da9b247c3368baa8b4f24cd02046e18702a6527",
+      "upstream_path": "dist/resources.json and resources/",
+      "reason": "The pinned Brave pack contains only application/javascript resources; these are script resources and are outside the approved redirect-only inert payload set."
+    }
+  ]
+}

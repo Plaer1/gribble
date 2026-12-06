@@ -11,6 +11,8 @@
 #include <LibAudio/PlaybackStream.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
@@ -32,7 +34,9 @@ bool web_audio_context_is_allowed_to_start(DOM::EventTarget* global)
 
 RustFFI::FfiSharedCppObject web_audio_output_factory_create(DOM::EventTarget* global)
 {
-    auto factory = as<HTML::Window>(*global).page().client().create_audio_output_factory();
+    auto& window = as<HTML::Window>(*global);
+    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(window.relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::AudioContext);
+    auto factory = window.page().client().create_audio_output_factory();
     return { &factory.leak_ref(), [](void* factory) { static_cast<Media::AudioOutputFactory*>(factory)->ref(); }, [](void* factory) { static_cast<Media::AudioOutputFactory*>(factory)->unref(); } };
 }
 

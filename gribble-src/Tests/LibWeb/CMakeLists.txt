@@ -18,6 +18,7 @@ set(TEST_SOURCES
     TestCSSIDSpeed.cpp
     TestCSSPropertyList.cpp
     TestEventLoop.cpp
+    TestFormStateObservation.cpp
     TestFaviconDecoding.cpp
     TestFetchAlgorithms.cpp
     TestFetchBodyStream.cpp
@@ -33,6 +34,8 @@ set(TEST_SOURCES
     TestLoaderConfig.cpp
     TestMimeSniff.cpp
     TestNumbers.cpp
+    TestRuntimeIdentity.cpp
+    TestScreenshotCaptureLimits.cpp
     TestSecureContexts.cpp
     TestSessionHistoryEntry.cpp
     TestSharedCompiledStyleSheet.cpp
@@ -60,12 +63,14 @@ endif()
 
 target_sources(TestLibWeb PRIVATE
     ${TEST_SOURCES}
+    ${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp
+    ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/DocumentLoadEventDelayer.cpp
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
 )
-target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCrypto LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
+target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCore LibCrypto LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
 
-# NB: This one needs a process of its own: its agents must not share one with the persistent main-thread VM of the suite.
+# This test needs a process of its own: its agents must not share one with the persistent main-thread VM of the suite.
 ladybird_test(TestAgentThreads.cpp LibWeb LIBS LibCore LibGC LibGfx LibIPC LibJS LibThreading LibURL LibWeb LibWebCommon)
 
 # The check reads the symbols of the build's objects with nm, which can't see into an LTO build's bitcode objects and

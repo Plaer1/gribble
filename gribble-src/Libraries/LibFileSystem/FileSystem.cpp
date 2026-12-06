@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
 #include <AK/LexicalPath.h>
+#include <AK/NumericLimits.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/DirIterator.h>
 #include <LibCore/File.h>
@@ -379,6 +381,34 @@ ErrorOr<void> rename_without_replacing(StringView destination_path, StringView s
     return Error::from_windows_error(error);
 }
 #endif
+
+ErrorOr<void> replace_file_without_copy(StringView destination_path, StringView source_path)
+{
+#if defined(AK_OS_WINDOWS)
+    auto wide_destination = TRY(to_wide_string(destination_path));
+    auto wide_source = TRY(to_wide_string(source_path));
+    auto name_bytes = wide_destination.size() * sizeof(wchar_t);
+    auto buffer_size = max(sizeof(FILE_RENAME_INFO), offsetof(FILE_RENAME_INFO, FileName) + name_bytes);
+    if (buffer_size > NumericLimits<DWORD>::max())
+        return Error::from_string_literal("Replacement path is too long");
+
+    auto buffer = TRY(ByteBuffer::create_zeroed(buffer_size));
+    auto* rename_info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    rename_info->ReplaceIfExists = TRUE;
+    rename_info->FileNameLength = static_cast<DWORD>(name_bytes - sizeof(wchar_t));
+    memcpy(rename_info->FileName, wide_destination.data(), name_bytes);
+
+    auto source = CreateFileW(wide_source.data(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (source == INVALID_HANDLE_VALUE)
+        return Error::from_windows_error();
+    ScopeGuard close_source = [&] { CloseHandle(source); };
+    if (!SetFileInformationByHandle(source, FileRenameInfo, rename_info, static_cast<DWORD>(buffer.size())))
+        return Error::from_windows_error();
+    return {};
+#else
+    return Core::System::rename(source_path, destination_path);
+#endif
+}
 
 ErrorOr<void> remove(StringView path, RecursionMode mode)
 {

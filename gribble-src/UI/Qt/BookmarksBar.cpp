@@ -50,6 +50,7 @@
 #include <QStylePainter>
 #include <QTimer>
 #include <QToolButton>
+#include <QVector>
 #include <QVariantAnimation>
 #include <QWheelEvent>
 #include <QWindow>
@@ -71,6 +72,7 @@ static constexpr char const* BOOKMARK_ITEM_PROPERTY = "bookmark_item";
 static constexpr char const* BOOKMARK_CONTEXT_MENU_OPEN_PROPERTY = "bookmark_context_menu_open";
 static constexpr char const* BOOKMARK_FOLDER_MENU_OPEN_PROPERTY = "bookmark_folder_menu_open";
 static constexpr char const* BOOKMARK_DROP_TARGET_PROPERTY = "bookmark_drop_target";
+static constexpr char const* BOOKMARK_MENU_EVENT_FILTER_INSTALLED_PROPERTY = "LadybirdBookmarkMenuEventFilterInstalled";
 
 static constexpr int BOOKMARK_DROP_INDICATOR_WIDTH = 2;
 static constexpr qreal BOOKMARK_DRAG_IMAGE_OPACITY = 0.7;
@@ -204,7 +206,23 @@ static void paint_bookmark_button(QToolButton& button)
 
 static void install_menu_event_filter(QObject* filter, QMenu* menu)
 {
+    if (!filter || !menu)
+        return;
+
     menu->installEventFilter(filter);
+    if (!menu->property(BOOKMARK_MENU_EVENT_FILTER_INSTALLED_PROPERTY).toBool()) {
+        menu->setProperty(BOOKMARK_MENU_EVENT_FILTER_INSTALLED_PROPERTY, true);
+        QPointer<QObject> filter_guard(filter);
+        QPointer<QMenu> menu_guard(menu);
+        QObject::connect(menu, &QMenu::aboutToShow, filter, [filter_guard, menu_guard] {
+            if (!filter_guard || !menu_guard)
+                return;
+            for (auto* action : menu_guard->actions()) {
+                if (auto* submenu = action->menu())
+                    install_menu_event_filter(filter_guard, submenu);
+            }
+        });
+    }
 
     for (auto* action : menu->actions()) {
         if (auto* submenu = action->menu())
@@ -391,7 +409,7 @@ BookmarksBar::~BookmarksBar()
 void BookmarksBar::update_chrome_style()
 {
     auto palette = Theme::chrome_palette(*this);
-    setStyleSheet(ChromeStyle::bookmarks_bar_style_sheet(palette, BOOKMARK_BUTTON_CORNER_RADIUS));
+    setStyleSheet(ChromeStyle::bookmarks_bar_style_sheet(palette, qRound(Theme::chrome_corner_radius(BOOKMARK_BUTTON_CORNER_RADIUS))));
     if (m_overflow_button)
         m_overflow_button->setIcon(create_chrome_icon(ChromeIcon::DoubleChevronRight, palette));
 }
@@ -449,9 +467,14 @@ void BookmarksBar::rebuild()
 {
     stop_drag();
 
+    auto old_actions = QVector<QPointer<QAction>> {};
+    auto old_menus = QVector<QPointer<QMenu>> {};
     for (auto* action : actions()) {
-        if (auto* menu = action->menu())
+        old_actions.append(action);
+        if (auto* menu = action->menu()) {
             menu->close();
+            old_menus.append(menu);
+        }
     }
     if (auto* menu = overflow_menu())
         menu->close();
@@ -477,12 +500,15 @@ void BookmarksBar::rebuild()
     m_has_been_built = true;
     HashTable<String> current_ids;
 
-    // NB: QToolBar::clear() only removes the actions, so the actions and folder menus the bar made are deleted here.
-    for (auto* action : actions()) {
-        removeAction(action);
-        if (auto* menu = action->menu(); menu && menu->parent() == this)
-            delete_menu_later(*menu);
-        else if (action->parent() == this)
+    clear();
+    // The toolbar owns the old actions and menus. Defer deletion so a bookmark
+    // change during an active native menu cannot invalidate that menu's stack.
+    for (auto const& menu : old_menus) {
+        if (menu)
+            menu->deleteLater();
+    }
+    for (auto const& action : old_actions) {
+        if (action)
             action->deleteLater();
     }
 
@@ -1369,7 +1395,9 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
             button->setProperty(BOOKMARK_CONTEXT_MENU_OPEN_PROPERTY, false);
             button->update();
         });
-        context_menu.popup(position);
+        auto* browser_window = as_if<BrowserWindow>(window());
+        if (!browser_window || !browser_window->try_execute_chrome_radial_context_menu(context_menu, position, button))
+            context_menu.popup(position);
     } else if (auto* dropdown = as_if<QMenu>(item)) {
         if (!dropdown->rect().contains(event->pos()))
             return false;
@@ -1392,7 +1420,9 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
         QObject::connect(&context_menu, &QMenu::triggered, dropdown, [dropdown] {
             dropdown->close();
         });
-        context_menu.popup(position);
+        auto* browser_window = as_if<BrowserWindow>(window());
+        if (!browser_window || !browser_window->try_execute_chrome_radial_context_menu(context_menu, position, dropdown))
+            context_menu.popup(position);
     }
 
     return true;
@@ -1422,6 +1452,16 @@ WebContentView* BookmarksBar::current_view() const
 }
 
 static constexpr int BOOKMARKS_BAR_HOVER_COLLAPSE_POLL_INTERVAL_MS = 250;
+
+static bool is_trusted_new_tab_page(Tab* tab)
+{
+    if (!tab || !tab->is_loaded())
+        return false;
+    auto const& url = tab->view().url();
+    return url.scheme() == "about"sv
+        && url.path_segment_count() == 1
+        && url.path_segments().first() == "newtab"sv;
+}
 
 BookmarksBarContainer::BookmarksBarContainer(WindowToolbar& toolbar, QWidget& page_stack, QWidget* parent)
     : QWidget(parent)
@@ -1513,12 +1553,16 @@ void BookmarksBarContainer::set_suppressed(bool suppressed)
 
 bool BookmarksBarContainer::shows_over_page() const
 {
-    return Application::settings().appearance().show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
+    auto const& appearance = Application::settings().appearance();
+    auto forced_new_tab_row = appearance.bookmarks_bar_only_on_new_tab && is_trusted_new_tab_page(m_tab);
+    return !forced_new_tab_row && appearance.show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
 }
 
 bool BookmarksBarContainer::can_expand_on_hover() const
 {
-    return !m_suppressed && shows_over_page() && m_page_stack.isVisible() && m_toolbar.isVisible() && !window()->isFullScreen()
+    auto const& appearance = Application::settings().appearance();
+    return !m_suppressed && shows_over_page() && (!appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab_page(m_tab))
+        && m_page_stack.isVisible() && m_toolbar.isVisible() && !window()->isFullScreen()
         && !(m_tab && m_tab->is_loaded() && m_tab->location_edit().property("autocompleteOpen").toBool());
 }
 
@@ -1599,20 +1643,22 @@ void BookmarksBarContainer::update_geometry()
             || (on_hover && m_hover_expanded)
             || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage && m_tab && m_tab->url() == settings.new_tab_page_url()));
 
-    auto full_height = m_bar->sizeHint().height();
-    auto height = on_hover
+    // An empty QToolBar can report a zero-height size hint. Keep a real row on the trusted new-tab page
+    // without adding a placeholder bookmark or changing the bar's contents.
+    auto full_height = max(m_bar->sizeHint().height(), is_forced_new_tab_bar ? BOOKMARK_BUTTON_HEIGHT + 6 : 0);
+    auto use_hover_geometry = on_hover && !is_forced_new_tab_bar;
+    auto height = use_hover_geometry
         ? min(qRound(full_height * m_hover_expand_progress), m_page_stack.height())
         : full_height;
 
     // Clip the full-height toolbar as it slides down, keeping its buttons at their normal size throughout the reveal.
     setFixedHeight(height);
-    if (on_hover)
+    if (use_hover_geometry)
         setGeometry(m_page_stack.x(), m_page_stack.y(), m_page_stack.width(), height);
     m_bar->setGeometry(0, height - full_height, width(), full_height);
-    set_view_overlay_height(on_hover && visible ? height : 0);
+    set_view_overlay_height(use_hover_geometry && visible ? height : 0);
     setVisible(visible);
-
-    if (on_hover && visible) {
+    if (use_hover_geometry && visible) {
         raise();
 
         // A newly shown page can place its native view above the bar even when the bar is already the topmost widget.

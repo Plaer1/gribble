@@ -61,3 +61,27 @@ TEST_CASE(status_text)
     download.error = "The connection was interrupted"_string;
     EXPECT_EQ(Ladybird::download_status_text(download), "Failed · The connection was interrupted"_string);
 }
+
+TEST_CASE(recent_downloads_in_compact_and_expanded_popover)
+{
+    Vector<WebView::FileDownloader::Download> history;
+    EXPECT(Ladybird::recent_downloads_for_popover(history, Ladybird::compact_download_count).is_empty());
+    for (u64 id = 1; id <= 40; ++id) {
+        history.append({
+            .id = id,
+            .url = URL::about_blank(),
+            .destination = LexicalPath { "file"sv },
+            .status = WebView::FileDownloader::DownloadStatus::Completed,
+            .total_size = {},
+            .error = {},
+            .bytes_per_second = {},
+            .created_time = {},
+        });
+    }
+    for (auto limit : { Ladybird::compact_download_count, Ladybird::expanded_download_count }) {
+        auto recent = Ladybird::recent_downloads_for_popover(history, limit);
+        EXPECT_EQ(recent.size(), limit);
+        for (size_t i = 0; i < recent.size(); ++i)
+            EXPECT_EQ(recent[i]->id, 40u - i);
+    }
+}

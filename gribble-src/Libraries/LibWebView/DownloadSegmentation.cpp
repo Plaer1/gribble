@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/StdLibExtras.h>
 #include <AK/StringView.h>
 #include <LibHTTP/HeaderList.h>
+#include <LibWebCommon/Downloads/DownloadPlanner.h>
 #include <LibWebView/DownloadSegmentation.h>
 
 namespace WebView {
@@ -135,30 +135,11 @@ Optional<AK::Duration> parse_retry_after(HTTP::HeaderList const& response_header
 
 Vector<DownloadSegmentRange> plan_download_segments(u64 total_size, u64 first_segment_next_offset, DownloadSegmentationParameters const& parameters)
 {
-    if (parameters.maximum_connections < 2 || parameters.minimum_segment_size == 0)
-        return {};
-    if (total_size < parameters.minimum_size_to_split)
-        return {};
-    if (first_segment_next_offset >= total_size)
-        return {};
-
-    auto remaining_size = total_size - first_segment_next_offset;
-    if (remaining_size / parameters.minimum_segment_size < 2)
-        return {};
-
-    auto segment_count = min(static_cast<u64>(parameters.maximum_connections), remaining_size / parameters.minimum_segment_size);
-    auto segment_size = remaining_size / segment_count;
-
     Vector<DownloadSegmentRange> segments;
-    segments.ensure_capacity(segment_count);
-
-    for (u64 i = 0; i < segment_count; ++i) {
-        auto start_offset = i == 0 ? 0 : first_segment_next_offset + (i * segment_size);
-        auto end_offset = i == segment_count - 1 ? total_size - 1 : first_segment_next_offset + ((i + 1) * segment_size) - 1;
-
-        segments.unchecked_append({ start_offset, end_offset });
-    }
-
+    Web::Downloads::plan_segments(total_size, first_segment_next_offset, parameters.maximum_connections,
+        parameters.minimum_size_to_split, parameters.minimum_segment_size, &segments, [](void* context, u64 start, u64 end) {
+            static_cast<Vector<DownloadSegmentRange>*>(context)->append({ start, end });
+        });
     return segments;
 }
 

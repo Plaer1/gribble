@@ -9,6 +9,7 @@
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/Platform.h>
+#include <AK/Vector.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <LibCore/Forward.h>
@@ -20,6 +21,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/DashboardStore.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/UpdateCheck.h>
@@ -27,6 +29,7 @@
 #include <UI/Qt/HubConnection.h>
 
 #include <QApplication>
+#include <QFont>
 #include <QPointer>
 
 class QAction;
@@ -81,6 +84,7 @@ public:
 
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
     static Application& the() { return *s_the; }
+    static bool is_initialized() { return s_the != nullptr; }
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     static ErrorOr<ByteString> hub_executable_path();
     static WebView::BrowserOptions const& browser_options() { return s_the->m_browser_options; }
@@ -105,6 +109,8 @@ public:
     static WebView::Settings& settings() { return *s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
+    static ErrorOr<WebView::DashboardStore*> dashboard_store(WebView::IsPrivate);
+    Vector<WebView::ProcessSnapshot> process_snapshots_for_dashboard();
 
     // The windows and tabs of each kind of window, which this run keeps for the next one unless they are private.
     static SessionStore& session_store(WebView::IsPrivate);
@@ -129,6 +135,7 @@ public:
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {});
     WindowConfiguration configuration_for_new_window() const;
+    void apply_browser_ui_appearance();
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
@@ -138,6 +145,8 @@ public:
     SessionLaunchPolicy launch_restore_policy() const;
 
     void open_new_tab();
+    // Opens or refocuses the in-app DevTools panel on the Inspector tab, bound to the given tab (or the active one).
+    void open_devtools_inspector(Optional<u64> target_view_id = {}) const;
     void open_new_window(WebView::IsPrivate);
     enum class ReopenClosedWindow {
         InNewWindow,
@@ -175,6 +184,10 @@ public:
     BrowserWindow& active_window() const { return *m_active_window; }
     void set_active_window(BrowserWindow&);
     BrowserWindow* active_window_if_any() const { return m_active_window; }
+    using BookmarkFolderActionScopeToken = u64;
+    BookmarkFolderActionScopeToken begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<String> context_item = {});
+    void end_bookmark_folder_action_scope(BookmarkFolderActionScopeToken);
+    void open_bookmark_folder_as_stack(String const&, BookmarkStackPlan::OpenMode) const;
     BrowserWindow* non_private_window_if_any() const;
 
 #if defined(LADYBIRD_HAS_SPARKLE)
@@ -267,18 +280,21 @@ private:
     bool ask_windows_yet_to_agree_to_quit();
     void finish_quit();
     void cancel_quit();
+    void retain_private_session_store_until_windows_destroyed(Vector<QPointer<BrowserWindow>> const&);
 
     virtual void will_create_event_loop(Main::Arguments&) override;
     virtual void did_create_event_loop(Core::EventLoop&) override;
     virtual void create_platform_actions() override;
 
     virtual Optional<String> ui_font_family() const override;
+    virtual Vector<String> available_ui_font_families() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     void show_bookmark_popover();
     virtual Optional<String> system_font_family() const override;
 
     OwnPtr<WebView::NotificationBackend> create_notification_backend();
     WebView::NotificationBackend& notification_backend();
+    void show_download_completion_notification(u32 completed_count, bool is_private, bool sound_enabled);
     OwnPtr<WebView::MediaSessionPlatformBackend> create_media_session_platform_backend();
     WebView::MediaSessionPlatformBackend* media_session_platform_backend();
     void focus_view_from_notification(u64 view_id);
@@ -399,11 +415,19 @@ private:
     OwnPtr<WebView::CaptureAuthorizer> m_capture_authorizer;
     OwnPtr<WebView::DefaultBrowser> m_default_browser;
     OwnPtr<WebView::Settings> m_settings;
+    ByteString m_data_directory;
+    OwnPtr<WebView::DashboardStore> m_dashboard_store;
+    OwnPtr<WebView::DashboardStore> m_private_dashboard_store;
 #if defined(LADYBIRD_HAS_SPARKLE)
     OwnPtr<SoftwareUpdater> m_software_updater;
 #endif
     OwnPtr<SessionStore> m_session_store;
     OwnPtr<SessionStore> m_private_session_store;
+    struct RetiredPrivateSessionStore {
+        OwnPtr<SessionStore> store;
+        size_t windows_remaining { 0 };
+    };
+    Vector<RetiredPrivateSessionStore> m_retired_private_session_stores;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
     OwnPtr<BookmarkStore> m_bookmark_store;
@@ -487,10 +511,23 @@ private:
 
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     OwnPtr<WebView::NotificationBackend> m_notification_backend;
+    OwnPtr<WebView::NotificationBackend> m_download_notification_backend;
+    u64 m_next_download_notification_id { 1 };
+    Optional<u64> m_last_normal_download_notification_id;
+    Optional<u64> m_last_private_download_notification_id;
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
     HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;
     u64 m_next_external_url_handler_id { 1 };
     BrowserWindow* m_active_window { nullptr };
+    struct BookmarkFolderActionScope {
+        BookmarkFolderActionScopeToken token { 0 };
+        QPointer<QObject> menu;
+        QPointer<BrowserWindow> origin;
+        Optional<String> context_item;
+    };
+    Vector<BookmarkFolderActionScope> m_bookmark_folder_action_scopes;
+    BookmarkFolderActionScopeToken m_next_bookmark_folder_action_scope_token { 1 };
+    QPointer<BrowserWindow> m_bookmark_folder_action_origin;
     OwnPtr<ProcessManagerWindow> m_process_manager_window;
     OwnPtr<CompositorLayersWindow> m_compositor_layers_window;
     QPointer<WebContentView> m_view_picking_compositor_layer;
@@ -498,6 +535,7 @@ private:
     bool m_private_session_restart_in_progress { false };
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
+    bool m_session_store_fallback_warning_shown { false };
     Vector<QPointer<BrowserWindow>> m_windows_awaiting_quit_preflight;
 
 #if defined(AK_OS_LINUX)

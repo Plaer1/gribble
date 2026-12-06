@@ -174,6 +174,7 @@ void Omnibox::begin_editing(String text)
     m_cursor_at_end = true;
     m_completion_suggestion = {};
     m_retained_engagement_input = {};
+    m_search_target_for_last_commit = {};
     m_completion_suppression = Empty {};
     m_user_rejected_completion = false;
     m_active_query_id = {};
@@ -714,6 +715,14 @@ void Omnibox::display_suggestion(size_t suggestion_index)
 
 void Omnibox::commit_suggestion(AutocompleteSuggestion suggestion, bool should_record_engagement, bool was_explicit)
 {
+    m_search_target_for_last_commit = suggestion.source == AutocompleteSuggestionSource::Search ? suggestion.search_target : Optional<AutocompleteSearchTarget> {};
+    if (suggestion.local_tab_target.has_value()) {
+        auto target = *suggestion.local_tab_target;
+        end_editing();
+        if (on_local_tab_suggestion_activated)
+            on_local_tab_suggestion_activated(target);
+        return;
+    }
     auto destination_kind = suggestion.source == AutocompleteSuggestionSource::Search
         ? OmniboxDestinationKind::Search
         : OmniboxDestinationKind::URL;
@@ -741,6 +750,7 @@ void Omnibox::commit_suggestion_text(String text, OmniboxDestinationKind destina
 
 void Omnibox::commit_verbatim(String text)
 {
+    m_search_target_for_last_commit = {};
     auto destination_kind = classify_user_input(text).classification != UserInputClassification::Search
         ? OmniboxDestinationKind::URL
         : OmniboxDestinationKind::Search;
@@ -915,6 +925,11 @@ void Omnibox::commit(String text, OmniboxDestinationKind destination_kind)
     m_destination_kind_for_last_commit = destination_kind;
     if (on_commit)
         on_commit(move(text));
+}
+
+void Omnibox::set_local_tab_context(Optional<SessionWindowId> window_id, Optional<SessionTabId> tab_id)
+{
+    m_provider->set_local_tab_context(window_id, tab_id);
 }
 
 void Omnibox::navigate_directly_to_query(String text)

@@ -4,11 +4,15 @@
 #include <LibHTTP/Header.h>
 #include <AK/StringUtils.h>
 #include <Hub/HubClientEndpoint.h>
+#include <Hub/TabIdentityCodecs.h>
+#include <Hub/IdentityMenu.h>
+#include <Hub/MenuCommand.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/GeolocationAuthorization.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/Point.h>
+#include <LibGfx/Rect.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
 #include <LibURL/Origin.h>
@@ -29,6 +33,7 @@
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/SessionHistory.h>
+#include <LibWebView/SessionIds.h>
 #include <LibWebView/Translator.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/ViewImplementation.h>
@@ -123,6 +128,40 @@ struct Hub::NewViewRequest {
     Optional<u64> owner_view_id;
     bool websites_prefer_dark;
     bool is_tab;
+    Optional<WebView::LogicalTabIdentity> logical_tab_identity;
+    Optional<WebView::SessionWindowId> logical_window_id;
+    bool requires_logical_tab_identity_binding;
+}
+
+[ExistingCpp]
+struct Hub::MenuCommandRow {
+    String token;
+    String command_id;
+    String script_name;
+    String name;
+}
+
+[ExistingCpp]
+struct Hub::IdentityProfileRow {
+    String id;
+    String label;
+    String group;
+}
+
+[ExistingCpp]
+struct Hub::IdentityMenuState {
+    u64 revision;
+    Vector<Hub::IdentityProfileRow> profiles;
+    bool follows_settings;
+    bool native_override;
+    Optional<String> selected_profile_id;
+    String error_message;
+}
+
+[ExistingCpp]
+struct Hub::IdentityMenuApplyResult {
+    bool applied;
+    String error_message;
 }
 
 // What the UI asks of the Hub.
@@ -130,12 +169,25 @@ endpoint HubServer
 {
     initialize() => (Hub::InitialState state)
     create_view(Hub::NewViewRequest request) => (u64 view_id, Hub::ViewState state)
+    view_bind_logical_tab_identity(u64 view_id, WebView::LogicalTabIdentity identity, WebView::SessionWindowId window_id) => (bool bound)
+    view_update_logical_tab_window(u64 view_id, WebView::LogicalTabIdentity identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id) => (bool updated)
+    forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity identity) => (bool forgotten)
+    view_begin_hibernation(u64 view_id) => (bool accepted, u64 operation_nonce, String error_message)
+    view_cancel_hibernation(u64 view_id, u64 operation_nonce) => (bool canceled)
+    view_fast_forward(u64 view_id) =|
+    view_start_content_blocker_element_picker(u64 view_id, u8 picker_mode) =|
+    view_menu_commands(u64 view_id) => (Vector<Hub::MenuCommandRow> rows, u64 omitted_count)
+    view_invoke_menu_command(u64 view_id, String token, String command_id) => (bool invoked, String error_message)
+    view_identity_menu_state(u64 view_id) => (Hub::IdentityMenuState state)
+    download_center_request(JsonValue request) => (JsonValue result)
+    view_collect_download_candidates(u64 view_id, u64 request_id, bool selection_only, bool text_links) =|
+    view_apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id) => (bool applied, String error_message)
     view_description(u64 view_id) => (Hub::ViewState state)
     ui_did_start() =|
     add_web_ui_page(String host, String title) =|
     send_web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_consume_user_activation(u64 web_ui_id) => (bool consumed)
-    fetch_search_suggestions(u64 request_id, String engine_name, String query, WebView::IsPrivate is_private) =|
+    fetch_search_suggestions(u64 request_id, String engine_id, String query, WebView::IsPrivate is_private) =|
     post_report(u64 request_id, URL::URL url, Vector<HTTP::Header> headers, ByteString body) =|
     stop_request(u64 request_id) =|
 
@@ -153,7 +205,6 @@ endpoint HubServer
     set_shows_compositor_layers(bool shows) =|
     dump_cookies() =|
     crash_compositor_process() =|
-    launch_devtools_client() =|
     reset_private_browsing_session() =|
     notify_compositor_gpu_presentation_unavailable() =|
     ui_info_changed(Hub::UIInfo info) =|
@@ -202,9 +253,9 @@ endpoint HubServer
     view_show_all_compositor_layers(u64 view_id) =|
     view_reset_compositor_layer_raster_counts(u64 view_id) =|
     view_file_picker_closed(u64 view_id, Vector<Web::HTML::SelectedFile> selected_files) =|
-    view_save_screenshot(u64 view_id, Gfx::ShareableBitmap bitmap) =|
+    view_save_screenshot(u64 view_id, Gfx::ShareableBitmap bitmap, WebView::ScreenshotFormat format) =|
     view_request_selected_text(u64 view_id, u64 request_id) =|
-    view_request_close_preflight(u64 view_id, u64 request_id) =|
+    view_request_close_preflight(u64 view_id, u64 request_id, bool reveal_background_page) =|
     view_request_page_dumps(u64 view_id, u64 request_id) =|
     request_platform_features_description(u64 request_id) =|
     view_prepare_for_immediate_close(u64 view_id) =|
@@ -270,6 +321,7 @@ endpoint HubServer
     view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibility_state) =|
     view_set_pinned(u64 view_id, bool pinned) =|
     view_set_current_tab_of_window(u64 view_id, bool current_tab_of_window) =|
+    view_set_window_backdrop_supported(u64 view_id, bool supported) =|
     view_set_presents_from_cpu_memory(u64 view_id, bool presents_from_cpu_memory) =|
     view_set_hosts_remote_layer(u64 view_id, bool hosts_remote_layer) =|
     // The UI hears of the first frame shown in a new remote layer, and of every frame while it wants to.
@@ -310,6 +362,12 @@ endpoint HubServer
     view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_cancel(u64 view_id) =|
+    view_start_native_node_picker(u64 view_id, u64 generation) =|
+    view_stop_native_node_picker(u64 view_id, u64 generation) =|
+    view_cancel_native_node_capture(u64 view_id, u64 generation) =|
+    view_capture_node_screenshot(u64 view_id, u64 generation, u64 node_id) =|
+    view_request_site_customizations(u64 view_id, u64 request_id, String expected_url, u64 offset) =|
+    view_set_site_customization_disabled(u64 view_id, u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled) =|
     view_alert_closed(u64 view_id) =|
     view_confirm_closed(u64 view_id, bool accepted) =|
     view_prompt_closed(u64 view_id, Optional<Utf16String> response) =|
@@ -319,7 +377,9 @@ endpoint HubServer
     view_set_marked_text_from_input_method(u64 view_id, Utf16String text) =|
     view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     view_toggle_page_mute_state(u64 view_id) =|
-    view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type) =|
+    view_set_audio_policy_suppressed(u64 view_id, bool suppressed) =|
+    view_take_and_save_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type, WebView::ScreenshotFormat format) =|
+    view_take_and_save_svg_screenshot(u64 view_id, WebView::ViewImplementation::ScreenshotType screenshot_type, Optional<Gfx::IntRect> region, WebView::ScreenshotFormat format, Vector<Gfx::IntRect> clip) =|
     view_request_close(u64 view_id) =|
     view_exit_fullscreen(u64 view_id) =|
     view_deny_fullscreen_window(u64 view_id) =|

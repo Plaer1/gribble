@@ -10,6 +10,7 @@
 #include <UI/Qt/FloatingSurfaceLayer.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/WebContentView.h>
+#include <UI/Qt/WindowBackdrop.h>
 
 #include <QChildEvent>
 

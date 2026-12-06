@@ -60,6 +60,8 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "MissingValueDefault",
         # The construct exists only while the navigator claims the named engine, which alone has it.
         "NavigatorCompatibilityMode",
+        # The construct's navigator property is controlled by the immutable document identity.
+        "NavigatorIdentityProperty",
         "NeedsCallerRealm",
         "NewObject",
         "PutForwards",
@@ -81,6 +83,8 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "Transferable",
         "URL",
         "Unscopable",
+        # AD-HOC: The construct exists only while the navigator's identity sends User-Agent Client Hints.
+        "UserAgentClientHints",
         "Utf16FlyString",
         "WithFinalizer",
         "WithGCVisitor",

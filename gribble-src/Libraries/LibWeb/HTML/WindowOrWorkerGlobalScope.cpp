@@ -25,8 +25,10 @@
 #include <LibGfx/ScalingMode.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/TypedArray.h>
+#include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/MessagePort.h>
+#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -50,6 +52,7 @@
 #include <LibWeb/HTML/VisibilityStateEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/Performance.h>
@@ -530,6 +533,8 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(GC::Ref<WebIDL::Pr
                     auto& realm = WebIDL::promise_realm(*p);
                     queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p), [](auto& p) {
                         auto& realm = WebIDL::promise_realm(*p);
+                        if (Bindings::host_defined_wrapper_world(realm).is_detached())
+                            return;
                         TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
                         WebIDL::reject_promise(*p, WebIDL::InvalidStateError::create("Image does not contain a supported image format"_utf16));
                     }));
@@ -541,25 +546,27 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(GC::Ref<WebIDL::Pr
                         Web::Platform::ImageCodecPlugin::the().stop_animation_decode(result.session_id);
                     if (Core::StatsLog::the())
                         end_rendering_pending_operation(GC::as_cell(p.ptr()));
+                    auto& realm = WebIDL::promise_realm(*p);
+                    if (Bindings::host_defined_wrapper_world(realm).is_detached())
+                        return {};
                     // 4. Set imageBitmap's bitmap data to imageData, cropped to the source rectangle with formatting.
                     // If this is an animated image, imageBitmap's bitmap data must only be taken from the default image
                     // of the animation (the one that the format defines is to be used when animation is not supported
                     // or is disabled), or, if there is no such image, the first frame of the animation.
-                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(WebIDL::promise_realm(*p).global_object()), *result.frames.take_first().bitmap, result.color_space, sx, sy, sw, sh, options, ImageIsImageElementOrBlob::Yes);
+                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(realm.global_object()), *result.frames.take_first().bitmap, result.color_space, sx, sy, sw, sh, options, ImageIsImageElementOrBlob::Yes);
                     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
                     // Spec issue: https://github.com/whatwg/html/issues/3323
                     if (cropped_bitmap_or_error.is_error()) {
-                        auto& realm = WebIDL::promise_realm(*p);
                         queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p), [](auto& p) {
                             auto& realm = WebIDL::promise_realm(*p);
+                            if (Bindings::host_defined_wrapper_world(realm).is_detached())
+                                return;
                             TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
                             WebIDL::reject_promise(*p, WebIDL::InvalidStateError::create("Image size is invalid"_utf16));
                         }));
                         return {};
                     }
                     auto image_bitmap = ImageBitmap::create(cropped_bitmap_or_error.release_value());
-
-                    auto& realm = WebIDL::promise_realm(*p);
 
                     // 5. Queue a global task, using the bitmap task source, to resolve promise with imageBitmap.
                     queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
@@ -824,6 +831,17 @@ void WindowOrWorkerGlobalScopeMixin::clear_map_of_active_timers()
     m_internal_timer_ids.clear();
 }
 
+void WindowOrWorkerGlobalScopeMixin::clear_timers_for_world(Bindings::WrapperWorld const& world)
+{
+    Vector<i32> timer_ids;
+    for (auto const& [id, timer] : m_timers) {
+        if (timer->is_owned_by_world(world))
+            timer_ids.append(id);
+    }
+    for (auto id : timer_ids)
+        clear_timeout(id);
+}
+
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
 WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initialization_steps(TimerHandler handler, i32 timeout, GC::Ptr<GC::Cell> arguments, Repeat repeat, Optional<i32> previous_id)
 {
@@ -856,6 +874,46 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
             return 0;
     }
     auto function_or_string = move(handler).downcast<GC::Ref<WebIDL::CallbackType>, Utf16String>();
+
+    // Capture the realm of the script which registered the timer. Intervals pass this
+    // through each re-arm because the timer task itself runs with the principal settings.
+    if (!initiating_realm)
+        initiating_realm = this_impl().vm().current_realm();
+    if (!initiating_realm)
+        initiating_realm = &relevant_realm(*this);
+
+    auto is_isolated_timer_realm = [](JS::Realm& realm) {
+        if (!realm.host_defined())
+            return false;
+        return !Bindings::host_defined_wrapper_world(realm).is_main_world();
+    };
+
+    GC::Ptr<JS::Realm> callback_realm;
+    if (function_or_string.has<GC::Ref<WebIDL::CallbackType>>())
+        callback_realm = &function_or_string.get<GC::Ref<WebIDL::CallbackType>>()->callback->shape().realm();
+
+    auto realm_matches_timer_global = [&](JS::Realm& realm) {
+        if (!is_isolated_timer_realm(realm))
+            return true;
+        auto& host_defined = Bindings::host_defined_of(realm);
+        auto& settings = relevant_settings_object(*this);
+        return !host_defined.wrapper_world->is_detached()
+            && host_defined.principal_realm.ptr() == &settings.realm()
+            && &Bindings::principal_host_defined_environment_settings_object(realm) == &settings;
+    };
+
+    // A non-main realm may register a timer only for the principal global/settings it
+    // was created from. Reject a stale or mismatched host realm rather than compiling
+    // timer source under a different page's principal.
+    if (!realm_matches_timer_global(*initiating_realm) || (callback_realm && !realm_matches_timer_global(*callback_realm)))
+        return 0;
+
+    GC::Ptr<Bindings::WrapperWorld> initiating_world;
+    if (is_isolated_timer_realm(*initiating_realm))
+        initiating_world = &Bindings::host_defined_wrapper_world(*initiating_realm);
+    GC::Ptr<Bindings::WrapperWorld> callback_world;
+    if (callback_realm && is_isolated_timer_realm(*callback_realm))
+        callback_world = &Bindings::host_defined_wrapper_world(*callback_realm);
 
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that corresponds to global.
 
@@ -893,12 +951,19 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     // 9. Let task be a task that runs the following substeps:
     auto task = GC::create_function(GC::Heap::the(), GC::captures(this_impl(), move(function_or_string), timeout, arguments, repeat, id, initiating_script), [](auto& this_object, auto& handler, auto& timeout, auto& arguments, auto& repeat, auto& id, auto& initiating_script) {
         auto& self = as<WindowOrWorkerGlobalScopeMixin>(this_object);
-
         // FIXME: 1. Assert: uniqueHandle is a unique internal value, not null.
 
         // 2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort these steps.
         if (!self.m_timers.contains(id))
             return;
+
+        // Detach eagerly removes timers from the global map, but a firing task may
+        // already be queued. Refuse it here and remove the ID so an interval cannot
+        // rearm itself after a callback-side detach.
+        if ((initiating_world && initiating_world->is_detached()) || (callback_world && callback_world->is_detached())) {
+            self.clear_timeout(id);
+            return;
+        }
 
         // FIXME: 3. If global's map of setTimeout and setInterval IDs[id] does not equal uniqueHandle, then abort these steps.
         // FIXME: 4. Record timing info for timer handler given handler, global's relevant settings object, and repeat.
@@ -946,16 +1011,33 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
 
                 // 6. Let script be the result of creating a classic script given handler, settings object, base URL, and fetch options.
                 auto filename = initiating_script ? initiating_script->filename() : base_url.to_byte_string();
-                auto script = ClassicScript::create(move(filename), source, settings_object, move(base_url));
-                script->set_fetch_options(move(options));
+                Optional<GC::Ref<ClassicScript>> script;
+                if (initiating_world) {
+                    auto isolated_script = ClassicScript::create_in_isolated_world(move(filename), source, settings_object, *initiating_realm, move(base_url));
+                    if (isolated_script.is_error()) {
+                        self.clear_timeout(id);
+                        return;
+                    }
+                    script = isolated_script.release_value();
+                } else {
+                    script = ClassicScript::create(move(filename), source, settings_object, move(base_url));
+                }
+                script.value()->set_fetch_options(move(options));
 
                 // 7. Run the classic script script.
-                (void)script->run();
+                (void)script.value()->run();
             });
 
         // 7. If id does not exist in global's map of setTimeout and setInterval IDs, then abort these steps.
         if (!self.m_timers.contains(id))
             return;
+
+        // A callback can detach its own world. Stop an interval immediately after it
+        // returns instead of preserving it through the normal re-arm path.
+        if ((initiating_world && initiating_world->is_detached()) || (callback_world && callback_world->is_detached())) {
+            self.clear_timeout(id);
+            return;
+        }
 
         // FIXME: 8. If global's map of setTimeout and setInterval IDs[id] does not equal uniqueHandle, then abort these steps.
 
@@ -1007,7 +1089,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     // 14. Set uniqueHandle to the result of running steps after a timeout given global, "setTimeout/setInterval",
     //     timeout, and completionStep.
     //     FIXME: run_steps_after_a_timeout() needs to be updated to return a unique internal value that can be used here.
-    run_steps_after_a_timeout_impl(timeout, throttling_class, completion_step, id, repeat);
+    run_steps_after_a_timeout_impl(timeout, throttling_class, completion_step, id, repeat, initiating_world, callback_world);
 
     // FIXME: 15. Set global's map of setTimeout and setInterval IDs[id] to uniqueHandle.
 
@@ -1114,7 +1196,7 @@ void WindowOrWorkerGlobalScopeMixin::run_internal_timer(i32 timer_key, u64 timeo
     run_steps_after_a_timeout_impl(static_cast<i32>(part), TimerThrottlingClass::Chained, complete_part, timer_key);
 }
 
-void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass throttling_class, GC::Ref<GC::Function<void()>> completion_step, Optional<i32> timer_key, Repeat repeat)
+void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass throttling_class, GC::Ref<GC::Function<void()>> completion_step, Optional<i32> timer_key, Repeat repeat, GC::Ptr<Bindings::WrapperWorld> initiating_world, GC::Ptr<Bindings::WrapperWorld> callback_world)
 {
     // 1. Assert: if timerKey is given, then the caller of this algorithm is the timer initialization steps. (Other specifications must not pass timerKey.)
     // Note: This is enforced by the caller.
@@ -1174,8 +1256,8 @@ void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout,
     // levels and potentially clamp the interval.
     auto repeating = repeat == Repeat::Yes ? Timer::Repeating::Yes : Timer::Repeating::No;
     auto timer = existing_timer ? GC::Ref { *existing_timer } : Timer::create(throttled_delay.value_or(timeout), timer_callback, timer_key.value(), repeating, throttling_class, deadline);
-
     // FIXME: 4. Set global's map of active timers[timerKey] to startTime plus milliseconds.
+    timer->set_script_worlds(initiating_world, callback_world);
     m_timers.set(timer_key.value(), timer);
 
     // FIXME: 5. Run the following steps in parallel:

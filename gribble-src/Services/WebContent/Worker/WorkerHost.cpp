@@ -399,6 +399,13 @@ void WorkerHost::connect_shared_worker_impl(Web::HTML::TransferDataEncoder messa
     auto& realm = m_inside_settings->realm();
     auto inside_port = Web::HTML::MessagePort::create_from_transfer(realm, move(message_port_data));
 
+    // Register the new owner's effective policy before the worker can observe
+    // its connect event or answer work queued by that event.
+    if (should_append_owner == ShouldAppendOwner::Yes) {
+        auto owner = relevant_owner_to_add(outside_settings);
+        m_worker_global_scope->owner_set().append(owner);
+    }
+
     // 11.5.7. Queue a global task on the DOM manipulation task source given workerGlobalScope to
     //         fire an event named connect at workerGlobalScope, using MessageEvent, with the data
     //         attribute initialized to the empty string, the ports attribute initialized to a new
@@ -418,11 +425,6 @@ void WorkerHost::connect_shared_worker_impl(Web::HTML::TransferDataEncoder messa
         worker_global_scope->dispatch_event(message_event);
     }));
 
-    // 11.5.8. Append the relevant owner to add given outsideSettings to workerGlobalScope's owner set.
-    if (should_append_owner == ShouldAppendOwner::Yes) {
-        auto owner = relevant_owner_to_add(outside_settings);
-        m_worker_global_scope->owner_set().append(owner);
-    }
 }
 
 void WorkerHost::flush_pending_shared_worker_connections()

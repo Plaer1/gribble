@@ -143,7 +143,7 @@ static bool navigation_must_be_a_replace(URL::URL const& url, CanonicalDocument 
 // NB: This is a navigation from the browser's UI, whose sourceDocument is null.
 void CanonicalNavigable::navigate(URL::URL url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
-    begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling));
+    begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling), {}, NativeURLNavigation::Yes);
 }
 
 // Steps 1 to 7 of navigate, for a navigation from the browser's UI.
@@ -195,7 +195,7 @@ Web::HTML::PreparedNavigationDescriptor CanonicalNavigable::prepare_navigation(U
 }
 
 // Continue the navigate algorithm at step 9 with the values prepared by steps 1-7.
-void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, RefPtr<WebContentPage> source_page)
+void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, RefPtr<WebContentPage> source_page, NativeURLNavigation native_url_navigation)
 {
     auto& traversable = top_level_traversable();
     auto const& url = navigation.url;
@@ -1016,6 +1016,7 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host_for_site_isolation(
     // one, whereas an opener could make a process it can connect to host the tab. A tab recovering from a crash gets a
     // process of its own, so that it can't take the tabs it joins down with it again.
     if (!parent() && process_holding_navigable && document.may_share_a_process_with_tabs_of_its_origin()
+        && !top_level_traversable().has_pending_browser_owned_wake_history_restore()
         && document.browsing_context().top_level_browsing_context().group()->browsing_context_set().size() == 1
         && !top_level_traversable().has_page_standing_in_for_lost_document()
         && Application::the().tabs_may_share_processes()) {
@@ -1132,8 +1133,9 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
     if (host && host == &reporting_page()->client()) {
         // The page holding the container populates the document in a provisional navigable while another page hosts
         // the displayed document.
-        if (has_remote_host())
+        if (has_remote_host()) {
             host->async_begin_hosting_navigable(reporting_page()->id(), id(), current_entry_descriptor(), traversable.system_visibility_state());
+        }
         return *reporting_page();
     }
     if (host && has_remote_host() && host == &remote_host().client())
@@ -1151,7 +1153,7 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
         host->register_embedded_page(page_id, traversable);
         traversable.represent_group_in(*host);
     } else {
-        auto process = TRY(Application::the().launch_child_frame_web_content_process(reporting_page()->client().is_private(), traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state()));
+        auto process = TRY(Application::the().launch_child_frame_web_content_process(NonnullRefPtr<BrowsingSession> { reporting_page()->client().session() }, traversable.remote_navigable_graph(), id(), current_entry_descriptor(), traversable.system_visibility_state()));
         host = move(process.client);
         page_id = process.page_id;
         host->register_embedded_page(page_id, traversable);
@@ -1255,7 +1257,8 @@ void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocum
 // A page created to host the abandoned document is discarded, unless it hosts another document of the navigable.
 void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocumentState> document_state)
 {
-    if (m_document_state_populated_by_history_job == document_state)
+    auto clears_history_job_state = m_document_state_populated_by_history_job == document_state;
+    if (clears_history_job_state)
         m_document_state_populated_by_history_job = nullptr;
     if (!document_state->populated_document)
         return;

@@ -12,6 +12,7 @@
 #include <AK/Assertions.h>
 #include <AK/ByteBuffer.h>
 #include <AK/Function.h>
+#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Queue.h>
@@ -21,6 +22,7 @@
 #include <LibAudio/Forward.h>
 #include <LibCamera/Forward.h>
 #include <LibCompositing/Types.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibCore/Forward.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
@@ -72,6 +74,8 @@
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
+#include <LibWebCommon/ContentBlockingLogTransport.h>
+#include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/FileSystem/FileSystemRequest.h>
@@ -80,6 +84,7 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
@@ -118,6 +123,12 @@
 namespace Web {
 
 class PageClient;
+class WebsiteBackground;
+namespace HTML {
+
+class CheckUnloadingCanceledState;
+
+}
 
 namespace Bindings {
 
@@ -169,6 +180,15 @@ public:
     bool has_local_traversable() const;
     GC::RootVector<GC::Ref<HTML::LocalNavigable>> local_roots() const;
     Vector<GC::Root<HTML::LocalNavigable>> hosted_navigables() const;
+    void set_native_appearance_policy(JsonObject context, String data_id);
+    void set_website_background_preferences(Optional<String>, bool low_motion);
+    void set_window_backdrop_supported(bool);
+    bool has_window_emoji_backdrop() const;
+    bool document_uses_window_backdrop(DOM::Document const&) const;
+    void set_document_uses_window_backdrop(DOM::Document&, bool);
+    void clear_native_appearance_policy();
+    void update_native_appearance_for(HTML::LocalNavigable&);
+    void set_native_appearance_preferred_color_scheme(Optional<CSS::PreferredColorScheme>);
     GC::Ptr<HTML::Navigable> navigable_with_id(HTML::CrossProcessId) const;
 
     void hold_navigable_being_destroyed(Badge<HTML::NavigableContainer>, GC::Ref<HTML::Navigable>);
@@ -188,7 +208,7 @@ public:
     void stop_hosting(HTML::LocalNavigable&, HTML::ReplicatedNavigableState);
 
     HTML::VisibilityState system_visibility_state() const { return m_system_visibility_state; }
-    void set_system_visibility_state(HTML::VisibilityState visibility_state) { m_system_visibility_state = visibility_state; }
+    void set_system_visibility_state(HTML::VisibilityState);
     bool top_level_traversable_has_user_attention() const;
     void notify_document_about_user_activation(HTML::CrossProcessId document_id);
     void unfullscreen_descendant_documents(Vector<GC::Root<HTML::Navigable>> const&);
@@ -213,6 +233,7 @@ public:
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
     void queue_screenshot_task(Optional<UniqueNodeID> node_id);
+    void queue_svg_screenshot_task(bool full_page, bool include_document, Vector<Gfx::IntRect> selection);
     void process_screenshot_requests();
 
     CSSPixelPoint device_to_css_point(DevicePixelPoint) const;
@@ -262,6 +283,11 @@ public:
 
     bool is_scripting_enabled() const { return m_is_scripting_enabled; }
     void set_is_scripting_enabled(bool b) { m_is_scripting_enabled = b; }
+
+    // Sticky page aggregate used by the browser's conservative root-only hibernation check. It survives detaching a local
+    // child document whose Window environment may remain alive through references held by author script.
+    void note_hibernation_sensitive_activity(u8 flags) { m_hibernation_sensitive_activity_flags |= flags; }
+    u8 hibernation_sensitive_activity_flags() const { return m_hibernation_sensitive_activity_flags; }
 
     bool should_block_pop_ups() const { return m_should_block_pop_ups; }
     void set_should_block_pop_ups(bool b) { m_should_block_pop_ups = b; }
@@ -548,7 +574,8 @@ public:
     void set_force_dark_for_local_roots(bool);
 
     bool content_blocking_enabled_for_url(Optional<URL::URL> const&) const;
-    void set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabled_sites);
+    bool content_blocking_protection_enabled(ContentBlocking::RequestProtection, Optional<URL::URL> const& site_url) const;
+    void set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabled_sites, u8 protections = 0);
 
     bool pdf_viewer_supported() const { return m_pdf_viewer_supported; }
 
@@ -602,6 +629,9 @@ private:
     virtual void visit_edges(Visitor&) override;
     virtual void finalize() override;
 
+    bool update_website_background(DOM::Document&, Gfx::Color fallback);
+    void update_website_background_activity();
+    void clear_website_background();
     void update_focused_navigable(GC::Ptr<HTML::Navigable>);
 
     GC::Ptr<HTML::HTMLMediaElement> media_context_menu_element();
@@ -659,12 +689,19 @@ private:
     GC::Ref<HTML::HistoryExecutor> m_history_executor;
     GC::Ref<PictureInPicture::PictureInPictureController> m_picture_in_picture_controller;
 
-    struct ScreenshotTask {
-        Optional<UniqueNodeID> node_id;
+    struct RasterScreenshotTask {
+        Optional<UniqueNodeID> node_id {};
     };
+    struct SVGScreenshotTask {
+        bool full_page { false };
+        bool include_document { false };
+        Vector<Gfx::IntRect> selection;
+    };
+    using ScreenshotTask = Variant<RasterScreenshotTask, SVGScreenshotTask>;
     Queue<ScreenshotTask> m_screenshot_tasks;
 
     bool m_is_scripting_enabled { true };
+    u8 m_hibernation_sensitive_activity_flags { 0 };
     bool m_should_block_pop_ups { true };
     bool m_enable_autoscroll { true };
     bool m_enable_primary_paste { true };
@@ -783,6 +820,7 @@ private:
     Optional<Utf16String> m_user_style_sheet_source;
 
     bool m_content_blocking_enabled { true };
+    u8 m_content_blocking_protections { 0 };
     HashTable<String> m_content_blocking_disabled_sites;
 
     // https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-supported
@@ -811,6 +849,14 @@ private:
     bool m_accessibility_interested { false };
     Optional<CSS::PreferredColorScheme> m_preferred_color_scheme_override_for_testing;
     bool m_force_dark_for_local_roots { false };
+    Optional<JsonObject> m_native_appearance_policy_context;
+    String m_native_appearance_data_id;
+    Optional<CSS::PreferredColorScheme> m_native_appearance_preferred_color_scheme;
+    bool m_window_backdrop_supported { false };
+    Optional<HTML::CrossProcessId> m_window_backdrop_document_id;
+    Optional<JsonObject> m_website_background_preferences;
+    GC::Ptr<WebsiteBackground> m_website_background;
+    bool m_website_background_low_motion { false };
 
     // The chain of containers above a document leaves this process at a hosted root, and the process holding the
     // container above runs the steps for the rest of it.
@@ -930,6 +976,19 @@ public:
     virtual void set_manual_rendering_opportunities([[maybe_unused]] bool enabled) { }
     virtual void inject_rendering_opportunity([[maybe_unused]] double frame_time, [[maybe_unused]] Optional<double> cadence, [[maybe_unused]] bool is_display_tick) { }
     virtual void page_did_change_title(Utf16String const&) { }
+    // Called once per parser before tokenization begins for a fully active HTML document with scripting enabled.
+    // Consumers should make this idempotent per Document because document.open() can replace its parser.
+    virtual void page_will_parse_document([[maybe_unused]] DOM::Document&) { }
+    // Returns a previously admitted, browser-authorized snapshot for this Document. Implementations must
+    // answer synchronously from in-memory state; this hook must not perform IPC, discovery, or network I/O.
+    virtual Vector<Customization::WireDocumentScriptDescriptor> document_script_descriptors_for_document([[maybe_unused]] DOM::Document&) { return {}; }
+    virtual void discard_document_script_descriptors_for_document([[maybe_unused]] HTML::CrossProcessId) { }
+    virtual void report_document_script_execution_diagnostics([[maybe_unused]] HTML::CrossProcessId, [[maybe_unused]] Utf16String const&, [[maybe_unused]] HTML::CrossProcessId, [[maybe_unused]] String) { }
+    // Forwards a GM API request from an isolated userscript world to the browser. The browser validates
+    // the opaque capability token, the approved grant, and the installation's active revision.
+    virtual void customization_send_gm_request([[maybe_unused]] String const& token, [[maybe_unused]] u64 request_id, [[maybe_unused]] String const& operation, [[maybe_unused]] String const& payload) { }
+    // Applies the browser-supplied enabled user style set to a document before its first parse.
+    virtual void customization_apply_user_styles([[maybe_unused]] DOM::Document&) { }
     virtual void page_did_update_editing_history_state(bool, bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
     virtual void page_did_request_certificate_warning(URL::URL const&, HTML::CrossProcessId) { }
@@ -981,6 +1040,7 @@ public:
     virtual void page_did_expire_cookies_with_time_offset(AK::Duration) { }
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<WebIDL::Promise>) { }
     virtual void page_did_lose_request_server_connection([[maybe_unused]] Optional<Utf16String> const& top_level_site) { }
+    virtual Loader::BrowserNavigationResult page_request_browser_navigation([[maybe_unused]] Loader::BrowserNavigationCorrelation const&, [[maybe_unused]] String const&) { return {}; }
     virtual void page_did_simulate_worker_request_server_connection_loss() { }
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) { }
     virtual void page_did_request_clear_storage_for_testing(StorageAPI::StorageEndpointType, HTML::EnvironmentSettingsObject const&) { }
@@ -1139,6 +1199,7 @@ public:
     virtual void reset_gamepad_access_for_testing() { }
 
     virtual void page_did_block_resource([[maybe_unused]] URL::URL const& url, [[maybe_unused]] StringView kind) { }
+    virtual void page_did_capture_content_blocking_decision([[maybe_unused]] WebCommon::ContentBlockingLogAction action, [[maybe_unused]] WebCommon::ContentBlockingLogRequestType request_type, [[maybe_unused]] u64 generation, [[maybe_unused]] URL::URL const& destination, [[maybe_unused]] URL::URL const& source, [[maybe_unused]] Optional<StringView> attribution) { }
     virtual void page_did_start_network_request([[maybe_unused]] u64 request_id, [[maybe_unused]] URL::URL const& url, [[maybe_unused]] ByteString const& method, [[maybe_unused]] Vector<HTTP::Header> const& request_headers, [[maybe_unused]] ReadonlyBytes request_body, [[maybe_unused]] Optional<String> initiator_type, [[maybe_unused]] String const& referrer_policy, [[maybe_unused]] bool is_navigation_request, [[maybe_unused]] Fetch::Infrastructure::Request::Priority priority) { }
     virtual void page_did_receive_network_response_headers([[maybe_unused]] u64 request_id, [[maybe_unused]] u32 status_code, [[maybe_unused]] Optional<String> reason_phrase, [[maybe_unused]] Vector<HTTP::Header> const& response_headers, [[maybe_unused]] Requests::CacheState cache_state) { }
     virtual void page_did_receive_network_response_body([[maybe_unused]] u64 request_id, [[maybe_unused]] ReadonlyBytes data) { }
@@ -1164,6 +1225,7 @@ public:
     virtual void page_did_change_accessibility_tree() { }
 
     virtual void page_did_take_screenshot(Gfx::ShareableBitmap const&) { }
+    virtual void page_did_prepare_svg_screenshot(Optional<Gfx::IntRect> const&, Optional<Core::AnonymousBuffer> = {}) { }
 
     virtual void received_message_from_web_ui([[maybe_unused]] Utf16String const& name, [[maybe_unused]] JsonValue data) { }
 

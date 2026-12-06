@@ -18,6 +18,7 @@ struct WaylandCompositorDevice {
     dev_t device { 0 };
     // The modifiers of the opaque 32-bit RGB dma-bufs that the compositor can import on the device.
     Vector<u64> xrgb8888_modifiers;
+    Vector<u64> argb8888_modifiers;
 };
 
 // The DRM device the Wayland compositor presents on, as it names it in its default dma-buf feedback. It is unknown off

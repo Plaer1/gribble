@@ -13,6 +13,7 @@
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
+#include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebUIPage.h>
@@ -52,6 +53,7 @@ void HubConnection::did_initialize()
 
 void HubConnection::die()
 {
+    RemoteDownloadCenter::the().cancel_pending_collections();
     // NB: A Hub that ends before answering initialize() has just found that there is nothing for us to do.
     if (!m_did_initialize)
         return;
@@ -451,6 +453,16 @@ void HubConnection::download_removed(u64 id, WebView::IsPrivate is_private)
     RemoteDownloads::the().did_remove(id, is_private);
 }
 
+void HubConnection::download_center_changed(JsonValue snapshot)
+{
+    RemoteDownloadCenter::the().did_change(move(snapshot));
+}
+
+void HubConnection::download_candidates_collected(u64 view_id, u64 request_id, JsonValue result)
+{
+    RemoteDownloadCenter::the().did_collect(view_id, request_id, move(result));
+}
+
 void HubConnection::pip_open(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size)
 {
     Application::the().open_picture_in_picture_window(view_id, owner_view_id, video_size);
@@ -841,9 +853,9 @@ void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivat
         application.on_new_window(urls, is_private);
 }
 
-void HubConnection::web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private)
+void HubConnection::web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private, Optional<u64> owner_view_id)
 {
-    Application::web_ui_pages().page_opened(web_ui_id, host, is_private);
+    Application::web_ui_pages().page_opened(web_ui_id, host, is_private, owner_view_id);
 }
 
 void HubConnection::web_ui_message(u64 web_ui_id, String name, JsonValue data)
@@ -954,10 +966,20 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
     }
 }
 
+void HubConnection::view_hibernation_finished(u64 view_id, u64 operation_nonce, Hub::HibernationOutcome outcome, String message)
+{
+    if (auto* view = RemoteView::find(view_id))
+        view->did_finish_hibernation(operation_nonce, outcome, move(message));
+}
+
 void HubConnection::view_load_start(u64 view_id)
 {
-    if (auto* view = RemoteView::find(view_id); view && view->on_load_start)
-        view->on_load_start();
+    if (auto* view = RemoteView::find(view_id); view) {
+        if (view->on_page_navigation_started)
+            view->on_page_navigation_started();
+        if (view->on_load_start)
+            view->on_load_start();
+    }
 }
 
 void HubConnection::view_load_finish(u64 view_id, URL::URL url)

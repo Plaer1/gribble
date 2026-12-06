@@ -511,6 +511,7 @@ pub struct MiscLayoutValues {
     pub computed_appearance: u8,
     /// https://drafts.csswg.org/css-ui/#appearance-disabling-properties
     pub native_appearance_disabled: bool,
+    pub native_appearance_ignore_image_analysis: bool,
     /// The physical sides whose margins the user agent's style sheet sets, as [`user_agent_margin_side`] bits.
     /// Only a quirks-mode document records them, for its margin collapsing quirks.
     pub user_agent_margin_sides: u8,

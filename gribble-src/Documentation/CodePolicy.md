@@ -92,18 +92,18 @@ Once prepared, the environment can be reused without downloading the packages
 again. Delete `Build/venv` to clear the cache when no linters or tests are running,
 then rebuild `test-web` before running it again.
 
-To enable these hooks, first follow the installation instructions available at https://pre-commit.com/#install and then enable one or both of the following hooks:
+To enable these hooks, first follow the installation instructions available at https://pre-commit.com/#install and then enable one or both of the following hooks from the Git repository root:
 
 * pre-commit hook - Runs `Meta/lint-ci.sh` and `Meta/lint-ports.py` to ensure changes to the code will pass linting:
 
   ```console
-  pre-commit install
+  pre-commit install --config gribble-src/.pre-commit-config.yaml
   ```
 
 * post-commit hook - Lints the commit message to ensure it will pass the commit linting:
 
   ```console
-  pre-commit install --hook-type commit-msg
+  pre-commit install --config gribble-src/.pre-commit-config.yaml --hook-type commit-msg
   ```
 
 ## Git notes

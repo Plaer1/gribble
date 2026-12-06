@@ -27,14 +27,17 @@ RequestClient::~RequestClient() = default;
 
 void RequestClient::die()
 {
-    for (auto& [id, request] : m_requests) {
-        if (request)
+    auto requests = move(m_requests);
+    m_requests.clear();
+    m_exports_in_progress.clear();
+    for (auto& [id, request] : requests) {
+        if (request) {
             request->did_finish({}, {}, {}, NetworkError::RequestServerDied);
+        }
     }
 
     auto websockets = move(m_websockets);
 
-    m_requests.clear();
     m_websockets.clear();
 
     auto host_lookups = move(m_host_lookups);
@@ -81,6 +84,92 @@ RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL 
     return request;
 }
 
+
+ErrorOr<RefPtr<Request>> RequestClient::start_browser_navigation(URL::URL const& url, Optional<HTTP::HeaderList const&> request_headers, HTTP::CacheMode cache_mode, HTTP::NetworkIsolationKey network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context, int permitted_client_id, i32 originating_process_id, u64 originating_page_id, bool* rejected_before_start, bool reload_navigation, Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status)
+{
+    if (rejected_before_start)
+        *rejected_before_start = false;
+
+    if (m_next_request_id == NumericLimits<u64>::max())
+        return Error::from_string_literal("RequestClient request ID space exhausted");
+    if (!browser_navigation_headers_fit(request_headers))
+        return Error::from_string_literal("Browser navigation request headers exceed their bound");
+
+    auto request_id = m_next_request_id++;
+    // Only allocate the synchronous IPC payload after checking every field and the aggregate envelope above.
+    Vector<HTTP::Header> headers;
+    if (request_headers.has_value())
+        headers = request_headers->headers();
+    auto transfer_lease_key = RequestTransferLeaseKey { m_request_server_client_id, request_id };
+    auto request = Request::create_from_id({}, *this, request_id, transfer_lease_key);
+    request->set_body_delivery_paused(true);
+    m_requests.set(request_id, request);
+
+    auto response = send_sync_but_allow_failure<Messages::RequestServer::StartBrowserNavigation>(request_id, url, move(headers), cache_mode, move(network_isolation_key), include_credentials, same_site_context, reload_navigation, reloaded_document_same_site_status, permitted_client_id, originating_process_id, originating_page_id);
+    if (!response) {
+        // A synchronous wait can close the connection and drain the local map before returning.
+        m_requests.remove(request_id);
+        return Error::from_string_literal("RequestServer refused browser navigation admission");
+    }
+    if (!response->accepted()) {
+        m_requests.remove(request_id);
+        if (rejected_before_start)
+            *rejected_before_start = true;
+        return Error::from_string_literal("RequestServer rejected browser navigation admission");
+    }
+    return request;
+}
+
+ErrorOr<Optional<RequestClient::BrowserNavigationMetadata>> RequestClient::browser_navigation_metadata(u64 original_request_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::RequestServer::BrowserNavigationMetadata>(original_request_id);
+    if (!response)
+        return Error::from_string_literal("RequestServer metadata query failed");
+    if (!response->found())
+        return Optional<BrowserNavigationMetadata> {};
+    if (!response->metadata_available() || !response->url().has_value() || !response->method().has_value())
+        return Error::from_string_literal("Browser navigation metadata exceeds its response bound");
+
+    auto cache_state = response->cache_state();
+    if (cache_state != CacheState::NotCached && cache_state != CacheState::Local && cache_state != CacheState::Validated)
+        return Error::from_string_literal("RequestServer returned an invalid browser navigation cache state");
+
+    return Optional<BrowserNavigationMetadata> { BrowserNavigationMetadata {
+        .url = *response->url(),
+        .method = *response->method(),
+        .status_code = response->status_code(),
+        .response_headers = response->response_headers(),
+        .cache_state = cache_state,
+        .headers_ready = response->headers_ready(),
+        .complete = response->complete(),
+    } };
+}
+
+ErrorOr<bool> RequestClient::cancel_browser_navigation(u64 original_request_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::RequestServer::CancelBrowserNavigation>(original_request_id);
+    if (!response)
+        return Error::from_string_literal("RequestServer cancellation failed");
+    return response->canceled();
+}
+
+ErrorOr<bool> RequestClient::seal_browser_navigation(u64 original_request_id, int final_client_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::RequestServer::SealBrowserNavigation>(original_request_id, final_client_id);
+    if (!response)
+        return Error::from_string_literal("RequestServer final-consumer seal failed");
+    return response->sealed();
+}
+
+ErrorOr<bool> RequestClient::finish_browser_navigation_as_download(u64 original_request_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::RequestServer::FinishBrowserNavigationAsDownload>(original_request_id);
+    if (!response)
+        return Error::from_string_literal("RequestServer download handoff failed");
+    return response->finished();
+}
+
+
 RefPtr<Request> RequestClient::adopt_request(int source_client_id, u64 source_request_id, TransferLease transfer_lease, Optional<int> owner_client_id)
 {
     auto request_id = m_next_request_id++;
@@ -96,10 +185,15 @@ RefPtr<Request> RequestClient::adopt_request(int source_client_id, u64 source_re
 
 ErrorOr<ExportedRequest> RequestClient::export_request(Request& request)
 {
+    auto request_id = request.id();
+    if (m_requests.contains(request_id))
+        m_exports_in_progress.set(request_id, true);
+
     auto exported = IPCProxy::export_request(request.id());
-    if (!exported.has_value())
+    if (!exported.has_value()) {
+        m_exports_in_progress.remove(request_id);
         return Error::from_string_literal("RequestServer refused to export the request");
-    m_requests.remove(request.id());
+    }
     return exported.release_value();
 }
 
@@ -118,13 +212,14 @@ RefPtr<Request> RequestClient::import_request(ExportedRequest exported, Transfer
 
 bool RequestClient::stop_request(Badge<Request>, Request& request)
 {
-    auto stopped_request = m_requests.take(request.id());
+    auto request_id = request.id();
+    auto stopped_request = m_requests.take(request_id);
     if (!stopped_request.has_value())
         return false;
 
     // This is sent asynchronously so that stopping a request whose RequestServer connection has been lost does not
     // crash on a synchronous send to a dead connection.
-    async_stop_request(request.id());
+    async_stop_request(request_id);
     return true;
 }
 
@@ -133,8 +228,9 @@ void RequestClient::release_request_transfer_lease(Badge<Request>, Request& requ
     release_request_transfer_lease(transfer_lease);
 
     // A request that has finished stays registered only for the sake of its lease — so it goes along with the lease.
-    if (request.is_finished())
+    if (request.is_finished()) {
         m_requests.remove(request.id());
+    }
 }
 
 void RequestClient::release_request_transfer_lease(RequestTransferLeaseKey transfer_lease)
@@ -251,11 +347,12 @@ void RequestClient::request_finished(u64 request_id, u64 total_size, RequestTimi
     // here to tear it down. It's unregistered when it's transferred, when its lease is released, or when it's stopped.
     // Gecko and WebKit work the same way: The process a navigation response is taken away from keeps its state for the
     // request until the one notification telling it to let go — and nothing tears it down before that notification.
-    if (!request->has_transfer_lease())
+    if (!request->has_transfer_lease()) {
         m_requests.remove(request_id);
+    }
 }
 
-void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version)
+void RequestClient::headers_became_available(u64 request_id, URL::URL server_request_url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version)
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
     if (request)
@@ -266,6 +363,7 @@ void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vecto
 
 void RequestClient::request_transferred(u64 request_id)
 {
+    m_exports_in_progress.remove(request_id);
     auto request = m_requests.take(request_id);
     if (!request.has_value())
         return;

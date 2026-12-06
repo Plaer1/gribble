@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Format.h>
 #include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
@@ -13,13 +14,29 @@
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/WebView/Utilities.h>
+#include <LibWebView/Customization/SiteHotlist.h>
 #include <LibWebView/Settings.h>
+#include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/SiteCustomizationsPopover.h>
+#include <UI/Qt/ContentBlockingPopover.h>
+#include <UI/Qt/ForceDarkPopover.h>
 #include <UI/Qt/SiteSettingsPopover.h>
 
 #include <QCheckBox>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QFont>
+#include <QLabel>
+#include <QLayout>
 #include <QMenu>
 #include <QPushButton>
+#include <QSet>
+#include <QScrollArea>
+#include <QSettings>
 #include <QTimer>
+#include <QTemporaryDir>
+#include <QWidget>
 
 static ByteString settings_path()
 {
@@ -38,52 +55,43 @@ static Ladybird::SiteSettingsPopover::Site site_for(String host = "example.com"_
         .origin = URL::Origin { "https"_string, URL::Host { host }, {} },
         .host_for_settings = move(host),
         .is_private = is_private,
+        .page_url = "https://example.com/"_string,
         .favicon = {},
         .content_blocking = {},
         .permissions = {},
     };
 }
 
-static QCheckBox& force_dark_switch(Ladybird::SiteSettingsPopover& popover)
+static QComboBox& force_dark_override(QWidget& parent)
 {
-    for (auto* widget : popover.findChildren<QCheckBox*>()) {
-        if (widget->accessibleName() == "Force dark mode on this site")
+    for (auto* widget : parent.findChildren<QComboBox*>()) {
+        if (widget->accessibleName() == "Website dark appearance override for this site")
             return *widget;
     }
     VERIFY_NOT_REACHED();
 }
 
-static QPushButton& reset_button(Ladybird::SiteSettingsPopover& popover)
-{
-    for (auto* widget : popover.findChildren<QPushButton*>()) {
-        if (widget->text() == "Reset permissions")
-            return *widget;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-TEST_CASE(force_dark_switch_saves_explicit_choices_and_observes_changes)
+TEST_CASE(force_dark_override_saves_explicit_choices_and_observes_changes)
 {
     remove_settings();
     ScopeGuard cleanup { remove_settings };
     auto settings = WebView::Settings::create(settings_path());
-    Ladybird::SiteSettingsPopover popover(nullptr, settings);
-    popover.set_site(site_for());
-    auto& toggle = force_dark_switch(popover);
-    EXPECT(toggle.isEnabled());
-    EXPECT(!toggle.isChecked());
-    EXPECT(!reset_button(popover).isEnabled());
-    toggle.click();
+    Ladybird::ForceDarkPopover popover(nullptr, settings);
+    popover.set_site("example.com"_string, true, false, false);
+    auto& override = force_dark_override(popover);
+    EXPECT(override.isEnabled());
+    EXPECT_EQ(override.currentData().toInt(), -1);
+    override.setCurrentIndex(override.findData(1));
     EXPECT(settings.force_dark_for_host("example.com"sv));
-    toggle.click();
+    override.setCurrentIndex(override.findData(0));
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), false);
-    EXPECT(reset_button(popover).isEnabled());
     settings.set_force_dark_for_host("example.com"_string, true);
-    EXPECT(toggle.isChecked());
-    reset_button(popover).click();
-    EXPECT(!toggle.isChecked());
+    popover.set_site("example.com"_string, true, false, false);
+    EXPECT_EQ(override.currentData().toInt(), 1);
+    settings.reset_host_setting(WebView::HostSetting::ForceDark, "example.com"sv);
+    popover.set_site("example.com"_string, true, false, false);
+    EXPECT_EQ(override.currentData().toInt(), -1);
     EXPECT(!settings.content_settings().force_dark_per_host.contains("example.com"sv));
-    EXPECT(!reset_button(popover).isEnabled());
 }
 
 TEST_CASE(private_site_controls_apply_saved_choices_without_changing_them)
@@ -93,13 +101,12 @@ TEST_CASE(private_site_controls_apply_saved_choices_without_changing_them)
     auto settings = WebView::Settings::create(settings_path());
     settings.set_force_dark_for_host("example.com"_string, true);
     settings.add_autoplay_site_filter("https://example.com"_string, Web::HTML::AutoplayPolicy::AllowAudioAndVideo);
-    Ladybird::SiteSettingsPopover popover(nullptr, settings);
-    popover.set_site(site_for("example.com"_string, true));
-    auto& toggle = force_dark_switch(popover);
-    EXPECT(!toggle.isEnabled());
-    EXPECT(toggle.isChecked());
-    toggle.click();
-    reset_button(popover).click();
+    Ladybird::ForceDarkPopover popover(nullptr, settings);
+    popover.set_site("example.com"_string, true, true, false);
+    auto& override = force_dark_override(popover);
+    EXPECT(!override.isEnabled());
+    EXPECT_EQ(override.currentData().toInt(), 1);
+    override.setCurrentIndex(override.findData(0));
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), true);
 }
 
@@ -109,32 +116,22 @@ TEST_CASE(blob_site_uses_the_default_without_changing_its_origin_host_override)
     ScopeGuard cleanup { remove_settings };
     auto settings = WebView::Settings::create(settings_path());
     settings.set_force_dark_for_host("example.com"_string, true);
-    Ladybird::SiteSettingsPopover popover(nullptr, settings);
-    popover.set_site(site_for());
-    EXPECT(force_dark_switch(popover).isChecked());
+    Ladybird::ForceDarkPopover popover(nullptr, settings);
+    popover.set_site("example.com"_string, true, false, false);
+    EXPECT_EQ(force_dark_override(popover).currentData().toInt(), 1);
     auto url = URL::Parser::basic_parse("blob:https://example.com/1234"sv).release_value();
-    auto site = site_for();
-    site.origin = url.origin();
-    site.host_for_settings = WebView::host_for_settings(url);
-    popover.set_site(move(site));
-    auto& toggle = force_dark_switch(popover);
-    EXPECT(!toggle.isEnabled());
-    EXPECT(!toggle.isChecked());
-    EXPECT(!reset_button(popover).isEnabled());
-    toggle.click();
-    EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), true);
-
-    settings.add_autoplay_site_filter("https://example.com"_string, Web::HTML::AutoplayPolicy::AllowAudioAndVideo);
-    EXPECT(reset_button(popover).isEnabled());
-    reset_button(popover).click();
-    EXPECT(settings.autoplay_settings().site_filters.is_empty());
+    popover.set_site(WebView::host_for_settings(url), true, false, false);
+    auto& override = force_dark_override(popover);
+    EXPECT(!override.isEnabled());
+    EXPECT_EQ(override.currentData().toInt(), -1);
+    override.setCurrentIndex(override.findData(0));
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), true);
 
     auto content = settings.content_settings();
     content.enable_force_dark = true;
     settings.set_content_settings(move(content));
-    EXPECT(toggle.isChecked());
-    EXPECT(!toggle.isEnabled());
+    popover.set_site(WebView::host_for_settings(url), true, false, false);
+    EXPECT_EQ(force_dark_override(popover).currentData().toInt(), -1);
     EXPECT_EQ(settings.content_settings().force_dark_per_host.size(), 1u);
 }
 
@@ -144,27 +141,109 @@ TEST_CASE(canceling_autoplay_does_not_reset_force_dark)
     ScopeGuard cleanup { remove_settings };
     auto settings = WebView::Settings::create(settings_path());
     settings.set_force_dark_for_host("example.com"_string, true);
-    Core::EventLoop event_loop;
-    Ladybird::SiteSettingsPopover popover(nullptr, settings);
-    popover.set_site(site_for());
-    popover.show();
-    QPushButton* autoplay = nullptr;
-    for (auto* button : popover.findChildren<QPushButton*>()) {
-        if (button->objectName() == "LadybirdPopoverValueButton")
-            autoplay = button;
-    }
-    VERIFY(autoplay);
-    bool closed_menu = false;
-    QTimer::singleShot(0, &popover, [&] {
-        auto* menu = popover.findChild<QMenu*>();
-        EXPECT(menu);
-        if (!menu)
-            return;
-        closed_menu = true;
-        menu->close();
-    });
-    autoplay->click();
-    EXPECT(closed_menu);
+    settings.add_autoplay_site_filter("https://example.com"_string, Web::HTML::AutoplayPolicy::AllowAudioAndVideo);
+    Ladybird::ForceDarkPopover popover(nullptr, settings);
+    popover.set_site("example.com"_string, true, false, false);
+    EXPECT_EQ(force_dark_override(popover).currentData().toInt(), 1);
+    // Closing without choosing another autoplay policy must leave Force dark alone.
+    popover.close();
     EXPECT_EQ(settings.content_settings().force_dark_per_host.get("example.com"sv), true);
-    EXPECT(force_dark_switch(popover).isChecked());
 }
+
+TEST_CASE(browser_pages_disable_site_mutations)
+{
+    remove_settings();
+    ScopeGuard cleanup { remove_settings };
+    auto settings = WebView::Settings::create(settings_path());
+    Ladybird::SiteSettingsPopover popover(nullptr, settings);
+    auto site = site_for();
+    site.site_specific_settings_available = false;
+    site.is_browser_page = true;
+    popover.set_site(move(site));
+    popover.show();
+
+    QPushButton* autoplay = nullptr;
+    bool all_site_settings_enabled = false;
+    for (auto* button : popover.findChildren<QPushButton*>()) {
+        if (button->text() == "Unavailable")
+            autoplay = button;
+        else if (button->text() == "All site settings") {
+            all_site_settings_enabled = button->isEnabled();
+        }
+    }
+
+    VERIFY(autoplay);
+
+    // Content blocking moved to the shield chip's own popup.
+    for (auto* checkbox : popover.findChildren<QCheckBox*>())
+        EXPECT(checkbox->accessibleName() != QStringLiteral("Content blocking on this site"));
+    for (auto* button : popover.findChildren<QPushButton*>()) {
+        EXPECT(button->text() != QStringLiteral("Block element…"));
+        EXPECT(button->text() != QStringLiteral("Temporarily hide…"));
+        EXPECT(button->text() != QStringLiteral("Scripts and CSS…"));
+    }
+
+    EXPECT(!autoplay->isEnabled());
+    EXPECT(all_site_settings_enabled);
+}
+
+TEST_CASE(site_settings_popover_keeps_long_labels_and_controls_inside_card_width)
+{
+    remove_settings();
+    ScopeGuard cleanup { remove_settings };
+    auto settings = WebView::Settings::create(settings_path());
+    QWidget window;
+    window.resize(800, 700);
+    Ladybird::SiteSettingsPopover popover(&window, settings);
+    auto font = popover.font();
+    font.setPixelSize(18);
+    popover.setFont(font);
+
+    auto site = site_for("long-subdomain-with-many-labels-to-exercise-the-popover-width-guard.example.com"_string);
+    popover.set_site(move(site));
+    popover.show();
+    QCoreApplication::processEvents();
+
+    auto* scroll_area = popover.findChild<QScrollArea*>();
+    VERIFY(scroll_area);
+    auto* page = scroll_area->widget();
+    VERIFY(page);
+    // The page can be wider than the viewport until the next layout pass.
+    EXPECT(page->width() >= scroll_area->viewport()->width());
+
+    auto* host_label = page->findChild<QLabel*>("LadybirdSiteSettingsHost");
+    VERIFY(host_label);
+    EXPECT(host_label->text().contains(QChar(0x2026)));
+    EXPECT(host_label->accessibleName().contains(QStringLiteral("long-subdomain-with-many-labels")));
+
+    for (auto* child : page->findChildren<QWidget*>()) {
+        if (!child->isVisible())
+            continue;
+        auto position = child->mapTo(page, QPoint {});
+        EXPECT(position.x() + child->width() <= page->width());
+    }
+}
+
+TEST_CASE(site_customization_flyout_is_combined_only)
+{
+    QTemporaryDir temporary_directory;
+    EXPECT(temporary_directory.isValid());
+    auto profile_settings = temporary_directory.filePath(QStringLiteral("profile.ini"));
+    using Popover = Ladybird::SiteCustomizationsPopover;
+    Popover popover(nullptr, profile_settings);
+    // Tabs/columns/page layout switcher is gone; one combined list remains.
+    EXPECT(popover.findChild<QComboBox*>("LadybirdSiteCustomizationLayoutSwitch") == nullptr);
+    EXPECT(popover.card().width() < 680);
+}
+
+
+TEST_CASE(site_customization_combined_list_shows_activity)
+{
+    QTemporaryDir temporary_directory;
+    EXPECT(temporary_directory.isValid());
+    auto profile_settings = temporary_directory.filePath(QStringLiteral("profile.ini"));
+    Ladybird::SiteCustomizationsPopover popover(nullptr, profile_settings);
+    // Combined list only — no tabs/columns split.
+    EXPECT(popover.findChild<QComboBox*>("LadybirdSiteCustomizationLayoutSwitch") == nullptr);
+}
+

@@ -11,6 +11,22 @@
 
 namespace HTTP {
 
+ResponseHeaderLine parse_response_header_line(StringView line)
+{
+    auto parts = FFI::http_rust_parse_response_line(line.bytes().data(), line.length());
+    auto first = line.substring_view(parts.first.offset, parts.first.length);
+    auto second = normalize_header_value(line.substring_view(parts.second.offset, parts.second.length));
+    switch (parts.kind) {
+    case FFI::ResponseLineKind::Empty:
+        return { ResponseHeaderLineKind::Empty, {}, {} };
+    case FFI::ResponseLineKind::Status:
+        return { ResponseHeaderLineKind::Status, first, second };
+    case FFI::ResponseLineKind::Header:
+        return { ResponseHeaderLineKind::Header, normalize_header_value(first), second };
+    }
+    VERIFY_NOT_REACHED();
+}
+
 // https://www.rfc-editor.org/rfc/rfc7230#section-3.2.6
 bool is_token(StringView value)
 {

@@ -17,6 +17,7 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/Theme.h>
 #if defined(LADYBIRD_QT_HAVE_POSITIONING)
 #    include <UI/Qt/GeolocationProviderQt.h>
 #endif
@@ -107,6 +108,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // gaining a native window would force every other widget in the browser window to become native
     // as well.
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
+    if (auto dev_mode = Core::Environment::get("GRIBBLE_DEV_MODE"sv); dev_mode.has_value() && *dev_mode == "1"sv)
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
 
 #ifdef AK_OS_MACOS
     auto surface_format = QSurfaceFormat::defaultFormat();
@@ -125,16 +128,23 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         return *exit_status;
 
     Ladybird::ChromeStyle::install_application_style();
+    app->apply_browser_ui_appearance();
 
     if (auto const& browser_options = Ladybird::Application::browser_options(); !browser_options.headless_mode.has_value()) {
+        Ladybird::Theme::set_chrome_roundness(Ladybird::Application::settings().appearance().chrome_roundness);
+        Ladybird::SystemAppearance::set_user_prefers_reduced_motion(Ladybird::Application::settings().appearance().low_motion);
         Ladybird::SystemAppearance::the().apply_interface_theme(Ladybird::Application::settings().appearance().interface_theme);
         Ladybird::SystemAppearance::the().apply_color_theme(Ladybird::Application::settings().appearance().color_theme);
 
         app->on_open_file = [&](auto const& file_url) {
             if (auto* window = app->non_private_window_if_any()) {
-                auto& tab = window->new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
-                tab.set_url_is_hidden(false);
-                auto& view = tab.view();
+                auto* tab = window->try_new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
+                if (!tab) {
+                    app->new_window({ file_url });
+                    return;
+                }
+                tab->set_url_is_hidden(false);
+                auto& view = tab->view();
 #if defined(AK_OS_MACOS)
                 Ladybird::make_appkit_window_first_responder(view);
 #endif
@@ -157,7 +167,15 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
             auto& window = *non_private_window;
             for (size_t i = 0; i < urls.size(); ++i) {
-                window.new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
+                auto* tab = window.try_new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
+                if (!tab) {
+                    Vector<URL::URL> remaining_urls;
+                    remaining_urls.ensure_capacity(urls.size() - i);
+                    for (size_t remaining = i; remaining < urls.size(); ++remaining)
+                        remaining_urls.append(urls[remaining]);
+                    app->new_window(remaining_urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, window.is_private());
+                    return;
+                }
             }
             window.show();
             window.activateWindow();
@@ -186,7 +204,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 app->open_startup_tabs(*restored_window, browser_options.urls);
             app->offer_to_restore_unexpectedly_closed_tabs();
         } else {
-            auto& window = app->new_window(browser_options.urls, configuration);
+            if (launch_urls.is_empty()) {
+                if (!is_automation && startup.mode == WebView::StartupMode::LastSession)
+                    launch_urls.append(startup.start_page_url);
+                else
+                    launch_urls.append(settings.new_tab_page_url());
+            }
+            auto& window = app->new_window(launch_urls, configuration);
             window.setWindowTitle(BROWSER_PRODUCT_NAME);
             app->offer_to_restore_unexpectedly_closed_tabs();
         }

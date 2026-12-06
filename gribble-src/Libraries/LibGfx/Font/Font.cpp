@@ -10,9 +10,11 @@
 #include <AK/Atomic.h>
 #include <AK/Math.h>
 #include <AK/NumericLimits.h>
+#include <AK/StringBuilder.h>
 #include <AK/TypeCasts.h>
 #include <AK/Utf16String.h>
 #include <LibGfx/Font/Font.h>
+#include <math.h>
 #include <LibGfx/Font/FontTable.h>
 #include <RustFFI.h>
 

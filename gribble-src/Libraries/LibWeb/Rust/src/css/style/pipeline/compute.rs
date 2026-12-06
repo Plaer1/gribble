@@ -19,6 +19,42 @@ use crate::css::style_compute::RootFontReads;
 use crate::css::style_value::ShorthandPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 
+fn native_appearance_ignore_image_analysis(custom_properties: super::custom_properties::CustomPropertyStores<'_>) -> bool {
+    static NAME: std::sync::OnceLock<ak::Utf16FlyString> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        ak::Utf16FlyString::from_utf8("--gribble-internal-appearance-ignore-image-analysis")
+    });
+    let is_enabled = |entry: &crate::css::custom_properties::CustomPropertyEntry| {
+        if !entry.important || entry.declared.is_none() {
+            return false;
+        }
+        match entry.value.optional_data() {
+            Some(crate::css::style_value::StyleValueData::Number { value }) => *value == 1.0,
+            Some(crate::css::style_value::StyleValueData::Unresolved(payload)) if payload.source_text().len() <= 32 => {
+                use crate::css::parser::component_value::ComponentKind;
+                use crate::css::css_tokenizer::ParserTokenKind;
+                let components = payload.components();
+                let mut found_one = false;
+                for component in components.iter() {
+                    match &component.kind {
+                        ComponentKind::Token(ParserTokenKind::Whitespace) => continue,
+                        ComponentKind::Token(ParserTokenKind::Number { value, .. }) if *value == 1.0 && !found_one => found_one = true,
+                        _ => return false,
+                    }
+                }
+                found_one
+            }
+            _ => false,
+        }
+    };
+    custom_properties.own
+        .and_then(|store| store.get(name.raw_identity()))
+        .filter(|entry| entry.declared.is_some())
+        .or_else(|| custom_properties.inherited.and_then(|store| store.get(name.raw_identity())).filter(|entry| entry.declared.is_some()))
+        .is_some_and(is_enabled)
+}
+
+
 /// Root-relative computation reads these inputs independently of its inheritance parent.
 /// Bitwise keys keep equality exact without using an invalidation generation as a substitute
 /// for the values. The viewport-dependence bit matters even when today's metrics agree.
@@ -621,9 +657,18 @@ impl RetainedState {
             reads_parent_font_metric_lengths,
             mut environment_reads,
             substitution_reads,
-            custom_property_reads,
+            mut custom_property_reads,
             reads_unnamed_custom_properties,
         } = reads;
+        // The internal image-analysis marker is read from the custom-property store below. Keep
+        // that dependency even when the property is absent so declaration-only changes invalidate
+        // this element and its native image-analysis fact.
+        static IMAGE_ANALYSIS_MARKER_READ: std::sync::OnceLock<std::sync::Arc<[u16]>> = std::sync::OnceLock::new();
+        custom_property_reads.push(
+            IMAGE_ANALYSIS_MARKER_READ
+                .get_or_init(|| std::sync::Arc::<[u16]>::from("--gribble-internal-appearance-ignore-image-analysis".encode_utf16().collect::<Vec<_>>()))
+                .clone(),
+        );
         // Both longhands of a logical pair take their value from the one declared with higher
         // priority, so where the alias's physical counterpart is declared as well, the alias's
         // keyword computes directly only where the two inherit alike, and so mark the pair alike.
@@ -1032,7 +1077,8 @@ impl RetainedState {
             .iter()
             .filter(|&&property| writer.moved_from_seed(property, seeded_bits))
             .fold(0, |groups, &property| groups | moved_longhand_groups(property));
-        let (values, mut flags, dependency_flags) = writer.finish(&seeds);
+        let (mut values, mut flags, dependency_flags) = writer.finish(&seeds);
+        values.set_native_appearance_ignore_image_analysis(native_appearance_ignore_image_analysis(custom_properties));
         // NB: The flags keep the cascaded font size, which the monospace recascade of a
         //     descendant reads, as a drive's table does.
         if let Some((_, font_size)) = native_font.iter().find(|&&(property, _)| property == prop::FONT_SIZE) {
@@ -1096,9 +1142,16 @@ impl RetainedState {
         if initial.color != current_color {
             groups |= current_color_groups & !inherited_groups;
         }
-        // NB: The misc layout group holds whether an author declaration disables the native appearance, and which
-        //     margins the user agent's style sheet sets, which no longhand's value says.
-        if values.facts().native_appearance_disabled() || values.facts().user_agent_margin_sides() != 0 {
+        // NB: The misc layout group holds whether an author declaration disables the native appearance, whether the
+        //     element opts out of native image analysis, and which margins the user agent's style sheet sets, none of
+        //     which a longhand's value says.
+        let parent_ignores_image_analysis = parent_view
+            .as_ref()
+            .is_some_and(|view| view.native_appearance_ignore_image_analysis_fact());
+        if values.facts().native_appearance_disabled()
+            || values.facts().user_agent_margin_sides() != 0
+            || values.facts().native_appearance_ignore_image_analysis() != parent_ignores_image_analysis
+        {
             groups |= 1 << group_index::MISC_LAYOUT;
         }
         // The document element's groups all build against no parent.
@@ -2209,7 +2262,8 @@ impl GroupCache {
             u64::from(scheme),
             u64::from(facts.display_before_box_type_transformation())
                 | (u64::from(facts.native_appearance_disabled()) << u32::BITS)
-                | (u64::from(facts.user_agent_margin_sides()) << (u32::BITS + 1)),
+                | (u64::from(facts.native_appearance_ignore_image_analysis()) << (u32::BITS + 1))
+                | (u64::from(facts.user_agent_margin_sides()) << (u32::BITS + 2)),
             u64::from(facts.effective_zoom().to_bits()),
             length.viewport_width.to_bits(),
             length.viewport_height.to_bits(),

@@ -5,21 +5,19 @@
  */
 
 #include "HeadlessTest.h"
-#include "ReportServer.h"
-#include <AK/JsonArray.h>
-#include <AK/JsonObject.h>
-#include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
 #include <LibCore/Directory.h>
-#include <LibCore/Environment.h>
-#include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibFileSystem/FileSystem.h>
+#include <AK/Vector.h>
+#include <LibCore/Environment.h>
 #include <LibTest/TestCase.h>
+#include <LibURL/Parser.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportReview.h>
+#include <LibWebView/ReportSubmission.h>
 
-using namespace ReportServerTest;
+static constexpr auto report_text = "Ladybird crash report, format 1\nProcess: WebContent\nVersion: 1.0\n"sv;
 
 namespace {
 
@@ -96,17 +94,15 @@ ByteString write_report(ByteString const& directory, StringView name, StringView
 TEST_CASE(crash_report_submission)
 {
     Test::HeadlessTestEnvironment environment { "TestCrashReportSubmission"sv };
-    auto const& test_directory = environment.directory();
+    auto app = TRY_OR_FAIL(environment.create_application());
 
-    MUST(Core::Environment::set("XDG_CONFIG_HOME"sv, LexicalPath::join(test_directory, "config"sv).string(), Core::Environment::Overwrite::Yes));
+    auto directory = LexicalPath::join(environment.directory(), "CrashReports"sv).string();
+    auto reports = MUST(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+    auto name = ByteString { "2026-11-15T12-00-00Z-WebContent-abc123.txt"sv };
+    auto file = MUST(reports.open(name, Core::File::OpenMode::Write));
+    MUST(file->write_until_depleted(report_text.bytes()));
 
-    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
-
-    ReportServer server;
-    MUST(Core::Environment::set("LADYBIRD_REPORTS_ENDPOINT"sv, server.endpoint(), Core::Environment::Overwrite::Yes));
-
-    auto reports_directory = LexicalPath::join(test_directory, "CrashReports"sv).string();
-    WebView::CrashReportStore store { reports_directory };
+    WebView::CrashReportStore store { directory };
     WebView::CrashReportReview review { store };
     Outcome outcome;
     track(review, outcome);
@@ -114,17 +110,12 @@ TEST_CASE(crash_report_submission)
     // A server that is briefly unavailable, or asks for time, gets another attempt after the delay it asks for.
     auto name = write_report(reports_directory, "2026-10-01T12-00-00Z-ladybird-render-abc123.txt"sv);
     MUST(review.open(name));
-    server.respond_with({ 503, "{}", {} });
-    server.respond_with(challenge("first"sv));
-    server.respond_with({ 429, "{}", "Retry-After: 4\r\n" });
-    server.respond_with(challenge("second"sv));
-    server.respond_with({ 200, R"({"receipt":"receipt-1"})", {} });
 
-    VERIFY(!review.send("I clicked a link"_string, "https://example.com/"_string).has_value());
-    Core::EventLoop::current().spin_until([&] { return outcome.is_finished(); });
-    VERIFY(outcome.sent);
-    VERIFY(server.has_answered_everything());
-    VERIFY((outcome.retry_delays == Vector<u32> { 3, 4 }));
+    auto reason = review.send("A local review note"_string, {});
+    VERIFY(reason.has_value());
+    VERIFY(reason->contains("stay on this device"sv));
+    VERIFY(!review.is_sending());
+    VERIFY(FileSystem::exists(LexicalPath::join(directory, name).string()));
 
     VERIFY(server.requests.size() == 5);
     VERIFY(server.requests[0].path == "/api/v1/challenges"sv);

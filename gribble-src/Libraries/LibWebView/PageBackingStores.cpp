@@ -152,6 +152,7 @@ void PageBackingStores::keep_front_as_backup()
 {
     if (!m_has_usable_front_bitmap)
         return;
+    m_has_usable_front_bitmap = false;
     m_backup.shared_image_buffer = move(m_front_bitmap.shared_image_buffer);
     m_backup.last_painted_size = m_front_bitmap.last_painted_size;
     m_backup.last_painted_device_pixel_ratio = m_front_bitmap.last_painted_device_pixel_ratio;

@@ -27,6 +27,9 @@
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FocusTrigger.h>
+#include <LibWebCommon/HTML/FormStructureObservation.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
@@ -76,6 +79,12 @@
 
 endpoint WebContentServer routed by Web::PageId page_id
 {
+    // Connection-wide barrier. The browser must request this only after all source documents are known stopped.
+    // The reply proves prior same-connection message ordering, not that future writes are impossible.
+    request_storage_write_drain(u64 operation_nonce) =|
+
+    [NotRouted] prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce, Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) =|
+
     set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation) =|
     release_memory() =|
     [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
@@ -241,10 +250,15 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     take_document_screenshot(Web::PageId page_id) =|
     take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    // Security: WebContent only prepares/commits the display list and reports the document rect; the trusted browser
+    // presentation client fetches the SVG bytes directly from Compositor so WebContent can never forge active SVG
+    // files or read cross-origin OOPIF iframe content.
+    prepare_svg_screenshot(Web::PageId page_id, bool full_page, bool include_document, Vector<Gfx::IntRect> selection) =|
 
     request_internal_page_info(Web::PageId page_id, WebView::PageInfoType type) =|
     describe_owners_of_visual_context_nodes(Web::PageId page_id, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices) =|
 
+    collect_download_candidates(Web::PageId page_id, u64 request_id, bool selection_only, bool text_links) =|
     get_selected_text(Web::PageId page_id, u64 request_id) =|
     generate_text_fragment_url(Web::PageId page_id, u64 request_id, u64 generation_id) =|
     get_selected_text_for_lookup(Web::PageId page_id, u64 request_id) =|
@@ -264,13 +278,19 @@ endpoint WebContentServer routed by Web::PageId page_id
     find_in_page_previous_match(Web::PageId page_id) =|
     find_in_page_end(Web::PageId page_id) =|
 
-    set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) =|
-    set_content_blockers(Core::AnonymousBuffer patterns) =|
+    set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites, u8 protections, bool log_enabled, u64 log_capture_epoch, u64 statistics_epoch) =|
+    acknowledge_content_blocking_log_batch(Web::PageId page_id, u64 log_capture_epoch, u64 batch_id) =|
+    start_content_blocker_element_picker(Web::PageId page_id, u8 picker_mode) =|
+    validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, u8 active_tag_mask) =|
+    set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, bool debug_attribution, u8 active_tag_mask) =|
 
     set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) =|
     set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) =|
+    set_force_dark_options(Web::PageId page_id, JsonValue options, Core::AnonymousBuffer compatibility_bundle) =|
+    set_site_element_styles(Web::PageId page_id, String css) =|
     set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) =|
     set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme) =|
+    set_window_backdrop_supported(Web::PageId page_id, bool supported) =|
     set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast contrast) =|
     set_preferred_motion(Web::PageId page_id, Web::CSS::PreferredMotion motion) =|
     set_preferred_languages(Web::PageId page_id, Vector<String> preferred_languages) =|
@@ -343,6 +363,8 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     system_time_zone_changed() =|
     set_system_font_family(String family) =|
+    set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme, Optional<String> browser_background_json, u8 chrome_roundness, bool low_motion) =|
+    set_browser_ui_document_presentation(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_browser_ui_document) =|
 
     set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer) =|
     set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) =|

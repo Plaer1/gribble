@@ -1,0 +1,13 @@
+/* ==UserStyle==
+@name         Comic Clankify Everything!
+@namespace    github.com/Plaer1/gribble
+@version      1.0.0
+@license      GPL-2.0
+@author       Eliott Bryant (original Comic Neuify Everything!), adapted by Gribble
+==/UserStyle== */
+
+/* Use the bundled Comic Clank family while preserving icon-font controls. */
+*:not(span):not([class*='icon']):not([class^='fa']):not([class$='button']) {
+    font-family: "Comic Clank" !important;
+    font-weight: 500;
+}

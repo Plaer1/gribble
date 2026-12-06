@@ -43,6 +43,10 @@ enum class LoadingPhase : u8 {
 };
 
 bool is_dark(QPalette const&);
+int density_metric(int regular, int compact);
+int font_size_metric(int default_pixel_size);
+bool compact_density();
+bool compact_tab_titles_enabled();
 
 // A QGraphicsDropShadowEffect spreads its blur far less than a CSS shadow with the same blur radius does. Measured against
 // the design, a blur radius 2.5 times the CSS one matches its shadows.
@@ -114,6 +118,7 @@ QString autocomplete_popup_style_sheet(QPalette const&);
 QString downloads_popover_style_sheet(QPalette const&);
 QString message_popover_style_sheet(QPalette const&);
 QString site_settings_popover_style_sheet(QPalette const&);
+QString open_clank_scrollbar_style_sheet();
 QString feedback_popover_style_sheet(QPalette const&);
 QString permission_prompt_style_sheet(QPalette const&);
 QString passkey_prompt_style_sheet(QPalette const&);

@@ -76,8 +76,23 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_r
     response->set_cache_state(descriptor.cache_state);
     response->set_redirect_taint(descriptor.redirect_taint);
 
-    if (descriptor.body.has<NavigationResponseBodyHandle>()) {
-        auto const& handle = descriptor.body.get<NavigationResponseBodyHandle>();
+    Optional<NavigationResponseBodyHandle> body_handle;
+    ByteBuffer initial_prefix;
+    if (auto* handle = descriptor.body.get_pointer<NavigationResponseBodyHandle>()) {
+        body_handle = move(*handle);
+    } else if (auto* browser_owned_handle = descriptor.body.get_pointer<BrowserOwnedNavigationResponseBodyHandle>()) {
+        body_handle = move(browser_owned_handle->handle);
+        initial_prefix = move(browser_owned_handle->prefix);
+    }
+
+    if (body_handle.has_value()) {
+        auto handle = body_handle.release_value();
+        constexpr size_t max_top_level_site_code_units = 16 * 1024;
+        if (handle.request_server_client_id < 0
+            || initial_prefix.size() > Fetch::Infrastructure::MAX_SNIFF_BYTES
+            || (handle.request_server_top_level_site.has_value()
+                && handle.request_server_top_level_site->length_in_code_units() > max_top_level_site_code_units))
+            return Error::from_string_literal("Invalid transferred navigation response body handle");
         Requests::RequestTransferLeaseKey transfer_lease { handle.request_server_client_id, handle.request_server_request_id };
         auto network_response = descriptor.webdriver_bidi_network_response.is_object() ? Optional<JsonObject>(descriptor.webdriver_bidi_network_response.as_object()) : Optional<JsonObject> {};
         auto on_network_settled = network_navigation_response_observer(navigable, response, timing_info, move(network_response));

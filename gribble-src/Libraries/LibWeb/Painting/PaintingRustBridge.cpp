@@ -610,6 +610,17 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     inputs.force_dark_enabled = config.force_dark_enabled;
     inputs.force_dark_foreground_threshold = config.force_dark_foreground_threshold;
     inputs.force_dark_background_threshold = config.force_dark_background_threshold;
+    inputs.appearance_theme_enabled = config.native_appearance_theme.has_value();
+    auto appearance_theme = config.native_appearance_theme.value_or(HTML::NativeAppearancePaintTheme {});
+    inputs.appearance_mode = appearance_theme.mode;
+    inputs.appearance_brightness = appearance_theme.brightness;
+    inputs.appearance_contrast = appearance_theme.contrast;
+    inputs.appearance_grayscale = appearance_theme.grayscale;
+    inputs.appearance_sepia = appearance_theme.sepia;
+    inputs.appearance_dark_background = appearance_theme.dark_background;
+    inputs.appearance_dark_text = appearance_theme.dark_text;
+    inputs.appearance_light_background = appearance_theme.light_background;
+    inputs.appearance_light_text = appearance_theme.light_text;
     inputs.should_paint_overlay = config.paint_overlay;
     inputs.records_in_finest_runs = config.records_in_finest_runs;
     inputs.records_whole_document = config.records_whole_document;
@@ -668,7 +679,10 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
             // NB: The container of a local root lives in another process, which replicates its used color scheme.
             opaque_canvas = document.navigable()->container_state().used_color_scheme != color_scheme;
         }
-        inputs.canvas_fill_rect = config.canvas_fill_rect;
+        // Normal top-level presentations also request a canvas fill. Leave it out when
+        // painting the transparent root, including while CSS/SVG filters wrap its content.
+        if (!document.page().document_uses_window_backdrop(document))
+            inputs.canvas_fill_rect = config.canvas_fill_rect;
         inputs.canvas_color = CSS::SystemColor::canvas(color_scheme);
         inputs.opaque_canvas = opaque_canvas;
         Gfx::IntRect bitmap_rect { {}, device_viewport_rect.size() };
@@ -779,6 +793,7 @@ void publish_rust_display_list_recording(Layout::BegunRead const& read, DOM::Doc
 
 Layout::RustFFI::FfiVectorImageKey vector_image_key_to_ffi(VectorImageKey const& key)
 {
+    auto appearance_theme = key.paint_config.native_appearance_theme.value_or(HTML::NativeAppearancePaintTheme {});
     return {
         .css_width = key.css_size.width(),
         .css_height = key.css_size.height(),

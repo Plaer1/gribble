@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html data-layout-page="licenses" lang="en">
     <head>
         <meta charset="UTF-8" />
         <meta name="color-scheme" content="light dark" />
         <title>Licenses</title>
-        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="icon" type="image/png" href="resource://ladybird/icons/gribble-aviators.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <style>
             body {
@@ -27,10 +27,22 @@
                 overflow-wrap: anywhere;
             }
         </style>
+    <link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
     </head>
     <body>
         <h1>Licenses</h1>
-        <pre id="licenses">Loading…</pre>
+        <p>
+            Thanks to the Ladybird and SerenityOS contributors. Vector SVG screenshots were contributed by
+            <a href="https://github.com/steren/ladybird/compare/be0a185a...41d5b632">Steren Giannini</a>
+            under the BSD 2-Clause license below.
+        </p>
+        <p>
+            Layout capture IR and the vector HTML writer are adapted from
+            <a href="https://github.com/node-projects/layout2vector">node-projects/layout2vector</a>
+            (MIT, Copyright (c) 2026 node projects). See the layout2vector section in the license text
+            and <code>Libraries/LibWebView/LICENSE.layout2vector</code>.
+        </p>
+        <div id="licenses">Loading…</div>
         <script type="module">
             const LICENSES_URL = "resource://ladybird/LICENSES.txt";
 
@@ -48,7 +60,20 @@
 
             const licenses = document.querySelector("#licenses");
             try {
-                licenses.textContent = await loadLicenses();
+                const text = await loadLicenses();
+                const headings = [...text.matchAll(/^={12,}\r?\n([^\n]+)\r?\n={12,}\r?$/gm)];
+                const intro = document.createElement("pre");
+                intro.textContent = text.slice(0, headings[0]?.index ?? text.length);
+                licenses.replaceChildren(intro);
+                headings.forEach((heading, index) => {
+                    const section = document.createElement("details");
+                    const title = document.createElement("summary");
+                    title.textContent = heading[1].trim();
+                    const body = document.createElement("pre");
+                    body.textContent = text.slice(heading.index + heading[0].length, headings[index + 1]?.index ?? text.length);
+                    section.append(title, body);
+                    licenses.append(section);
+                });
             } catch {
                 licenses.textContent = "The licenses could not be loaded.";
             }

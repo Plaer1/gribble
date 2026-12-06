@@ -124,6 +124,7 @@ public:
     using CachedBodyAvailable = Function<void(Core::ImmutableBytes data)>;
     using RequestFinished = Function<void(u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> network_error)>;
     using RequestStopped = Function<void()>;
+    enum class TeardownReason : u8 { Stopped, Transferred };
 
     // Configure the request such that the response data is provided unbuffered as it is received. Using this method is
     // mutually exclusive with `set_buffered_request_finished_callback`.
@@ -133,16 +134,11 @@ public:
     Function<void()> on_requires_network;
     Function<void(u64 bytes_sent)> on_upload_progress;
 
-    enum class TeardownReason : u8 {
-        Stopped,
-        Transferred,
-    };
-
     // Invoked at most once, when the request drops its delivery callbacks without a finish: a stop() or a transfer.
     Function<void(TeardownReason)> on_teardown;
 
     void did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error);
-    void did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version);
+    void did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version);
     void did_transfer(Badge<RequestClient>);
 
     void set_response_pipe(Badge<RequestClient>, IPC::File);
