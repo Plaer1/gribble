@@ -7,13 +7,14 @@
 #pragma once
 
 #include <AK/Utf16String.h>
-#include <LibGC/Forward.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibIPC/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/CrossOriginIsolationMode.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
 #include <LibWebCommon/HTML/SerializedPolicyContainer.h>
 #include <LibWebCommon/MixedContent/ProhibitsMixedSecurityContexts.h>
 
@@ -29,10 +30,6 @@ struct SerializedDocument {
     URL::Origin site_for_cookies { URL::Origin::create_opaque() };
     bool relevant_settings_object_is_secure_context { false };
     SerializedPolicyContainer relevant_settings_object_policy_container;
-    // Effective owner permission for high-entropy User-Agent Client Hints.
-    // This is copied into worker owner sets so workers cannot outlive the
-    // policy decision of the document that created/connected them.
-    bool ch_ua_high_entropy_values_allowed { false };
 };
 
 struct SerializedWindow {
@@ -46,8 +43,6 @@ struct SerializedWorkerGlobalScope {
     URL::Origin site_for_cookies { URL::Origin::create_opaque() };
     bool relevant_settings_object_is_secure_context { false };
     SerializedPolicyContainer relevant_settings_object_policy_container;
-    // Effective permission inherited from this worker's owner set.
-    bool ch_ua_high_entropy_values_allowed { false };
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#concept-AnimationFrameProvider-supported
     // Whether the serialized global is a DedicatedWorkerGlobalScope that is a supported
@@ -60,15 +55,12 @@ using SerializedGlobal = Variant<SerializedWindow, SerializedWorkerGlobalScope>;
 
 struct SerializedEnvironmentSettingsObject {
     EnvironmentId id;
-    URL::URL creation_url;
-    Optional<URL::URL> top_level_creation_url;
-    // Browser-authoritative root URL used only for content-blocking site exemptions in workers.
-    Optional<URL::URL> content_blocking_site_url;
-    Optional<URL::Origin> top_level_origin;
+    SerializedEnvironment environment;
 
     URL::URL api_base_url;
     URL::Origin origin;
     bool has_cross_site_ancestor;
+    bool is_part_of_the_browser;
     SerializedPolicyContainer policy_container;
     CanUseCrossOriginIsolatedAPIs cross_origin_isolated_capability;
 

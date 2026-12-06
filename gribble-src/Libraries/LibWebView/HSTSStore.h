@@ -53,8 +53,6 @@ private:
         using Policies = HashMap<String, StoredPolicy>;
 
         void set_policies(Policies);
-        Policies const& dirty_policies() const { return m_dirty_policies; }
-        void clear_dirty_policies() { m_dirty_policies.clear(); }
         void set_policy(String const& domain, StoredPolicy const& policy);
         Optional<StoredPolicy const&> get_policy(StringView domain) const;
         void update_last_observed_time(StringView domain);
@@ -63,6 +61,7 @@ private:
         void remove_policies_observed_since(UnixDateTime since);
 
         auto take_dirty_policies() { return move(m_dirty_policies); }
+        void restore_dirty_policy(String const& domain, StoredPolicy const& policy);
 
     private:
         Policies m_policies;
@@ -70,7 +69,7 @@ private:
     };
 
     struct WEBVIEW_API PersistedStorage {
-        ErrorOr<void> synchronize(TransientStorage&);
+        ErrorOr<void> insert_policy(String const& domain, StoredPolicy const& policy);
         TransientStorage::Policies select_all_policies();
 
         NonnullRefPtr<Database::Database> database;

@@ -21,9 +21,9 @@
 #include <LibJS/Forward.h>
 #include <LibWeb/Bindings/Navigation.h>
 #include <LibWeb/Bindings/NavigationType.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
+#include <LibWeb/IndexedDB/IndexedDBClient.h>
 #include <LibWeb/Loader/FileRequest.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/Timer.h>
@@ -31,12 +31,12 @@
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Gamepad/GamepadStateBuffer.h>
 #include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
-#include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebCommon/Page/EventResult.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
@@ -46,7 +46,6 @@
 #include <LibWebCommon/WebView/Debugger.h>
 #include <LibWebCommon/WebView/Geolocation.h>
 #include <LibWebCommon/WebView/PageInfo.h>
-#include <LibWebCommon/WebView/BrowserUIPresentation.h>
 #include <WebContent/Forward.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentConsoleClient.h>
@@ -56,7 +55,8 @@ namespace WebContent {
 
 class ConnectionFromClient final
     : public IPC::ConnectionFromClient<WebContentClientEndpoint, WebContentServerEndpoint>
-    , public Web::StorageAPI::StorageAreaMirrorClient {
+    , public Web::StorageAPI::StorageAreaMirrorClient
+    , public Web::IndexedDB::IndexedDBClient {
     C_OBJECT(ConnectionFromClient);
 
     friend class TestConnection;
@@ -79,13 +79,12 @@ public:
     // Asks the Browser to spawn this process's MediaServer if it has none, and to connect a client to it.
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_media_server_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_audio_server_transport();
+    ErrorOr<NonnullOwnPtr<IPC::Transport>> request_camera_server_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_webrtc_client_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_image_decoder_transport();
 
     // Null outside test mode: the UI process connects the test endpoint only when it runs tests.
     TestConnection* test_connection();
-    ErrorOr<void> hold_content_blocker_validation_for_testing();
-    ErrorOr<bool> content_blocker_validation_was_held_for_testing();
 
     Queue<Web::QueuedInputEvent>& input_event_queue() { return m_input_event_queue; }
     void update_input_method_state(Web::PageId page_id);
@@ -100,11 +99,11 @@ private:
 
     virtual void set_font_service(IPC::TransportHandle, IPC::File catalog, u64 catalog_size, u64 generation) override;
     virtual void release_memory() override;
-    virtual void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) override;
+    virtual void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) override;
     virtual void create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) override;
     virtual void create_embedded_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state) override;
-    virtual void continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation, String document_script_snapshot, ByteBuffer document_script_values) override;
-    virtual void populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType>, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation, String document_script_snapshot, ByteBuffer document_script_values) override;
+    virtual void continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulation) override;
+    virtual void populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType>, bool ongoing_navigation_is_traversal, Web::HTML::NavigationPopulation) override;
     virtual void media_session_action(Web::PageId page_id, Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) override;
     virtual void insert_remote_navigable(Web::PageId page_id, Web::HTML::RemoteNavigableDescriptor) override;
     virtual void remove_remote_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
@@ -112,19 +111,19 @@ private:
     virtual void content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState) override;
     virtual void close_server() override;
-    virtual void request_storage_write_drain(u64 operation_nonce) override;
-    virtual void prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce, Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) override;
     virtual void start_worker_thread(IPC::TransportHandle worker_transport, Web::HTML::AgentType agent_type) override;
     virtual Messages::WebContentServer::GetWindowHandleResponse get_window_handle(Web::PageId page_id) override;
     virtual void set_window_handle(Web::PageId page_id, String handle) override;
     virtual void run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments) override;
     virtual void run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params) override;
     virtual void set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state) override;
+    virtual void resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, Optional<u64> answer_id) override;
     virtual void set_webdriver_session_config(Web::PageId page_id, Web::WebDriver::UserPromptHandler user_prompt_handler, Web::WebDriver::PageLoadStrategy page_load_strategy, bool strict_file_interactability, JsonValue timeouts) override;
     virtual void run_webdriver_user_prompt_handling(Web::PageId page_id, u64 request_id) override;
     virtual void did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id) override;
     virtual void connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) override;
     virtual void connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) override;
+    virtual void media_server_connection_ready(Optional<IPC::TransportHandle> handle) override;
     virtual void connect_to_test_endpoint(IPC::TransportHandle handle) override;
     virtual void disconnect_from_image_decoder() override;
     virtual void connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle) override;
@@ -133,19 +132,19 @@ private:
     virtual void compositor_process_reconnected() override;
     virtual void update_system_theme(Web::PageId page_id, Core::AnonymousBuffer) override;
     virtual void update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect>, Vector<Web::DevicePixelRect>, u32) override;
-    virtual void populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulationRequest, Web::HTML::NavigationPopulationResult, String document_script_snapshot, ByteBuffer document_script_values) override;
-    virtual void customization_gm_dispatch(Web::PageId page_id, String token, String installation_id, String payload) override;
-    virtual void set_customization_user_styles(Web::PageId page_id, String encoded_styles) override;
+    virtual void populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation) override;
     virtual void stop_loading(Web::PageId page_id) override;
-    virtual void cancel_download(Web::PageId page_id, u64 download_id) override;
     virtual void set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement, Utf16String navigation_id) override;
     virtual void navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id) override;
     virtual void run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown) override;
-    virtual void create_navigation_params(Web::PageId page_id, Web::HTML::NavigationPopulationRequest) override;
-    virtual void cancel_navigation_params_creation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
+    virtual void navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
+    virtual void navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
+    virtual void clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void deliver_posted_message(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::MessageDescriptor) override;
     virtual void report_violation_of_environment(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective, URL::URL resource) override;
+    virtual void report_navigation_response_violation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::ContentSecurityPolicy::SerializedPolicy policy, Utf16String directive, URL::URL resource) override;
+    virtual void take_text_directive_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 request_id) override;
     virtual void close_traversable_from_script(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void run_focusing_steps_for_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::FocusTrigger) override;
     virtual void focus_window_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
@@ -159,10 +158,9 @@ private:
     virtual void discard_embedded_page(Web::PageId page_id) override;
     virtual void queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population) override;
-    virtual void create_history_navigation_params(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulationRequest request, bool allow_POST) override;
     virtual void clear_ongoing_history_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id) override;
-    virtual void apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, bool clear_classic_history_api_state, bool clear_navigable_target_name) override;
-    virtual void unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, bool clear_classic_history_api_state, bool clear_navigable_target_name) override;
+    virtual void apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates) override;
+    virtual void unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates) override;
     virtual void run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction, Web::HTML::StopHostingAfterUnload) override;
     virtual void continue_child_navigable_destruction(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void abort_navigable_document(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
@@ -174,9 +172,7 @@ private:
     virtual void container_unfullscreen_complete(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void run_traversable_close_unload_task(Web::PageId page_id) override;
     virtual void update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index) override;
-    virtual void history_step_applied(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryStepResult result) override;
-    virtual void reject_navigation_api_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id) override;
-    virtual void complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Optional<i32> target_entry_step, u64 session_history_entry_count) override;
+    virtual void complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HistoryOperationOutcome outcome, Optional<i32> target_entry_step, u64 session_history_entry_count) override;
     virtual void set_viewport(Web::PageId page_id, Web::DevicePixelSize, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) override;
     virtual void set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen) override;
     virtual void deny_fullscreen_window(Web::PageId page_id) override;
@@ -201,6 +197,12 @@ private:
     virtual void storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId area_id) override;
     virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) override;
     virtual void storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) override;
+
+    virtual Optional<u64> connect_to_indexed_db(Web::PageId, Web::HTML::EnvironmentId const&) override;
+    virtual void indexed_db_request(u64 client_id, ReadonlyBytes request) override;
+    virtual void disconnect_from_indexed_db(u64 client_id) override;
+    virtual ByteBuffer inspect_indexed_db(u64 client_id, ReadonlyBytes inspection) override;
+    virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
     virtual void inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options) override;
     virtual void inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id) override;
     virtual void inspect_current_grid(Web::PageId page_id, Web::UniqueNodeID node_id) override;
@@ -218,10 +220,7 @@ private:
     virtual void clear_grid_highlight(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void inspect_accessibility_tree(Web::PageId page_id) override;
     virtual void request_accessibility_tree(Web::PageId page_id) override;
-    virtual void perform_accessibility_action(Web::PageId page_id, i64 node_id, String action) override;
-    virtual void perform_accessibility_text_action(Web::PageId page_id, i64 node_id, String action, i32 offset_start,
-        i32 offset_end, String text) override;
-    virtual void get_hovered_node_id(Web::PageId page_id) override;
+    virtual void perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, Optional<double> value) override;
     virtual void get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) override;
 
     virtual void list_style_sheets(Web::PageId page_id) override;
@@ -255,20 +254,15 @@ private:
     virtual void add_dom_node_attributes(Web::PageId page_id, Web::UniqueNodeID node_id, Vector<WebView::Attribute> attributes) override;
     virtual void replace_dom_node_attribute(Web::PageId page_id, Web::UniqueNodeID node_id, Utf16FlyString name, Vector<WebView::Attribute> replacement_attributes) override;
     virtual void create_child_element(Web::PageId page_id, Web::UniqueNodeID node_id) override;
-    virtual void create_child_text_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void insert_dom_node_before(Web::PageId page_id, Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id) override;
     virtual void clone_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void remove_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) override;
 
-    virtual void set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites, bool log_enabled, u64 log_capture_epoch, u64 statistics_epoch) override;
-    virtual void acknowledge_content_blocking_log_batch(Web::PageId page_id, u64 log_capture_epoch, u64 batch_id) override;
-    virtual void start_content_blocker_element_picker(Web::PageId page_id, bool zapper) override;
-    virtual void set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, bool debug_attribution, u8 active_tag_mask) override;
-    virtual void validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resource_pack, Core::AnonymousBuffer dynamic_rules, u8 active_tag_mask) override;
+    virtual void set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) override;
+    virtual void set_content_blockers(Core::AnonymousBuffer patterns) override;
 
     virtual void set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) override;
     virtual void set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) override;
-    virtual void set_force_dark_options(Web::PageId page_id, JsonValue options, Core::AnonymousBuffer compatibility_bundle) override;
     virtual void set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) override;
     virtual void set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme) override;
     virtual void set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast) override;
@@ -285,6 +279,8 @@ private:
     virtual void notification_show_failed(Web::PageId page_id, u64 notification_id) override;
     virtual void notification_clicked(Web::PageId page_id, u64 notification_id) override;
     virtual void notification_closed(Web::PageId page_id, u64 notification_id, bool by_user) override;
+    virtual void make_credential_completed(Web::PageId page_id, u64 request_id, Web::WebAuthentication::MakeCredentialResult result) override;
+    virtual void get_assertion_completed(Web::PageId page_id, u64 request_id, Web::WebAuthentication::GetAssertionResult result) override;
     virtual void set_has_focus(Web::PageId page_id, bool) override;
     virtual void set_focused_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption) override;
@@ -321,6 +317,7 @@ private:
     virtual void retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem>) override;
     virtual void did_check_spelling(Web::PageId page_id, u64 request_id, Vector<Web::SpellingError> errors) override;
     virtual void did_get_writing_suggestion(Web::PageId page_id, u64 request_id, Optional<Web::WritingSuggestion> suggestion) override;
+    virtual void did_find_text_replacement(Web::PageId page_id, u64 request_id, Optional<Web::TextReplacement> replacement) override;
     virtual void request_translation_language_sample(Web::PageId page_id, u64 request_id) override;
     virtual void start_translation(Web::PageId page_id, String source_language, String target_language) override;
     virtual void stop_translation(Web::PageId page_id) override;
@@ -333,6 +330,8 @@ private:
     virtual void toggle_media_play_state(Web::PageId page_id) override;
     virtual void toggle_media_mute_state(Web::PageId page_id) override;
     virtual void toggle_media_loop_state(Web::PageId page_id) override;
+    virtual void toggle_media_statistics_state(Web::PageId page_id) override;
+    virtual void set_media_playback_rate(Web::PageId page_id, double playback_rate) override;
     virtual void toggle_media_fullscreen_state(Web::PageId page_id) override;
     virtual void toggle_media_picture_in_picture_state(Web::PageId page_id) override;
     virtual void toggle_media_controls_state(Web::PageId page_id) override;
@@ -343,7 +342,6 @@ private:
     virtual void request_internal_page_info(Web::PageId page_id, WebView::PageInfoType) override;
     virtual void describe_owners_of_visual_context_nodes(Web::PageId page_id, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices) override;
 
-    virtual void collect_download_candidates(Web::PageId page_id, u64 request_id, bool selection_only, bool text_links) override;
     virtual void get_selected_text(Web::PageId page_id, u64 request_id) override;
     virtual void generate_text_fragment_url(Web::PageId page_id, u64 request_id, u64 generation_id) override;
     virtual void get_selected_text_for_lookup(Web::PageId page_id, u64 request_id) override;
@@ -353,7 +351,7 @@ private:
     virtual void undo(Web::PageId page_id) override;
     virtual void redo(Web::PageId page_id) override;
 
-    virtual void find_in_page(Web::PageId page_id, Utf16String query, CaseSensitivity, bool highlight_all_matches) override;
+    virtual void find_in_page(Web::PageId page_id, Utf16String query, CaseSensitivity) override;
     virtual void find_in_page_next_match(Web::PageId page_id) override;
     virtual void find_in_page_previous_match(Web::PageId page_id) override;
     virtual void find_in_page_end(Web::PageId page_id) override;
@@ -366,8 +364,6 @@ private:
 
     virtual void system_time_zone_changed() override;
     virtual void set_system_font_family(String family) override;
-    virtual void set_browser_ui_presentation(Optional<String> font_family, Optional<u8> font_size, u8 density, bool compact_tab_titles, u8 theme, Optional<String> browser_background_json, u8 chrome_roundness, bool low_motion) override;
-    virtual void set_browser_ui_document_presentation(Web::PageId page_id, Web::HTML::CrossProcessId document_id, bool is_browser_ui_document) override;
 
     virtual void set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer) override;
     virtual void gamepad_connected(Web::Gamepad::GamepadDescription description) override;
@@ -393,7 +389,7 @@ private:
     virtual void exit_fullscreen(Web::PageId page_id) override;
 
     virtual void set_has_picture_in_picture_support(Web::PageId page_id, bool has_support) override;
-    virtual void set_offers_to_trust_self_signed_certificates(Web::PageId page_id, bool offers) override;
+    virtual void set_offers_to_trust_certificates(Web::PageId page_id, bool self_signed, bool invalid) override;
     virtual void did_open_picture_in_picture_window(Web::PageId page_id, Gfx::IntSize window_size) override;
     virtual void picture_in_picture_window_did_resize(Web::PageId page_id, Gfx::IntSize window_size) override;
     virtual void picture_in_picture_window_did_close(Web::PageId page_id, bool pause_video) override;
@@ -402,12 +398,8 @@ private:
     RefPtr<TestConnection> m_test_connection;
     RefPtr<Web::Compositor::CompositorConnection> m_compositor_connection;
     NonnullOwnPtr<PageHost> m_page_host;
-    WebView::BrowserUIPresentation m_browser_ui_presentation;
     OwnPtr<DevToolsDebugger> m_devtools_debugger;
 
-    bool m_did_notify_started_using_gamepads { false };
-    u64 m_last_content_blocker_snapshot_request_id { 0 };
-    u64 m_content_blocker_snapshot_revision { 0 };
     HashMap<int, Web::FileRequest> m_requested_files {};
     int last_id { 0 };
 
@@ -417,22 +409,6 @@ private:
 
     Queue<Web::QueuedInputEvent> m_input_event_queue;
     bool m_enable_test_mode { false };
-    bool m_hold_content_blocker_validation_for_testing { false };
-    bool m_content_blocker_validation_was_held_for_testing { false };
-
-    struct HibernationPreparationBinding {
-        Web::PageId page_id;
-        i64 session_window_id { 0 };
-        i64 session_tab_id { 0 };
-        u64 host_generation { 0 };
-        u64 operation_nonce { 0 };
-        Web::HTML::CrossProcessId traversable_id;
-        Web::HTML::CrossProcessId document_id;
-        Web::HTML::SessionHistoryEntryIdentity entry_identity;
-    };
-    bool m_hibernation_prepare_attempted { false };
-    u64 m_last_hibernation_prepare_nonce { 0 };
-    Optional<HibernationPreparationBinding> m_hibernation_preparation;
 };
 
 }

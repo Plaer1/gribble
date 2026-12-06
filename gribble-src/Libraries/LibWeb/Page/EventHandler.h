@@ -16,9 +16,9 @@
 #include <AK/RefPtr.h>
 #include <LibCompositing/Scrolling/AsyncScrollingState.h>
 #include <LibCompositing/Types.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/DOM/HoverEventData.h>
@@ -64,7 +64,7 @@ public:
     EventHandler(Badge<HTML::LocalNavigable>, HTML::LocalNavigable&);
     ~EventHandler();
 
-    void visit_edges(JS::Cell::Visitor& visitor) const;
+    void visit_edges(GC::Cell::Visitor& visitor) const;
 
     EventResult handle_mousedown(CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, int click_count, Optional<Web::ScrollbarDraggedByCompositor> const& = {}, Optional<RemoteInputEventTarget>* remote_target = nullptr);
     EventResult handle_mousemove(CSSPixelPoint, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target = nullptr);
@@ -88,9 +88,7 @@ public:
     void set_pending_pointer_capture_target_override(Badge<DOM::Element>, i32 pointer_id, DOM::Element&);
     void clear_pending_pointer_capture_target_override(Badge<DOM::Element>, i32 pointer_id);
     EventResult insert_replacement_text(Utf16String const&);
-#if defined(AK_OS_MACOS)
     bool select_word_for_dictionary_lookup(CSSPixelPoint visual_viewport_position);
-#endif
     void update_hover_at_last_known_mouse_position(Optional<i64> visual_animation_sample_time_nanoseconds = {});
     void update_hover_at(CSSPixelPoint visual_viewport_position, GC::Ptr<DOM::Node> hover_target = {});
     // Call once per rendering update, after its layout and before it paints.
@@ -111,7 +109,7 @@ public:
     void note_animated_content_moved_under_pointer(i64 frame_time_nanoseconds);
     GC::Ptr<DOM::Node> target_node_for_mouse_position(CSSPixelPoint);
 
-    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false);
+    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid);
     // Whether a key the user pressed or a paste is being handled, along with what the page does in response to it.
     static bool is_handling_user_key_press_or_paste();
     EventResult handle_text_editing_command(TextEditingCommand const&);
@@ -121,7 +119,7 @@ public:
         GC::Weak<DOM::Node> scroll_target;
     };
     KeyboardScrollSnapshot keyboard_scroll_snapshot() const;
-    EventResult handle_keyup(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat);
+    EventResult handle_keyup(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid);
     void cancel_keyboard_activation();
 
     EventResult handle_drag_and_drop_event(DragEvent::Type, CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Vector<HTML::SelectedFile> files);
@@ -189,7 +187,7 @@ private:
     GC::Ptr<DOM::Node> scroll_target_for_key_input() const;
     int page_scroll_distance_for_key_input() const;
 
-    EventResult fire_keyboard_event(Utf16FlyString const& event_name, HTML::LocalNavigable&, UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, Optional<u32> key_code = {});
+    EventResult fire_keyboard_event(Utf16FlyString const& event_name, HTML::LocalNavigable&, UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, Optional<u32> key_code = {}, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid);
     EventResult handle_keyboard_activation(Utf16FlyString const& event_name, UIEvents::KeyCode, u32 modifiers, DOM::Node& target, bool cancelled, bool repeat);
     [[nodiscard]] EventResult fire_text_input_event(HTML::LocalNavigable&, Utf16String const& data);
     [[nodiscard]] EventResult input_event(Utf16FlyString const& event_name, Utf16FlyString const& input_type, HTML::LocalNavigable&, Variant<u32, Utf16String> code_point_or_string, GC::Ptr<DOM::StaticRange> deletion_range = nullptr);
@@ -217,6 +215,14 @@ private:
         GC::Weak<DOM::Node> target;
     };
     struct PointerState {
+        struct SliderDrag {
+            GC::Weak<HTML::HTMLInputElement> input;
+            Utf16String value_before_edit;
+        };
+        Optional<SliderDrag> slider_drag;
+        void start_slider_drag_for_press(DOM::Node&, CSSPixelPoint, u32 button, u32 modifiers);
+        void handle_slider_mouse_event(Utf16FlyString const&, CSSPixelPoint, u32 button);
+
         PointerProperties properties;
         bool active { false };
         bool is_primary { true };
@@ -246,7 +252,7 @@ private:
     struct AdditionalPointerState : public RefCounted<AdditionalPointerState> {
         PointerState state;
     };
-    GC::Ref<UIEvents::PointerEvent> create_pointer_event(PointerState&, DOM::Node&, Utf16FlyString const&, MouseEventCoordinates const&, CSSPixelPoint screen_position, i16 button, CSSPixelPoint movement = {}) const;
+    GC::Ref<DOM::Event> create_pointer_event(PointerState&, DOM::Node&, Utf16FlyString const&, MouseEventCoordinates const&, CSSPixelPoint screen_position, i16 button, CSSPixelPoint movement = {}) const;
     void update_pointer_hover(Layout::BegunRead const&, PointerState&, GC::Ptr<DOM::Node>, MouseEventCoordinates const&, CSSPixelPoint screen_position);
     bool dispatch_touch_event(PointerState&, DOM::Node&, Utf16FlyString const&, MouseEventCoordinates const&, CSSPixelPoint screen_position);
     bool has_pointer_capture_in_subtree(i32 pointer_id) const;
@@ -278,6 +284,9 @@ private:
     void run_activation_behavior(DOM::Node const&, unsigned button, unsigned modifiers);
 
     void maybe_show_context_menu(GC::Ref<DOM::Node>, MouseEventCoordinates const&, CSSPixelPoint screen_position, CSSPixelPoint viewport_position, unsigned buttons, unsigned modifiers);
+    void show_context_menu(GC::Ref<DOM::Node>, CSSPixelPoint viewport_position, unsigned modifiers, Optional<MouseEventCoordinates const&> = {});
+    void show_keyboard_context_menu(DOM::Document&, unsigned modifiers);
+
     bool maybe_request_paste_for_middle_click(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position);
 
     Optional<Painting::CaretPosition> prepare_mouse_selection(DOM::Document&, CSSPixelPoint visual_viewport_position);
@@ -287,11 +296,12 @@ private:
     bool initiate_character_selection(DOM::Document&, Painting::CaretPosition const&, CSS::UserSelect, bool shift_held);
     bool initiate_word_selection(Layout::BegunRead const& read, DOM::Document&, Painting::CaretPosition const&, CSS::UserSelect);
     bool initiate_paragraph_selection(DOM::Document&, Painting::CaretPosition const&, CSS::UserSelect);
-    bool select_context_menu_text(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&);
+    void move_caret_for_context_menu_press(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, DOM::Node& hit_node, GC::Ptr<DOM::Node> editing_host);
+    bool select_context_menu_text(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&, DOM::Element const* link = nullptr);
     Optional<Editing::ContextMenuMisspelling> select_context_menu_misspelling(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&);
     static GC::Ptr<DOM::Range> context_menu_url_token_range(DOM::Text&, size_t offset);
-#if defined(AK_OS_MACOS)
     bool select_word_at_position(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position);
+#if defined(AK_OS_MACOS)
     void start_selection_from_preserved_mousedown(Layout::BegunRead const& read, DOM::Document&);
     void finish_selection_from_preserved_mousedown(DOM::Document&, CSSPixelPoint visual_viewport_position);
 #endif
@@ -331,6 +341,8 @@ private:
         GC::Ptr<DOM::Node> pointer_capture_target;
     };
     DispatchedPointerEvent dispatch_a_pointer_event_for_a_device_that_supports_hover(Layout::BegunRead const&, PointerEventType, GC::Ptr<DOM::Node> hit_test_target, RefPtr<Painting::ChromeWidget>, MouseEventCoordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count = 0);
+    template<typename Callback>
+    Optional<EventResult> dispatch_mouse_event_to_captured_child(Layout::BegunRead const&, CSSPixelPoint, Callback&&);
     // Whether the next pointer event goes to a capturing element rather than to the hit test target.
     bool next_pointer_event_is_captured() const;
     enum class PointerCaptureEventsFired : u8 {
@@ -347,7 +359,7 @@ private:
     void dispatch_chrome_widget_pointer_event(RefPtr<Painting::ChromeWidget>, Utf16FlyString const& type, unsigned button, CSSPixelPoint visual_viewport_position);
     void update_nested_navigable_under_pointer(GC::Ptr<HTML::LocalNavigable>);
 
-    void update_cursor(Layout::BegunRead const& read, Layout::Node const*, GC::Ptr<DOM::Node> host_element, RefPtr<Painting::ChromeWidget>, bool hit_text_fragment = false);
+    void update_cursor(Layout::BegunRead const& read, Layout::Node const*, GC::Ptr<DOM::Node> host_element, Layout::Node const* dispatch_layout_node, RefPtr<Painting::ChromeWidget>, bool hit_text_fragment = false);
     void note_hover_may_be_stale();
     void record_last_known_mouse_position(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers);
     EventResult cancel_drag_and_drop_event(CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers);

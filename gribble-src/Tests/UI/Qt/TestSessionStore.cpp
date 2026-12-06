@@ -81,8 +81,6 @@ static void rewind_sessions_schema_to_version_4(Database::Database& database)
 {
     MUST(database.execute_raw("ALTER TABLE SessionEntries DROP COLUMN held_local_file_content;"sv));
     MUST(database.execute_raw("DROP TABLE SessionUpgradeInsecureNavigations;"sv));
-    MUST(database.execute_raw("DROP TABLE SessionTabIdentities;"sv));
-    MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN tab_model_snapshot;"sv));
     MUST(database.execute_raw("ALTER TABLE SessionPolicyContainers DROP COLUMN insecure_requests_policy;"sv));
     MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN maximized;"sv));
     MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN height;"sv));
@@ -110,52 +108,10 @@ TEST_CASE(fresh_database_migrates_to_the_latest_schema)
     auto database = TRY_OR_FAIL(Database::Database::create_memory_backed({ .foreign_keys = Database::Database::ForeignKeys::Yes }));
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
 
-    for (auto table : { "Sessions"sv, "SessionTabs"sv, "SessionUsedSteps"sv, "SessionHistories"sv, "SessionNestedHistories"sv, "SessionEntries"sv, "SessionUpgradeInsecureNavigations"sv, "SessionTabIdentities"sv })
+    for (auto table : { "Sessions"sv, "SessionTabs"sv, "SessionUsedSteps"sv, "SessionHistories"sv, "SessionNestedHistories"sv, "SessionEntries"sv, "SessionUpgradeInsecureNavigations"sv })
         EXPECT(TRY_OR_FAIL(database->table_exists(table)));
-    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'CreateSessionTabIdentity';"_string), 1);
 
     EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
-}
-
-TEST_CASE(logical_tab_incarnation_survives_reopen_and_changes_after_row_reuse)
-{
-    auto database = create_session_database();
-    SessionTabId original_tab_id { 0 };
-    WebView::LogicalTabIdentity original_identity;
-    {
-        auto store = MUST(SessionStore::create(*database));
-        auto window = MUST(store->window_opened());
-        original_tab_id = open_tab(*store, window, "https://identity.example/"sv);
-        original_identity = MUST(store->logical_tab_identity(original_tab_id)).value();
-        EXPECT(original_identity.is_valid());
-    }
-
-    {
-        auto reopened = MUST(SessionStore::create(*database, SessionLaunchPolicy::Everything));
-        auto launch_plan = reopened->take_launch_plan();
-        ASSERT(launch_plan.size() == 1uz);
-        ASSERT(launch_plan[0].tabs.size() == 1uz);
-        EXPECT_EQ(launch_plan[0].tabs[0].tab_id, original_tab_id);
-        auto restored_identity = MUST(reopened->logical_tab_identity(original_tab_id));
-        ASSERT(restored_identity.has_value());
-        EXPECT_EQ(*restored_identity, original_identity);
-
-        MUST(reopened->tab_closed({
-            .tab_id = original_tab_id,
-            .closed_at = UnixDateTime::now(),
-            .keep_for_reopening = SessionStore::KeepForReopening::No,
-        }));
-        EXPECT(!MUST(reopened->logical_tab_identity(original_tab_id)).has_value());
-    }
-
-    auto after_delete = MUST(SessionStore::create(*database));
-    auto new_window = MUST(after_delete->window_opened());
-    auto reused_tab_id = open_tab(*after_delete, new_window, "https://identity.example/new"sv);
-    EXPECT_EQ(reused_tab_id, original_tab_id);
-    auto new_identity = MUST(after_delete->logical_tab_identity(reused_tab_id));
-    ASSERT(new_identity.has_value());
-    EXPECT(new_identity->is_valid());
-    EXPECT(new_identity->incarnation != original_identity.incarnation);
 }
 
 TEST_CASE(deleting_a_session_cascades_through_its_tabs)
@@ -165,13 +121,11 @@ TEST_CASE(deleting_a_session_cascades_through_its_tabs)
     TRY_OR_FAIL(database->execute_raw("INSERT INTO Sessions (id, kind, closed_time, active_tab_index) VALUES (1, 0, 0, 0);"sv));
     TRY_OR_FAIL(database->execute_raw("INSERT INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index) VALUES (2, 1, 0, 'https://a.example/', 0);"sv));
     TRY_OR_FAIL(database->execute_raw("INSERT INTO SessionUsedSteps (tab_id, step_ordinal, step) VALUES (2, 0, 0);"sv));
-    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabIdentities WHERE tab_id = 2;"_string), 1);
 
     TRY_OR_FAIL(database->execute_raw("DELETE FROM Sessions WHERE id = 1;"sv));
 
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabs;"_string), 0);
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionUsedSteps;"_string), 0);
-    EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabIdentities;"_string), 0);
 }
 
 TEST_CASE(duplicate_snapshot_row_ordinals_are_rejected)
@@ -212,7 +166,7 @@ TEST_CASE(version_4_database_migrates_to_the_latest_schema)
 }
 
 // A document state with a folder or file root held local file content.
-TEST_CASE(version_13_local_file_roots_migrate_to_held_local_file_content)
+TEST_CASE(version_12_local_file_roots_migrate_to_held_local_file_content)
 {
     auto database = create_session_database();
     {
@@ -226,12 +180,40 @@ TEST_CASE(version_13_local_file_roots_migrate_to_held_local_file_content)
     TRY_OR_FAIL(database->execute_raw("ALTER TABLE SessionEntries ADD COLUMN local_file_root_path TEXT;"sv));
     TRY_OR_FAIL(database->execute_raw("ALTER TABLE SessionEntries ADD COLUMN local_file_root_scope INTEGER;"sv));
     TRY_OR_FAIL(database->execute_raw("UPDATE SessionEntries SET local_file_root_path = '/tmp', local_file_root_scope = 0 WHERE url = 'file:///tmp/a.html';"sv));
-    TRY_OR_FAIL(database->execute_raw("UPDATE SchemaVersions SET version = 13 WHERE store = 'Sessions';"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE SchemaVersions SET version = 12 WHERE store = 'Sessions';"sv));
 
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
     EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/a.html';"_string), 1);
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'https://b.example/';"_string), 0);
+}
+
+// Entries saved before entries recorded whether they held local file content came out of migration as holding none. A
+// file: entry did if it showed the file or the PDF viewer for it.
+TEST_CASE(version_13_file_entries_migrate_to_held_local_file_content)
+{
+    auto database = create_session_database();
+    {
+        auto store = TRY_OR_FAIL(SessionStore::create(*database));
+        auto tab = TRY_OR_FAIL(store->tab_opened({ .window_id = {}, .initial_url = parse_url("about:blank"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::No }));
+        auto snapshot = make_snapshot({ "file:///tmp/a.html"sv, "file:///tmp/b.pdf"sv, "file:///tmp/c.html"sv, "file:///tmp/missing.html"sv, "https://d.example/"sv });
+        store->update_tab_state({ .tab_id = tab, .history = snapshot, .url = parse_url("https://d.example/"sv) });
+        store->flush_dirty_state();
+    }
+    TRY_OR_FAIL(database->execute_raw("UPDATE SessionEntries SET held_local_file_content = 0;"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE SessionEntries SET origin_kind = 2, origin_scheme = NULL WHERE url = 'file:///tmp/a.html';"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE SessionEntries SET origin_kind = 3, origin_scheme = 'resource' WHERE url = 'file:///tmp/b.pdf';"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE SessionEntries SET origin_kind = 3, origin_scheme = 'file' WHERE url = 'file:///tmp/c.html';"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE SessionEntries SET origin_kind = 1, origin_scheme = NULL WHERE url = 'file:///tmp/missing.html';"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE SchemaVersions SET version = 13 WHERE store = 'Sessions';"sv));
+
+    EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
+    EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/a.html';"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/b.pdf';"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/c.html';"_string), 1);
+    EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/missing.html';"_string), 0);
+    EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'https://d.example/';"_string), 0);
 }
 
 TEST_CASE(pushed_tab_state_flushes_to_rows)
@@ -977,72 +959,6 @@ TEST_CASE(any_recently_closed_unit_can_be_reopened)
     auto oldest = TRY_OR_FAIL(store->take_most_recently_closed());
     EXPECT_EQ(oldest->tabs[0].active_url.serialize(), "https://a.example/"sv);
     EXPECT(!store->has_closed_units());
-}
-
-TEST_CASE(reserved_closed_units_survive_incomplete_restore_and_finalize_after_success)
-{
-    auto database = create_session_database();
-    SessionWindowId unit_id { 0 };
-    {
-        auto store = TRY_OR_FAIL(SessionStore::create(*database));
-        auto older_tab = TRY_OR_FAIL(store->tab_opened({ .window_id = {}, .initial_url = parse_url("https://older-reservation.example/"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::No }));
-        TRY_OR_FAIL(store->tab_closed({ .tab_id = older_tab, .closed_at = UnixDateTime::from_seconds_since_epoch(122) }));
-        auto newest_tab = TRY_OR_FAIL(store->tab_opened({ .window_id = {}, .initial_url = parse_url("https://newest-reservation.example/"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::No }));
-        store->update_tab_state({ .tab_id = newest_tab, .history = make_snapshot({ "https://newest-reservation.example/"sv }), .url = parse_url("https://newest-reservation.example/"sv) });
-        TRY_OR_FAIL(store->tab_closed({ .tab_id = newest_tab, .closed_at = UnixDateTime::from_seconds_since_epoch(123) }));
-        auto units = store->recently_closed_units(2);
-        ASSERT(units.size() == 2uz);
-        unit_id = units[0].id;
-        auto next_unit_id = units[1].id;
-
-        auto reserved = TRY_OR_FAIL(store->reserve_closed_unit(unit_id));
-        ASSERT(reserved.has_value());
-        EXPECT_EQ(reserved->id, unit_id);
-        EXPECT(store->has_closed_units());
-        EXPECT_EQ(store->recently_closed_units(1)[0].id, next_unit_id);
-        EXPECT(!TRY_OR_FAIL(store->reserve_closed_unit(unit_id)).has_value());
-        auto next_reserved = TRY_OR_FAIL(store->reserve_closed_unit(next_unit_id));
-        ASSERT(next_reserved.has_value());
-        auto reopened_tab = TRY_OR_FAIL(store->tab_opened({ .window_id = {}, .initial_url = parse_url("about:blank"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::Yes }));
-        store->update_tab_state({ .tab_id = reopened_tab, .history = make_snapshot({ "https://older-reservation.example/"sv }), .url = parse_url("https://older-reservation.example/"sv) });
-        Vector<SessionTabId> reopened_tab_ids { reopened_tab };
-        TRY_OR_FAIL(store->complete_closed_unit_restore(next_unit_id, reopened_tab_ids));
-        TRY_OR_FAIL(store->tab_closed({ .tab_id = reopened_tab, .closed_at = UnixDateTime::now(), .keep_for_reopening = SessionStore::KeepForReopening::No }));
-        EXPECT(!store->has_closed_units());
-        // Simulate process interruption before the traversal completion callback.
-    }
-
-    {
-        auto restarted = TRY_OR_FAIL(SessionStore::create(*database));
-        auto recovered = restarted->recently_closed_units(1);
-        ASSERT(recovered.size() == 1uz);
-        EXPECT_EQ(recovered[0].id, unit_id);
-        // A failed restore releases the reservation back to the current process stack.
-        auto reserved = TRY_OR_FAIL(restarted->reserve_closed_unit(unit_id));
-        ASSERT(reserved.has_value());
-        restarted->cancel_closed_unit_restore(unit_id);
-        EXPECT(restarted->has_closed_units());
-        EXPECT_EQ(restarted->recently_closed_units(1)[0].id, unit_id);
-
-        reserved = TRY_OR_FAIL(restarted->reserve_closed_unit(unit_id));
-        ASSERT(reserved.has_value());
-        auto reopened_tab = TRY_OR_FAIL(restarted->tab_opened({ .window_id = {}, .initial_url = parse_url("about:blank"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::Yes }));
-        Vector<SessionTabId> reopened_tab_ids { reopened_tab };
-        auto stale_url_result = restarted->complete_closed_unit_restore(unit_id, reopened_tab_ids);
-        EXPECT(stale_url_result.is_error());
-        EXPECT(!restarted->has_closed_units());
-        restarted->update_tab_state({ .tab_id = reopened_tab, .history = make_snapshot({ "https://stale-reservation.example/"sv }), .url = parse_url("https://newest-reservation.example/"sv) });
-        auto stale_history_result = restarted->complete_closed_unit_restore(unit_id, reopened_tab_ids);
-        EXPECT(stale_history_result.is_error());
-        restarted->update_tab_state({ .tab_id = reopened_tab, .history = make_snapshot({ "https://newest-reservation.example/"sv }), .url = parse_url("https://newest-reservation.example/"sv) });
-        TRY_OR_FAIL(restarted->complete_closed_unit_restore(unit_id, reopened_tab_ids));
-        TRY_OR_FAIL(restarted->tab_closed({ .tab_id = reopened_tab, .closed_at = UnixDateTime::now(), .keep_for_reopening = SessionStore::KeepForReopening::No }));
-        EXPECT(!restarted->has_closed_units());
-    }
-
-    auto after_success = TRY_OR_FAIL(SessionStore::create(*database));
-    EXPECT(!after_success->has_closed_units());
-    EXPECT(after_success->recently_closed_units(1).is_empty());
 }
 
 TEST_CASE(crashed_pending_close_recovers_a_contiguous_window)
@@ -2106,7 +2022,7 @@ TEST_CASE(a_second_unclean_exit_in_a_row_stops_launch_restore)
     EXPECT_EQ(unit->origin, ClosedSessionUnit::Origin::StartupRecovery);
 }
 
-TEST_CASE(unrestored_recovery_windows_keep_their_origin_across_launches)
+TEST_CASE(only_the_last_run_counts_as_leaving_windows_open)
 {
     auto database = create_session_database();
     // Two crashes in a row, each with a window of its own.
@@ -2122,7 +2038,7 @@ TEST_CASE(unrestored_recovery_windows_keep_their_origin_across_launches)
     EXPECT_EQ(units[0].active_url.serialize(), "https://b.example/"sv);
     EXPECT(units[0].from_startup_recovery);
     EXPECT_EQ(units[1].active_url.serialize(), "https://a.example/"sv);
-    EXPECT(units[1].from_startup_recovery);
+    EXPECT(!units[1].from_startup_recovery);
 }
 
 TEST_CASE(a_clean_exit_resumes_launch_restore)
@@ -2147,10 +2063,6 @@ TEST_CASE(a_clean_exit_resumes_launch_restore)
     auto plan = store->take_launch_plan();
     EXPECT_EQ(plan.size(), 1uz);
     EXPECT_EQ(plan[0].window_id, window);
-    auto units = store->recently_closed_units(10);
-    ASSERT(units.size() == 2);
-    EXPECT(units[0].from_startup_recovery);
-    EXPECT(units[1].from_startup_recovery);
 }
 
 TEST_CASE(everything_moves_pinned_tabs_ahead_of_unpinned_ones)
@@ -2454,47 +2366,6 @@ TEST_CASE(retention_keeps_the_newest_closed_units)
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE kind = 2;"_string), 5);
 
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM SessionTabs;"_string), 30);
-}
-
-TEST_CASE(ordinary_closed_window_retention_preserves_all_pending_startup_recovery_windows)
-{
-    auto database = create_session_database();
-    {
-        auto store = TRY_OR_FAIL(SessionStore::create(*database));
-        for (size_t index = 0; index < 7; ++index) {
-            auto window = TRY_OR_FAIL(store->window_opened());
-            auto url = MUST(String::formatted("https://pending{}.example/", index));
-            (void)open_tab(*store, window, url);
-        }
-    }
-
-    {
-        auto store = TRY_OR_FAIL(SessionStore::create(*database));
-        EXPECT(store->take_launch_plan().is_empty());
-        EXPECT_EQ(store->recently_closed_units(20).size(), 7uz);
-        for (size_t index = 0; index < 6; ++index) {
-            auto window = TRY_OR_FAIL(store->window_opened());
-            auto url = MUST(String::formatted("https://ordinary{}.example/", index));
-            (void)open_tab(*store, window, url);
-            TRY_OR_FAIL(store->window_closing({ .window_id = window, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
-        }
-        EXPECT_EQ(store->recently_closed_units(20).size(), 12uz);
-        store->mark_clean_exit();
-    }
-
-    auto store = TRY_OR_FAIL(SessionStore::create(*database));
-    EXPECT_EQ(store->consecutive_unclean_exits(), 0u);
-    EXPECT(store->take_launch_plan().is_empty());
-    auto units = store->recently_closed_units(20);
-    ASSERT(units.size() == 12);
-    EXPECT_EQ(units[0].active_url.serialize(), "https://ordinary5.example/"sv);
-    EXPECT(!units[4].from_startup_recovery);
-    EXPECT_EQ(units[4].active_url.serialize(), "https://ordinary1.example/"sv);
-    EXPECT(units[5].from_startup_recovery);
-    EXPECT_EQ(units[5].active_url.serialize(), "https://pending6.example/"sv);
-    EXPECT_EQ(units[11].active_url.serialize(), "https://pending0.example/"sv);
-    EXPECT(TRY_OR_FAIL(store->take_closed_unit(units[11].id)).has_value());
-    EXPECT_EQ(store->recently_closed_units(20).size(), 11uz);
 }
 
 TEST_CASE(remove_entries_accessed_since_deletes_closed_units)

@@ -5,11 +5,18 @@
  */
 
 #include <LibCore/EventLoop.h>
+#include <LibCore/System.h>
+#include <LibIPC/File.h>
 #include <LibIPC/Transport.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibTest/TestCase.h>
+#include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
+
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#endif
 
 namespace {
 
@@ -28,6 +35,30 @@ static ConnectedClient connect_client(int client_id)
     return { move(client), move(pair.remote_handle) };
 }
 
+#if defined(AK_OS_WINDOWS)
+static IPC::File response_pipe_holding(StringView body)
+{
+    auto ends = MUST(Core::System::unnamed_pipe(Core::System::PipeDirection::OneWay, 4 * KiB));
+    OVERLAPPED overlapped {};
+    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    VERIFY(overlapped.hEvent);
+    VERIFY(WriteFile(ends[1].native(), body.characters_without_null_termination(), static_cast<DWORD>(body.length()), nullptr, &overlapped) || GetLastError() == ERROR_IO_PENDING);
+    DWORD written = 0;
+    VERIFY(GetOverlappedResult(ends[1].native(), &overlapped, &written, TRUE));
+    VERIFY(written == body.length());
+    CloseHandle(overlapped.hEvent);
+    return IPC::File::adopt_handle(move(ends[0]));
+}
+#else
+static IPC::File response_pipe_holding(StringView body)
+{
+    auto body_sockets = MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0));
+    MUST(Core::System::set_socket_blocking(body_sockets[0].native(), false));
+    MUST(Core::System::send(body_sockets[1].native(), body.bytes(), MSG_NOSIGNAL));
+    return IPC::File::adopt_socket(move(body_sockets[0]));
+}
+#endif
+
 static NonnullRefPtr<Requests::Request> start_request(Requests::RequestClient& client)
 {
     auto url = URL::Parser::basic_parse("https://example.com/"sv);
@@ -37,36 +68,69 @@ static NonnullRefPtr<Requests::Request> start_request(Requests::RequestClient& c
     return request.release_nonnull();
 }
 
-TEST_CASE(requests_of_two_clients_with_the_same_id_have_different_transport_epochs)
+TEST_CASE(known_hsts_host_lookups_answer_that_the_host_is_known_after_request_server_dies)
 {
     Core::EventLoop event_loop;
 
-    // RequestServer can give a replacement client the id of the client it replaces.
-    auto first = connect_client(1);
-    auto replacement = connect_client(1);
-    auto other = connect_client(2);
+    auto connected = connect_client(1);
+    Vector<StringView> events;
+    connected.client->on_request_server_died = [&] { events.append("died"sv); };
+    connected.client->look_up_known_hsts_host("example.com"_string, [&](bool is_known) {
+        events.append(is_known ? "known"sv : "not known"sv);
+    });
 
-    auto first_request = start_request(*first.client);
-    auto replacement_request = start_request(*replacement.client);
-    EXPECT_EQ(first_request->id(), replacement_request->id());
+    (void)MUST(connected.request_server.create_transport());
 
-    EXPECT_EQ(first_request->transport_epoch(), first.client->transport_epoch());
-    EXPECT_EQ(replacement_request->transport_epoch(), replacement.client->transport_epoch());
-    EXPECT_NE(first.client->transport_epoch(), replacement.client->transport_epoch());
-    EXPECT_NE(other.client->transport_epoch(), first.client->transport_epoch());
-    EXPECT_NE(other.client->transport_epoch(), replacement.client->transport_epoch());
+    event_loop.spin_until([&] { return events.size() == 2; });
+    EXPECT_EQ(events, (Vector<StringView> { "died"sv, "known"sv }));
 }
 
-TEST_CASE(a_request_keeps_its_transport_epoch_once_its_client_is_gone)
+TEST_CASE(known_hsts_host_lookups_made_after_request_server_dies_answer_that_the_host_is_known)
 {
     Core::EventLoop event_loop;
 
-    RefPtr<Requests::Request> request;
-    u64 epoch = 0;
-    {
+    auto connected = connect_client(1);
+    Vector<StringView> events;
+    connected.client->on_request_server_died = [&] { events.append("died"sv); };
+
+    (void)MUST(connected.request_server.create_transport());
+    event_loop.spin_until([&] { return events.size() == 1; });
+
+    connected.client->look_up_known_hsts_host("example.com"_string, [&](bool is_known) {
+        events.append(is_known ? "known"sv : "not known"sv);
+    });
+
+    event_loop.spin_until([&] { return events.size() == 2; });
+    EXPECT_EQ(events, (Vector<StringView> { "died"sv, "known"sv }));
+}
+
+// LeakSanitizer reports what a joined thread allocated to read a response body and did not free.
+TEST_CASE(a_thread_that_read_a_response_body_can_exit)
+{
+    IGNORE_USE_IN_ESCAPING_LAMBDA ByteString received_body;
+    auto thread = Threading::Thread::construct("ResponseReader"sv, [&received_body] {
+        Core::EventLoop event_loop;
+
         auto connected = connect_client(1);
-        epoch = connected.client->transport_epoch();
-        request = start_request(*connected.client);
-    }
-    EXPECT_EQ(request->transport_epoch(), epoch);
+        auto request_server = MUST(connected.request_server.create_transport());
+        auto request = start_request(*connected.client);
+        bool finished = false;
+        request->set_buffered_request_finished_callback([&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const&, NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String>, Requests::CacheState, Core::ImmutableBytes payload) {
+            received_body = ByteString { payload.bytes() };
+            finished = true;
+        });
+
+        auto body = "body"sv;
+        auto send = [&](IPC::MessageBuffer message) { MUST(message.transfer_message(*request_server)); };
+        send(MUST(Messages::RequestClient::RequestStarted::static_encode(request->id(), response_pipe_holding(body))));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {})));
+        send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), body.length(), Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
+
+        event_loop.spin_until([&] { return finished; });
+        return static_cast<intptr_t>(0);
+    });
+    thread->start();
+    MUST(thread->join());
+
+    EXPECT_EQ(received_body, "body"sv);
 }

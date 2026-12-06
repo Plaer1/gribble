@@ -41,7 +41,6 @@ fn is_close_sentinel(value: Value) -> bool {
 
 // https://streams.spec.whatwg.org/#writablestreamdefaultcontroller
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct WritableStreamDefaultController {
     // https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-abortalgorithm
     abort_algorithm: GcRefCell<Option<AbortAlgorithm>>,
@@ -216,7 +215,7 @@ pub(crate) fn set_up_writable_stream_default_controller(
     writable_stream_update_backpressure(cx, stream, backpressure);
 
     // 15. Let startResult be the result of performing startAlgorithm. (This may throw an exception.)
-    let start_result = start_algorithm.run()?;
+    let start_result = start_algorithm.run(cx.vm())?;
 
     // 16. Let startPromise be a promise resolved with startResult.
     let start_promise = create_resolved_promise(vm, cx.realm(), start_result);

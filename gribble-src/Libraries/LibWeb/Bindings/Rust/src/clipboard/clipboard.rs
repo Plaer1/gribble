@@ -48,12 +48,12 @@ unsafe extern "C" {
         on_representation: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, u8>),
     ) -> bool;
 
-    /// Calls the steps with the VM, the request and the system clipboard data, a Vector<SystemClipboardItem>, once the UI
+    /// Calls the steps with the request and the system clipboard data, a Vector<SystemClipboardItem>, once the UI
     /// process hands it over.
     fn web_clipboard_request_system_clipboard_data(
         window: *mut c_void,
         request: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void),
+        steps: unsafe extern "C" fn(*mut c_void, *const c_void),
     );
 
     fn web_clipboard_for_each_system_clipboard_item(
@@ -72,7 +72,6 @@ unsafe extern "C" {
 
 // https://w3c.github.io/clipboard-apis/#system-clipboard-representation
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct SystemClipboardRepresentation {
     #[gc(untraced)]
     pub(crate) name: String,
@@ -82,7 +81,6 @@ pub(crate) struct SystemClipboardRepresentation {
 
 // https://w3c.github.io/clipboard-apis/#system-clipboard-item
 #[derive(Clone, Default, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct SystemClipboardItem {
     pub(crate) system_clipboard_representations: Vec<SystemClipboardRepresentation>,
 }
@@ -258,7 +256,7 @@ fn write_blobs_and_option_to_clipboard(window: &CppWindow, items: &[AnyBlob], pr
 enum ClipboardReadPermission {
     Denied,
     Granted,
-    GrantedForOwnOriginData,
+    AskThroughPasteElement,
 }
 
 fn relevant_window(realm: Gc<Realm>) -> CppWindow {
@@ -290,9 +288,10 @@ fn check_clipboard_read_permission(realm: Gc<Realm>, is_running_from_paste: bool
             return ClipboardReadPermission::Granted;
         }
 
-        // AD-HOC: Reading back data that the reader's own origin wrote to the clipboard tells it nothing new, so allow
-        //         that without a "Paste" element.
-        return ClipboardReadPermission::GrantedForOwnOriginData;
+        // AD-HOC: The user interacts with the user agent's "Paste" element only after the script that reads has returned:
+        //         The Hub has the browser show it, and hands over the system clipboard data once the user presses it.
+        //         Data that the reader's own origin wrote, which tells it nothing new, it hands over without one.
+        return ClipboardReadPermission::AskThroughPasteElement;
     }
 
     // 3. Otherwise, return false.
@@ -338,13 +337,11 @@ const WRITING_IS_NOT_ALLOWED: &str = "Clipboard writing is only allowed through 
 
 /// The dictionary ClipboardUnsanitizedFormats of Clipboard/Clipboard.idl.
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ClipboardUnsanitizedFormats {
     pub(crate) unsanitized: Option<Vec<Utf16String>>,
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct ReadRequest {
     realm: Gc<Realm>,
     promise: WebIdlPromise,
@@ -358,7 +355,6 @@ impl EmbedderValue for ReadRequest {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct ReadTextRequest {
     realm: Gc<Realm>,
     promise: WebIdlPromise,
@@ -371,14 +367,12 @@ impl EmbedderValue for ReadTextRequest {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct ReadItem {
     item: Ref<ClipboardItem>,
     originating: Option<SystemClipboardItem>,
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct ReadItems {
     request: Gc<EmbedderCell<ReadRequest>>,
     snapshot_change_count: usize,
@@ -392,7 +386,6 @@ impl EmbedderValue for ReadItems {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct WriteData {
     realm: Gc<Realm>,
     promise: WebIdlPromise,
@@ -406,7 +399,6 @@ impl EmbedderValue for WriteData {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct ItemList {
     realm: Gc<Realm>,
     promise: WebIdlPromise,
@@ -421,7 +413,6 @@ impl EmbedderValue for ItemList {
 
 // https://w3c.github.io/clipboard-apis/#clipboard
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Clipboard {
     event_target: CppEventTarget,
     realm: Gc<Realm>,
@@ -507,8 +498,8 @@ impl Clipboard {
                 return;
             }
 
-            // AD-HOC: For any other read, the UI process hands over the system clipboard data only if all of it is data that
-            //         the reading document's origin wrote.
+            // AD-HOC: For any other read, the Hub hands over the system clipboard data once the user presses its "Paste"
+            //         element, or at once if all of it is data that the reading document's origin wrote.
             request_system_clipboard_data(request.realm, request, read_with_requested_data);
         });
         Ok(())
@@ -550,8 +541,8 @@ impl Clipboard {
                 return;
             }
 
-            // AD-HOC: For any other read, the UI process hands over the system clipboard data only if all of it is data that
-            //         the reading document's origin wrote.
+            // AD-HOC: For any other read, the Hub hands over the system clipboard data once the user presses its "Paste"
+            //         element, or at once if all of it is data that the reading document's origin wrote.
             request_system_clipboard_data(request.realm, request, read_text_with_requested_data);
         });
         Ok(())
@@ -667,7 +658,7 @@ impl Clipboard {
 fn request_system_clipboard_data<T: EmbedderValue>(
     realm: Gc<Realm>,
     request: Gc<EmbedderCell<T>>,
-    steps: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void),
+    steps: unsafe extern "C" fn(*mut c_void, *const c_void),
 ) {
     let window = relevant_window(realm);
     // SAFETY: The Window and the request are live.
@@ -676,9 +667,8 @@ fn request_system_clipboard_data<T: EmbedderValue>(
 
 /// # Safety
 ///
-/// The pointers must be the live VM, a live request of the type and a live Vector<SystemClipboardItem>.
+/// The pointers must be a live request of the type and a live Vector<SystemClipboardItem>.
 unsafe fn requested_data_arguments<'a, T: EmbedderValue>(
-    vm: *mut c_void,
     request: *mut c_void,
     system_clipboard_data: *const c_void,
 ) -> (&'a Vm, Gc<EmbedderCell<T>>, Vec<SystemClipboardItem>) {
@@ -692,16 +682,16 @@ unsafe fn requested_data_arguments<'a, T: EmbedderValue>(
             on_system_clipboard_representation,
         );
         (
-            &*vm.cast::<Vm>(),
+            crate::bindings::cpp_cell::vm_of_cell(request),
             Gc::from_non_null(NonNull::new(request.cast()).expect("LibWeb passes the request")),
             data,
         )
     }
 }
 
-unsafe extern "C" fn read_with_requested_data(vm: *mut c_void, request: *mut c_void, data: *const c_void) {
-    // SAFETY: LibWeb passes the VM, the request that read() made and the data.
-    let (vm, request, data) = unsafe { requested_data_arguments::<ReadRequest>(vm, request, data) };
+unsafe extern "C" fn read_with_requested_data(request: *mut c_void, data: *const c_void) {
+    // SAFETY: LibWeb passes the request that read() made and the data.
+    let (vm, request, data) = unsafe { requested_data_arguments::<ReadRequest>(request, data) };
     if data.is_empty() {
         queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED);
         return;
@@ -709,9 +699,9 @@ unsafe extern "C" fn read_with_requested_data(vm: *mut c_void, request: *mut c_v
     read_steps_with_data(vm, request, data);
 }
 
-unsafe extern "C" fn read_text_with_requested_data(vm: *mut c_void, request: *mut c_void, data: *const c_void) {
-    // SAFETY: LibWeb passes the VM, the request that readText() made and the data.
-    let (vm, request, data) = unsafe { requested_data_arguments::<ReadTextRequest>(vm, request, data) };
+unsafe extern "C" fn read_text_with_requested_data(request: *mut c_void, data: *const c_void) {
+    // SAFETY: LibWeb passes the request that readText() made and the data.
+    let (vm, request, data) = unsafe { requested_data_arguments::<ReadTextRequest>(request, data) };
     if data.is_empty() {
         queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED);
         return;

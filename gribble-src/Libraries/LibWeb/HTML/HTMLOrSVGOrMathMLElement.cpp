@@ -5,7 +5,6 @@
  */
 
 #include <AK/NeverDestroyed.h>
-#include <LibWeb/ContentSecurityPolicy/PolicyList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementRareData.h>
 #include <LibWeb/HTML/Focus.h>
@@ -13,10 +12,11 @@
 #include <LibWeb/HTML/HTMLOrSVGOrMathMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/MathML/MathMLElement.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/SVG/SVGElement.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 
 namespace Web::HTML {
@@ -78,7 +78,7 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::set_nonce(Utf16View nonce)
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
 template<typename ElementBase>
-void HTMLOrSVGOrMathMLElement<ElementBase>::focus(Bindings::FocusOptions const& options)
+void HTMLOrSVGOrMathMLElement<ElementBase>::focus(FocusOptions const& options)
 {
     auto& element = *static_cast<ElementBase*>(this);
 
@@ -169,8 +169,12 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 
     // 2. If CSP list contains a header-delivered Content Security Policy, and element has a
     //    nonce content attribute whose value is not the empty string, then:
-    // OPTIMIZATION: Most elements have no nonce attribute, which is cheaper to rule out than to find the CSP list.
-    if (element.has_attribute(HTML::AttributeNames::nonce) && element.document().policy_container()->csp_list.contains_header_delivered_policy()) {
+    // OPTIMIZATION: Most elements have no nonce attribute, which is cheaper to rule out than to find the CSP list. The
+    //               subtree attribute name filter rules it out for most elements without a lookup.
+    // NB: The bit of a name comes from the hash of its code units, so it is worked out once.
+    static u64 const s_nonce_name_filter_bit = DOM::Element::name_filter_bit(HTML::AttributeNames::nonce);
+    auto might_have_nonce = (element.subtree_name_filter() & s_nonce_name_filter_bit) != 0;
+    if (might_have_nonce && element.has_attribute(HTML::AttributeNames::nonce) && element.document().policy_container()->csp_list.contains_header_delivered_policy()) {
         // 2.1. Let nonce be element's [[CryptographicNonce]].
         auto nonce = this->nonce();
 
@@ -183,7 +187,8 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 
     // https://html.spec.whatwg.org/multipage/interaction.html#the-autofocus-attribute
     // OPTIMIZATION: The subtree attribute name filter rules out the attribute for most elements without a lookup.
-    auto might_have_autofocus = (element.subtree_name_filter() & DOM::Element::name_filter_bit(HTML::AttributeNames::autofocus)) != 0;
+    static u64 const s_autofocus_name_filter_bit = DOM::Element::name_filter_bit(HTML::AttributeNames::autofocus);
+    auto might_have_autofocus = (element.subtree_name_filter() & s_autofocus_name_filter_bit) != 0;
     if (might_have_autofocus && element.has_attribute(HTML::AttributeNames::autofocus)) {
         // When an element with the autofocus attribute specified is inserted into a document, run the following steps:
 

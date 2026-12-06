@@ -6,7 +6,6 @@
 
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
-#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/ApplicationWebUI.h>
@@ -48,14 +47,8 @@ void ApplicationWebUI::register_interfaces()
 {
     m_id = s_next_id++;
     web_uis().set(m_id, this);
-    if (callbacks().on_open) {
-        Optional<u64> owner_view_id;
-        if (has_client()) {
-            if (auto* page = client().page(page_id()))
-                owner_view_id = page->view().view_id();
-        }
-        callbacks().on_open(m_id, host(), client().is_private(), owner_view_id);
-    }
+    if (callbacks().on_open)
+        callbacks().on_open(m_id, host(), client().is_private());
 }
 
 void ApplicationWebUI::received_message(String name, JsonValue data)

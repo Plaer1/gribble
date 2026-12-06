@@ -9,6 +9,7 @@
 #include <AK/Error.h>
 #include <AK/Optional.h>
 #include <AK/Time.h>
+#include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibMediaClient/Client.h>
@@ -19,7 +20,6 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/WebContentClient.h>
-#include <LibUserCSSCompilerClient/Client.h>
 #include <RequestServer/SiteBinding.h>
 
 namespace WebView {
@@ -52,8 +52,11 @@ WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content
 
 WEBVIEW_API ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id, IsPrivate);
 WEBVIEW_API ErrorOr<NonnullRefPtr<AudioServerControlClient>> launch_audio_server_process(u64 owner_child_id, IsPrivate);
-WEBVIEW_API ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate, Optional<Gfx::GpuDeviceIdentity> const&);
+WEBVIEW_API ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate, Optional<Gfx::GpuDeviceIdentity> const&, Optional<Gfx::DrmRenderNode>);
 WEBVIEW_API void shut_down_video_decoder_servers();
+// A server that crashed or was ended by anything but the Browser counts towards keeping new VideoDecoderServers from
+// launching for a while, as one found stuck does.
+WEBVIEW_API void video_decoder_server_exited(u64 child_id, bool was_lost);
 // The features are the Compositor's own, in the text form of PlatformFeatures::ProcessFeatures.
 WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(ByteString const& platform_features);
 // Serves the given site's partitions, or all partitions if site is empty.
@@ -63,7 +66,6 @@ WEBVIEW_API void apply_dns_settings(Requests::RequestControlClient&);
 // Launches an ImageDecoder, which is listed with the given site, or with the given process if it serves no site.
 WEBVIEW_API ErrorOr<NonnullRefPtr<ImageDecoderControlClient>> launch_image_decoder_process(u64 owner_child_id, IsPrivate, Optional<Utf16String> const& site);
 
-WEBVIEW_API ErrorOr<NonnullRefPtr<UserCSSCompiler::Client>> launch_user_css_compiler_process(UserCSSCompiler::CompilerKind = UserCSSCompiler::CompilerKind::Less);
 // Launches a WebRTCClient that serves the given renderer alone, which talks to it over the returned handle, and ends any
 // helper the renderer had before. The helper exits once that renderer's end of the transport is gone.
 WEBVIEW_API ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient&);
@@ -85,6 +87,12 @@ WEBVIEW_API ErrorOr<void> ensure_audio_server_is_running(RefPtr<AudioServerContr
 // Connects a new client to a running AudioServer as a member of the given tab's mix, or fails without launching
 // another, so that whoever launched the server can tell its replacement what it needs to know first.
 WEBVIEW_API ErrorOr<IPC::TransportHandle> connect_new_audio_server_client(AudioServerControlClient& controller, u64 audio_tab_id);
+// Launches the CameraServer for a renderer if it has none, keeping its controller connection in the given slot. The
+// server is listed with the renderer's process, which the owner child ID names.
+WEBVIEW_API ErrorOr<void> ensure_camera_server_is_running(RefPtr<CameraServerControlClient>& controller, u64 owner_child_id, IsPrivate);
+// Connects a new client to a running CameraServer as a member of the given tab, or fails without launching another, so
+// that whoever launched the server can tell its replacement what it needs to know first.
+WEBVIEW_API ErrorOr<IPC::TransportHandle> connect_new_camera_server_client(CameraServerControlClient& controller, u64 tab_id);
 // Launches the MediaServer for a renderer if it has none, keeping its controller connection in the given slot, and
 // connects a new client to it. The server gets its AudioServer connection through connect_audio_server, and its
 // VideoDecoderServer from the Browser, which launches one for it on request. Both servers it launches are listed with

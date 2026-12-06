@@ -26,7 +26,6 @@ use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, T
 use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm};
-use crate::streams::cpp::{CppPromiseAlgorithm, CppPromiseAlgorithmWithArgument};
 use crate::streams::cross_realm_transform::{
     create_entangled_ports, deserialize_message_port, serialize_message_port, set_up_cross_realm_transform_readable,
     set_up_cross_realm_transform_writable,
@@ -56,7 +55,7 @@ use crate::streams::readable_stream_pipe_to::readable_stream_pipe_to;
 use crate::streams::readable_stream_tee::readable_stream_tee;
 use crate::streams::transform_stream::TransformStream;
 use crate::streams::underlying_source::{ReadableStreamController, ReadableStreamType, UnderlyingSource};
-use crate::streams::writable_stream::{WritableStream, is_writable_stream_locked};
+use crate::streams::writable_stream::{AnyWritableStream, WritableStream, is_writable_stream_locked};
 
 unsafe extern "C" {
     /// Tells Page::RenderingStats that the stream, a ReadableStream, no longer holds rendering back.
@@ -85,7 +84,7 @@ pub(crate) struct ReadableStreamGetReaderOptions {
 /// The dictionary ReadableWritablePair of Streams/ReadableStream.idl, whose members the bindings convert.
 pub(crate) struct ReadableWritablePair {
     pub(crate) readable: Ref<ReadableStream>,
-    pub(crate) writable: Ref<WritableStream>,
+    pub(crate) writable: AnyWritableStream,
 }
 
 /// The dictionary StreamPipeOptions of Streams/ReadableStream.idl, whose members the bindings convert.
@@ -103,7 +102,6 @@ pub(crate) struct ReadableStreamIteratorOptions {
 
 /// https://streams.spec.whatwg.org/#typedefdef-readablestreamreader
 #[derive(Clone, Copy, PartialEq, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum ReadableStreamReader {
     ReadableStreamDefaultReader(Ref<ReadableStreamDefaultReader>),
     ReadableStreamBYOBReader(Ref<ReadableStreamBYOBReader>),
@@ -121,7 +119,6 @@ impl ReadableStreamReader {
 
 // https://streams.spec.whatwg.org/#readablestream
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ReadableStream {
     /// The realm of the stream, which its promises and the results of its operations are created in.
     realm: Cell<Gc<Realm>>,
@@ -342,7 +339,8 @@ impl ReadableStream {
         }
 
         // 2. If ! IsWritableStreamLocked(transform["writable"]) is true, throw a TypeError exception.
-        if is_writable_stream_locked(transform.writable) {
+        let writable = transform.writable.stream();
+        if is_writable_stream_locked(writable) {
             return Err(Exception::type_error(
                 "Failed to execute 'pipeThrough' on 'ReadableStream': parameter 1's 'writable' is locked",
             ));
@@ -356,7 +354,7 @@ impl ReadableStream {
         let promise = readable_stream_pipe_to(
             cx,
             *this,
-            transform.writable,
+            writable,
             options.prevent_close,
             options.prevent_abort,
             options.prevent_cancel,
@@ -374,10 +372,11 @@ impl ReadableStream {
     pub(crate) fn pipe_to(
         this: &Ref<Self>,
         cx: &mut CallContext,
-        destination: Ref<WritableStream>,
+        destination: AnyWritableStream,
         options: StreamPipeOptions,
     ) -> WebIdlResult<WebIdlPromise> {
         let cx = &this.context(cx.vm());
+        let destination = destination.stream();
 
         // 1. If ! IsReadableStreamLocked(this) is true, return a promise rejected with a TypeError exception.
         if is_readable_stream_locked(*this) {
@@ -446,7 +445,6 @@ impl ReadableStream {
 
 /// The state of an asynchronous iterator of a ReadableStream, https://streams.spec.whatwg.org/#rs-asynciterator
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ReadableStreamAsyncIteratorState {
     reader: Ref<ReadableStreamDefaultReader>,
     #[gc(untraced)]
@@ -575,7 +573,7 @@ impl Transferable for ReadableStream {
             let (port1, port2) = create_entangled_ports(cx);
 
             // 5. Let writable be a new WritableStream in the current Realm.
-            let writable = allocate(cx.vm(), |defer_gc| WritableStream::new(defer_gc, cx.realm()));
+            let writable = WritableStream::allocate(cx.vm(), cx.realm());
 
             // 6. Perform ! SetUpCrossRealmTransformWritable(writable, port1).
             set_up_cross_realm_transform_writable(cx, writable, port1);
@@ -615,8 +613,8 @@ impl ReadableStream {
     pub(crate) fn set_up_with_byte_reading_support(
         stream: Ref<Self>,
         cx: &CallContext,
-        pull_algorithm: Option<CppPromiseAlgorithm>,
-        cancel_algorithm: Option<CppPromiseAlgorithmWithArgument>,
+        pull_algorithm_wrapper: PullAlgorithm,
+        cancel_algorithm_wrapper: CancelAlgorithm,
         high_water_mark: f64,
     ) {
         stream.set_realm(cx.realm());
@@ -625,10 +623,9 @@ impl ReadableStream {
         let start_algorithm = StartAlgorithm::ReturnsUndefined;
 
         // 2. Let pullAlgorithmWrapper be an algorithm that runs these steps:
-        let pull_algorithm_wrapper = PullAlgorithm::WithByteReadingSupport(pull_algorithm);
-
         // 3. Let cancelAlgorithmWrapper be an algorithm that runs these steps:
-        let cancel_algorithm_wrapper = CancelAlgorithm::Wrapper(cancel_algorithm);
+        // NB: The caller gives pullAlgorithmWrapper and cancelAlgorithmWrapper, which for the algorithms of C++ are
+        //     PullAlgorithm::WithByteReadingSupport and CancelAlgorithm::ReturnsResolvedUndefined.
 
         // 4. Perform ! InitializeReadableStream(stream).
         // 5. Let controller be a new ReadableByteStreamController.

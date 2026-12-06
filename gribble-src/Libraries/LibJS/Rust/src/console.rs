@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_runtime_macros::Trace;
 
 use crate::console_log_level::ConsoleLogLevel;
 use crate::gc::class::{GcCell, define_cell};
@@ -24,11 +23,13 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call, length_of_array_like};
 use crate::runtime::array::Array;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
-use crate::runtime::error_data::ErrorData;
+use crate::runtime::error_data::{ErrorData, ErrorDataCell};
 use crate::runtime::object::ShouldThrowExceptions;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::print::{PrintContext, print};
 use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
+use crate::source_code::SourceCode;
+use crate::source_range::{Position, SourceRange};
 use crate::utf16::{Utf16View, concatenate, to_utf16_fly_string, utf16_from_wtf8};
 
 pub type LogLevel = ConsoleLogLevel;
@@ -60,7 +61,7 @@ pub enum PrinterArguments<'vm> {
 
 // https://console.spec.whatwg.org
 #[repr(C)]
-#[derive(Trace)]
+#[derive(libgc_api::Trace)]
 pub struct Console {
     header: CellHeader,
     realm: Gc<Realm>,
@@ -314,8 +315,8 @@ impl Console {
 
             // 5. If `finalRows` is not empty, then:
             if !final_rows.is_empty() {
-                let table_rows = Array::create_from(vm, self.realm, &final_rows.to_vec());
-                let table_cols = Array::create_from(vm, self.realm, &final_columns.to_vec());
+                let table_rows = Array::create_from_list(vm, self.realm, &final_rows);
+                let table_cols = Array::create_from_list(vm, self.realm, &final_columns);
 
                 // 5.1. Let `finalData` to be a new map:
                 let final_data = Object::create(vm, self.realm, None);
@@ -704,7 +705,7 @@ impl Console {
         arguments
     }
 
-    /// Writes what a host's debug output shows of a message, with dbgln(), which writes to the standard error.
+    /// Writes what a host's debug output shows of a message to the standard error, as dbgln() does.
     pub fn output_debug_message(&self, log_level: LogLevel, output: Utf16View<'_>) {
         let prefix = match log_level {
             LogLevel::Debug => "\x1b[32;1m(js debug)\x1b[0m",
@@ -714,7 +715,7 @@ impl Console {
             LogLevel::Warn => "\x1b[32;1m(js warn)\x1b[0m",
             _ => "\x1b[32;1m(js)\x1b[0m",
         };
-        eprintln!("{prefix} {}", crate::terminal::escape_for_terminal(&output.to_utf8()));
+        ak::warnln!("{prefix} {}", crate::terminal::escape_for_terminal(&output.to_utf8()));
     }
 
     pub fn report_exception(
@@ -727,6 +728,33 @@ impl Console {
         if let Some(client) = self.client.get() {
             client.report_exception(name, message, error_data, in_promise);
         }
+    }
+
+    /// Reports an exception whose source location came from elsewhere, such as another agent. The location becomes its
+    /// console stack frame.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each part of the location is passed on its own"
+    )]
+    pub fn report_exception_with_location(
+        &self,
+        vm: &Vm,
+        name: Utf16View<'_>,
+        message: Utf16View<'_>,
+        filename: Utf16View<'_>,
+        line: u32,
+        column: u32,
+        in_promise: bool,
+    ) {
+        // Error data has to be in a cell, since error_data_into_abi finds its class through its block.
+        let error_data = ErrorDataCell::from_source_range(
+            vm,
+            SourceRange {
+                code: SourceCode::create(filename.to_utf16_string(), Utf16String::default()),
+                start: Position { line, column },
+            },
+        );
+        self.report_exception(name, message, error_data.error_data(), in_promise);
     }
 
     fn value_vector_to_string(&self, vm: &Vm, values: &MarkedVec<'_, Value>) -> ThrowCompletionOr<Utf16String> {
@@ -1004,7 +1032,7 @@ pub struct ConsoleClientMethods {
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(libgc_api::Trace)]
 pub struct ConsoleClient {
     header: CellHeader,
     #[gc(untraced)]
@@ -1185,12 +1213,11 @@ impl ConsoleClient {
         // 4. If specifier is %o, optionally let converted be current with optimally useful formatting applied.
         else if specifier == b'o' {
             // FIXME: "Optimally-useful formatting"
-            converted = Some(current);
+            converted = Some(self.generically_format_value(vm, current)?);
         }
         // 5. If specifier is %O, optionally let converted be current with generic JavaScript object formatting applied.
         else if specifier == b'O' {
-            // TODO: "generic JavaScript object formatting"
-            converted = Some(current);
+            converted = Some(self.generically_format_value(vm, current)?);
         }
         // 6. TODO: process %c
         else {
@@ -1227,6 +1254,13 @@ impl ConsoleClient {
 
         // 8. Return Formatter(result).
         self.formatter(vm, &result)
+    }
+
+    fn generically_format_value(&self, vm: &Vm, value: Value) -> ThrowCompletionOr<Value> {
+        let values = MarkedVec::new(vm);
+        values.push(value);
+        let formatted = self.generically_format_values(vm, &values)?;
+        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
     }
 
     pub fn generically_format_values(&self, vm: &Vm, values: &MarkedVec<'_, Value>) -> ThrowCompletionOr<Utf16String> {

@@ -41,6 +41,7 @@ class WEBVIEW_API SettingsUI final
 
 public:
     void default_browser_status_changed(Badge<Application>) { broadcast_settings_change(); }
+    void platform_passkeys_did_change(Badge<AuthenticatorManager>);
 
 private:
     virtual void register_interfaces() override;
@@ -51,10 +52,8 @@ private:
     virtual void appearance_changed() override { broadcast_settings_change(); }
     virtual void content_settings_changed() override { broadcast_settings_change(); }
     virtual void tab_settings_changed() override { broadcast_settings_change(); }
-    virtual void gesture_settings_changed() override { broadcast_settings_change(); }
-    virtual void mouse_settings_changed() override { broadcast_settings_change(); }
     virtual void browsing_behavior_changed() override { broadcast_settings_change(); }
-    virtual void search_engine_settings_changed() override { load_available_engines(); broadcast_settings_change(); }
+    virtual void search_engine_settings_changed() override { broadcast_settings_change(); }
     virtual void autoplay_settings_changed() override { broadcast_settings_change(); }
     virtual void global_privacy_control_changed() override { broadcast_settings_change(); }
     virtual void crash_report_sending_changed() override { broadcast_settings_change(); }
@@ -64,6 +63,7 @@ private:
     virtual void permission_settings_changed(Web::Permissions::PermissionName) override { broadcast_settings_change(); }
     virtual void background_networking_settings_changed() override { broadcast_settings_change(); }
     virtual void content_blocker_settings_changed() override { broadcast_settings_change(); }
+    virtual void save_failure_changed() override { broadcast_settings_change(); }
 
     void load_features();
 
@@ -79,20 +79,8 @@ private:
     void set_languages(JsonValue const&);
     void set_appearance(JsonValue const&);
     void set_content_settings(JsonValue const&);
-    void set_force_dark_options(JsonValue const&);
-    void reset_force_dark_options(JsonValue const&);
-    void set_force_dark_local_fixes(JsonValue const&);
-    void import_force_dark_settings(JsonValue const&);
-    void apply_force_dark_import(JsonValue const&);
-    void export_force_dark_settings(JsonValue const&);
-    void evaluate_force_dark_site(JsonValue const&);
-    void export_force_dark_stylesheet(JsonValue const&);
-    void update_force_dark_data(JsonValue const&);
-    void reset_force_dark_data(JsonValue const&);
     void reset_host_setting(JsonValue const&);
     void set_tab_settings(JsonValue const&);
-    void set_gesture_settings(JsonValue const&);
-    void set_mouse_settings(JsonValue const&);
     void set_browsing_behavior(JsonValue const&);
     void set_config_variable(JsonValue const&);
 
@@ -100,12 +88,6 @@ private:
     void set_search_engine_settings(JsonValue const&);
     void add_custom_search_engine(JsonValue const&);
     void remove_custom_search_engine(JsonValue const&);
-    void move_custom_search_engine(JsonValue const&);
-    void update_custom_search_engine(JsonValue const&);
-    void update_builtin_search_engine(JsonValue const&);
-    void set_builtin_search_engine_enabled(JsonValue const&);
-    void remove_builtin_search_engine(JsonValue const&);
-    void reset_search_engines(JsonValue const&);
 
     void load_forcibly_enabled_site_settings();
     void set_site_setting_policy(JsonValue const&);
@@ -118,6 +100,11 @@ private:
     void estimate_browsing_data_sizes(JsonValue const&);
     void clear_browsing_data(JsonValue const&);
     void set_global_privacy_control(JsonValue const&);
+    void load_passkeys();
+    void send_passkeys();
+    void remove_passkey(JsonValue const&);
+    // If the page shows the passkeys. They stay hidden until the user asks for them.
+    bool m_shows_passkeys { false };
     void set_crash_report_sending(JsonValue const&);
 
     void set_services_network_access_enabled(JsonValue const&);
@@ -127,20 +114,12 @@ private:
 #endif
     void update_content_blocker_lists(JsonValue const&);
     void set_content_blocker_enabled(JsonValue const&);
-    void set_content_blocker_social_embed_tag(JsonValue const&);
     void set_content_blocker_enabled_for_site(JsonValue const&);
     void set_content_blocker_list_enabled(JsonValue const&);
     void add_custom_content_blocker_subscription(JsonValue const&);
     void remove_content_blocker_list(JsonValue const&);
     void import_local_content_blocker_list(JsonValue const&);
     void set_custom_content_blocker_filters(JsonValue const&);
-    void set_dynamic_content_blocking_rules(JsonValue const&);
-    void load_content_blocking_log(JsonValue const&);
-    void preview_dynamic_rule_from_content_blocking_log(JsonValue const&);
-    void create_dynamic_rule_from_content_blocking_log(JsonValue const&);
-    void revert_temporary_dynamic_rule(JsonValue const&);
-    void set_content_blocking_log_enabled(JsonValue const&);
-    void clear_content_blocking_log(JsonValue const&);
     void report_content_blocker_result(String operation, String message);
 
     void set_dns_settings(JsonValue const&);

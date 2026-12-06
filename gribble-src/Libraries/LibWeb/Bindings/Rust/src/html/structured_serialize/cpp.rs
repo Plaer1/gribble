@@ -9,18 +9,20 @@
 //! bytes over to and the deserializations read the bytes of, C++ platform objects, and the side tables that
 //! SharedArrayBuffers are shared through.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    ArrayBuffer, AsSharedMemory, Gc, Object, RawNativeFunctionResult, Realm, Value, raw_descriptor,
+    ArrayBuffer, AsSharedMemory, Gc, NO_DESCRIPTOR, Object, RawDescriptor, Realm, Throw, Value, Vm, raw_descriptor,
     release_stores_of_lost_messages,
 };
 
-use crate::bindings::{Exception, WebIdlResult};
+use crate::bindings::Exception;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::html::structured_serialize::message_record::SharedMemory;
+use crate::webidl::dom_exception::{self, DOMExceptionFields};
 
 unsafe extern "C" {
     fn web_structured_serialize_set_ipc_record(
@@ -36,14 +38,9 @@ unsafe extern "C" {
         record: *const c_void,
         side_table_index: u32,
     ) -> *mut c_void;
-    fn web_structured_serialize_data_clone_error_from_serialization_error(
-        realm: *mut c_void,
-        message: ak::Span<'_, u8>,
-    ) -> RawNativeFunctionResult;
 
     fn web_structured_serialize_current_settings_object_agent_cluster(agent_cluster: &mut u64) -> bool;
     fn web_structured_serialize_current_settings_object_cross_origin_isolated_capability() -> bool;
-    fn web_structured_serialize_realm_agent_cluster(realm: *mut c_void, agent_cluster: &mut u64) -> bool;
 
     fn web_structured_serialize_cpp_interface_name(object: *mut c_void, interface_name: &mut u16) -> bool;
 
@@ -53,14 +50,14 @@ unsafe extern "C" {
         transfer_list: *const *mut c_void,
         count: usize,
         buffer_index: u32,
-        shared_memory: &mut c_int,
+        shared_memory: &mut RawDescriptor,
         size: &mut usize,
     ) -> *mut c_void;
     fn web_structured_serialize_image_bitmap_pixels_destroy(image_bitmap_pixels: *mut c_void);
 
     fn web_structured_serialize_transfer_record_destroy(record: *mut c_void);
     fn web_structured_serialize_shared_pixels_create(
-        descriptors: *const c_int,
+        descriptors: *const RawDescriptor,
         sizes: *const usize,
         count: usize,
     ) -> *mut c_void;
@@ -78,10 +75,6 @@ fn object_into_abi<T>(object: Gc<T>) -> *mut c_void {
 unsafe fn object_from_abi(object: *mut c_void) -> Option<Gc<Object>> {
     // SAFETY: The caller passes a live object or null.
     NonNull::new(object.cast::<Object>()).map(|object| unsafe { Gc::from_non_null(object) })
-}
-
-fn completion(result: RawNativeFunctionResult) -> WebIdlResult<Value> {
-    Ok(result.into_completion()?)
 }
 
 /// The values of an array of objects, as the C ABI takes them.
@@ -182,7 +175,7 @@ pub(crate) fn gather_image_bitmap_pixels(
     buffer_index: u32,
 ) -> (ImageBitmapSharedPixels, Option<SharedMemory>) {
     let transfer_list = objects_into_abi(transfer_list);
-    let (mut descriptor, mut size) = (0, 0);
+    let (mut descriptor, mut size) = (NO_DESCRIPTOR, 0);
     // SAFETY: The objects are live, and the call writes to the locals.
     let pixels = ImageBitmapSharedPixels(NonNull::new(unsafe {
         web_structured_serialize_gather_image_bitmap_pixels(
@@ -206,18 +199,15 @@ pub(crate) fn gather_image_bitmap_pixels(
 
 /// data_clone_error_from_serialization_error(): the "DataCloneError" DOMException in the realm for a record that does
 /// not hold what deserializing it reads.
-pub(crate) fn data_clone_error_from_serialization_error(realm: Gc<Realm>, message: &str) -> Exception {
-    // SAFETY: The realm is live, and the message is lent for the call.
-    let result = completion(unsafe {
-        web_structured_serialize_data_clone_error_from_serialization_error(
-            realm.as_ptr().cast(),
-            ak::Span::new(message.as_bytes()),
-        )
-    });
-    match result {
-        Err(exception) => exception,
-        Ok(_) => unreachable!("the helper throws"),
-    }
+///
+/// NB: `_reason` tells readers of the caller what is wrong with the record. Scripts see the same message for every
+///     record that is rejected.
+pub(crate) fn data_clone_error_from_serialization_error(realm: Gc<Realm>, _reason: &str) -> Exception {
+    let fields = DOMExceptionFields {
+        name: ak::Utf16String::from_ascii(b"DataCloneError"),
+        message: ak::Utf16String::from_ascii(b"Unable to process structured serialized data"),
+    };
+    Exception::Thrown(Throw::new(Value::from_object(dom_exception::create(realm, &fields))))
 }
 
 /// The agent cluster of the current settings object, if it has one.
@@ -236,10 +226,7 @@ pub(crate) fn current_settings_object_cross_origin_isolated_capability() -> bool
 
 /// The agent cluster of the environment settings object of the realm, if it has one.
 pub(crate) fn realm_agent_cluster(realm: Gc<Realm>) -> Option<u64> {
-    let mut agent_cluster = 0;
-    // SAFETY: The realm is live.
-    unsafe { web_structured_serialize_realm_agent_cluster(realm.as_ptr().cast(), &mut agent_cluster) }
-        .then_some(agent_cluster)
+    settings_object_of_realm(Vm::of_this_thread(), realm).agent_cluster()
 }
 
 /// The primary interface of a C++ implementation object, if the object wraps one.

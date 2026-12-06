@@ -41,16 +41,24 @@ static ReportSubmission::Contents describe_report(CrashReportSubmission::Options
         contents.add_text("failure_reason"sv, "text"sv, failure_reason);
         break;
     }
-    contents.add_text("signal"sv, "text"sv, diagnostics.signal.name);
-    if (diagnostics.signal.number.has_value())
-        contents.add("signal_number"sv, "number"sv, *diagnostics.signal.number);
+    if (diagnostics.exception.name.is_empty() || !diagnostics.signal.name.is_empty()) {
+        contents.add_text("signal"sv, "text"sv, diagnostics.signal.name);
+        if (diagnostics.signal.number.has_value())
+            contents.add("signal_number"sv, "number"sv, *diagnostics.signal.number);
+    }
+    if (!diagnostics.exception.name.is_empty()) {
+        contents.add_text("exception"sv, "text"sv, diagnostics.exception.name);
+        if (diagnostics.exception.code.has_value())
+            contents.add("exception_code"sv, "number"sv, *diagnostics.exception.code);
+    }
     contents.add_text("description"sv, "multiline"sv, options.description);
     contents.add_text("url"sv, "text"sv, options.url);
     contents.add_platform_features(text);
+    contents.add_system_details(text);
 
     auto version = diagnostics.header("Version"sv);
     auto build = diagnostics.header("Build configuration"sv);
-    contents.client_version = version.is_empty() ? ByteString { "Unknown Gribble version"sv } : move(version);
+    contents.client_version = version.is_empty() ? ByteString { "Unknown Ladybird version"sv } : move(version);
     contents.build = build.is_empty() ? ByteString { "Unknown build"sv } : move(build);
     return contents;
 }

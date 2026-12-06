@@ -3,17 +3,20 @@
 <component type="desktop-application">
   <id>org.ladybird.Ladybird</id>
 
-  <name>Gribble</name>
-  <summary>Web browser based on the Ladybird engine</summary>
+  <name>Ladybird</name>
+  <summary>Truly independent web browser</summary>
 
   <developer id="org.ladybird">
-    <name>Gribble</name>
+    <name>Ladybird Browser Initiative</name>
   </developer>
 
-  <url type="homepage">https://github.com/Plaer1/gribble</url>
-  <url type="bugtracker">https://github.com/Plaer1/gribble/issues</url>
-  <url type="vcs-browser">https://github.com/Plaer1/gribble</url>
-  <url type="contribute">https://github.com/Plaer1/gribble</url>
+  <url type="homepage">https://ladybird.org</url>
+  <url type="bugtracker">https://github.com/LadybirdBrowser/ladybird/issues</url>
+  <url type="faq">https://ladybird.org/#faq</url>
+  <url type="donation">https://donorbox.org/ladybird</url>
+  <url type="contact">https://ladybird.org/organization/#initiative</url>
+  <url type="vcs-browser">https://github.com/LadybirdBrowser/ladybird</url>
+  <url type="contribute">https://ladybird.org/#gi</url>
 
   <metadata_license>0BSD</metadata_license>
   <project_license>BSD-2-Clause</project_license>
@@ -21,7 +24,8 @@
 
   <description>
     <p>
-      Gribble is a browser fork based on the Ladybird web engine. Product support and issue reporting are handled in the Gribble repository.
+      Ladybird is a brand-new browser and web engine.
+      Driven by a web standards first approach, Ladybird aims to render the modern web with good performance, stability and security.
     </p>
   </description>
 
@@ -45,8 +49,8 @@
   </releases>
 
   <branding>
-    <color type="primary" scheme_preference="light">#ff6a00</color>
-    <color type="primary" scheme_preference="dark">#ffb000</color>
+    <color type="primary" scheme_preference="light">#9d7cf2</color>
+    <color type="primary" scheme_preference="dark">#8a64e5</color>
   </branding>
 
 </component>

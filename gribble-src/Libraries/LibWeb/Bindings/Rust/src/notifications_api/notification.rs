@@ -18,7 +18,7 @@ use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{UsvString, enumeration_value_to_js};
+use crate::bindings::conversions::{EnumerationValue, UsvString, enumeration_value_to_js};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, relevant_settings_object,
@@ -192,7 +192,6 @@ enum State {
 
 // https://notifications.spec.whatwg.org/#notifications
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Notification {
     event_target: CppEventTarget,
 
@@ -263,7 +262,6 @@ fn notification_permission_from(permission_state: PermissionState) -> Notificati
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct PermissionRequest {
     realm: Gc<Realm>,
     global: Gc<Object>,
@@ -908,15 +906,15 @@ impl Notification {
                     let permission = enumeration_value_to_js(
                         &cx,
                         match notification_permission_from(permission_state) {
-                            NotificationPermission::Default => "default",
-                            NotificationPermission::Denied => "denied",
-                            NotificationPermission::Granted => "granted",
+                            NotificationPermission::Default => const { EnumerationValue::new("default") },
+                            NotificationPermission::Denied => const { EnumerationValue::new("denied") },
+                            NotificationPermission::Granted => const { EnumerationValue::new("granted") },
                         },
                     );
 
                     // 1. If deprecatedCallback is given, then invoke deprecatedCallback with « permissionState » and "report".
                     if let Some(deprecated_callback) = &request.deprecated_callback {
-                        deprecated_callback.invoke_and_report(&[permission]);
+                        deprecated_callback.invoke_and_report(vm, &[permission]);
                     }
 
                     // 2. Resolve promise with permissionState.
@@ -1058,37 +1056,43 @@ pub extern "C" fn web_rust_notifications_api_icon_bytes_arrived(notification: &I
 
 /// The icon resource is set, or there is none.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_icon_fetched(vm: &Vm, notification: &InterfaceCell) {
+pub extern "C" fn web_rust_notifications_api_icon_fetched(notification: &InterfaceCell) {
+    let vm = notification.vm();
     let notification = notification.object::<Notification>();
     Notification::fetch_steps_done(notification, vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_abandon(vm: &Vm, notification: &InterfaceCell) {
+pub extern "C" fn web_rust_notifications_api_abandon(notification: &InterfaceCell) {
+    let vm = notification.vm();
     let notification = notification.object::<Notification>();
     notification.abandon(vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_show(vm: &Vm, notification: &InterfaceCell) {
+pub extern "C" fn web_rust_notifications_api_did_show(notification: &InterfaceCell) {
+    let vm = notification.vm();
     let notification = notification.object::<Notification>();
     Notification::did_show(notification, vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_fail_to_show(vm: &Vm, notification: &InterfaceCell) {
+pub extern "C" fn web_rust_notifications_api_did_fail_to_show(notification: &InterfaceCell) {
+    let vm = notification.vm();
     let notification = notification.object::<Notification>();
     Notification::did_fail_to_show(notification, vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_click(vm: &Vm, notification: &InterfaceCell) {
+pub extern "C" fn web_rust_notifications_api_did_click(notification: &InterfaceCell) {
+    let vm = notification.vm();
     let notification = notification.object::<Notification>();
     Notification::did_click(notification, vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_notifications_api_did_close(vm: &Vm, notification: &InterfaceCell) {
+pub extern "C" fn web_rust_notifications_api_did_close(notification: &InterfaceCell) {
+    let vm = notification.vm();
     let notification = notification.object::<Notification>();
     Notification::did_close(notification, vm);
 }

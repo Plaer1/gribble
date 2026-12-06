@@ -12,10 +12,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGStopElement);
-
-SVGStopElement::SVGStopElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, qualified_name)
+SVGStopElement::SVGStopElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -37,7 +35,7 @@ float SVGStopElement::stop_opacity() const
 GC::Ref<SVGAnimatedNumber> SVGStopElement::offset()
 {
     if (!m_stop_offset)
-        m_stop_offset = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::offset, OptionalNone {}, OptionalNone {} }, 0.f,
+        m_stop_offset = SVGAnimatedNumber::create(*this, AttributeNames::offset, 0.f,
             SVGAnimatedNumber::SupportsSecondValue::No, SVGAnimatedNumber::ValueRepresented::First, SVGAnimatedNumber::AcceptsPercentage::Yes);
     return *m_stop_offset;
 }

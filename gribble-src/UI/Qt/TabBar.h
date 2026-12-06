@@ -8,25 +8,21 @@
 
 #pragma once
 
-#include <AK/Error.h>
 #include <AK/Array.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
 #include <AK/ScopeGuard.h>
-#include <AK/Span.h>
 #include <AK/TypeCasts.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Settings.h>
-#include <LibWebView/TabModelSnapshot.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/NotificationBar.h>
 #include <UI/Qt/PlainText.h>
 #include <UI/Qt/Tab.h>
-#include <UI/Qt/TabStackStrip.h>
 #include <UI/Qt/WindowToolbar.h>
 
 #include <QHash>
@@ -58,7 +54,6 @@ class QToolButton;
 class QTimer;
 class QVariantAnimation;
 class QWheelEvent;
-class QMenuBar;
 
 namespace Ladybird {
 
@@ -67,9 +62,7 @@ class ChromeHeaderButton;
 class LadybirdButton;
 
 class TabBarButton;
-class TabMicrophoneIndicator;
-class TabPreviewPopup;
-class TileHost;
+class TabCaptureIndicator;
 class TabWidget;
 class WindowControlsReveal;
 
@@ -95,8 +88,6 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     explicit TabBar(TabWidget*);
-    void set_preview_enabled(bool);
-    void set_preview_thumbnails_enabled(bool);
 
     void set_available_width(int width);
 
@@ -109,7 +100,6 @@ public:
     // forming the grid, so no tab moves out from under the pointer.
     void set_pinned_tabs_in_rows(bool);
     void set_vertical_tabs_position(WebView::VerticalTabsPosition);
-    void set_horizontal_tabs_at_bottom(bool);
     void refresh_tab_layout();
     void did_replace_tab(Tab const& old_tab, Tab& new_tab);
     // After a tab is closed with a click, the tabs keep their width until the pointer leaves the tab bar, so the next
@@ -117,7 +107,6 @@ public:
     void lock_tab_widths();
     void recreate_icons();
     int pinned_tab_count() const;
-    int vertical_tab_height() const;
 
     TabBarButton* tab_close_button(int index) const;
     void set_tab_close_button(int index, TabBarButton*);
@@ -125,8 +114,8 @@ public:
     void set_tab_audio_button(int index, TabBarButton*);
 
     void update_loading_ring_animation();
-    void set_load_progress_mode(WebView::TabLoadProgressMode);
-    void update_microphone_indicators();
+    void update_capture_indicators();
+    int horizontal_pinned_tabs_width() const;
     // How far the end of the horizontal tabs is from where it settles, while tabs open and close.
     int horizontal_tabs_end_offset() const;
     // A horizontal tab that closes shrinks away as the others close the gap.
@@ -177,7 +166,7 @@ private:
 
     Optional<int> dragged_tab_index() const;
     bool dragging_pinned_tab() const;
-    QRect incoming_drop_layout_rect(int position) const;
+    QRect incoming_drop_layout_rect(int position, int slot) const;
     int drop_slot_at(QPoint const&) const;
     void set_drop_slot(Optional<int>);
     void clear_drop_preview();
@@ -206,11 +195,6 @@ private:
     void update_layout_animation();
     QRect animated_tab_rect(int index, QRect const& target) const;
     HorizontalTabEndRoom horizontal_tab_end_room(int index) const;
-    void schedule_tab_preview(int index);
-    void show_tab_preview();
-    void hide_tab_preview();
-    void stop_following_previewed_tab_frames();
-    QPoint tab_preview_position_for(int index, QSize const& popup_size) const;
 
     // Where the pinned tabs sit in vertical tabs: a grid of tiles when expanded, one icon column when collapsed, and a
     // separator below. Its height is 0 when there's no pinned tab.
@@ -253,19 +237,18 @@ private:
     };
     void set_tab_button(int index, TabBarButton* TabButtons::*, TabBarButton*);
     void update_tab_button_geometry();
-    void update_after_tab_layout_change();
-    void finish_deferred_tab_insert_batch();
-    TabMicrophoneIndicator* microphone_indicator(int index) const;
+    TabCaptureIndicator* microphone_indicator(int index) const;
+    TabCaptureIndicator* camera_indicator(int index) const;
+    int capture_indicator_count(int index) const;
+    int horizontal_tab_min_width(int index) const;
+    int horizontal_pinned_tab_width(int index) const;
     int horizontal_tab_share() const;
 
-    friend class TabWidget;
-    bool m_is_finishing_deferred_tab_insert_batch { false };
     QPointer<TabWidget> m_tab_widget;
 
     TabLayout m_tab_layout { TabLayout::Horizontal };
     bool m_pinned_tabs_in_rows { false };
     WebView::VerticalTabsPosition m_vertical_tabs_position { WebView::VerticalTabsPosition::Left };
-    bool m_horizontal_tabs_at_bottom { false };
     int m_available_width { 0 };
     // NB: While locked, the unpinned tabs keep the share of the strip that they had (see horizontal_tab_share()).
     Optional<int> m_locked_tab_width;
@@ -273,8 +256,6 @@ private:
     int m_hovered_tab_index { -1 };
     int m_hover_animation_tab_index { -1 };
     int m_scroll_offset { 0 };
-    int m_wheel_tab_switch_accumulator { 0 };
-    bool m_wheel_accumulator_uses_pixels { false };
     qreal m_hover_progress { 0.0 };
     QVariantAnimation* m_hover_animation { nullptr };
 
@@ -310,12 +291,14 @@ private:
     int m_settled_tab_count { 0 };
 
     QVariantAnimation* m_loading_ring_animation { nullptr };
-    HashMap<Tab const*, TabMicrophoneIndicator*> m_microphone_indicators;
+    HashMap<Tab const*, TabCaptureIndicator*> m_microphone_indicators;
+    HashMap<Tab const*, TabCaptureIndicator*> m_camera_indicators;
     QIcon m_fallback_tab_icon;
     QHash<QString, QStaticText> m_tab_title_texts;
     // The tabs whose titles were too long to show in full when last painted.
     HashTable<Tab const*> m_tabs_with_cut_titles;
     QFont m_tab_title_texts_font;
+    int m_tab_title_texts_dpi { 0 };
     QPointer<Tab> m_pressed_tab;
     QPoint m_position_in_selected_tab_while_dragging;
     QPoint m_drag_start_position;
@@ -326,74 +309,22 @@ private:
     // Where the card a dragged tab is drawn as sits in the tab.
     QPoint m_tab_drag_card_offset;
     QObject* m_strip_drag_cancellation_filter { nullptr };
-    QTimer* m_tab_preview_timer { nullptr };
-    QTimer* m_tab_preview_pointer_timer { nullptr };
-    TabPreviewPopup* m_tab_preview_popup { nullptr };
-    int m_tab_preview_index { -1 };
-    QPointer<Tab> m_previewed_tab;
-    QMetaObject::Connection m_tab_preview_paint_connection;
-    QMetaObject::Connection m_tab_preview_change_connection;
-    bool m_preview_enabled { true };
-    bool m_preview_thumbnails_enabled { true };
-    WebView::TabLoadProgressMode m_load_progress_mode { WebView::TabLoadProgressMode::FaviconSpinner };
 };
 
 class TabWidget final : public QWidget {
     Q_OBJECT
 
 public:
-    struct TileDropTarget {
-        Tab* tab { nullptr };
-        Qt::Orientation orientation { Qt::Horizontal };
-        QRect highlight_rect;
-    };
-
-    class ScopedDeferredTabInsertBatch final {
-    public:
-        ScopedDeferredTabInsertBatch(ScopedDeferredTabInsertBatch&&);
-        ~ScopedDeferredTabInsertBatch();
-
-        ScopedDeferredTabInsertBatch(ScopedDeferredTabInsertBatch const&) = delete;
-        ScopedDeferredTabInsertBatch& operator=(ScopedDeferredTabInsertBatch const&) = delete;
-        ScopedDeferredTabInsertBatch& operator=(ScopedDeferredTabInsertBatch&&) = delete;
-
-    private:
-        friend class TabWidget;
-        explicit ScopedDeferredTabInsertBatch(TabWidget&);
-        void finish();
-
-        QPointer<QWidget> m_owner;
-        QPointer<QWidget> m_current_widget;
-        QPointer<QWidget> m_focused_widget;
-        int m_current_index { -1 };
-        bool m_tab_bar_was_hidden { false };
-        bool m_tab_widget_updates_were_enabled { true };
-        bool m_tab_bar_updates_were_enabled { true };
-        bool m_stacked_widget_updates_were_enabled { true };
-        bool m_tab_bar_row_layout_was_enabled { true };
-        bool m_page_column_layout_was_enabled { true };
-        bool m_stacked_layout_was_enabled { true };
-    };
-
     AK_ALLOC_WITH_KMALLOC;
 
     TabWidget(WebView::IsPrivate, QWidget* parent);
-    ScopedDeferredTabInsertBatch defer_expensive_tab_insert_updates();
-    bool deferred_tab_insert_batch_is_active() const { return m_deferred_tab_insert_batch_is_active; }
-    virtual ~TabWidget() override;
 
     LadybirdButton& ladybird_button() const { return *m_ladybird_button; }
-
-    void set_embedded_menu_bar(QMenuBar*, bool visible);
 
     TabBar* tab_bar() const { return m_tab_bar; }
 
     // Whether a tab dragged to a position, in the given widget, lands in the tab strip rather than leaving it.
     bool tab_drop_area_contains(QWidget const&, QPoint position) const;
-
-    void begin_close_tab_chrome_transition();
-    void finish_close_tab_chrome_transition();
-    void cancel_close_tab_chrome_transition();
 
     void add_tab(Tab* widget, QString const& label);
     void insert_tab(int index, Tab* widget, QString const& label);
@@ -406,46 +337,17 @@ public:
 
     int count() const { return m_tab_bar->count(); }
 
-    bool can_add_tab_to_tile_group(Tab const&, Tab const* split_target = nullptr) const;
-    bool can_add_tab_to_tile_group(SessionTabId, Tab const* split_target = nullptr) const;
-    Optional<TileDropTarget> tile_drop_target_at(QPoint global_position, Optional<SessionTabId> dragged_tab = {}) const;
-    bool is_tiled(Tab const&) const;
-    bool add_tab_to_tile_group(Tab&, Qt::Orientation = Qt::Horizontal, Tab* split_target = nullptr);
-    bool untile_tab(Tab&);
-    void clear_tile_layout();
-    Optional<WebView::TabModelStackSnapshotTiling> tile_layout_snapshot() const;
-    bool restore_tile_layout(WebView::TabModelStackSnapshotTiling const&);
-    void set_tile_title_bars_visible(bool);
-    void set_tile_materializer(Function<Tab*(SessionTabId)> callback) { m_tile_materializer = AK::move(callback); }
-    Vector<SessionTabId> visible_tile_tab_ids() const;
-    Optional<SessionTabId> focused_tile_tab_id() const;
-
     int current_index() const { return m_tab_bar->currentIndex(); }
     void set_current_index(int index) { m_tab_bar->setCurrentIndex(index); }
 
     Tab* tab(int index) const { return as<Tab>(m_stacked_widget->widget(index)); }
     void set_current_tab(Tab*);
-    void refresh_current_tab_bindings();
-
-    // The native TabWidget remains the owner of page widgets. The optional stack strip is only a view over the
-    // session's logical tab model and never owns or creates a page.
-    ErrorOr<void> bind_stack_model(WebView::TabModel&, WebView::SessionWindowId);
-    TabStackStrip& tab_strip() const
-    {
-        VERIFY(m_tab_stack_strip);
-        return *m_tab_stack_strip;
-    }
-    TabStackStrip* tab_stack_strip() const { return m_tab_stack_strip; }
-    WebView::SessionWindowId window_id() const { return m_stack_window_id.value_or(0); }
 
     WindowToolbar& toolbar() const { return *m_toolbar; }
     BookmarksBar& bookmarks_bar() const { return m_bookmarks_bar->bar(); }
     void update_bookmarks_bar_visibility();
 
     int index_of(Tab* widget) const;
-    Optional<int> index_of(WebView::SessionTabId) const;
-    Optional<WebView::SessionTabId> id_at_index(size_t) const;
-    ErrorOr<void> sync_tab_order(ReadonlySpan<WebView::SessionTabId>);
 
     void set_tab_text(int index, QString const& text);
     void set_tab_tooltip(int index, QString const& tip) { m_tab_bar->setTabToolTip(index, tip); }
@@ -466,14 +368,10 @@ public:
     void window_control_buttons_changed();
     void update_window_button_icons();
     void set_vertical_tabs_enabled(bool);
-    void set_horizontal_tabs_at_bottom(bool);
-    void set_tabs_on_top(bool);
-    void set_brand_band_below_tabs(bool);
-    void set_tab_presentation_options(TabStripView::PresentationOptions);
-    void refresh_chrome_style();
     void set_everything_in_sidebar(bool);
     void set_vertical_tabs_expanded(bool);
     void set_vertical_tabs_expand_on_hover(bool);
+    Function<void()> on_vertical_tabs_toggle_requested;
     // How strongly the vertical tabs' titles show, which they don't for long once the sidebar starts to collapse.
     qreal vertical_tab_title_opacity() const;
     bool vertical_tabs_are_toggling() const { return m_vertical_tabs_toggling; }
@@ -486,6 +384,7 @@ public:
     void update_tab_layout();
     void place_horizontal_new_tab_button();
     int horizontal_tab_strip_drag_space() const;
+    void update_toolbar_button_visibility();
     void show_all_tabs();
     void update_all_tabs_entries();
     void update_all_tabs_entries_soon();
@@ -493,7 +392,6 @@ public:
 signals:
     void current_tab_changed(int index);
     void tab_close_requested(int index);
-    void tile_layout_changed();
 
 protected:
     virtual void dragEnterEvent(QDragEnterEvent*) override;
@@ -505,14 +403,12 @@ protected:
     virtual void resizeEvent(QResizeEvent*) override;
 
 private:
-    friend class TabBar;
     TabLayout current_tab_layout() const;
     QWidget* tab_drag_area_widget() const;
     bool vertical_tabs_effectively_expanded() const;
     bool cursor_is_over_vertical_tabs() const;
     bool vertical_tabs_are_on_right() const;
     bool window_controls_are_on_left() const;
-    bool tabs_are_on_top() const { return m_tabs_on_top && !m_embedded_menu_bar_visible; }
     int vertical_tabs_layout_width() const;
     bool should_show_window_controls_in_tab_toolbar() const;
     bool vertical_tabs_hold_window_controls() const;
@@ -521,14 +417,12 @@ private:
     int vertical_tabs_header_spacing() const;
     int minimum_vertical_tabs_expanded_width() const;
 
-    void finish_deferred_tab_insert_batch();
-    void handle_current_tab_changed(int index);
     void rebuild_layout();
     void rebuild_layout_for_horizontal_tabs();
     bool sidebar_toggle_stays_in_corner() const;
+    int sidebar_footer_reserved_height() const;
     bool bookmarks_are_in_sidebar() const;
     void place_all_tabs_and_sidebar_toggle();
-    void update_all_tabs_button_host();
     void place_sidebar_toggle_in_corner();
     void place_toolbar_sidebar_buttons();
     void float_sidebar_buttons_while_toggling();
@@ -539,6 +433,9 @@ private:
     int toolbar_row_height_while_toggling() const;
     void move_toolbar_with_toggling_sidebar();
     QWidget* m_floating_buttons_strip { nullptr };
+    QLabel* m_floating_window_controls { nullptr };
+    QLabel* m_floating_ladybird_button { nullptr };
+    QLabel* m_floating_all_tabs_button { nullptr };
     QLabel* m_floating_sidebar_toggle { nullptr };
     // Where the toolbar's slot for the buttons ends when the sidebar starts to open, in the window. The slot keeps
     // ending there until the sidebar is open, so the toolbar's other buttons stay in place under the sidebar.
@@ -560,11 +457,9 @@ private:
     int vertical_tabs_tab_width() const;
     void update_vertical_tabs_button_layout();
     void update_tab_chrome_visibility();
-    void schedule_chrome_controls_refresh();
-    void set_primary_strip_row_visible(bool visible, bool allow_transition);
-    void update_brand_band_host();
     void recreate_icons();
     void update_vertical_tabs_toggle_icon();
+    void update_vertical_tabs_toggle_text();
     void update_chrome_style();
     void update_vertical_tabs_overlay_geometry();
     void update_vertical_tabs_content_overlay();
@@ -575,34 +470,24 @@ private:
     bool start_window_move();
     void accept_tab_drag(QDragMoveEvent*, QWidget* target);
     void accept_tab_drop(QDropEvent*, int index);
-    bool handle_tile_drag_event(QObject*, QEvent*);
-    bool is_tile_drop_target(QObject*, QPoint) const;
-    void update_tile_drop_hint(QRect target_rect, Qt::Orientation, bool visible);
 
     TabBar* m_tab_bar { nullptr };
-    WebView::TabModel* m_stack_model { nullptr };
-    Optional<WebView::TabModel::ChangeObserverId> m_stack_model_observer_id;
-    Optional<WebView::SessionWindowId> m_stack_window_id;
-    TabStackStrip* m_tab_stack_strip { nullptr };
     void size_hidden_pages_like_the_current_one();
 
     QStackedWidget* m_stacked_widget { nullptr };
-    TileHost* m_tile_host { nullptr };
-    Function<Tab*(SessionTabId)> m_tile_materializer;
-    QLabel* m_tile_drop_hint { nullptr };
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
+    bool m_show_all_tabs_button { true };
     ChromeHeaderButton* m_bookmarks_menu_button { nullptr };
     QMenu* m_bookmarks_menu { nullptr };
-    // Holds the Ladybird and all-tabs buttons together wherever they sit (upstream's container; the merge dropped its decl).
-    QWidget* m_ladybird_buttons { nullptr };
     AllTabsPopover* m_all_tabs_popover { nullptr };
     bool m_all_tabs_entries_update_is_pending { false };
-    bool m_deferred_tab_insert_batch_is_active { false };
-    bool m_deferred_tab_insert_batch_needs_chrome_update { false };
     Vector<SessionWindowId> m_recently_closed_unit_ids;
     LadybirdButton* m_ladybird_button { nullptr };
+    // The Ladybird button, with the all-tabs button when both are on the left.
+    QWidget* m_ladybird_buttons { nullptr };
     ChromeHeaderButton* m_vertical_tabs_toggle_button { nullptr };
+    bool m_show_sidebar_button { true };
     QToolButton* m_minimize_window_button { nullptr };
     QToolButton* m_maximize_window_button { nullptr };
     QToolButton* m_close_window_button { nullptr };
@@ -615,8 +500,6 @@ private:
     Array<NotificationBar*, 2> m_notification_bars {};
     QWidget* m_page_column { nullptr };
     QWidget* m_toolbar_placeholder { nullptr };
-    QMenuBar* m_embedded_menu_bar { nullptr };
-    bool m_embedded_menu_bar_visible { false };
     bool m_toolbar_follows_page_column { false };
     QWidget* m_tab_bar_row { nullptr };
     QWidget* m_vertical_tabs_reserved_space { nullptr };
@@ -636,23 +519,11 @@ private:
     QSpacerItem* m_vertical_tabs_header_spacer { nullptr };
     QSpacerItem* m_vertical_tabs_footer_spacer { nullptr };
     bool m_tab_bar_visible { true };
-    int m_tab_count_for_strip_visibility { -1 };
     bool m_window_controls_visible { true };
     bool m_vertical_tabs_enabled { false };
-    bool m_horizontal_tabs_at_bottom { false };
-    bool m_tabs_on_top { false };
-    bool m_brand_band_below_tabs { false };
-    QVariantAnimation* m_primary_strip_row_animation { nullptr };
-    int m_primary_strip_row_height { 0 };
-    bool m_primary_strip_row_visibility_initialized { false };
-    bool m_primary_strip_row_target_visible { false };
-    bool m_primary_strip_row_transition_active { false };
-    bool m_close_tab_chrome_transition_active { false };
-    bool m_close_transition_stacked_updates_were_enabled { false };
-    QPointer<QWidget> m_close_tab_chrome_overlay;
-    bool m_chrome_controls_refresh_pending { false };
     bool m_everything_in_sidebar { false };
     bool m_vertical_tabs_expanded { true };
+    bool m_vertical_tabs_toggle_shows_expanded { true };
     bool m_vertical_tabs_expand_on_hover { false };
     WebView::VerticalTabsPosition m_vertical_tabs_position { WebView::VerticalTabsPosition::Left };
     bool m_vertical_tabs_hover_expanded { false };
@@ -725,20 +596,27 @@ private:
     QVariantAnimation* m_reveal_animation { nullptr };
 };
 
-// Shows that a tab's page is using the microphone. It is not a control, so a press on it goes to the tab beneath.
+// Shows that a tab's page is using the microphone or the camera. It is not a control, so a press on it goes to the tab
+// beneath.
 // NB: It is a label so that assistive technology reads it as text.
-class TabMicrophoneIndicator final : public QLabel {
+class TabCaptureIndicator final : public QLabel {
     Q_OBJECT
 
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit TabMicrophoneIndicator(QWidget* parent);
+    enum class Device : u8 {
+        Microphone,
+        Camera,
+    };
+
+    TabCaptureIndicator(Device, QWidget* parent);
     void set_placement(TabBarButton::Placement);
 
 private:
     virtual void paintEvent(QPaintEvent*) override;
 
+    Device m_device;
     TabBarButton::Placement m_placement { TabBarButton::Placement::Tab };
 };
 

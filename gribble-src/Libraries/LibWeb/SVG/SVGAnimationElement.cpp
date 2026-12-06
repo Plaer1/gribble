@@ -26,8 +26,8 @@
 
 namespace Web::SVG {
 
-SVGAnimationElement::SVGAnimationElement(DOM::Document& document, DOM::QualifiedName name)
-    : SVGElement(document, name)
+SVGAnimationElement::SVGAnimationElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -384,42 +384,6 @@ void SVGAnimationElement::update_animation()
         m_time_events_last_checked_time = current_presentation_time();
 }
 
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onbegin
-void SVGAnimationElement::set_onbegin(GC::Ptr<WebIDL::CallbackType> value)
-{
-    set_event_handler_attribute(HTML::EventNames::beginEvent, value);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onbegin
-GC::Ptr<WebIDL::CallbackType> SVGAnimationElement::onbegin()
-{
-    return event_handler_attribute(HTML::EventNames::beginEvent);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onend
-void SVGAnimationElement::set_onend(GC::Ptr<WebIDL::CallbackType> value)
-{
-    set_event_handler_attribute(HTML::EventNames::endEvent, value);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onend
-GC::Ptr<WebIDL::CallbackType> SVGAnimationElement::onend()
-{
-    return event_handler_attribute(HTML::EventNames::endEvent);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onrepeat
-void SVGAnimationElement::set_onrepeat(GC::Ptr<WebIDL::CallbackType> value)
-{
-    set_event_handler_attribute(HTML::EventNames::repeatEvent, value);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onrepeat
-GC::Ptr<WebIDL::CallbackType> SVGAnimationElement::onrepeat()
-{
-    return event_handler_attribute(HTML::EventNames::repeatEvent);
-}
-
 // https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__getStartTime
 WebIDL::ExceptionOr<float> SVGAnimationElement::get_start_time()
 {
@@ -571,7 +535,7 @@ void SVGAnimationElement::dispatch_pending_time_event(Animations::RustFFI::FfiPe
         VERIFY_NOT_REACHED();
     }();
     auto& document = this->document();
-    auto event = create_time_event(HTML::relevant_realm(*this), type, document.window() ? document.window()->window().ptr() : nullptr, pending_event.detail, pending_event.time_stamp);
+    auto event = create_time_event(type, document.window() ? document.window()->window().ptr() : nullptr, pending_event.detail, pending_event.time_stamp);
     dispatch_event(event);
 }
 

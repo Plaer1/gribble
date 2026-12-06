@@ -11,6 +11,7 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
+#include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
@@ -21,7 +22,7 @@ namespace TestWeb {
 NonnullOwnPtr<TestWebView> TestWebView::create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size)
 {
     auto view = adopt_own(*new TestWebView(move(theme), window_size));
-    view->initialize_tab(Web::HTML::VisibilityState::Visible);
+    MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible));
 
     return view;
 }
@@ -34,19 +35,7 @@ TestWebView::TestWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewp
 
 void TestWebView::clear_content_blockers()
 {
-    static u64 snapshot_request_id = 0;
-    static u64 policy_revision = 0;
-    static constexpr auto empty_resource_pack = R"({"version":1,"resources":[]})"sv;
-    auto resource_pack = MUST(Core::AnonymousBuffer::create_with_size(empty_resource_pack.bytes().size()));
-    empty_resource_pack.bytes().copy_to(Bytes { resource_pack.data<u8>(), resource_pack.size() });
-    page().client().async_set_content_blockers(
-        ++snapshot_request_id,
-        ++policy_revision,
-        MUST(Core::AnonymousBuffer::create_with_size(0)),
-        move(resource_pack),
-        MUST(Core::AnonymousBuffer::create_with_size(0)),
-        false,
-        0);
+    page().client().async_set_content_blockers(MUST(Core::AnonymousBuffer::create_with_size(0)));
 }
 
 // Force-dark rides on the navigable, so a test that turns it on leaves it on for whatever runs next in this view.
@@ -79,6 +68,13 @@ void TestWebView::reset_permissions()
 {
     session().permission_manager->reset_origin(url().origin());
     reset_permission_prompts_for_testing();
+}
+
+// A test's virtual authenticators live in the UI process, and would otherwise answer the ceremonies of the next test in
+// this view.
+void TestWebView::reset_virtual_authenticators()
+{
+    WebView::AuthenticatorManager::the().remove_virtual_authenticators_of_view(view_id());
 }
 
 // A test's notifications live in the UI process, keyed by a page id the next test in this view gets too, so they may

@@ -22,6 +22,8 @@ vcpkg_from_github(
         0100-ladybird-symbol-version-nodes.patch
         0101-vulkan-decode-dpb-distinct-no-drm-modifiers.patch
         0102-vulkan-av1-clear-unused-ref-frame-mvs.patch
+        0103-vulkan-dont-skip-switch-layout-in-prepare-frame.patch
+        0104-vulkan-wait-for-decode-before-export-layout-transition.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
@@ -53,7 +55,7 @@ elseif(VCPKG_TARGET_IS_LINUX)
 elseif(VCPKG_TARGET_IS_UWP)
     string(APPEND OPTIONS " --target-os=win32 --enable-w32threads --enable-d3d11va --enable-d3d12va --enable-mediafoundation")
 elseif(VCPKG_TARGET_IS_WINDOWS)
-    string(APPEND OPTIONS " --target-os=win32 --enable-w32threads --enable-d3d11va --enable-d3d12va --enable-dxva2 --enable-mediafoundation")
+    string(APPEND OPTIONS " --target-os=win32 --enable-w32threads --enable-d3d11va --enable-d3d12va --enable-mediafoundation")
 elseif(VCPKG_TARGET_IS_OSX)
     string(APPEND OPTIONS " --target-os=darwin --enable-appkit --enable-avfoundation --enable-coreimage --enable-audiotoolbox --enable-videotoolbox")
 elseif(VCPKG_TARGET_IS_IOS)
@@ -286,8 +288,20 @@ if("ladybird-components" IN_LIST FEATURES)
     if("opus" IN_LIST FEATURES)
         set(OPTIONS "${OPTIONS} --enable-encoder=libopus")
     endif()
+    if("vpx" IN_LIST FEATURES)
+        set(OPTIONS "${OPTIONS} --enable-encoder=libvpx_vp8")
+    endif()
+    if("vulkan" IN_LIST FEATURES OR "vaapi" IN_LIST FEATURES OR VCPKG_TARGET_IS_WINDOWS)
+        set(OPTIONS "${OPTIONS} --enable-decoder=av1")
+    endif()
+    if(VCPKG_TARGET_IS_WINDOWS)
+        set(OPTIONS "${OPTIONS} --enable-hwaccel=vp9_d3d12va,av1_d3d12va")
+    endif()
     if("vulkan" IN_LIST FEATURES)
-        set(OPTIONS "${OPTIONS} --enable-decoder=av1 --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-libdrm")
+        set(OPTIONS "${OPTIONS} --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-libdrm")
+    endif()
+    if("vaapi" IN_LIST FEATURES)
+        set(OPTIONS "${OPTIONS} --enable-hwaccel=vp9_vaapi,av1_vaapi")
     endif()
 endif()
 

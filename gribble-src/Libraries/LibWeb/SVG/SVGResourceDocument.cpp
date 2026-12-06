@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/DOM/Document.h>
@@ -11,7 +12,6 @@
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -79,8 +79,8 @@ void SVGResourceDocument::fetch(NonnullRefPtr<Fetch::Infrastructure::Request> re
             //     gives up on it.
             auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
             auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) { });
-            (void)response->body()->incrementally_read(realm, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { realm.global_object() });
+            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
+            (void)response->body()->incrementally_read(realm, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { HTML::principal_realm_settings_object(realm) });
             self->finish(nullptr);
             return;
         }
@@ -109,11 +109,11 @@ void SVGResourceDocument::fetch(NonnullRefPtr<Fetch::Infrastructure::Request> re
             }
             self->finish(resource_document);
         });
-        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, JS::Value) {
+        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, Streams::StreamError) {
             if (auto self = weak_this.ptr())
                 self->finish(nullptr);
         });
-        response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+        response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { HTML::principal_realm_settings_object(realm) });
     });
 
     m_fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));

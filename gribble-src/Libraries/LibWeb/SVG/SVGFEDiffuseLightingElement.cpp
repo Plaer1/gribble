@@ -9,10 +9,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGFEDiffuseLightingElement);
-
-SVGFEDiffuseLightingElement::SVGFEDiffuseLightingElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, qualified_name)
+SVGFEDiffuseLightingElement::SVGFEDiffuseLightingElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -31,7 +29,7 @@ void SVGFEDiffuseLightingElement::visit_edges(Cell::Visitor& visitor)
 GC::Ref<SVGAnimatedString> SVGFEDiffuseLightingElement::in1()
 {
     if (!m_in1)
-        m_in1 = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::in, OptionalNone {}, OptionalNone {} });
+        m_in1 = SVGAnimatedString::create(*this, AttributeNames::in);
     return *m_in1;
 }
 
@@ -39,7 +37,7 @@ GC::Ref<SVGAnimatedString> SVGFEDiffuseLightingElement::in1()
 GC::Ref<SVGAnimatedNumber> SVGFEDiffuseLightingElement::surface_scale()
 {
     if (!m_surface_scale)
-        m_surface_scale = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::surfaceScale, OptionalNone {}, OptionalNone {} }, 1.f);
+        m_surface_scale = SVGAnimatedNumber::create(*this, AttributeNames::surfaceScale, 1.f);
     return *m_surface_scale;
 }
 
@@ -47,7 +45,7 @@ GC::Ref<SVGAnimatedNumber> SVGFEDiffuseLightingElement::surface_scale()
 GC::Ref<SVGAnimatedNumber> SVGFEDiffuseLightingElement::diffuse_constant()
 {
     if (!m_diffuse_constant)
-        m_diffuse_constant = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::diffuseConstant, OptionalNone {}, OptionalNone {} }, 1.f);
+        m_diffuse_constant = SVGAnimatedNumber::create(*this, AttributeNames::diffuseConstant, 1.f);
     return *m_diffuse_constant;
 }
 
@@ -55,7 +53,7 @@ GC::Ref<SVGAnimatedNumber> SVGFEDiffuseLightingElement::diffuse_constant()
 GC::Ref<SVGAnimatedNumber> SVGFEDiffuseLightingElement::kernel_unit_length_x()
 {
     if (!m_kernel_unit_length_x)
-        m_kernel_unit_length_x = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::kernelUnitLength, OptionalNone {}, OptionalNone {} }, 0.f,
+        m_kernel_unit_length_x = SVGAnimatedNumber::create(*this, AttributeNames::kernelUnitLength, 0.f,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::First);
     return *m_kernel_unit_length_x;
 }
@@ -64,7 +62,7 @@ GC::Ref<SVGAnimatedNumber> SVGFEDiffuseLightingElement::kernel_unit_length_x()
 GC::Ref<SVGAnimatedNumber> SVGFEDiffuseLightingElement::kernel_unit_length_y()
 {
     if (!m_kernel_unit_length_y)
-        m_kernel_unit_length_y = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::kernelUnitLength, OptionalNone {}, OptionalNone {} }, 0.f,
+        m_kernel_unit_length_y = SVGAnimatedNumber::create(*this, AttributeNames::kernelUnitLength, 0.f,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::Second);
     return *m_kernel_unit_length_y;
 }

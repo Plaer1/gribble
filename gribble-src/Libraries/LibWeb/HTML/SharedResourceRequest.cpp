@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Bitmap.h>
@@ -13,8 +15,6 @@
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/AnimatedBitmapDecodedImageData.h>
 #include <LibWeb/HTML/BitmapDecodedImageData.h>
@@ -77,7 +77,7 @@ GC::Ref<SharedResourceRequest> SharedResourceRequest::create_from_image_response
         if (on_body_read)
             on_body_read->function()();
     });
-    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read), [](auto& weak_request, auto& on_body_read, JS::Value) {
+    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read), [](auto& weak_request, auto& on_body_read, Streams::StreamError) {
         if (auto request = weak_request.ptr())
             request->handle_failed_fetch();
         if (on_body_read)
@@ -85,7 +85,7 @@ GC::Ref<SharedResourceRequest> SharedResourceRequest::create_from_image_response
     });
 
     auto& realm = HTML::relevant_realm(document);
-    body.fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+    body.fully_read(realm, process_body, process_body_error, GC::Ref { HTML::principal_realm_settings_object(realm) });
     return request;
 }
 
@@ -117,7 +117,7 @@ void SharedResourceRequest::remove_from_document()
         shared_resource_requests.remove(it);
 }
 
-void SharedResourceRequest::visit_edges(JS::Cell::Visitor& visitor)
+void SharedResourceRequest::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_fetch_controller);
@@ -195,7 +195,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
                 self->m_image_mime_type = extracted_mime_type->essence();
             self->handle_successful_fetch(response->url().value_or(request->url()), is_svg_image ? IsSVGImage::Yes : IsSVGImage::No, move(data), image_data_is_cors_cross_origin);
         });
-        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, JS::Value) {
+        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, Streams::StreamError) {
             auto self = weak_this.ptr();
             if (!self)
                 return;
@@ -214,13 +214,13 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
             //     holding back the failure.
             auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
             auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) { });
-            (void)response->body()->incrementally_read(realm, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { realm.global_object() });
+            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
+            (void)response->body()->incrementally_read(realm, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { HTML::principal_realm_settings_object(realm) });
             self->handle_failed_fetch();
             return;
         }
 
-        response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+        response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { HTML::principal_realm_settings_object(realm) });
     });
 
     m_state = State::Fetching;
@@ -370,7 +370,7 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
             Vector<BitmapDecodedImageData::Frame> frames;
             for (auto& frame : result.frames) {
                 frames.append(BitmapDecodedImageData::Frame {
-                    .frame = TRY(Gfx::DecodedImageFrame::create(*frame.bitmap, result.color_space)),
+                    .frame = TRY(Gfx::DecodedImageFrame::create(*frame.bitmap, result.color_space, move(result.gain_map))),
                     .duration = static_cast<int>(frame.duration),
                 });
             }

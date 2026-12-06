@@ -7,7 +7,6 @@
 use crate::css::css_pixels::CssPixels;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::DisplayListResourceId;
-use crate::painting::force_dark::{ForceDarkSettings, NativeAppearanceTheme};
 use crate::painting::host::{FfiLayerImageList, FfiVectorImageRenderRequest};
 use libgfx_rust::{FloatRect, FloatSize, IntSize};
 
@@ -48,16 +47,12 @@ pub(crate) struct VectorImageRenderRequest {
     css_width_raw: i32,
     css_height_raw: i32,
     raster_scale_bits: u32,
-    /// What the SVG image shows, which the host renders it from: a request with the same identity, size, scale, color
-    /// scheme and force-dark settings renders the same display list.
+    /// What the SVG image shows, which the host renders it from: a request with the same identity, size, scale and
+    /// color scheme renders the same display list.
     content_identity: u64,
     /// The color scheme the host renders the SVG image in.
     color_scheme: u8,
-    /// The force-dark settings of the page that draws the image, which the host renders the image's content with.
-    force_dark_enabled: bool,
-    force_dark_foreground_threshold: i32,
-    force_dark_background_threshold: i32,
-    appearance_theme: Option<NativeAppearanceTheme>,
+    classifies_for_force_dark: bool,
 }
 
 impl VectorImageRenderRequest {
@@ -68,9 +63,8 @@ impl VectorImageRenderRequest {
         raster_scale: f32,
         content_identity: u64,
         color_scheme: u8,
-        force_dark: Option<ForceDarkSettings>,
+        classifies_for_force_dark: bool,
     ) -> Self {
-        let force_dark_settings = force_dark.unwrap_or_default();
         Self {
             source,
             css_width_raw: css_width.raw_value(),
@@ -78,10 +72,7 @@ impl VectorImageRenderRequest {
             raster_scale_bits: raster_scale.to_bits(),
             content_identity,
             color_scheme,
-            force_dark_enabled: force_dark.is_some(),
-            force_dark_foreground_threshold: force_dark_settings.foreground_brightness_threshold,
-            force_dark_background_threshold: force_dark_settings.background_brightness_threshold,
-            appearance_theme: force_dark_settings.appearance_theme,
+            classifies_for_force_dark,
         }
     }
 
@@ -90,7 +81,6 @@ impl VectorImageRenderRequest {
     }
 
     pub(crate) fn to_ffi(self) -> FfiVectorImageRenderRequest {
-        let appearance_theme = self.appearance_theme.unwrap_or_default();
         let (owner, is_replaced_content, list, computed_index) = match self.source {
             VectorImageSource::Layer {
                 owner,
@@ -108,19 +98,7 @@ impl VectorImageRenderRequest {
             css_height: CssPixels::from_raw(self.css_height_raw),
             raster_scale: self.raster_scale(),
             color_scheme: self.color_scheme,
-            force_dark_enabled: self.force_dark_enabled,
-            force_dark_foreground_threshold: self.force_dark_foreground_threshold,
-            force_dark_background_threshold: self.force_dark_background_threshold,
-            appearance_theme_enabled: self.appearance_theme.is_some(),
-            appearance_mode: appearance_theme.mode,
-            appearance_brightness: f32::from_bits(appearance_theme.brightness_bits),
-            appearance_contrast: f32::from_bits(appearance_theme.contrast_bits),
-            appearance_grayscale: f32::from_bits(appearance_theme.grayscale_bits),
-            appearance_sepia: f32::from_bits(appearance_theme.sepia_bits),
-            appearance_dark_background: appearance_theme.dark_background,
-            appearance_dark_text: appearance_theme.dark_text,
-            appearance_light_background: appearance_theme.light_background,
-            appearance_light_text: appearance_theme.light_text,
+            classifies_for_force_dark: self.classifies_for_force_dark,
         }
     }
 }
@@ -142,10 +120,13 @@ fn raster_dimension(local_size: f32, scale: f32) -> i32 {
     ((local_size * positive_scale_or_one(scale)).round() as i32).clamp(1, MAXIMUM_RASTER_DIMENSION)
 }
 
+/// The geometry to render a vector image with, for a destination in CSS pixels and the scale from those to the
+/// raster's pixels, which includes the device pixel ratio.
 pub(crate) fn vector_image_render_geometry(
     dest_rect: FloatRect,
     accumulated_scale: FloatSize,
     has_active_view_box: bool,
+    device_pixels_per_css_pixel: f32,
 ) -> VectorImageRenderGeometry {
     if has_active_view_box {
         // The image is rendered at one scale in both axes, since a viewport of other proportions than those of its
@@ -156,10 +137,14 @@ pub(crate) fn vector_image_render_geometry(
             width: raster_dimension(dest_rect.width, scale),
             height: raster_dimension(dest_rect.height, scale),
         };
+        // NB: The image lays out at the raster's size, so that its content lands on the raster's pixel grid exactly,
+        //     but in CSS pixels of the device pixel ratio, so that what it measures in CSS pixels, like a non-scaling
+        //     stroke, keeps its size at any device pixel ratio.
+        let device_scale = positive_scale_or_one(device_pixels_per_css_pixel);
         return VectorImageRenderGeometry {
-            css_width: CssPixels::from_integer(i64::from(raster_size.width)),
-            css_height: CssPixels::from_integer(i64::from(raster_size.height)),
-            raster_scale: 1.0,
+            css_width: CssPixels::nearest_value_for_f32(raster_size.width as f32 / device_scale),
+            css_height: CssPixels::nearest_value_for_f32(raster_size.height as f32 / device_scale),
+            raster_scale: device_scale,
             list_size: raster_size,
         };
     }
@@ -193,6 +178,7 @@ mod tests {
                 height: scale_y,
             },
             has_active_view_box,
+            2.0,
         );
         (geometry.list_size.width, geometry.list_size.height)
     }

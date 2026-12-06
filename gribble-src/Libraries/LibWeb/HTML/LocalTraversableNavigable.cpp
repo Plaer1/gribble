@@ -46,7 +46,7 @@ LocalTraversableNavigable::LocalTraversableNavigable(GC::Ref<Page> page)
 LocalTraversableNavigable::~LocalTraversableNavigable() = default;
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_level_traversable(GC::Ref<Page> page, GC::Ptr<HTML::BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry_from_owner, Optional<CrossProcessId> document_id)
+GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_level_traversable(GC::Ref<Page> page, GC::Ptr<HTML::BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry_from_owner, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id)
 {
     auto& vm = Bindings::main_thread_vm();
     page->ensure_compositor_host();
@@ -63,12 +63,12 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     // 2. If opener is null, then set document to the second return value of creating a new top-level browsing context and document.
     // NB: The UI process holds the group a top-level browsing context is created in.
     if (!opener) {
-        document = BrowsingContext::create_a_new_browsing_context_and_document(page, nullptr, nullptr, {}, initial_entry.document_state.origin, document_id).document;
+        document = BrowsingContext::create_a_new_browsing_context_and_document(page, nullptr, nullptr, {}, initial_entry.document_state.origin, document_id, move(environment_id)).document;
     }
 
     // 3. Otherwise, set document to the second return value of creating a new auxiliary browsing context and document given opener.
     else {
-        document = BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(page, *opener, document_id).document;
+        document = BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(page, *opener, document_id, move(environment_id)).document;
     }
 
     // 4. Let documentState be a new document state, with
@@ -107,7 +107,6 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
 
     // 9. Append initialHistoryEntry to traversable's session history entries.
     // NB: A traversable's owner keeps the canonical session history; this entry is the owner's initial entry.
-    traversable->set_has_session_history_entry_and_ready_for_navigation();
 
     // 10. If opener is non-null, then legacy-clone a traversable storage shed given opener's top-level traversable and traversable. [STORAGE]
     // NB: This is done by the canonical traversable.
@@ -123,8 +122,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
 // process assigned to it.
 GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_for_new_web_view(PageClient::NewWebViewResult&& new_web_view, GC::Ptr<BrowsingContext> opener)
 {
-    auto traversable = create_a_new_top_level_traversable(*new_web_view.page, opener, new_web_view.initial_history_entry.release_value(), new_web_view.initial_document_id.release_value());
-    traversable->active_document()->relevant_settings_object().id = new_web_view.initial_environment_id.release_value();
+    auto traversable = create_a_new_top_level_traversable(*new_web_view.page, opener, new_web_view.initial_history_entry.release_value(), new_web_view.initial_document_id.release_value(), new_web_view.initial_environment_id.release_value());
     traversable->active_browsing_context()->set_browsing_context_group_id(new_web_view.browsing_context_group_id);
     new_web_view.page->set_top_level_traversable(traversable);
     traversable->set_window_handle(Utf16String::from_ascii_without_validation(new_web_view.window_handle.bytes()));
@@ -138,10 +136,10 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_for_new_web
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-fresh-top-level-traversable
-GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_fresh_top_level_traversable(GC::Ref<Page> page, SessionHistoryEntryDescriptor initial_history_entry, CrossProcessId document_id)
+GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_fresh_top_level_traversable(GC::Ref<Page> page, SessionHistoryEntryDescriptor initial_history_entry, CrossProcessId document_id, EnvironmentId environment_id)
 {
     // 1. Let traversable be the result of creating a new top-level traversable given null and the empty string.
-    auto traversable = create_a_new_top_level_traversable(page, nullptr, move(initial_history_entry), document_id);
+    auto traversable = create_a_new_top_level_traversable(page, nullptr, move(initial_history_entry), document_id, move(environment_id));
     page->set_top_level_traversable(traversable);
 
     // AD-HOC: Mark the about:blank document as finished parsing. This matches the behavior of the window open steps.
@@ -171,7 +169,6 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_stand_in(Ba
 
     auto traversable = Bindings::main_thread_vm().heap().allocate<LocalTraversableNavigable>(page);
     traversable->initialize_stand_in(remote_navigable, current_history_entry, browsing_context, document, VisibilityState::Hidden);
-    traversable->set_has_session_history_entry_and_ready_for_navigation();
 
     // The stand-in displays the tab until the document it populates does: its document completes as a fresh
     // traversable's.
@@ -212,8 +209,8 @@ void LocalTraversableNavigable::reset_session_history_for_testing()
 
     auto document = active_document();
     VERIFY(document);
-    document->history()->m_index = 0;
-    document->history()->m_length = 1;
+    document->history()->set_index(0);
+    document->history()->set_length(1);
 
     Vector<NonnullRefPtr<SessionHistoryEntry>> entries_for_navigation_api { active_entry };
     active_window()->navigation()->initialize_the_navigation_api_entries_for_reconstructed_session_history(entries_for_navigation_api, active_entry);

@@ -71,11 +71,12 @@ static_assert(to_underlying(ValueTag::EndObject) == 0xFF);
 
 TEST_CASE(storage_writer_stores_int32_range_numbers_as_a_signed_varint_tag)
 {
-    auto& vm = test_realm().vm();
+    // NB: Serializing uses the VM of the thread, which setting up the test realm creates.
+    (void)test_realm();
 
     // Strip the 6-byte "LBSC" + varint version + varint flags header, leaving [ValueTag][body].
     auto value_bytes = [&](JS::Value value) {
-        auto record = MUST(Web::HTML::structured_serialize_for_storage(vm, value));
+        auto record = MUST(Web::HTML::structured_serialize_for_storage(value));
         return MUST(ByteBuffer::copy(record.data.bytes().slice(6)));
     };
 
@@ -135,7 +136,7 @@ TEST_CASE(storage_writer_encodes_js_strings_as_utf16_code_units)
     };
     auto value = JS::PrimitiveString::create(vm, Utf16String::from_utf16({ code_units.data(), code_units.size() }));
 
-    auto record = MUST(Web::HTML::structured_serialize_for_storage(vm, value));
+    auto record = MUST(Web::HTML::structured_serialize_for_storage(value));
 
     Array<u8, 14> expected {
         'L',
@@ -169,7 +170,7 @@ TEST_CASE(storage_writer_encodes_ascii_strings_as_one_byte_per_code_unit)
     auto value = Utf16String::from_utf8("AB"sv);
     EXPECT(value.utf16_view().has_ascii_storage());
 
-    auto record = MUST(Web::HTML::structured_serialize_for_storage(vm, JS::PrimitiveString::create(vm, value)));
+    auto record = MUST(Web::HTML::structured_serialize_for_storage(JS::PrimitiveString::create(vm, value)));
 
     Array<u8, 10> expected {
         'L',
@@ -198,7 +199,7 @@ TEST_CASE(storage_writer_encodes_the_string_length_as_a_leb128_varint)
     // and the value tag.
     {
         auto value = Utf16String::repeated('a', 63);
-        auto record = MUST(Web::HTML::structured_serialize_for_storage(vm, JS::PrimitiveString::create(vm, value)));
+        auto record = MUST(Web::HTML::structured_serialize_for_storage(JS::PrimitiveString::create(vm, value)));
 
         Array<u8, 1> expected_framing { 0x7F };
         EXPECT_EQ(record.data.span().slice(7, expected_framing.size()), expected_framing);
@@ -208,7 +209,7 @@ TEST_CASE(storage_writer_encodes_the_string_length_as_a_leb128_varint)
 
     {
         auto value = Utf16String::repeated('a', 64);
-        auto record = MUST(Web::HTML::structured_serialize_for_storage(vm, JS::PrimitiveString::create(vm, value)));
+        auto record = MUST(Web::HTML::structured_serialize_for_storage(JS::PrimitiveString::create(vm, value)));
 
         Array<u8, 2> expected_framing { 0x81, 0x01 };
         EXPECT_EQ(record.data.span().slice(7, expected_framing.size()), expected_framing);
@@ -223,10 +224,10 @@ TEST_CASE(empty_strings_round_trip)
     auto& vm = realm.vm();
     auto value = JS::PrimitiveString::create(vm, Utf16String {});
 
-    auto ipc_clone = MUST(Web::HTML::structured_deserialize(vm, MUST(Web::HTML::structured_serialize(vm, value)), realm));
+    auto ipc_clone = MUST(Web::HTML::structured_deserialize(MUST(Web::HTML::structured_serialize(value)), realm));
     EXPECT(ipc_clone.as_string().utf16_string().is_empty());
 
-    auto storage_clone = MUST(storage_deserialize(MUST(Web::HTML::structured_serialize_for_storage(vm, value))));
+    auto storage_clone = MUST(storage_deserialize(MUST(Web::HTML::structured_serialize_for_storage(value))));
     EXPECT(storage_clone.as_string().utf16_string().is_empty());
 }
 
@@ -288,7 +289,7 @@ TEST_CASE(ipc_serializable_object_has_no_version_framing)
 {
     auto point = Web::Geometry::DOMPoint::create(1.0, 2.0, 3.0, 4.0);
 
-    auto record = structured_serialize(test_realm().vm(), point);
+    auto record = structured_serialize(point);
 
     Vector<u8> expected;
     expected.append(to_underlying(ValueTag::SerializableObject));
@@ -313,7 +314,7 @@ TEST_CASE(webassembly_module_encodes_to_frozen_ipc_bytes)
     auto bytes = JS::ArrayBuffer::create(realm, MUST(ByteBuffer::copy(module_bytes.span())));
     auto& module_constructor = Web::Bindings::ensure_web_constructor<Web::Bindings::ModulePrototype>(realm, "WebAssembly.Module"_utf16_fly_string);
     auto module = MUST(JS::construct(vm, module_constructor, bytes.ptr()));
-    auto record = MUST(Web::HTML::structured_serialize(vm, JS::Value(module.ptr())));
+    auto record = MUST(Web::HTML::structured_serialize(JS::Value(module.ptr())));
 
     while (vm.execution_context_stack().size() > depth)
         vm.pop_execution_context();
@@ -441,8 +442,8 @@ TEST_CASE(image_serializables_encode_to_frozen_bytes)
 
     {
         auto image = MUST(Web::HTML::ImageData::create(realm, 1, 1));
-        auto image_wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, image);
-        auto pixels = GC::Ref { MUST(image_wrapper->get("data"_utf16_fly_string)).as_object() };
+        auto& image_wrapper = Web::Bindings::wrap(realm, *image);
+        auto pixels = GC::Ref { MUST(image_wrapper.get("data"_utf16_fly_string)).as_object() };
 
         // Build the data sub-value from the live typed array.
         auto data_body = serialized_object_body(pixels);
@@ -478,7 +479,7 @@ TEST_CASE(image_serializables_encode_to_frozen_bytes)
 
 static GC::Ref<JS::Object> wrap_image_bitmap(JS::Realm& realm, GC::Ref<Web::HTML::ImageBitmap> image_bitmap)
 {
-    return Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, image_bitmap);
+    return Web::Bindings::wrap(realm, *image_bitmap);
 }
 
 static GC::Ref<Web::HTML::ImageBitmap> create_image_bitmap(NonnullRefPtr<Gfx::Bitmap> bitmap)
@@ -574,7 +575,7 @@ TEST_CASE(any_number_of_transferred_image_bitmaps_share_one_attachment)
     auto buffer = MUST(JS::ArrayBuffer::create(realm, 1));
     auto port = Web::HTML::MessagePort::create(realm);
     transfer.append(buffer);
-    transfer.append(Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, port));
+    transfer.append(Web::Bindings::wrap(realm, *port));
 
 #if !defined(AK_OS_WINDOWS)
     // Receiving the batch must not retain one descriptor per bitmap, even with a small descriptor limit.
@@ -640,20 +641,17 @@ TEST_CASE(image_bitmaps_queued_on_a_transferred_message_port_keep_their_pixels)
     static constexpr size_t count = IPC::MAX_MESSAGE_FD_COUNT + 1;
     auto bitmap = MUST(Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 1, 1 }));
     bitmap->set_pixel(0, 0, Gfx::Color::Blue);
-    GC::RootVector<GC::Ref<JS::Object>> transfer;
     GC::RootVector<JS::Value> values;
-    for (size_t i = 0; i < count; ++i) {
-        auto wrapper = wrap_image_bitmap(realm, create_image_bitmap(bitmap));
-        transfer.append(wrapper);
-        values.append(wrapper);
-    }
-    MUST(port->post_message(realm, JS::Array::create_from(realm, values), transfer));
+    for (size_t i = 0; i < count; ++i)
+        values.append(wrap_image_bitmap(realm, create_image_bitmap(bitmap)));
+    auto& port_wrapper = Web::Bindings::wrap(realm, *port);
+    auto post_message = MUST(port_wrapper.get(JS::PropertyKey { "postMessage"_utf16_fly_string }));
+    MUST(JS::call(realm.vm(), post_message.as_function(), &port_wrapper, JS::Array::create_from(realm, values), JS::Array::create_from(realm, values)));
     EXPECT_EQ(port->pending_outgoing_message_count(), 1u);
 
-    auto port_wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, port);
     Array<GC::Ref<JS::Object>, 1> port_transfer { port_wrapper };
-    auto record = MUST(Web::HTML::structured_serialize_with_transfer(realm, port_wrapper, port_transfer));
-    EXPECT(Web::HTML::structured_serialize_with_transfer(realm, port_wrapper, port_transfer).is_error());
+    auto record = MUST(Web::HTML::structured_serialize_with_transfer(realm, &port_wrapper, port_transfer));
+    EXPECT(Web::HTML::structured_serialize_with_transfer(realm, &port_wrapper, port_transfer).is_error());
     EXPECT_EQ(record.transfer_data_holders[0].buffer().attachments().size(), 1u);
 
     TransferDataHolderReader port_holder { record.transfer_data_holders[0] };
@@ -730,7 +728,7 @@ TEST_CASE(image_bitmap_transfer_rejects_invalid_shared_pixels)
         MUST(encoder.encode(width));
         MUST(encoder.encode(1));
         MUST(encoder.encode(format));
-        MUST(encoder.encode(Gfx::AlphaType::Premultiplied));
+        MUST(encoder.encode(static_cast<i32>(Gfx::AlphaType::Premultiplied)));
         MUST(encoder.encode(static_cast<u8>(0))); // sRGB
         return receive_transfer_data_holder(move(holder), buffers ? *buffers : Vector<Core::AnonymousBuffer> {});
     };
@@ -800,7 +798,7 @@ TEST_CASE(image_bitmap_transfer_rejects_unsealed_backing)
     MUST(encoder.encode(16));
     MUST(encoder.encode(1));
     MUST(encoder.encode(Gfx::BitmapFormat::BGRA8888));
-    MUST(encoder.encode(Gfx::AlphaType::Premultiplied));
+    MUST(encoder.encode(static_cast<i32>(Gfx::AlphaType::Premultiplied)));
     MUST(encoder.encode(static_cast<u8>(0))); // sRGB
     EXPECT(receive_transfer_data_holder(move(holder), { shared_buffer }).is_error());
     EXPECT_EQ(ftruncate(shared_buffer.fd(), 0), 0);
@@ -820,7 +818,7 @@ TEST_CASE(image_bitmap_transfer_rejects_invalid_inline_pixels)
         MUST(encoder.encode(1));
         MUST(encoder.encode(static_cast<u64>(pitch)));
         MUST(encoder.encode(format));
-        MUST(encoder.encode(Gfx::AlphaType::Premultiplied));
+        MUST(encoder.encode(static_cast<i32>(Gfx::AlphaType::Premultiplied)));
         MUST(encoder.encode(pixels));
         return receive_transfer_data_holder(move(holder));
     };
@@ -909,6 +907,12 @@ TEST_CASE(crypto_key_variants_encode_to_frozen_bytes)
     }
 }
 
+TEST_CASE(file_system_handles_encode_to_frozen_bytes)
+{
+    for (auto const& golden : file_system_handle_goldens())
+        expect_storage_encoding(GC::Ref { MUST(principal_storage_deserialize(golden.record)).as_object() }, golden.record);
+}
+
 TEST_CASE(serializable_encode_completeness)
 {
     // Every registry entry must have an encode golden.
@@ -925,6 +929,9 @@ TEST_CASE(serializable_encode_completeness)
         "DOMRectReadOnly"sv,
         "File"sv,
         "FileList"sv,
+        "FileSystemDirectoryHandle"sv,
+        "FileSystemFileHandle"sv,
+        "FileSystemHandle"sv,
         "ImageBitmap"sv,
         "ImageData"sv,
         "Module"sv,
@@ -952,51 +959,92 @@ TEST_CASE(serializable_payload_version_bumps_require_migration_support)
         EXPECT(!entry.identifier.is_empty());
 }
 
+// The wrapper of a frame as it enters a script transform, with the payload and the fields of an RTP packet.
+static GC::Ref<JS::Object> rtc_encoded_audio_frame_of_packet(JS::Realm& realm, ReadonlyBytes payload)
+{
+    return Web::WebRTC::RTCEncodedAudioFrame::create_from_encoded_frame(realm, Web::WebRTC::EncodedFrame { .payload = MUST(ByteBuffer::copy(payload)), .ssrc = 1, .payload_type = 2, .rtp_timestamp = 3, .sequence_number = 4, .video = {} });
+}
+
+// A copy of the frame, constructed as script constructs one, with the fields of its metadata that are named
+// overridden.
+static GC::Ref<JS::Object> construct_rtc_encoded_audio_frame(JS::Realm& realm, GC::Ref<JS::Object> frame, Vector<Utf16FlyString> const& names, Vector<JS::Value> const& values)
+{
+    auto metadata = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    for (size_t i = 0; i < names.size(); ++i)
+        MUST(metadata->create_data_property_or_throw(names[i], values[i]));
+    auto options = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    MUST(options->create_data_property_or_throw("metadata"_utf16_fly_string, metadata));
+    auto constructor = MUST(frame->get("constructor"_utf16_fly_string));
+    return MUST(JS::construct(realm.vm(), constructor.as_function(), frame, options));
+}
+
+static JS::Object& rtc_encoded_audio_frame_metadata(JS::VM& vm, JS::Value frame)
+{
+    auto get_metadata = MUST(frame.as_object().get("getMetadata"_utf16_fly_string));
+    return MUST(JS::call(vm, get_metadata, frame)).as_object();
+}
+
 TEST_CASE(rtc_encoded_audio_frame_serialization_preserves_metadata_and_buffer_identity)
 {
     auto& realm = test_realm();
     auto& vm = realm.vm();
     Array<u8, 4> payload { 0x12, 0x34, 0x56, 0x78 };
-    auto data = JS::ArrayBuffer::create(realm, MUST(ByteBuffer::copy(payload)));
-    Web::Bindings::RTCEncodedAudioFrameMetadata metadata;
-    metadata.synchronization_source = 0xfedcba98;
-    metadata.payload_type = 111;
-    metadata.contributing_sources = Vector<u32> { 0, 0xffffffff };
-    metadata.rtp_timestamp = 0x87654321;
-    metadata.receive_time = 1234.5;
-    metadata.capture_time = 1200.25;
-    metadata.sender_capture_time_offset = -34.25;
-    metadata.mime_type = "audio/opus; test=🎵"_utf16;
-    metadata.sequence_number = -1234;
-    metadata.audio_level = 0.5;
-    auto frame = Web::WebRTC::RTCEncodedAudioFrame::create(data, metadata);
-    auto wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, frame);
-    auto array = MUST(JS::Array::create(realm, 0));
-    MUST(array->create_data_property_or_throw(0, wrapper));
-    MUST(array->create_data_property_or_throw(1, data));
-    MUST(array->create_data_property_or_throw(2, wrapper));
+    auto contributing_sources = MUST(JS::Array::create(realm, 0));
+    MUST(contributing_sources->create_data_property_or_throw(0, JS::Value(0)));
+    MUST(contributing_sources->create_data_property_or_throw(1, JS::Value(0xffffffffu)));
+    Vector<Utf16FlyString> names {
+        "synchronizationSource"_utf16_fly_string,
+        "payloadType"_utf16_fly_string,
+        "contributingSources"_utf16_fly_string,
+        "rtpTimestamp"_utf16_fly_string,
+        "receiveTime"_utf16_fly_string,
+        "captureTime"_utf16_fly_string,
+        "senderCaptureTimeOffset"_utf16_fly_string,
+        "mimeType"_utf16_fly_string,
+        "sequenceNumber"_utf16_fly_string,
+        "audioLevel"_utf16_fly_string,
+    };
+    GC::RootVector<JS::Value> values {
+        JS::Value(0xfedcba98u),
+        JS::Value(111),
+        contributing_sources,
+        JS::Value(0x87654321u),
+        JS::Value(1234.5),
+        JS::Value(1200.25),
+        JS::Value(-34.25),
+        JS::PrimitiveString::create(vm, "audio/opus; test=🎵"_utf16),
+        JS::Value(-1234),
+        JS::Value(0.5),
+    };
+    auto frame = construct_rtc_encoded_audio_frame(realm, rtc_encoded_audio_frame_of_packet(realm, payload), names, values);
+    auto data = MUST(frame->get("data"_utf16_fly_string));
 
-    auto record = MUST(Web::HTML::structured_serialize(vm, array));
-    auto clone = MUST(Web::HTML::structured_deserialize(vm, ipc_round_trip(record), realm));
-    auto cloned_frame_value = MUST(clone.as_object().get(0));
-    auto& cloned_frame = unwrap_wrappable<Web::WebRTC::RTCEncodedAudioFrame>(cloned_frame_value);
-    EXPECT(&cloned_frame != frame.ptr());
-    EXPECT(cloned_frame.data().ptr() != data.ptr());
-    auto cloned_payload = MUST(cloned_frame.data()->copy_to_byte_buffer());
+    auto array = MUST(JS::Array::create(realm, 0));
+    MUST(array->create_data_property_or_throw(0, frame));
+    MUST(array->create_data_property_or_throw(1, data));
+    MUST(array->create_data_property_or_throw(2, frame));
+
+    auto record = MUST(Web::HTML::structured_serialize(array));
+    auto clone = MUST(Web::HTML::structured_deserialize(ipc_round_trip(record), realm));
+    auto cloned_frame = MUST(clone.as_object().get(0));
+    EXPECT(&cloned_frame.as_object() != frame.ptr());
+    auto cloned_data = MUST(cloned_frame.as_object().get("data"_utf16_fly_string));
+    EXPECT(&cloned_data.as_object() != &data.as_object());
+    auto cloned_payload = MUST(as<JS::ArrayBuffer>(cloned_data.as_object()).copy_to_byte_buffer());
     EXPECT_EQ(cloned_payload.bytes(), payload.span());
-    EXPECT(cloned_frame.data().ptr() == &MUST(clone.as_object().get(1)).as_object());
-    EXPECT_EQ(cloned_frame_value, MUST(clone.as_object().get(2)));
-    auto cloned_metadata = cloned_frame.get_metadata();
-    EXPECT_EQ(cloned_metadata.synchronization_source, metadata.synchronization_source);
-    EXPECT_EQ(cloned_metadata.payload_type, metadata.payload_type);
-    EXPECT_EQ(cloned_metadata.contributing_sources, metadata.contributing_sources);
-    EXPECT_EQ(cloned_metadata.rtp_timestamp, metadata.rtp_timestamp);
-    EXPECT_EQ(cloned_metadata.receive_time, metadata.receive_time);
-    EXPECT_EQ(cloned_metadata.capture_time, metadata.capture_time);
-    EXPECT_EQ(cloned_metadata.sender_capture_time_offset, metadata.sender_capture_time_offset);
-    EXPECT_EQ(cloned_metadata.mime_type, metadata.mime_type);
-    EXPECT_EQ(cloned_metadata.sequence_number, metadata.sequence_number);
-    EXPECT_EQ(cloned_metadata.audio_level, metadata.audio_level);
+    EXPECT_EQ(cloned_data, MUST(clone.as_object().get(1)));
+    EXPECT_EQ(cloned_frame, MUST(clone.as_object().get(2)));
+
+    auto& cloned_metadata = rtc_encoded_audio_frame_metadata(vm, cloned_frame);
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto value = MUST(cloned_metadata.get(names[i]));
+        if (values[i].is_object()) {
+            EXPECT_EQ(MUST(value.as_object().get(0)), JS::Value(0));
+            EXPECT_EQ(MUST(value.as_object().get(1)), JS::Value(0xffffffffu));
+        } else {
+            EXPECT(JS::same_value(value, values[i]));
+        }
+    }
 }
 
 TEST_CASE(rtc_encoded_audio_frame_serialization_preserves_missing_and_empty_metadata)
@@ -1004,38 +1052,43 @@ TEST_CASE(rtc_encoded_audio_frame_serialization_preserves_missing_and_empty_meta
     auto& realm = test_realm();
     auto& vm = realm.vm();
     for (bool present : { false, true }) {
-        Web::Bindings::RTCEncodedAudioFrameMetadata metadata;
+        auto frame = rtc_encoded_audio_frame_of_packet(realm, {});
         if (present) {
-            metadata.contributing_sources = Vector<u32> {};
-            metadata.mime_type = Utf16String {};
-            metadata.sequence_number = 0;
+            frame = construct_rtc_encoded_audio_frame(realm, frame,
+                { "contributingSources"_utf16_fly_string, "mimeType"_utf16_fly_string, "sequenceNumber"_utf16_fly_string },
+                { MUST(JS::Array::create(realm, 0)), JS::PrimitiveString::create(vm, Utf16String {}), JS::Value(0) });
         }
-        auto frame = Web::WebRTC::RTCEncodedAudioFrame::create(MUST(JS::ArrayBuffer::create(realm, 0)), metadata);
-        auto record = structured_serialize(vm, frame);
-        auto clone = MUST(Web::HTML::structured_deserialize(vm, record, realm));
-        auto& cloned_frame = unwrap_wrappable<Web::WebRTC::RTCEncodedAudioFrame>(clone);
-        auto cloned_metadata = cloned_frame.get_metadata();
-        EXPECT_EQ(cloned_metadata.contributing_sources, metadata.contributing_sources);
-        EXPECT_EQ(cloned_metadata.mime_type, metadata.mime_type);
-        EXPECT_EQ(cloned_metadata.sequence_number, metadata.sequence_number);
-        EXPECT(!cloned_metadata.synchronization_source.has_value());
-        EXPECT(!cloned_metadata.payload_type.has_value());
-        EXPECT(!cloned_metadata.rtp_timestamp.has_value());
-        EXPECT(!cloned_metadata.receive_time.has_value());
-        EXPECT(!cloned_metadata.capture_time.has_value());
-        EXPECT(!cloned_metadata.sender_capture_time_offset.has_value());
-        EXPECT(!cloned_metadata.audio_level.has_value());
-        EXPECT_EQ(cloned_frame.data()->byte_length(), 0u);
+        auto record = MUST(Web::HTML::structured_serialize(JS::Value(frame)));
+        auto clone = MUST(Web::HTML::structured_deserialize(record, realm));
+        auto& cloned_metadata = rtc_encoded_audio_frame_metadata(vm, clone);
+        auto contributing_sources = MUST(cloned_metadata.get("contributingSources"_utf16_fly_string));
+        if (present) {
+            EXPECT_EQ(MUST(JS::length_of_array_like(vm, contributing_sources.as_object())), 0u);
+            EXPECT(JS::same_value(MUST(cloned_metadata.get("mimeType"_utf16_fly_string)), JS::PrimitiveString::create(vm, Utf16String {})));
+            EXPECT_EQ(MUST(cloned_metadata.get("sequenceNumber"_utf16_fly_string)), JS::Value(0));
+        } else {
+            EXPECT(contributing_sources.is_undefined());
+            EXPECT(JS::same_value(MUST(cloned_metadata.get("mimeType"_utf16_fly_string)), JS::PrimitiveString::create(vm, "audio/opus"_utf16)));
+            EXPECT_EQ(MUST(cloned_metadata.get("sequenceNumber"_utf16_fly_string)), JS::Value(4));
+        }
+        EXPECT_EQ(MUST(cloned_metadata.get("synchronizationSource"_utf16_fly_string)), JS::Value(1));
+        EXPECT_EQ(MUST(cloned_metadata.get("payloadType"_utf16_fly_string)), JS::Value(2));
+        EXPECT_EQ(MUST(cloned_metadata.get("rtpTimestamp"_utf16_fly_string)), JS::Value(3));
+        EXPECT(MUST(cloned_metadata.get("receiveTime"_utf16_fly_string)).is_undefined());
+        EXPECT(MUST(cloned_metadata.get("captureTime"_utf16_fly_string)).is_undefined());
+        EXPECT(MUST(cloned_metadata.get("senderCaptureTimeOffset"_utf16_fly_string)).is_undefined());
+        EXPECT(MUST(cloned_metadata.get("audioLevel"_utf16_fly_string)).is_undefined());
+        auto cloned_data = MUST(clone.as_object().get("data"_utf16_fly_string));
+        EXPECT_EQ(as<JS::ArrayBuffer>(cloned_data.as_object()).byte_length(), 0u);
     }
 }
 
 TEST_CASE(rtc_encoded_audio_frame_cannot_be_serialized_for_storage)
 {
     auto& realm = test_realm();
-    auto frame = Web::WebRTC::RTCEncodedAudioFrame::create(MUST(JS::ArrayBuffer::create(realm, 0)), {});
-    auto wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, frame);
-    auto result = Web::WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&] {
-        return Web::HTML::structured_serialize_for_storage(realm.vm(), wrapper);
+    auto wrapper = rtc_encoded_audio_frame_of_packet(realm, {});
+    auto result = Web::WebIDL::throw_dom_exception_if_needed(realm, [&] {
+        return Web::HTML::structured_serialize_for_storage(wrapper);
     });
     EXPECT(result.is_error());
     if (result.is_error()) {

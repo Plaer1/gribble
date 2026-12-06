@@ -8,8 +8,6 @@
  */
 
 #include <LibGC/Cell.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CSSImportRule.h>
 #include <LibWeb/CSS/CSSRuleList.h>
@@ -62,9 +60,9 @@ GC_DEFINE_ALLOCATOR(StyleSheetStateCell);
 
 // NB: What the implementation of the sheets in Rust offers to the C++ code of LibWeb.
 extern "C" {
-void* web_css_style_sheet_create(void* vm, void* state);
+void* web_css_style_sheet_create(void* state);
 void* web_css_style_sheet_state(void* sheet);
-void* web_css_style_sheet_list_create(void* vm, void* scope, void* node);
+void* web_css_style_sheet_list_create(void* scope, void* node);
 }
 
 // NB: What the implementation of the sheets in Rust asks of the C++ code of LibWeb.
@@ -100,15 +98,9 @@ static StyleSheetState& state_of(void* cell)
     return state_cell_of(cell).state();
 }
 
-StyleSheetState* css_style_sheet_from_value(JS::Value value)
+static JS::Value css_style_sheet(JS::Realm& realm, StyleSheetState& style_sheet)
 {
-    auto* sheet = value.is_object() ? Bindings::impl_from<CSSStyleSheet>(&value.as_object()) : nullptr;
-    return sheet ? &sheet->state() : nullptr;
-}
-
-JS::Value css_style_sheet(JS::Realm& realm, StyleSheetState& style_sheet)
-{
-    return Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { style_sheet.cssom_sheet() });
+    return Bindings::web_rust_bindings_wrap(&realm, to_underlying(CSSStyleSheet::s_interface_name), &style_sheet.cssom_sheet());
 }
 
 GC::Ref<JS::SyntheticModule> create_css_style_sheet_default_export_module(JS::Realm& realm, StyleSheetState& style_sheet, StringView filename)
@@ -120,7 +112,7 @@ GC::Ref<CSSStyleSheet> CSSStyleSheet::create(StyleSheetState& state)
 {
     auto cell = GC::Heap::the().allocate<StyleSheetStateCell>(state);
     cell->update_owner_chain();
-    auto* sheet = web_css_style_sheet_create(JS::HostABI::vm_to_abi(JS::VM::the()), static_cast<GC::Cell*>(cell.ptr()));
+    auto* sheet = web_css_style_sheet_create(static_cast<GC::Cell*>(cell.ptr()));
     return *static_cast<CSSStyleSheet*>(sheet);
 }
 
@@ -136,7 +128,7 @@ void CSSStyleSheet::update_owner_chain()
 
 GC::Ref<StyleSheetList> StyleSheetList::create(StyleScope& scope)
 {
-    auto* list = web_css_style_sheet_list_create(JS::HostABI::vm_to_abi(JS::VM::the()), &scope, static_cast<GC::Cell*>(&scope.node()));
+    auto* list = web_css_style_sheet_list_create(&scope, static_cast<GC::Cell*>(&scope.node()));
     return *static_cast<StyleSheetList*>(list);
 }
 

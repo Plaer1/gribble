@@ -69,7 +69,7 @@ impl<K: CanvasKind> Deref for RenderingContext2D<K> {
 
 // SAFETY: The state holds every cell that a context can reach.
 unsafe impl<K: CanvasKind> Trace for RenderingContext2D<K> {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.state.trace(visitor);
     }
 }
@@ -130,7 +130,6 @@ pub(crate) struct ContextParameters {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ContextState {
     canvas_cell: ForeignCellSlot,
     #[gc(untraced)]
@@ -278,7 +277,7 @@ impl ContextState {
 
     /// Empties the list of subpaths of the current default path.
     pub(crate) fn clear_path(&self) {
-        self.path.replace(empty_path());
+        self.path.borrow_mut().clear();
     }
 
     /// The matrix in whose coordinates the current default path is.
@@ -648,7 +647,7 @@ impl ContextState {
             // If the target object's direction attribute has the value "rtl": Let direction be 'rtl'.
             CanvasDirection::Rtl => true,
             // If the target object's direction attribute has the value "inherit":
-            // 1. Let sourceObject be object's font style source object.
+            // 1. Let sourceObject be target's font style source object.
             // 2. If sourceObject is a canvas element, then let direction be sourceObject's directionality.
             // 3. Otherwise:
             //    1. Assert: sourceObject is an OffscreenCanvas object.
@@ -715,10 +714,39 @@ impl ContextState {
         }
     }
 
+    /// Resolves referenced filters and retains their image frames in the draw's command batch.
+    pub(crate) fn record_draw(&self, state: &DrawingState, draw: impl FnOnce(&mut CanvasRecorder, &Compositing<'_>)) {
+        let Some(operations) = &state.filter_operations else {
+            self.record(|recorder| draw(recorder, &Self::compositing(state)));
+            return;
+        };
+
+        // https://html.spec.whatwg.org/multipage/canvas.html#filters
+        // If the value of the current filter is a string parseable as a <filter-value-list> with a reference to an
+        // SVG filter in the same document, and this SVG filter changes, then the changed filter is used for the next
+        // draw operation.
+        let resolved = self.canvas.resolve_filter(operations, self.size());
+        let mut compositing = Self::compositing(state);
+        compositing.filter = resolved.as_ref().and_then(|filter| filter.bytes.as_deref());
+        compositing.filter_in_bitmap_space = true;
+        if resolved.as_ref().is_some_and(|filter| !filter.origin_clean) {
+            self.set_origin_clean(false);
+        }
+        self.record(|recorder| {
+            if let Some(filter) = &resolved {
+                for frame in &filter.image_frames {
+                    recorder.add_image_frame(frame);
+                }
+            }
+            draw(recorder, &compositing);
+        });
+    }
+
     /// How a draw composites under the current drawing state.
     pub(crate) fn compositing(state: &DrawingState) -> Compositing<'_> {
         Compositing {
             filter: state.filter.as_deref(),
+            filter_in_bitmap_space: false,
             global_alpha: state.global_alpha,
             compositing_and_blending_operator: state.current_compositing_and_blending_operator,
             shadow: Self::shadow_of(state),
@@ -751,9 +779,10 @@ impl ContextState {
     /// https://html.spec.whatwg.org/multipage/canvas.html#drawing-model
     /// 7. Composite B within the clipping region over the current output bitmap using the current compositing and
     ///    blending operator.
-    /// NB: A transparent source paint changes nothing only under source-over.
+    /// NB: A transparent source paint changes nothing under source-over unless a referenced filter supplies pixels.
     fn transparent_source_paint_can_be_ignored(state: &DrawingState) -> bool {
         state.current_compositing_and_blending_operator == CompositingAndBlendingOperator::SourceOver
+            && state.filter_operations.is_none()
     }
 
     pub(crate) fn fill_internal(&self, path: &Path, winding_rule: WindingRule) {
@@ -767,12 +796,11 @@ impl ContextState {
             }
         }
 
-        let path_bytes = path.serialize_to_bytes();
         {
             let state = self.drawing_state();
-            self.record(|recorder| {
+            self.record_draw(&state, |recorder, compositing| {
                 let paint = paint_of(recorder, &state.fill_style, self.context_attributes.color_space);
-                recorder.fill_path(&path_bytes, &paint, winding_rule, &Self::compositing(&state));
+                recorder.fill_path(path, &paint, winding_rule, compositing);
             });
         }
         self.did_draw();
@@ -790,7 +818,6 @@ impl ContextState {
         }
 
         let dash_array = self.drawing_state().dash_array();
-        let path_bytes = path.serialize_to_bytes();
 
         {
             let state = self.drawing_state();
@@ -802,9 +829,9 @@ impl ContextState {
                 dash_array: &dash_array,
                 dash_offset: state.line_dash_offset,
             };
-            self.record(|recorder| {
+            self.record_draw(&state, |recorder, compositing| {
                 let paint = paint_of(recorder, &state.stroke_style, self.context_attributes.color_space);
-                recorder.stroke_path(&path_bytes, &paint, &stroke, &Self::compositing(&state));
+                recorder.stroke_path(path, &paint, &stroke, compositing);
             });
         }
         self.did_draw();
@@ -814,8 +841,7 @@ impl ContextState {
         if !self.recorder_is_ready() {
             return;
         }
-        let path_bytes = path.serialize_to_bytes();
-        self.record(|recorder| recorder.clip_path(&path_bytes, winding_rule));
+        self.record(|recorder| recorder.clip_path(path, winding_rule));
     }
 }
 

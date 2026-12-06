@@ -304,18 +304,6 @@ static void insert_tab_row(Database::Database& database, i64 tab_id)
     database.execute_statement(insert_tab, {}, tab_id, tab_id);
 }
 
-static void rewind_hibernation_candidate_schema(Database::Database& database)
-{
-    for (auto trigger : { "CreateSessionTabIdentity"sv, "GuardHibernationCandidateTabDelete"sv, "GuardHibernationCandidateTabUpdate"sv, "GuardHibernationCandidateWindowTabDelete"sv, "GuardHibernationCandidateWindowTabUpdate"sv, "GuardHibernationCandidateWindowInsert"sv, "GuardHibernationCandidateWindowDelete"sv, "GuardHibernationCandidateWindowKind"sv, "GuardHibernationCandidateWindowMetadata"sv, "GuardHibernationCandidateSnapshot"sv })
-        MUST(database.execute_raw(ByteString::formatted("DROP TRIGGER IF EXISTS {};", trigger)));
-
-    MUST(database.execute_raw("PRAGMA foreign_keys = OFF;"sv));
-    for (auto table : { "SessionTabIdentities"sv, "HibernationCandidateCspDirectiveValues"sv, "HibernationCandidateCspDirectives"sv, "HibernationCandidateCspPolicies"sv, "HibernationCandidateUpgradeInsecureNavigations"sv, "HibernationCandidatePolicyContainers"sv, "HibernationCandidateNestedHistories"sv, "HibernationCandidateEntries"sv, "HibernationCandidateHistories"sv, "HibernationCandidateUsedSteps"sv, "TabHibernationCandidates"sv })
-        MUST(database.execute_raw(ByteString::formatted("DROP TABLE IF EXISTS {};", table)));
-    MUST(database.execute_raw("PRAGMA foreign_keys = ON;"sv));
-    MUST(database.execute_raw("ALTER TABLE Sessions DROP COLUMN tab_model_snapshot;"sv));
-}
-
 // The production inserts let the database assign ids, so corrupt-row tests place theirs directly.
 static void insert_history_row(Database::Database& database, i64 history_id, i64 tab_id)
 {
@@ -604,8 +592,7 @@ TEST_CASE(snapshot_entries_saved_before_the_user_agent_initiated_column_load_as_
 
     TRY_OR_FAIL(store_session_history_snapshot(*database, statements, 42, snapshot));
 
-    // Remove later candidate schema objects, then take the database back to the baseline schema, keeping the normal history rows.
-    rewind_hibernation_candidate_schema(*database);
+    // Take the database back to the baseline schema, keeping the entry's row.
     TRY_OR_FAIL(database->execute_raw(R"#(
         ALTER TABLE SessionEntries DROP COLUMN held_local_file_content;
         DROP TABLE SessionUpgradeInsecureNavigations;
@@ -655,8 +642,7 @@ TEST_CASE(snapshot_policy_containers_saved_before_the_insecure_requests_policy_l
 
     TRY_OR_FAIL(store_session_history_snapshot(*database, statements, 27, snapshot));
 
-    // Remove later candidate schema objects, then take the database back to the schema before the insecure requests policy, keeping normal history rows.
-    rewind_hibernation_candidate_schema(*database);
+    // Take the database back to the schema before the insecure requests policy, keeping the container's row.
     TRY_OR_FAIL(database->execute_raw(R"#(
         ALTER TABLE SessionEntries DROP COLUMN held_local_file_content;
         DROP TABLE SessionUpgradeInsecureNavigations;

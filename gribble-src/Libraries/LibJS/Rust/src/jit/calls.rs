@@ -21,7 +21,7 @@ use crate::bytecode::executable::{Executable, PropertyLookupCache};
 use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
-use crate::bytecode::property_access::remember_vm_cache_get;
+use crate::bytecode::property_access::{get_cached_property_value, remember_vm_cache_get};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::{Runtime, RuntimeFunctions, SlowPathControl, handle_asm_exception};
 use crate::interpreter::slow_paths;
@@ -1420,7 +1420,16 @@ pub fn float64_function_address(function: Float64Function) -> u64 {
         Float64Function::Cos => jit_function_address!(libjs_jit_math_cos),
         Float64Function::Tan => jit_function_address!(libjs_jit_math_tan),
         Float64Function::Pow => jit_function_address!(libjs_jit_math_pow),
+        Float64Function::Random => jit_function_address!(libjs_jit_math_random),
     }
+}
+
+/// JIT code calls this with the Math.random function it calls, where the generator of the function's realm is not
+/// seeded yet: seeds it and draws its first number. JIT code draws the next ones itself.
+#[jit_abi]
+extern "C" fn libjs_jit_math_random(function: &Object) -> f64 {
+    let realm = function.function_realm().expect("a native function has a realm");
+    realm.random_number()
 }
 
 #[jit_abi]
@@ -1534,7 +1543,8 @@ pub extern "C" fn libjs_jit_slice_arguments(vm: &Vm, frame: &ExecutionContext, s
 
 /// The GetById slow path of JIT code, before the full one. Generic GetById nodes have no inline cache check, so this
 /// tries the property lookup cache first, like the interpreter's GetById does. Getters found there are called the way
-/// calls from JIT code call their callees. Returns nothing if the full slow path should run.
+/// calls from JIT code call their callees where they can be, and called as the full slow path calls them otherwise.
+/// Returns nothing if the full slow path should run.
 pub fn get_by_id_from_jit(
     vm: &Vm,
     pc: u32,
@@ -1551,11 +1561,22 @@ pub fn get_by_id_from_jit(
         values.dst = value;
         return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
     }
-    let function = value
+    let Some(function) = value
         .as_accessor()
         .getter()
         .and_then(as_ecmascript_function_object)
-        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))?;
+        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))
+    else {
+        // OPTIMIZATION: Other getters, like the native ones of host objects, are called here as well, rather than by
+        //               the full slow path after it has found the same accessor through the same cache again.
+        return Some(match get_cached_property_value(vm, value, values.base) {
+            Ok(result) => {
+                values.dst = result;
+                SlowPathControl::continue_at(pc + op::GetById::LENGTH)
+            }
+            Err(throw) => handle_asm_exception(vm, pc, throw.value()),
+        });
+    };
     let frame = vm.running_execution_context().expect("a frame is running");
     let site = JitCallSite {
         frame,

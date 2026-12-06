@@ -22,6 +22,7 @@ use super::host::{DefaultBuffers, ImageConversion, ImageConversionOutcome, Video
 use super::replay::{ReplayError, Replayer, bytes_of_slice, data_span, decode, split_packed_strings, string_data};
 
 const MAX_DRAWING_BUFFER_DIMENSION: i32 = 16384;
+const GL_FLOAT: u32 = 0x1406;
 
 fn copy_can_write_internal_format(internalformat: i32) -> bool {
     u32::try_from(internalformat).is_ok_and(|internalformat| {
@@ -241,6 +242,185 @@ impl<H: WebGLHost> Replayer<'_, H> {
         Ok(())
     }
 
+    // The uploads from the pixel unpack buffer give GL a buffer size of 0, so that GL rejects one made while no pixel
+    // unpack buffer is bound, rather than reading client memory at the offset.
+
+    pub(super) fn tex_image2d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.border,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn tex_sub_image2d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexSubImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_sub_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.width,
+                command.height,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn tex_image3d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.depth,
+                command.border,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn tex_sub_image3d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexSubImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_sub_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.zoffset,
+                command.width,
+                command.height,
+                command.depth,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_image2d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.border,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_sub_image2d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexSubImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_sub_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.width,
+                command.height,
+                command.format,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_image3d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.depth,
+                command.border,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_sub_image3d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexSubImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_sub_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.zoffset,
+                command.width,
+                command.height,
+                command.depth,
+                command.format,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
     fn image_source_at(&self, bitmap_index: u32) -> Result<ImageSource, ReplayError> {
         self.image_sources
             .get(bitmap_index as usize)
@@ -284,7 +464,7 @@ impl<H: WebGLHost> Replayer<'_, H> {
                 "WebGL image upload names an image frame that is not registered",
             )),
             ImageConversionOutcome::Failed => {
-                eprintln!("Compositor: Could not convert an image for a WebGL texture upload");
+                ak::warnln!("Compositor: Could not convert an image for a WebGL texture upload");
                 Ok(None)
             }
         }
@@ -362,6 +542,7 @@ impl<H: WebGLHost> Replayer<'_, H> {
             .host
             .webgl_can_copy_images_into_textures(self.client, self.canvas_id)
             || !copy_can_write_internal_format(command.internalformat)
+            || command.r#type == GL_FLOAT
         {
             return false;
         }
@@ -428,6 +609,7 @@ impl<H: WebGLHost> Replayer<'_, H> {
             .host
             .webgl_can_copy_images_into_textures(self.client, self.canvas_id)
             || format_is_integer(command.format)
+            || command.r#type == GL_FLOAT
         {
             return false;
         }

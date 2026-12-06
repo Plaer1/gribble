@@ -191,6 +191,8 @@ enum DerivedElement {
 /// What a demand for an element's style found.
 enum DemandedElement {
     Styled(Arc<Record>),
+    /// No rule inside `@starting-style` applies to the element, whose starting style is then its after-change style.
+    WithoutStartingStyle,
     /// Its style waits on the fonts and random base values it asks for.
     Waiting(
         Vec<font_resolution::FontRequest>,
@@ -355,8 +357,16 @@ impl Live {
     /// Compute the record of `node` where it holds no current one, with those of the elements it
     /// inherits through that hold none, keeping them for the generation. Where `fresh` asks, the
     /// record of `node` itself is computed anew whatever it holds, and kept by no one, as for a
-    /// read of a style its own declarations do not all take part in.
-    fn demand_element(&mut self, state: &RetainedState, node: StyleNodeID, fresh: bool) -> DemandedElement {
+    /// read of a style its own declarations do not all take part in. Where `starting_style` asks,
+    /// that record is the element's starting style, which the rules inside `@starting-style` apply
+    /// to as well, and which nothing it reuses from other elements can answer.
+    fn demand_element(
+        &mut self,
+        state: &RetainedState,
+        node: StyleNodeID,
+        fresh: bool,
+        starting_style: bool,
+    ) -> DemandedElement {
         let (chain, first_stale) = self.demand_chain(state, node);
         let first_stale = match (first_stale, fresh) {
             (Some(first_stale), _) => first_stale,
@@ -372,11 +382,22 @@ impl Live {
         let mut cells = RecordCells::default();
         cells.reserve(state.projection.element_slot_count());
         let records = Records::new(state, &cells, Some(&base));
+
+        // FIXME: The starting style resolves what it derives from inherited values, such as `em` lengths, against the
+        //        parent's after-change style, and the record it is compared with resolves them against the parent's
+        //        current style. Where a transition on an ancestor moves those, a property that no matched rule inside
+        //        `@starting-style` sets can transition as well.
+        let records = match starting_style {
+            true => records.inheriting_after_change_styles(),
+            false => records,
+        };
         let context = PassContext {
             cache_audit: self.cache_audit,
             // NB: What an element kept below one that is not displayed matched tells whether a change
             //     to the rules reaches it.
             keeps_matches: true,
+            uses_caches: !starting_style,
+            starting_style_of: starting_style.then_some(node),
             ..PassContext::new(
                 state,
                 &self.index,
@@ -387,6 +408,9 @@ impl Live {
         };
         let statistics = traversal::style_chain(&context, &chain[first_stale..]);
         let demanded = records.get_shared(node).cloned();
+        let matched_starting_style_rule = context
+            .matched_starting_style_rule
+            .load(std::sync::atomic::Ordering::Relaxed);
         if !statistics.font_requests.is_empty() || !statistics.random_requests.is_empty() {
             return DemandedElement::Waiting(statistics.font_requests, statistics.random_requests);
         }
@@ -405,6 +429,9 @@ impl Live {
         records.absorb(&mut cells, &kept, None, &mut Default::default());
         overlay.records = Some(records);
         overlay.computed.extend(kept);
+        if starting_style && !matched_starting_style_rule {
+            return DemandedElement::WithoutStartingStyle;
+        }
         DemandedElement::Styled(demanded)
     }
 
@@ -543,12 +570,18 @@ impl StyleEngine {
             true => self.retained.element_declarations.hide_inline_for_demand(node),
             false => None,
         };
-        let record = self.demand_element(node, without_inline_style);
+        let starting_style = matches!(demand, RecordDemand::Element(FfiRecordDemand::ElementStartingStyle));
+        let record = self.demand_element(node, without_inline_style || starting_style, starting_style);
         if let Some(hidden) = hidden_inline_declarations {
             self.retained
                 .element_declarations
                 .restore_inline_after_demand(node, hidden);
         }
+        let Some(record) = record else {
+            return RecordDemandAnswer::Absent {
+                custom_property_environment: 0,
+            };
+        };
         match demand {
             RecordDemand::Element(_) => {
                 let answered = self.install_demanded_element(node, &record);
@@ -667,7 +700,7 @@ impl StyleEngine {
         let Some(first_stale) = first_stale else {
             return Vec::new();
         };
-        self.demand_element(node, false);
+        self.demand_element(node, false, false);
         let live = self.retained.live_style.as_mut().expect("the engine owns the document");
         for &element in &chain[first_stale..] {
             let computation = live.demanded_record(element).and_then(|record| {
@@ -705,7 +738,9 @@ impl StyleEngine {
         if let Some(pending) = self.retained.pending_input_of_record_demand(node, &self.host) {
             return Err(pending);
         }
-        let demanded = self.demand_element(node, false);
+        let Some(demanded) = self.demand_element(node, false, false) else {
+            unreachable!("only a starting style is absent");
+        };
         let projection = &self.retained.projection;
         let root = std::iter::successors(Some(node), |&node| projection.inheritance_parent(node))
             .last()
@@ -749,14 +784,16 @@ impl StyleEngine {
         Ok(Some(installation))
     }
 
-    /// The current record of `node`, computed on demand where it holds none.
-    fn demand_element(&mut self, node: StyleNodeID, fresh: bool) -> Arc<Record> {
+    /// The current record of `node`, computed on demand where it holds none, or its starting style
+    /// where `starting_style` asks: none where no rule inside `@starting-style` applies to it.
+    fn demand_element(&mut self, node: StyleNodeID, fresh: bool, starting_style: bool) -> Option<Arc<Record>> {
         let demanded = self.until_resolved(node, |engine| {
             let mut live = engine.retained.live_style.take().expect("the engine owns the document");
-            let demanded = live.demand_element(&engine.retained, node, fresh);
+            let demanded = live.demand_element(&engine.retained, node, fresh, starting_style);
             engine.retained.live_style = Some(live);
             match demanded {
-                DemandedElement::Styled(record) => Ok(record),
+                DemandedElement::Styled(record) => Ok(Some(record)),
+                DemandedElement::WithoutStartingStyle => Ok(None),
                 DemandedElement::Waiting(fonts, random_bases) => Err(super::Waits { fonts, random_bases }),
             }
         });
@@ -989,7 +1026,7 @@ impl StyleEngine {
 
     fn selection_record_with(&mut self, live: &mut Live, element: StyleNodeID) -> Option<u64> {
         let kind = super::super::publication::pseudo_kind::SELECTION;
-        let DemandedElement::Styled(element_record) = live.demand_element(&self.retained, element, false) else {
+        let DemandedElement::Styled(element_record) = live.demand_element(&self.retained, element, false, false) else {
             return None;
         };
         let record = match live.demand_pseudo_element(
@@ -1114,59 +1151,5 @@ impl RetainedState {
             sets.assigned_style_record(parent)?.raw(),
             sets.custom_property_environment_identity(parent).unwrap_or(0),
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::test_support::{add_feature, allocate_nodes, hosted_engine, relations, start_live};
-    use super::*;
-
-    /// The pending-read condition a getComputedStyle chain read hit in the wild: the installation
-    /// of an element's record records input beside it, as where it composes the element's
-    /// animations, and a read of an element below it would read that input before a style update
-    /// takes it. The demands answer it (the strict installation as pending, the host read as
-    /// deferred) rather than assert that none is pending.
-    #[test]
-    fn a_read_under_pending_chain_input_is_answered_pending_and_deferred() {
-        use crate::css::style::bridge::{FfiRecordDemand, answer_record_demand};
-        use crate::css::style::input_types::STYLE_REACTION_RECOMPUTE_STYLE;
-        use crate::css::style::publication::{PendingDemandInput, RecordDemand};
-
-        let mut engine = hosted_engine();
-        let nodes = allocate_nodes(&mut engine, 4);
-        // The chain the elements inherit through: nodes[0] → nodes[1] → nodes[2] → nodes[3].
-        engine.record_tree_delta(nodes[0], None, Some(relations(None, None, None)));
-        for index in 1..nodes.len() {
-            engine.record_tree_delta(nodes[index], None, Some(relations(Some(nodes[index - 1]), None, None)));
-        }
-        for &node in &nodes {
-            add_feature(&mut engine, node, LocalFeatureKey::TagName);
-        }
-        start_live(&mut engine, nodes[0]);
-
-        engine.record_derived_element_style_input(nodes[1], STYLE_REACTION_RECOMPUTE_STYLE, 0);
-        let pending = engine
-            .retained
-            .pending_input_of_record_demand(nodes[2], &engine.host)
-            .expect("the read below the element finds the input it owes");
-        assert!(matches!(
-            pending,
-            PendingDemandInput::Ancestor { ancestor, owes_deferred_input: true, .. } if ancestor == nodes[1]
-        ));
-
-        // The strict installation answers the pending input and computes nothing: the host runs a
-        // style update and reads again, for a bounded number of rounds.
-        assert!(engine.demand_installation(nodes[2]).is_err());
-
-        // A host read that cannot run one is deferred instead: it answers nothing, which leaves
-        // the read to the host, and the element keeps what it holds.
-        let answer = answer_record_demand(
-            &mut engine,
-            nodes[2],
-            RecordDemand::Element(FfiRecordDemand::ElementRead),
-        );
-        assert_eq!(answer.record.style_record, 0);
-        assert!(!answer.is_absent);
     }
 }

@@ -21,7 +21,6 @@
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/WebGL/WebGL2RenderingContext.h>
 #include <LibWeb/WebGL/WebGLRenderingContext.h>
@@ -37,7 +36,6 @@ struct ContextCreationArguments {
     void* realm { nullptr };
     void* canvas { nullptr };
     void* canvas_host { nullptr };
-    bool canvas_is_offscreen { false };
     ContextAttributes context_attributes;
 };
 
@@ -53,25 +51,23 @@ enum class TexImageSourceKind : u8 {
 extern "C" {
 
 // Defined in Bindings/Rust/src/web_gl/exports.rs. A context is the cell of a context of either kind.
-void* web_webgl_context_create(JSVM*, ContextCreationArguments const*);
+void* web_webgl_context_create(ContextCreationArguments const*);
 bool web_webgl_context_is_lost(void* context);
 bool web_webgl_context_canvas_id(void* context, u64* out_canvas_id);
 void web_webgl_context_set_size(void* context, i32 width, i32 height);
 void web_webgl_context_present_for_compositing(void* context);
 void web_webgl_context_clear_drawing_buffer(void* context);
 void* web_webgl_context_read_back_drawing_buffer(void* context, i32 x, i32 y, i32 width, i32 height);
-bool web_webgl_context_attributes_from_value(JSVM*, JSValue, ContextAttributes* out_context_attributes, JSValue* out_exception);
+bool web_webgl_context_attributes_from_value(JSValue, ContextAttributes* out_context_attributes, JSValue* out_exception);
 
 // What the Rust implementation asks of LibWeb, declared in Bindings/Rust/src/web_gl/canvas.rs.
 void web_webgl_canvas_did_change_content(void* canvas_host);
 void web_webgl_canvas_did_create_backing_storage(void* canvas_host);
 DOM::EventTarget* web_webgl_canvas_event_target(void* canvas_host);
 void web_webgl_canvas_bitmap_size(void* canvas_host, i32* out_width, i32* out_height);
-void* web_webgl_canvas_wrapper(void* canvas, bool canvas_is_offscreen, void* realm);
 void* web_webgl_canvas_relevant_realm(void* canvas_host);
 bool web_webgl_expose_experimental_interfaces();
 Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source_wrapper, TexImageSourceKind);
-u8 web_navigator_compatibility_mode();
 }
 
 static void* cell_of(WebGLRenderingContextBase const& context)
@@ -79,11 +75,11 @@ static void* cell_of(WebGLRenderingContextBase const& context)
     return const_cast<WebGLRenderingContextBase*>(&context);
 }
 
-JS::ThrowCompletionOr<ContextAttributes> convert_to_context_attributes(JS::VM& vm, JS::Value value)
+JS::ThrowCompletionOr<ContextAttributes> convert_to_context_attributes(JS::Value value)
 {
     ContextAttributes context_attributes;
     JSValue exception {};
-    if (web_webgl_context_attributes_from_value(JS::HostABI::vm_to_abi(vm), JS::HostABI::value_to_abi(value), &context_attributes, &exception))
+    if (web_webgl_context_attributes_from_value(JS::HostABI::value_to_abi(value), &context_attributes, &exception))
         return JS::throw_completion(JS::HostABI::value_from_abi(exception));
     return context_attributes;
 }
@@ -102,10 +98,9 @@ WebGLRenderingContextBase* WebGLRenderingContextBase::create(JS::Realm& realm, C
         .realm = &realm,
         .canvas = canvas.visit([](auto const& canvas) -> void* { return static_cast<GC::Cell*>(canvas.ptr()); }),
         .canvas_host = &canvas_host,
-        .canvas_is_offscreen = canvas.has<GC::Ref<HTML::OffscreenCanvas>>(),
         .context_attributes = context_attributes,
     };
-    return static_cast<WebGLRenderingContextBase*>(web_webgl_context_create(JS::HostABI::vm_to_abi(realm.vm()), &arguments));
+    return static_cast<WebGLRenderingContextBase*>(web_webgl_context_create(&arguments));
 }
 
 GC::Ptr<WebGLRenderingContext> WebGLRenderingContext::create(JS::Realm& realm, CanvasOwner canvas, ContextAttributes const& context_attributes)
@@ -176,16 +171,6 @@ void web_webgl_canvas_bitmap_size(void* canvas_host, i32* out_width, i32* out_he
     *out_height = size.height();
 }
 
-void* web_webgl_canvas_wrapper(void* canvas, bool canvas_is_offscreen, void* realm_pointer)
-{
-    auto& realm = *static_cast<JS::Realm*>(realm_pointer);
-    auto& wrapper_world = Bindings::host_defined_wrapper_world(realm);
-    auto* cell = static_cast<GC::Cell*>(canvas);
-    if (canvas_is_offscreen)
-        return Bindings::wrap(wrapper_world, realm, GC::Ref { *static_cast<HTML::OffscreenCanvas*>(cell) }).ptr();
-    return Bindings::wrap(wrapper_world, realm, GC::Ref { *static_cast<HTML::HTMLCanvasElement*>(cell) }).ptr();
-}
-
 void* web_webgl_canvas_relevant_realm(void* canvas_host)
 {
     return &static_cast<HTML::CanvasHost*>(canvas_host)->canvas_relevant_global_object().shape().realm();
@@ -218,12 +203,6 @@ Gfx::DecodedImageFrame* web_webgl_texture_image_frame(void* source_wrapper, TexI
     if (!frame.has_value())
         return nullptr;
     return new Gfx::DecodedImageFrame { frame.release_value() };
-}
-
-// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is: Chrome, Gecko, WebKit.
-u8 web_navigator_compatibility_mode()
-{
-    return to_underlying(ResourceLoader::navigator_compatibility_mode());
 }
 
 }

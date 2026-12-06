@@ -29,7 +29,7 @@ header {
 .logomark {
     width: 56px;
     height: 46.8px;
-    object-fit: contain;
+    color: var(--brand);
 }
 
 header h1 {

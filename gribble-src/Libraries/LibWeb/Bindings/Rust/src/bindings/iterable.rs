@@ -34,7 +34,6 @@ pub(crate) enum IterationKind {
 /// A default iterator object, https://webidl.spec.whatwg.org/#dfn-default-iterator-object, which is the host data of
 /// a host object of the iterator class of its interface.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DefaultIterator<T: PairIterable> {
     target: T::Target,
     #[gc(untraced)]
@@ -319,9 +318,18 @@ pub(crate) fn for_each<T: DefaultIteratorClasses>(vm: &Vm) -> ThrowCompletionOr<
     let mut i = 0;
 
     // 8. While i < pairs's size:
-    while i < T::value_pairs_to_iterate_over(&idl_object).len() {
-        // 1. Let pair be pairs[i].
-        let (key, value) = T::value_pairs_to_iterate_over(&idl_object)[i].clone();
+    loop {
+        // NB: The pairs are read once per step, since some interfaces compute them on each read. The borrow ends
+        //     before the callback runs, as the callback may change them.
+        let (key, value) = {
+            let pairs = T::value_pairs_to_iterate_over(&idl_object);
+            if i >= pairs.len() {
+                break;
+            }
+
+            // 1. Let pair be pairs[i].
+            pairs[i].clone()
+        };
 
         // 2. Invoke idlCallback with « pair's value, pair's key, idlObject » and with thisArg as the callback this
         //    value.

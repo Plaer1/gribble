@@ -34,6 +34,7 @@ use crate::bindings::promise::{
     WebIdlPromise, promise_realm, reject_promise, reject_promise_with_exception, resolve_promise,
 };
 use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::media_capture::media_stream::MediaStream;
 
 #[derive(Clone, Copy)]
 pub(crate) enum AudioContextLatencyCategory {
@@ -61,7 +62,6 @@ pub(crate) struct AudioTimestamp {
 
 // https://webaudio.github.io/web-audio-api/#AudioContext
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AudioContext {
     context: BaseAudioContext,
     base_latency: f64,
@@ -649,7 +649,7 @@ impl AudioContext {
     pub(crate) fn create_media_stream_source(
         &self,
         cx: &mut CallContext,
-        media_stream: CppInterface,
+        media_stream: Ref<MediaStream>,
     ) -> WebIdlResult<Ref<MediaStreamAudioSourceNode>> {
         MediaStreamAudioSourceNode::create(cx, self.this(), &MediaStreamAudioSourceOptions { media_stream })
     }

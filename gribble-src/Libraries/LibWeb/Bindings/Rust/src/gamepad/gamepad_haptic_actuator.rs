@@ -41,7 +41,6 @@ unsafe extern "C" {
 
 /// The enumeration GamepadHapticsResult of Gamepad/GamepadHapticActuator.idl.
 #[derive(Clone, Copy, PartialEq, Eq, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum GamepadHapticsResult {
     Complete,
     Preempted,
@@ -58,7 +57,6 @@ impl GamepadHapticsResult {
 
 /// The enumeration GamepadHapticEffectType of Gamepad/GamepadHapticActuator.idl.
 #[derive(Clone, Copy, PartialEq, Eq, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum GamepadHapticEffectType {
     DualRumble,
     TriggerRumble,
@@ -66,7 +64,6 @@ pub(crate) enum GamepadHapticEffectType {
 
 /// The dictionary GamepadEffectParameters of Gamepad/GamepadHapticActuator.idl.
 #[derive(Clone, Copy, Default, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct GamepadEffectParameters {
     pub(crate) duration: u64,
     pub(crate) start_delay: u64,
@@ -77,7 +74,6 @@ pub(crate) struct GamepadEffectParameters {
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct HapticsCompletionSteps {
     promise: WebIdlPromise,
     queue_on: Option<Gc<Object>>,
@@ -118,7 +114,6 @@ const MAX_VIBRATION_DURATION: u64 = 5000;
 
 // https://w3c.github.io/gamepad/#gamepadhapticactuator-interface
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct GamepadHapticActuator {
     gamepad: Ref<Gamepad>,
     window: CppWindow,
@@ -141,11 +136,10 @@ impl Wrappable for GamepadHapticActuator {
     }
 }
 
-unsafe extern "C" fn document_visibility_changed(vm: *mut c_void, actuator: *mut c_void, visible: bool) {
-    // SAFETY: LibWeb passes the live VM.
-    let vm = unsafe { &*vm.cast::<Vm>() };
+unsafe extern "C" fn document_visibility_changed(actuator: *mut c_void, visible: bool) {
     // SAFETY: The observer holds the actuator, whose cell it was given.
-    let actuator: Ref<GamepadHapticActuator> = unsafe { cell_from_abi(actuator) };
+    let (vm, actuator): (&Vm, Ref<GamepadHapticActuator>) =
+        unsafe { (crate::bindings::cpp_cell::vm_of_cell(actuator), cell_from_abi(actuator)) };
     if !visible {
         GamepadHapticActuator::document_became_hidden(actuator, vm);
     }

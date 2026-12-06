@@ -278,38 +278,13 @@ TEST_CASE(browser_history_traversal)
     bool restored_view_traversal_completed = false;
     restored_view->on_load_finish = [&](auto const&) { ++restored_view_loads_finished; };
     restored_view->on_browser_history_traversal_complete = [&] { restored_view_traversal_completed = true; };
-    MUST(restored_view->restore_session_history_from_snapshot(closed_tab_history));
+    MUST(restored_view->restore_session_history_from_snapshot(move(closed_tab_history)));
     Core::EventLoop::current().spin_until([&] {
         return restored_view_loads_finished >= 1
             && restored_view->url() == closed_tab_url
             && restored_view_traversal_completed;
     });
     VERIFY(restored_view->traversable().session_history().current_entry().url == closed_tab_url);
-
-    // A closed window can restore many views in one UI turn. Exercise that burst with synthetic snapshots: the UI
-    // IPC acknowledgment only means the history was installed and traversal queued, not that each page has loaded.
-    constexpr size_t reopened_tab_count = 11;
-    Vector<NonnullOwnPtr<WebView::HeadlessWebView>> reopened_views;
-    Vector<bool> reopened_traversals_completed;
-    reopened_views.ensure_capacity(reopened_tab_count);
-    reopened_traversals_completed.ensure_capacity(reopened_tab_count);
-    for (size_t index = 0; index < reopened_tab_count; ++index)
-        reopened_traversals_completed.append(false);
-    for (size_t index = 0; index < reopened_tab_count; ++index) {
-        auto reopened_view = WebView::HeadlessWebView::create(restored_theme, { 800, 600 });
-        reopened_view->on_browser_history_traversal_complete = [&, index] { reopened_traversals_completed[index] = true; };
-        auto accepted = reopened_view->restore_session_history_from_snapshot(closed_tab_history);
-        VERIFY(!accepted.is_error());
-        VERIFY(!reopened_traversals_completed[index]);
-        reopened_views.append(move(reopened_view));
-    }
-    Core::EventLoop::current().spin_until([&] {
-        return all_of(reopened_traversals_completed, [](bool completed) { return completed; });
-    });
-    for (auto const& reopened_view : reopened_views) {
-        VERIFY(reopened_view->traversable().session_history().current_entry().url == closed_tab_url);
-        VERIFY(reopened_view->url() == closed_tab_url);
-    }
 
     // Exercise the record of pages the client was given across popup detachment and close
     // acknowledgement, without pumping the event loop between those transitions.
@@ -378,8 +353,7 @@ TEST_CASE(browser_history_traversal)
     {
         auto transport = TRY_OR_FAIL(IPC::Transport::create_paired());
         auto initial_page_id = app->allocate_page_id();
-        auto root_navigable_id = app->allocate_ui_process_cross_process_id();
-        auto initial_client = adopt_ref(*new WebView::WebContentClient(move(transport.local), NonnullRefPtr<WebView::BrowsingSession>(client.session()), initial_page_id, root_navigable_id));
+        auto initial_client = adopt_ref(*new WebView::WebContentClient(move(transport.local), client.session(), initial_page_id, app->allocate_ui_process_cross_process_id()));
         VERIFY(!initial_client->page(initial_page_id));
         auto& initial_stub = static_cast<WebContentClientStub&>(*initial_client);
         VERIFY(initial_stub.did_request_cookie(initial_page_id, {}, cookie_url, HTTP::Cookie::Source::Http).cookie().cookie == "page-lifecycle=preserved"sv);

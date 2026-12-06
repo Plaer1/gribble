@@ -10,7 +10,6 @@
 #include <AK/HashMap.h>
 #include <AK/JsonValue.h>
 #include <AK/NonnullOwnPtr.h>
-#include <AK/Optional.h>
 #include <AK/String.h>
 #include <LibWebView/Forward.h>
 
@@ -47,12 +46,12 @@ class WebUIPages {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    using Factory = Function<NonnullOwnPtr<WebUIPage>(u64 web_ui_id, WebView::IsPrivate, Optional<u64> owner_view_id)>;
+    using Factory = Function<NonnullOwnPtr<WebUIPage>(u64 web_ui_id, WebView::IsPrivate)>;
 
     // Makes about:<host> a page of the UI, which opens with a page made by the factory.
     void register_page(String host, String title, Factory);
 
-    void page_opened(u64 web_ui_id, String const& host, WebView::IsPrivate, Optional<u64> owner_view_id);
+    void page_opened(u64 web_ui_id, String const& host, WebView::IsPrivate);
     void page_received_message(u64 web_ui_id, String const& name, JsonValue const& data);
     void page_closed(u64 web_ui_id);
 

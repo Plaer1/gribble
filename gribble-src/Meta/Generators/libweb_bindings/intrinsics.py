@@ -9,6 +9,7 @@ from typing import Optional
 from typing import Set
 from typing import TextIO
 
+from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
 from Generators.libweb_bindings.cpp_types import implementation_header_for_interface
 from Generators.libweb_bindings.named_and_indexed_properties import create_named_properties_object_function_name
@@ -19,12 +20,13 @@ from Generators.libweb_bindings.rust_bindings import interface_name_values
 from Generators.libweb_bindings.rust_bindings import is_implemented_in_rust
 from Generators.libweb_bindings.rust_bindings import write_ensure_web_prototype_declaration
 from Generators.libweb_bindings.rust_bindings import write_ensure_web_prototype_implementation
+from Generators.libweb_bindings.rust_types import legacy_factory_function
+from Generators.libweb_bindings.rust_types import rust_legacy_factory_function_entry_point
 from Generators.libweb_bindings.wrappers import create_wrapper_function_name
 from Generators.libweb_bindings.wrappers import interface_needs_wrapper as wrapper_interface_needs_wrapper
 from Utils.utils import title_case_to_snake_case
 from Utils.webidl_parser import Interface
 from Utils.webidl_parser import Module
-from Utils.webidl_parser import Parser
 
 ALL_WORKERS_EXPOSURE = {
     "DedicatedWorker",
@@ -73,7 +75,7 @@ class InterfaceSets:
 @dataclass
 class LegacyConstructor:
     name: str
-    constructor_class: str
+    entry_point: str
     length: int
 
 
@@ -176,31 +178,23 @@ def interface_prototype_has_immutable_prototype(interface: Interface) -> bool:
 # NB: The host class name is the internal class name that LibJS prints in errors, such as "[object Node] is not a
 #     constructor".
 def interface_prototype_host_class(interface: Interface) -> str:
-    flags = "JS_HOST_CLASS_SHARES_ALLOCATOR_WITH_PARENT"
-    if interface_prototype_has_immutable_prototype(interface):
-        flags += " | JS_HOST_CLASS_IMMUTABLE_PROTOTYPE"
+    flags = "JS_HOST_CLASS_IMMUTABLE_PROTOTYPE" if interface_prototype_has_immutable_prototype(interface) else "0"
     return f'JS::make_host_class(JS_HOST_CLASS_OBJECT, "{interface.name}"sv, &interface_prototype_object_parent_host_class, nullptr, &metadata, {flags})'
 
 
 def interface_constructor_host_class(name: str, metadata_variable: str) -> str:
-    return f'JS::make_host_class(JS_HOST_CLASS_FUNCTION, "{name}"sv, &interface_constructor_parent_host_class, &interface_constructor_hooks, &{metadata_variable}, JS_HOST_CLASS_SHARES_ALLOCATOR_WITH_PARENT | JS_HOST_CLASS_HAS_CONSTRUCTOR)'
+    return f'JS::make_host_class(JS_HOST_CLASS_FUNCTION, "{name}"sv, &interface_constructor_parent_host_class, &interface_constructor_hooks, &{metadata_variable}, JS_HOST_CLASS_HAS_CONSTRUCTOR)'
 
 
 def lookup_legacy_constructor(interface: Interface) -> Optional[LegacyConstructor]:
-    legacy_factory_function = interface.extended_attributes.get("LegacyFactoryFunction")
-    if not legacy_factory_function:
+    legacy_factory = legacy_factory_function(interface)
+    if legacy_factory is None:
         return None
 
-    name, opening_parenthesis, rest_of_argument_list = legacy_factory_function.partition("(")
-    parameters = []
-    if opening_parenthesis:
-        argument_list = opening_parenthesis + rest_of_argument_list
-        parameters = Parser(interface.path, argument_list).parse_parenthesized_parameters()
-
-    constructor_name = name.strip()
+    name, parameters = legacy_factory
     return LegacyConstructor(
-        name=constructor_name,
-        constructor_class=f"{constructor_name}Constructor",
+        name=name,
+        entry_point=rust_legacy_factory_function_entry_point(name),
         length=parameter_list_length(parameters),
     )
 
@@ -236,7 +230,9 @@ bool is_exposed(InterfaceName, JS::Realm const&);
     )
 
 
-def write_intrinsic_definitions_implementation(out: TextIO, interface_sets: InterfaceSets) -> None:
+def write_intrinsic_definitions_implementation(
+    out: TextIO, interface_sets: InterfaceSets, context: GenerationContext
+) -> None:
     out.write(
         """#include <LibGC/DeferGC.h>
 #include <LibJS/HostClassBuilder.h>
@@ -257,10 +253,6 @@ def write_intrinsic_definitions_implementation(out: TextIO, interface_sets: Inte
 
     for interface in interface_sets.intrinsics:
         out.write(f"#include <LibWeb/Bindings/{interface.implemented_name}.h>\n")
-
-        legacy_constructor = lookup_legacy_constructor(interface)
-        if legacy_constructor is not None:
-            out.write(f"#include <LibWeb/Bindings/{legacy_constructor.constructor_class}.h>\n")
 
     out.write(
         """
@@ -331,7 +323,7 @@ bool is_exposed(InterfaceName name, JS::Realm const& realm)
             write_interface_creation(out, interface)
             write_iterator_prototype_creation(out, interface)
 
-    write_ensure_web_prototype_implementation(out, interface_sets.intrinsics)
+    write_ensure_web_prototype_implementation(out, interface_sets.intrinsics, context)
 
     out.write(
         """}
@@ -454,12 +446,12 @@ def write_global_exposed_switch(out: TextIO, global_name: str, interfaces: List[
 def write_namespace_creation(out: TextIO, interface: Interface, interfaces: List[Interface]) -> None:
     out.write(
         f"""template<>
-void Intrinsics::create_web_namespace<{interface.namespace_class}>(JS::Realm& realm)
+void create_web_namespace<{interface.namespace_class}>(JS::Realm& realm)
 {{
     // https://webidl.spec.whatwg.org/#namespace-object
     auto namespace_object = JS::Object::create(realm, realm.intrinsics().object_prototype());
     {interface.namespace_class}::initialize(realm, namespace_object);
-    m_namespaces.set("{interface.name}"_utf16_fly_string, namespace_object);
+    remember_intrinsic(realm, IntrinsicKind::Namespace, "{interface.name}"_utf16_fly_string, *namespace_object);
 
     [[maybe_unused]] static constexpr u8 attr = JS::Attribute::Writable | JS::Attribute::Configurable;
 """
@@ -480,11 +472,13 @@ void Intrinsics::create_web_namespace<{interface.namespace_class}>(JS::Realm& re
     )
 
 
+# FIXME: The interface prototype objects and the interface objects of the interfaces implemented in Rust are still
+#        created by this generated C++, which only finds and remembers them through the Rust tables of the realm.
 def write_interface_creation(out: TextIO, interface: Interface) -> None:
     if interface.is_callback_interface:
         out.write(
             f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
+WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
 {{
     static constexpr InterfaceObjectMetadata metadata {{
         .namespaced_name = "{interface.namespaced_name}"sv,
@@ -501,9 +495,15 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
         )
         return
 
+    legacy_constructor = lookup_legacy_constructor(interface)
+    if legacy_constructor is not None:
+        out.write(
+            f'extern "C" JSCompletion {legacy_constructor.entry_point}(JSObject* constructor, JSObject* new_target);\n\n'
+        )
+
     out.write(
         f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
+WEB_API void create_web_prototype_and_constructor<{interface.prototype_class}>(JS::Realm& realm)
 {{
 """
     )
@@ -527,7 +527,7 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
     if interface_supports_named_properties(interface):
         out.write(
             f"""    auto named_properties_object = {create_named_properties_object_function_name(interface)}(realm);
-    m_prototypes.set("{named_properties_object_name(interface)}"_utf16_fly_string, named_properties_object);
+    remember_intrinsic(realm, IntrinsicKind::Prototype, "{named_properties_object_name(interface)}"_utf16_fly_string, *named_properties_object);
 """
         )
 
@@ -535,6 +535,7 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
 
     legacy_constructor = lookup_legacy_constructor(interface)
     if legacy_constructor is not None:
+        # NB: The Rust bindings convert the arguments and run the steps, see write_rust_legacy_factory_function().
         out.write(
             f"""
     // https://webidl.spec.whatwg.org/#legacy-factory-functions
@@ -543,7 +544,10 @@ WEB_API void Intrinsics::create_web_prototype_and_constructor<{interface.prototy
         .utf16_name = "{legacy_constructor.name}"sv,
         .utf16_namespaced_name = "{legacy_constructor.name}"sv,
         .ensure_interface_prototype_object = [](JS::Realm& realm) -> JS::Object& {{ return Web::Bindings::ensure_web_prototype<{interface.prototype_class}>(realm, "{interface.namespaced_name}"_utf16_fly_string); }},
-        .construct = &{legacy_constructor.constructor_class}::construct,
+        .construct = [](JS::HostFunction& constructor, JS::FunctionObject& new_target) -> JS::ThrowCompletionOr<GC::Ref<JS::Object>> {{
+            auto object = TRY(JS::HostABI::completion_from_abi<JS::Value>({legacy_constructor.entry_point}(JS::HostABI::object_to_abi(&constructor), JS::HostABI::object_to_abi(&new_target))));
+            return GC::Ref {{ object.as_object() }};
+        }},
         .function_length = {legacy_constructor.length},
         .constructor_host_class = {interface_constructor_host_class(legacy_constructor.name, "legacy_factory_function_metadata")},
     }};
@@ -569,11 +573,11 @@ def write_iterator_prototype_creation(out: TextIO, interface: Interface) -> None
     for iterator_name, parent_prototype_intrinsic in iterator_prototypes:
         out.write(
             f"""template<>
-WEB_API void Intrinsics::create_web_prototype_and_constructor<{iterator_name}Prototype>(JS::Realm& realm)
+WEB_API void create_web_prototype_and_constructor<{iterator_name}Prototype>(JS::Realm& realm)
 {{
     auto prototype = JS::Object::create(realm, realm.intrinsics().{parent_prototype_intrinsic}());
     {iterator_name}Prototype::initialize(realm, prototype);
-    m_prototypes.set("{iterator_name}"_utf16_fly_string, prototype);
+    remember_intrinsic(realm, IntrinsicKind::Prototype, "{iterator_name}"_utf16_fly_string, *prototype);
 }}
 """
         )
@@ -749,7 +753,6 @@ def write_wrapper_factory_implementation(out: TextIO, interface_sets: InterfaceS
         """#include <AK/Assertions.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/DOM/BindingsGlue.h>
-#include <LibWeb/Fetch/BindingsGlue.h>
 #include <LibWeb/HTML/BindingsGlue.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>

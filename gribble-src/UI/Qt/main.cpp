@@ -17,7 +17,6 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/SystemAppearance.h>
-#include <UI/Qt/Theme.h>
 #if defined(LADYBIRD_QT_HAVE_POSITIONING)
 #    include <UI/Qt/GeolocationProviderQt.h>
 #endif
@@ -35,8 +34,56 @@
 #    include <UI/Qt/MacWindow.h>
 #endif
 
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+
+static bool standard_stream_is_open(DWORD standard_handle)
+{
+    auto* handle = GetStdHandle(standard_handle);
+    return handle && handle != INVALID_HANDLE_VALUE && GetFileType(handle) != FILE_TYPE_UNKNOWN;
+}
+
+static void open_console_as(FILE* stream, DWORD standard_handle)
+{
+    static constexpr auto write_mode_that_also_lets_the_console_mode_be_queried = "w+";
+    if (freopen("CONOUT$", write_mode_that_also_lets_the_console_mode_be_queried, stream))
+        SetStdHandle(standard_handle, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream))));
+}
+
+static void print_to_console_of_parent_process_if_asked_to()
+{
+    if (!Core::Environment::has("LADYBIRD_ATTACH_CONSOLE"sv))
+        return;
+
+    auto output_is_open = standard_stream_is_open(STD_OUTPUT_HANDLE);
+    auto error_is_open = standard_stream_is_open(STD_ERROR_HANDLE);
+    if (output_is_open && error_is_open)
+        return;
+    if (!AttachConsole(ATTACH_PARENT_PROCESS))
+        return;
+
+    if (!output_is_open)
+        open_console_as(stdout, STD_OUTPUT_HANDLE);
+    if (!error_is_open)
+        open_console_as(stderr, STD_ERROR_HANDLE);
+    use_utf8_console_output();
+}
+
+static void hold_mutex_that_tells_installer_the_browser_is_running()
+{
+    (void)CreateMutexA(nullptr, FALSE, LADYBIRD_MUTEX_HELD_WHILE_RUNNING);
+}
+#endif
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if defined(AK_OS_WINDOWS)
+    print_to_console_of_parent_process_if_asked_to();
+    hold_mutex_that_tells_installer_the_browser_is_running();
+#else
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
@@ -60,8 +107,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     // gaining a native window would force every other widget in the browser window to become native
     // as well.
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
-    if (auto dev_mode = Core::Environment::get("GRIBBLE_DEV_MODE"sv); dev_mode.has_value() && *dev_mode == "1"sv)
-        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
 
 #ifdef AK_OS_MACOS
     auto surface_format = QSurfaceFormat::defaultFormat();
@@ -80,23 +125,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         return *exit_status;
 
     Ladybird::ChromeStyle::install_application_style();
-    app->apply_browser_ui_appearance();
 
     if (auto const& browser_options = Ladybird::Application::browser_options(); !browser_options.headless_mode.has_value()) {
-        Ladybird::Theme::set_chrome_roundness(Ladybird::Application::settings().appearance().chrome_roundness);
-        Ladybird::SystemAppearance::set_user_prefers_reduced_motion(Ladybird::Application::settings().appearance().low_motion);
         Ladybird::SystemAppearance::the().apply_interface_theme(Ladybird::Application::settings().appearance().interface_theme);
         Ladybird::SystemAppearance::the().apply_color_theme(Ladybird::Application::settings().appearance().color_theme);
 
         app->on_open_file = [&](auto const& file_url) {
             if (auto* window = app->non_private_window_if_any()) {
-                auto* tab = window->try_new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
-                if (!tab) {
-                    app->new_window({ file_url });
-                    return;
-                }
-                tab->set_url_is_hidden(false);
-                auto& view = tab->view();
+                auto& tab = window->new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
+                tab.set_url_is_hidden(false);
+                auto& view = tab.view();
 #if defined(AK_OS_MACOS)
                 Ladybird::make_appkit_window_first_responder(view);
 #endif
@@ -109,7 +147,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             app->new_window({ file_url });
         };
 
-        // NB: URLs from outside the browser, such as a link clicked in another app, never open in a private window.
+        // NB: A request for a regular tab can arrive while a private window is active.
         app->on_new_tab = [&](auto const& urls) {
             auto* non_private_window = app->non_private_window_if_any();
             if (!non_private_window) {
@@ -119,75 +157,38 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
             auto& window = *non_private_window;
             for (size_t i = 0; i < urls.size(); ++i) {
-                auto* tab = window.try_new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
-                if (!tab) {
-                    Vector<URL::URL> remaining_urls;
-                    remaining_urls.ensure_capacity(urls.size() - i);
-                    for (size_t remaining = i; remaining < urls.size(); ++remaining)
-                        remaining_urls.append(urls[remaining]);
-                    app->new_window(remaining_urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, window.is_private());
-                    return;
-                }
+                window.new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
             }
             window.show();
             window.activateWindow();
             window.raise();
         };
 
-        app->on_new_window = [&](auto const& urls) {
-            app->new_window(urls, app->configuration_for_new_window());
+        app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private) {
+            app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
         };
 
         auto configuration = app->configuration_for_new_window();
-        auto const& settings = Ladybird::Application::settings();
-        auto const& startup = settings.startup_settings();
-        // `browser_options.urls` is sanitized by LibWebView::Application::create(); when no raw
-        // command-line URL is supplied, that vector contains the native new-tab fallback. It is
-        // not an explicit URL and must not supplement a complete session restore.
-        bool has_explicit_urls = !browser_options.raw_urls.is_empty();
-        bool is_automation = browser_options.webdriver_browser_endpoint.has_value();
-        bool should_show_first_run_welcome = !settings.first_run_complete()
-            && !browser_options.headless_mode.has_value()
-            && !is_automation;
-        Vector<URL::URL> launch_urls;
-        if (has_explicit_urls || should_show_first_run_welcome) {
-            for (auto const& url : browser_options.urls)
-                launch_urls.append(url);
-        } else if (!is_automation) {
-            switch (startup.mode) {
-            case WebView::StartupMode::LastSession:
-                break;
-            case WebView::StartupMode::Homepage:
-                launch_urls.append(startup.homepage_url);
-                break;
-            case WebView::StartupMode::StartPage:
-                launch_urls.append(startup.start_page_url);
-                break;
-            case WebView::StartupMode::SpecificPages:
-                for (auto const& url : startup.startup_urls)
-                    launch_urls.append(url);
-                break;
-            }
-        }
 
-        auto* restored_window = is_automation ? nullptr : app->restore_previous_session(configuration);
-        if (restored_window) {
-            // A complete restored session is the startup surface. Explicit command-line URLs are still opened once;
-            // configured startup pages only supplement pinned-only restore plans.
+        // FIXME: On private launch, defer regular session recovery until the user opens a regular window.
+        auto* restored_window = app->restore_previous_session(configuration);
+
+        if (browser_options.new_window == WebView::NewWindow::Private) {
+            app->offer_to_restore_unexpectedly_closed_tabs();
+            app->on_new_window(browser_options.urls, WebView::IsPrivate::Yes);
+        } else if (restored_window) {
+            // A whole restored session replaces the usual startup tab, so only the URLs the user passed open with it.
+            // With only pinned tabs restored, the usual startup tabs open after them. A restart passes on the URLs
+            // that the browser was started with, which are among the restored tabs already.
+            auto follows_restart = Ladybird::Application::session_store(WebView::IsPrivate::No).follows_restart();
             auto restored_everything = app->launch_restore_policy() == Ladybird::SessionLaunchPolicy::Everything;
-            if (!restored_everything || has_explicit_urls || should_show_first_run_welcome)
-                app->open_startup_tabs(*restored_window, launch_urls);
-            app->offer_to_restore_unexpectedly_closed_tabs(*restored_window);
+            if (!follows_restart && (!restored_everything || !browser_options.raw_urls.is_empty()))
+                app->open_startup_tabs(*restored_window, browser_options.urls);
+            app->offer_to_restore_unexpectedly_closed_tabs();
         } else {
-            if (launch_urls.is_empty()) {
-                if (!is_automation && startup.mode == WebView::StartupMode::LastSession)
-                    launch_urls.append(startup.start_page_url);
-                else
-                    launch_urls.append(settings.new_tab_page_url());
-            }
-            auto& window = app->new_window(launch_urls, configuration);
+            auto& window = app->new_window(browser_options.urls, configuration);
             window.setWindowTitle(BROWSER_PRODUCT_NAME);
-            app->offer_to_restore_unexpectedly_closed_tabs(window);
+            app->offer_to_restore_unexpectedly_closed_tabs();
         }
     }
 

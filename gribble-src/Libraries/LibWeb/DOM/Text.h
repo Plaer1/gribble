@@ -7,7 +7,6 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Element.h>
@@ -17,58 +16,61 @@
 
 namespace Web::DOM {
 
-class WEB_API Text
-    : public CharacterData
-    , public SlottableMixin {
+// NB: libweb_rust defines, allocates and destroys every Text node, see Rust/src/dom/node_objects.rs.
+class WEB_API Text : public CharacterData {
     WEB_WRAPPABLE(Text, CharacterData);
-    GC_DECLARE_ALLOCATOR(Text);
 
 public:
-    virtual ~Text() override = default;
-
     [[nodiscard]] static GC::Ref<Text> create(Document&, Utf16String data);
-    [[nodiscard]] static GC::Ref<Text> create_for_constructor(JS::Object&, Utf16String data);
 
     // ^Node
     virtual Utf16FlyString node_name() const override { return "#text"_utf16_fly_string; }
 
-    virtual Node& slottable_as_node() override { return *this; }
-
-    Optional<size_t> max_length() const { return m_max_length; }
-    void set_max_length(Optional<size_t> max_length) { m_max_length = move(max_length); }
+    Optional<size_t> max_length() const
+    {
+        if (m_text_core.max_length == RustFFI::TEXT_NO_MAX_LENGTH)
+            return {};
+        return m_text_core.max_length;
+    }
+    // NB: A form control's maximum length is a non-negative WebIDL long.
+    void set_max_length(Optional<size_t> max_length)
+    {
+        VERIFY(!max_length.has_value() || *max_length < RustFFI::TEXT_NO_MAX_LENGTH);
+        m_text_core.max_length = max_length.has_value() ? static_cast<u32>(*max_length) : RustFFI::TEXT_NO_MAX_LENGTH;
+    }
 
     WebIDL::ExceptionOr<GC::Ref<Text>> split_text(size_t offset);
-    Utf16String whole_text();
 
-    bool is_password_input() const { return m_is_password_input; }
-    void set_is_password_input(Badge<HTML::HTMLInputElement>, bool b) { m_is_password_input = b; }
+    bool is_password_input() const { return m_text_core.is_password_input; }
+    void set_is_password_input(Badge<HTML::HTMLInputElement>, bool b) { m_text_core.is_password_input = b; }
+
+    // https://dom.spec.whatwg.org/#slotable-assigned-slot, which the Text node keeps in its core.
+    // NB: It is defined in HTML/HTMLSlotElementInlines.h.
+    inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_internal() const;
+    Element* assigned_slot_in_core() const { return m_text_core.assigned_slot.ptr(); }
+    void set_assigned_slot_in_core(Badge<SlottableMixin>, Element* slot) { m_text_core.assigned_slot = slot; }
 
     Optional<Element::Directionality> directionality() const;
 
     // The text node's StyleEngine identity, or 0 while it is disconnected.
-    [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_style_node_id; }
     void set_style_node_id(CSS::StyleNodeID);
 
 protected:
-    Text(Document&, Utf16String);
-    Text(Document&, NodeType, Utf16String);
+    friend struct RustNodeObjectHooks;
 
-    virtual void visit_edges(Cell::Visitor&) override;
+    explicit Text(VtableProbe);
+    virtual ~Text() override = default;
+
     virtual void adopted_from(Document&) override;
 
 private:
     struct RareData;
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
-    virtual SlottableMixin::RareData* slottable_rare_data() override;
-    virtual SlottableMixin::RareData const* slottable_rare_data() const override;
-    virtual SlottableMixin::RareData& ensure_slottable_rare_data() override;
+    friend class SlottableMixin;
+    SlottableMixin::RareData* slottable_rare_data();
+    SlottableMixin::RareData& ensure_slottable_rare_data();
 
-    Optional<size_t> m_max_length {};
-    bool m_is_password_input { false };
-    CSS::StyleNodeID m_style_node_id;
+    RustFFI::TextCore m_text_core { .assigned_slot = {}, .max_length = RustFFI::TEXT_NO_MAX_LENGTH, .is_password_input = false };
 };
-
-template<>
-inline bool Node::fast_is<Text>() const { return is_text(); }
 
 }

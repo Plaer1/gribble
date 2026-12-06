@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/Array.h>
+#include <AK/CharacterTypes.h>
 #include <AK/Hex.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -12,7 +14,7 @@
 #include <AK/Random.h>
 #include <AK/StdLibExtras.h>
 #include <AK/StringBuilder.h>
-
+#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Timer.h>
@@ -24,10 +26,11 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ReportSubmission.h>
+#include <LibWebView/SystemDescription.h>
 
 namespace WebView {
 
-
+static constexpr auto default_endpoint = "https://reports.app.ladybird.org"sv;
 static constexpr auto challenge_path = "/api/v1/challenges"sv;
 static constexpr auto report_path = "/api/v1/reports"sv;
 static constexpr auto challenge_algorithm = "sha256-seed-nonce-le-v1"sv;
@@ -75,19 +78,27 @@ void ReportSubmission::Contents::add_build_information(StringView platform, Stri
     add_text("build_configuration"sv, "text"sv, build_configuration);
 }
 
+static StringView report_line(StringView report_text, StringView name)
+{
+    for (auto line : report_text.split_view('\n')) {
+        if (line.starts_with(name) && line.substring_view(name.length()).starts_with(": "sv))
+            return line.substring_view(name.length() + 2);
+    }
+    return {};
+}
+
 void ReportSubmission::Contents::add_platform_features(StringView report_text)
 {
-    auto header = [&](StringView name) -> StringView {
-        for (auto line : report_text.split_view('\n')) {
-            if (line.starts_with(name) && line.substring_view(name.length()).starts_with(": "sv))
-                return line.substring_view(name.length() + 2);
-        }
-        return {};
-    };
-    if (auto features = JsonValue::from_string(header("Platform features"sv)); !features.is_error() && features.value().is_array())
+    if (auto features = JsonValue::from_string(report_line(report_text, "Platform features"sv)); !features.is_error() && features.value().is_array())
         add("platform_features"sv, "platform_features"sv, features.release_value());
-    add_text("gpu_device"sv, "text"sv, header("GPU device"sv));
-    add_text("gpu_driver"sv, "text"sv, header("GPU driver"sv));
+    add_text("gpu_device"sv, "text"sv, report_line(report_text, "GPU device"sv));
+    add_text("gpu_driver"sv, "text"sv, report_line(report_text, "GPU driver"sv));
+}
+
+void ReportSubmission::Contents::add_system_details(StringView report_text)
+{
+    for (auto const& field : reported_system_fields)
+        add_text(field.key, "text"sv, report_line(report_text, field.name));
 }
 
 ByteString ReportSubmission::build_manifest(Contents const& contents, ReadonlySpan<Attachment> attachments)
@@ -176,6 +187,24 @@ static bool is_transient_status(u32 status)
     return status == 408 || status == 409 || status == 429 || (status >= 500 && status < 600);
 }
 
+// The server says why it refused a request in an "error" member. It is shown to the user, so only a short line of
+// printable text is taken from it.
+static Optional<String> server_error_reason(ReadonlyBytes body)
+{
+    static constexpr size_t maximum_reason_length = 200;
+
+    auto response = parse_json_object(StringView { body });
+    if (!response.has_value())
+        return {};
+    auto reason = response->get_string("error"sv);
+    if (!reason.has_value())
+        return {};
+    auto text = reason->bytes_as_string_view().trim_whitespace();
+    if (text.is_empty() || text.length() > maximum_reason_length || !all_of(text, is_ascii_printable))
+        return {};
+    return to_string(text);
+}
+
 // Only a delay in seconds is honored. A date falls back to the regular delay between attempts.
 static Optional<int> retry_after_ms(HTTP::HeaderList const& headers)
 {
@@ -191,6 +220,13 @@ static Optional<int> retry_after_ms(HTTP::HeaderList const& headers)
 // A submission prepares its payload, solves the proof-of-work challenge off the main thread, and uploads the report.
 // It can outlive whatever started it.
 ReportSubmission::ReportSubmission() = default;
+
+static ReportSubmission::PostFunction& s_post_function = *new ReportSubmission::PostFunction;
+
+void ReportSubmission::set_post_function(PostFunction post_function)
+{
+    s_post_function = move(post_function);
+}
 
 // A submission of a payload prepared in advance sends that payload, so a retry of it keeps its submission ID.
 NonnullRefPtr<ReportSubmission> ReportSubmission::create(Payload payload)
@@ -338,10 +374,7 @@ void ReportSubmission::solve_proof(ByteString token, u64 expected_work)
             main_thread_event_loop = Core::EventLoop::current_weak(), attempt = m_attempt, token = move(token),
             expected_work]() mutable -> intptr_t {
             auto nonce = solve_challenge(token, expected_work, cancelled);
-            auto event_loop = main_thread_event_loop->take();
-            if (!event_loop)
-                return 0;
-            event_loop->deferred_invoke(
+            main_thread_event_loop->deferred_invoke(
                 [weak_this = move(weak_this), attempt, token = move(token), nonce]() mutable {
                     auto self = weak_this.strong_ref();
                     if (!self || self->m_attempt != attempt || self->m_proof_cancelled.load())
@@ -379,16 +412,94 @@ void ReportSubmission::send_report(ProofOfWork proof)
 }
 
 // A response outside the 2xx range fails this attempt, and the activity names what was going on in that message.
-bool ReportSubmission::is_report_server_url(URL::URL const&)
+static Optional<URL::URL> report_server_url(StringView path)
 {
-    // This fork never accepts a report-server destination. Crash details stay on this device.
+    auto endpoint = Core::Environment::get("LADYBIRD_REPORTS_ENDPOINT"sv).value_or(default_endpoint);
+    auto url = URL::Parser::basic_parse(MUST(String::formatted("{}{}{}", endpoint,
+        endpoint.ends_with('/') ? ""sv : "/"sv, path.substring_view(1))));
+    if (!url.has_value() || (url->scheme() != "https"sv && url->scheme() != "http"sv))
+        return {};
+    return url;
+}
+
+bool ReportSubmission::is_report_server_url(URL::URL const& url)
+{
+    for (auto path : { challenge_path, report_path }) {
+        if (auto report_url = report_server_url(path); report_url.has_value() && *report_url == url)
+            return true;
+    }
     return false;
 }
 
-void ReportSubmission::post(StringView, StringView, StringView, ByteString,
-    Optional<ProofOfWork>, Function<void(ByteString)>)
+void ReportSubmission::post(StringView path, StringView activity, StringView content_type, ByteString body,
+    Optional<ProofOfWork> proof, Function<void(ByteString)> on_success)
 {
-    fail("Crash reports stay on this device. Open a Gribble issue draft if you choose to report this crash."_string, ShouldRetry::No);
+    auto url = report_server_url(path);
+    if (!url.has_value()) {
+        fail("Invalid report server configuration."_string, ShouldRetry::No);
+        return;
+    }
+
+    auto headers = HTTP::HeaderList::create();
+    headers->set({ "Content-Type"sv, ByteString { content_type } });
+    if (proof.has_value()) {
+        headers->set({ "X-Ladybird-Challenge"sv, proof->token });
+        headers->set({ "X-Ladybird-Nonce"sv, ByteString::number(proof->nonce) });
+    }
+
+    if (s_post_function) {
+        // NB: The hook may answer before it returns, and that answer can end this submission or start a retry.
+        NonnullRefPtr protector = *this;
+        auto serial = ++m_post_serial;
+        arm_request_timeout();
+        auto cancel_post = s_post_function(*url, headers->headers(), move(body),
+            [weak_this = make_weak_ptr<ReportSubmission>(), serial, activity = ByteString { activity },
+                on_success = move(on_success)](PostResponse response) {
+                auto self = weak_this.strong_ref();
+                if (!self || self->m_post_serial != serial)
+                    return;
+                self->m_cancel_post = nullptr;
+                self->did_receive_response(activity, response.had_network_error, response.response_code,
+                    *HTTP::HeaderList::create(move(response.headers)), response.body.bytes(), on_success);
+            });
+        if (m_post_serial == serial && m_request_timeout)
+            m_cancel_post = move(cancel_post);
+        return;
+    }
+
+    auto request_client = Application::request_server_client(IsPrivate::No);
+    if (request_client.is_error()) {
+        fail("Could not start the report request."_string, ShouldRetry::Yes);
+        return;
+    }
+    m_request = request_client.value()->start_request("POST"sv, *url, {}, *headers, body.bytes(),
+        HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
+    if (!m_request) {
+        fail("Could not connect to the report server."_string, ShouldRetry::Yes);
+        return;
+    }
+
+    arm_request_timeout();
+
+    m_request->set_buffered_request_finished_callback(
+        [weak_this = make_weak_ptr<ReportSubmission>(), activity = ByteString { activity },
+            on_success = move(on_success)](u64, Requests::RequestTimingInfo const&,
+            Optional<Requests::NetworkError> const& network_error, HTTP::HeaderList const& response_headers,
+            Optional<u32> response_code, Optional<String> const&,
+            Requests::CacheState,
+            Core::ImmutableBytes payload) {
+            auto self = weak_this.strong_ref();
+            if (!self || !self->m_request)
+                return;
+
+            // A request cannot be destroyed from inside its own callback.
+            Core::deferred_invoke([weak_this] {
+                if (auto self = weak_this.strong_ref())
+                    self->m_request = nullptr;
+            });
+
+            self->did_receive_response(activity, network_error.has_value(), response_code, response_headers, payload.bytes(), on_success);
+        });
 }
 
 void ReportSubmission::arm_request_timeout()
@@ -420,7 +531,11 @@ void ReportSubmission::did_receive_response(StringView activity, bool had_networ
         return;
     }
     if (*response_code < 200 || *response_code >= 300) {
-        fail(MUST(String::formatted("Report server returned {} while {}.", *response_code, activity)),
+        auto reason = server_error_reason(body);
+        auto message = reason.has_value()
+            ? MUST(String::formatted("Report server returned {} while {}: {}.", *response_code, activity, *reason))
+            : MUST(String::formatted("Report server returned {} while {}.", *response_code, activity));
+        fail(move(message),
             is_transient_status(*response_code) ? ShouldRetry::Yes : ShouldRetry::No,
             retry_after_ms(response_headers));
         return;

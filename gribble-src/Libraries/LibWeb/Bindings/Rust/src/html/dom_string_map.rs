@@ -11,7 +11,7 @@
 use core::ffi::c_void;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Trace, Utf16StringBuilder, Utf16View, Vm};
+use libjs_rust::api::{Trace, Utf16StringBuilder, Utf16View};
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::interface::{Wrappable, allocate, cell_into_abi};
@@ -19,7 +19,6 @@ use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::dom::element::{CppElement, is_valid_attribute_local_name};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DOMStringMap {
     // https://html.spec.whatwg.org/multipage/dom.html#concept-domstringmap-element
     associated_element: CppElement,
@@ -277,7 +276,8 @@ fn data_attribute_name_matches_property_name(attribute_name: Utf16View<'_>, prop
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_dom_string_map_create(vm: &Vm, element: &LentCppCell<cpp_class::Element>) -> *mut c_void {
+pub extern "C" fn web_dom_string_map_create(element: &LentCppCell<cpp_class::Element>) -> *mut c_void {
+    let vm = element.vm();
     let associated_element = CppElement::from_lent(element);
     cell_into_abi(allocate(vm, |_| DOMStringMap { associated_element }))
 }

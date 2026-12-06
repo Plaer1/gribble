@@ -1,7 +1,0 @@
-#include <LibWebView/SessionIds.h>
-
-[ExistingCpp]
-struct WebView::LogicalTabIdentity {
-    WebView::SessionTabId tab_id;
-    String incarnation;
-}

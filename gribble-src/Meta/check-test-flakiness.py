@@ -88,34 +88,9 @@ def parse_dry_run_output(output):
 
 
 def changed_files_in_test_root(repo_root, base_ref):
-    source_prefix = run_git(repo_root, "rev-parse", "--show-prefix").strip()
-    prefix = source_prefix + TEST_ROOT_RELATIVE.as_posix() + "/"
-    git_root = Path(run_git(repo_root, "rev-parse", "--show-toplevel").strip())
-    output = run_git(
-        git_root,
-        "diff",
-        "--name-status",
-        "-z",
-        "--find-renames",
-        "--diff-filter=AMR",
-        base_ref,
-        "--",
-        prefix,
-        TEST_ROOT_RELATIVE.as_posix(),
-    )
-    entries = iter(output.rstrip("\0").split("\0"))
-    changed = []
-    for status in entries:
-        if not status:
-            break
-        path = next(entries)
-        if status.startswith("R"):
-            path = next(entries)
-            if status == "R100":
-                continue
-        if path.startswith(prefix):
-            changed.append(path.removeprefix(prefix))
-    return changed
+    output = run_git(repo_root, "diff", "--name-only", base_ref, "--", TEST_ROOT_RELATIVE.as_posix())
+    prefix = TEST_ROOT_RELATIVE.as_posix() + "/"
+    return [line[len(prefix) :] for line in output.splitlines() if line.startswith(prefix)]
 
 
 def find_modified_tests(repo_root, base_ref, pr_tests):
@@ -150,10 +125,7 @@ def dry_run_tests(test_web_binary, test_root, python_executable, results_dir):
 
 def discover_candidates(args, repo_root, test_web_binary, base_worktree, scratch_dir):
     working_tree_test_root = repo_root / TEST_ROOT_RELATIVE
-    source_prefix = run_git(repo_root, "rev-parse", "--show-prefix").strip()
-    base_test_root = base_worktree / source_prefix / TEST_ROOT_RELATIVE
-    if not base_test_root.is_dir():
-        base_test_root = base_worktree / TEST_ROOT_RELATIVE
+    base_test_root = base_worktree / TEST_ROOT_RELATIVE
 
     log(f"Discovering tests in working tree ({working_tree_test_root})...")
     pr_tests = dry_run_tests(
@@ -400,8 +372,8 @@ def parse_args(argv):
     parser.add_argument(
         "--source-dir",
         type=Path,
-        default=Path(os.environ.get("LADYBIRD_SOURCE_DIR", Path(__file__).resolve().parents[1])),
-        help="Source directory (default: LADYBIRD_SOURCE_DIR or the directory containing Meta)",
+        default=Path(os.environ.get("LADYBIRD_SOURCE_DIR", ".")),
+        help="Repository root of the working tree (default: LADYBIRD_SOURCE_DIR or .)",
     )
     parser.add_argument(
         "--repeat", type=int, default=100, help="Number of times to repeat each candidate (default: 100)"

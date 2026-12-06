@@ -6,28 +6,31 @@
 
 #pragma once
 
+#include <AK/Weakable.h>
+
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Queue.h>
 #include <Hub/View.h>
 #include <LibWebView/ContextMenuRequest.h>
-#include <LibWebView/Customization/SiteHotlist.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/WebCompatReport.h>
-#include <UI/Qt/Actions.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/SessionStore.h>
+
+#include <QObject>
+
+class QAction;
+class QMenu;
+class QWidget;
 
 namespace Ladybird {
 
 // The UI's side of a tab's view. The view itself lives in the Hub. This holds what the UI needs to show it, and offers
 // the rest of the UI the calls and callbacks that it takes to use the view.
-class RemoteView : public BookmarkStoreObserver {
+class RemoteView : public BookmarkStoreObserver
+    , public Weakable<RemoteView> {
 public:
-    struct UserScriptMenuCommands {
-        Vector<Hub::MenuCommandRow> rows;
-        u64 omitted_count { 0 };
-    };
     using InputMethodState = WebView::ViewImplementation::InputMethodState;
     using NavigationListener = WebView::ViewImplementation::NavigationListener;
     using ScreenRects = WebView::ViewImplementation::ScreenRects;
@@ -40,22 +43,16 @@ public:
     };
 
     // Shows the view that the Hub has made, if any, or else makes a new one.
-    RemoteView(Optional<u64> view_id, Hub::View::InitialState);
+    RemoteView(QWidget&, Optional<u64> view_id, Hub::View::InitialState);
     virtual ~RemoteView();
 
     static RemoteView* find(u64 view_id);
     static void for_each(Function<void(RemoteView&)> const&);
 
-    void did_request_context_menu(WebView::ContextMenuRequest const&);
+    virtual void did_request_context_menu(WebView::ContextMenuRequest const&) = 0;
     void did_make_link_to_highlight(Optional<URL::URL>);
 
-    void set_state(Hub::ViewState state)
-    {
-        auto previous_state = exchange(m_state, move(state));
-        update_view_actions();
-        if (on_state_change)
-            on_state_change(previous_state);
-    }
+    void set_state(Hub::ViewState);
     void set_initial_state(Hub::ViewState state) { set_state(move(state)); }
 
     void did_update_zoom() { update_zoom(); }
@@ -82,27 +79,11 @@ public:
     void set_site_permission(URL::Origin const& origin, Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) { HubConnection::the().async_view_set_site_permission(view_id(), origin, name, decision); }
     void reset_site_permissions(URL::Origin const& origin) { HubConnection::the().async_view_reset_site_permissions(view_id(), origin); }
     void did_show_permission_prompt(WebView::PermissionPromptRequest const& request) { HubConnection::the().async_view_did_show_permission_prompt(view_id(), request); }
+    void did_choose_permission_prompt_device(WebView::PermissionPromptRequest const& request, ByteString const& device_id) { HubConnection::the().async_view_did_choose_permission_prompt_device(view_id(), request, device_id); }
     u64 view_id() const { return m_view_id; }
     pid_t web_content_pid() const { return m_state.web_content_pid; }
     URL::URL url() const { return m_state.url; }
     URL::URL const& displayed_url() const { return m_state.displayed_url; }
-    Optional<WebView::LogicalTabIdentity> logical_tab_identity() const { return m_state.logical_tab_identity; }
-    Optional<WebView::SessionWindowId> logical_window_id() const { return m_state.logical_window_id; }
-    WebView::TabRestoreDisposition tab_restore_disposition() const { return m_state.tab_restore_disposition; }
-    String const& restore_failure_message() const { return m_state.restore_failure_message; }
-    Hub::HibernationStatus hibernation_status() const { return m_state.hibernation_status; }
-    String const& hibernation_status_message() const { return m_state.hibernation_status_message; }
-    bool candidate_wake_retry_ready() const { return m_state.candidate_wake_retry_ready && m_state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed; }
-    bool retire_hub_view_preserving_identity();
-    bool retire_candidate_wake_for_retry();
-    void fast_forward_to_next_page();
-    void start_content_blocker_element_picker(bool zapper);
-    ErrorOr<UserScriptMenuCommands> user_script_menu_commands() const;
-    ErrorOr<void, String> invoke_user_script_menu_command(String const& token, String const& command_id) const;
-    bool update_logical_tab_window(WebView::LogicalTabIdentity const&, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id);
-    ErrorOr<u64, String> begin_hibernation(Function<void(u64, Hub::HibernationOutcome, String)> on_complete);
-    bool cancel_hibernation(u64 operation_nonce);
-    void did_finish_hibernation(u64 operation_nonce, Hub::HibernationOutcome, String message);
     Utf16String const& title() const { return m_state.title; }
     Optional<String> const& favicon_hash() const { return m_favicon_hash; }
     void did_change_favicon(Optional<Gfx::Bitmap const&>);
@@ -113,7 +94,7 @@ public:
     void set_window_position(Gfx::IntPoint position) { HubConnection::the().async_view_set_window_position(view_id(), position); }
     void set_window_size(Gfx::IntSize size) { HubConnection::the().async_view_set_window_size(view_id(), size); }
     void set_system_visibility_state(Web::HTML::VisibilityState visibility_state) { HubConnection::the().async_view_set_system_visibility_state(view_id(), move(visibility_state)); }
-    void set_pinned(bool pinned) { HubConnection::the().async_view_set_pinned(view_id(), pinned); }
+    void set_pinned(bool pinned);
     void set_current_tab_of_window(bool current_tab_of_window) { HubConnection::the().async_view_set_current_tab_of_window(view_id(), current_tab_of_window); }
     void set_presents_from_cpu_memory(bool presents_from_cpu_memory) { HubConnection::the().async_view_set_presents_from_cpu_memory(view_id(), presents_from_cpu_memory); }
     void set_hosts_remote_layer(bool hosts_remote_layer) { HubConnection::the().async_view_set_hosts_remote_layer(view_id(), hosts_remote_layer); }
@@ -125,19 +106,19 @@ public:
     void commit_synchronized_resize(u64 token) { HubConnection::the().async_view_commit_synchronized_resize(view_id(), token); }
     void did_take_frame_snapshot(u64 request_id, Optional<Gfx::ShareableBitmap>);
     void set_has_system_focus(bool has_system_focus) { HubConnection::the().async_view_set_has_system_focus(view_id(), has_system_focus); }
-    void load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior navigation_history_behavior = Web::Bindings::NavigationHistoryBehavior::Auto) { HubConnection::the().async_view_load(view_id(), url, navigation_history_behavior); }
+    void load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior navigation_history_behavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     void load_from_user_input(URL::URL const&);
     void load_from_user_input(StringView input);
     void load_from_user_input(StringView input, Optional<URL::URL> fallback_url);
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab);
     void open_url_in_new_window(URL::URL const&, WebView::IsPrivate);
-    void load(Web::HTML::PreparedNavigationDescriptor navigation) { HubConnection::the().async_view_load_navigation(view_id(), move(navigation)); }
+    void load(Web::HTML::PreparedNavigationDescriptor navigation);
     void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab) { HubConnection::the().async_view_open_navigation_in_new_tab(view_id(), move(navigation), activate_tab); }
     void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private) { HubConnection::the().async_view_open_navigation_in_new_window(view_id(), move(navigation), is_private); }
     void set_next_history_visit_transition(WebView::HistoryVisitTransition transition) { HubConnection::the().async_view_set_next_history_visit_transition(view_id(), move(transition)); }
     void load_html(StringView html) { HubConnection::the().async_view_load_html(view_id(), html); }
     void load_navigation_error_page(StringView input);
-    void reload(WebView::BypassCache bypass_cache = WebView::BypassCache::No) { HubConnection::the().async_view_reload(view_id(), move(bypass_cache)); }
+    void reload(WebView::BypassCache bypass_cache = WebView::BypassCache::No);
     void stop_loading() { HubConnection::the().async_view_stop_loading(view_id()); }
     bool is_loading() const { return m_state.is_loading; }
     bool crash_overlay_active() const { return m_state.crash_overlay_active; }
@@ -173,10 +154,10 @@ public:
     double zoom_level() const { return m_state.zoom_level; }
     double device_pixel_ratio() const { return m_device_pixel_ratio; }
     Optional<u64> display_id() const { return m_display_id; }
-    void set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range)
+    void set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
     {
         m_display_id = display_id;
-        HubConnection::the().async_view_set_display_metadata(view_id(), display_id, maximum_frames_per_second, screen_shows_high_dynamic_range);
+        HubConnection::the().async_view_set_display_metadata(view_id(), display_id, maximum_frames_per_second, high_dynamic_range_headroom);
     }
     void update_screen_rects();
     void set_scales_frames_to_fit(bool scales_frames_to_fit)
@@ -189,9 +170,15 @@ public:
     String current_host_for_settings() const { return m_state.host_for_settings; }
     void update_interface_color_scheme() { HubConnection::the().async_view_update_interface_color_scheme(view_id()); }
     void update_system_theme(Core::AnonymousBuffer const& theme) { HubConnection::the().async_view_set_system_theme(view_id(), theme); }
+
     NonnullRefPtr<Core::Promise<ByteString>> selected_text();
+    void copy_selection();
+    void cut_selection() const { HubConnection::the().async_view_cut_selection(view_id()); }
+    void paste(Web::Clipboard::PasteMode mode) const { HubConnection::the().async_view_paste(view_id(), mode); }
+    void select_all() const { HubConnection::the().async_view_select_all(view_id()); }
     bool look_up_selected_text_at(Gfx::IntPoint widget_position);
-    void find_in_page(Utf16String const& query, CaseSensitivity case_sensitivity = CaseSensitivity::CaseInsensitive, bool highlight_all_matches = false) { HubConnection::the().async_view_find_in_page(view_id(), query, move(case_sensitivity), highlight_all_matches); }
+
+    void find_in_page(Utf16String const& query, CaseSensitivity case_sensitivity = CaseSensitivity::CaseInsensitive) { HubConnection::the().async_view_find_in_page(view_id(), query, move(case_sensitivity)); }
     void find_in_page_next_match() { HubConnection::the().async_view_find_in_page_next_match(view_id()); }
     void find_in_page_previous_match() { HubConnection::the().async_view_find_in_page_previous_match(view_id()); }
     void find_in_page_end() { HubConnection::the().async_view_find_in_page_end(view_id()); }
@@ -199,21 +186,16 @@ public:
     bool can_undo() const { return m_state.can_undo; }
     bool can_redo() const { return m_state.can_redo; }
     bool can_view_source() const { return m_state.can_view_source; }
+    void view_source() { HubConnection::the().async_view_get_source(view_id()); }
     void report_website_issue() { HubConnection::the().async_view_report_website_issue(view_id()); }
     void request_accessibility_tree() { HubConnection::the().async_view_request_accessibility_tree(view_id()); }
-    void perform_accessibility_action(i64 node_id, String action) { HubConnection::the().async_view_perform_accessibility_action(view_id(), node_id, move(action)); }
+    void perform_accessibility_action(i64 node_id, String action, Optional<double> value = {}) { HubConnection::the().async_view_perform_accessibility_action(view_id(), node_id, move(action), value); }
     void clear_node_picker() { HubConnection::the().async_view_clear_node_picker(view_id()); }
     bool is_node_picker_active() const { return m_state.is_node_picker_active; }
     void node_picker_hover(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_hover(view_id(), move(device_pixel_point)); }
     void node_picker_pick(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_pick(view_id(), move(device_pixel_point)); }
     void node_picker_preview(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_preview(view_id(), move(device_pixel_point)); }
     void node_picker_cancel() { HubConnection::the().async_view_node_picker_cancel(view_id()); }
-    void start_native_node_picker(u64 generation) { HubConnection::the().async_view_start_native_node_picker(view_id(), generation); }
-    void stop_native_node_picker(u64 generation) { HubConnection::the().async_view_stop_native_node_picker(view_id(), generation); }
-    void cancel_native_node_capture(u64 generation) { HubConnection::the().async_view_cancel_native_node_capture(view_id(), generation); }
-    void capture_node_screenshot(u64 generation, u64 node_id) { HubConnection::the().async_view_capture_node_screenshot(view_id(), generation, node_id); }
-    void request_site_customizations(u64 request_id, String expected_url, u64 offset) { HubConnection::the().async_view_request_site_customizations(view_id(), request_id, move(expected_url), offset); }
-    void set_site_customization_disabled(u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled) { HubConnection::the().async_view_set_site_customization_disabled(view_id(), request_id, move(expected_url), move(installation_id), move(installation_incarnation), active_revision, disabled); }
     WebView::ContentBlockingSnapshot content_blocking_snapshot() const { return m_state.content_blocking_snapshot; }
     void alert_closed() { HubConnection::the().async_view_alert_closed(view_id()); }
     void confirm_closed(bool accepted) { HubConnection::the().async_view_confirm_closed(view_id(), accepted); }
@@ -226,16 +208,7 @@ public:
     void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0) { HubConnection::the().async_view_commit_text_from_input_method(view_id(), text, replacement_start, replacement_length); }
     InputMethodState const& input_method_state() const { return m_state.input_method_state; }
     Web::HTML::MuteState page_mute_state() const { return m_state.page_mute_state; }
-    bool audio_policy_suppressed() const { return m_state.audio_policy_suppressed; }
-    bool is_playing_audio() const { return m_state.plays_audio_indicator_active; }
     void toggle_page_mute_state() { HubConnection::the().async_view_toggle_page_mute_state(view_id()); }
-    void set_audio_policy_suppressed(bool suppressed)
-    {
-        if (m_audio_policy_suppression_requested.value_or(m_state.audio_policy_suppressed) == suppressed)
-            return;
-        m_audio_policy_suppression_requested = suppressed;
-        HubConnection::the().async_view_set_audio_policy_suppressed(view_id(), suppressed);
-    }
     bool tab_indicator_visible(WebView::TabIndicator indicator) const
     {
         switch (indicator) {
@@ -245,6 +218,8 @@ public:
             return m_state.uses_location_indicator_visible;
         case WebView::TabIndicator::UsingMicrophone:
             return m_state.uses_microphone_indicator_visible;
+        case WebView::TabIndicator::UsingCamera:
+            return m_state.uses_camera_indicator_visible;
         }
         VERIFY_NOT_REACHED();
     }
@@ -263,15 +238,15 @@ public:
     void show_all_compositor_layers();
     void reset_compositor_layer_raster_counts();
     void remove_navigation_listener(u64 listener_id) { m_navigation_listeners.remove(listener_id); }
-    Action& navigate_back_action() { return *m_navigate_back_action; }
-    Action& navigate_forward_action() { return *m_navigate_forward_action; }
-    Action& toggle_bookmark_action() { return *m_toggle_bookmark_action; }
+    QAction& navigate_back_action() { return *m_navigate_back_action; }
+    QAction& navigate_forward_action() { return *m_navigate_forward_action; }
+    QAction& toggle_bookmark_action() { return *m_toggle_bookmark_action; }
     void update_bookmark_action();
-    Action& reset_zoom_action() { return *m_reset_zoom_action; }
-    Action& copy_link_to_highlight_action() { return *m_copy_link_to_highlight_action; }
-    Action& translate_action() { return *m_translate_action; }
-    bool is_translated() const { return m_state.is_translated; }
-    Menu& translation_menu() { return *m_translation_menu; }
+    QAction& reset_zoom_action() { return *m_reset_zoom_action; }
+    QAction& copy_link_to_highlight_action() { return *m_copy_link_to_highlight_action; }
+    QAction& translate_action() { return *m_translate_action; }
+    void populate_translation_menu(QMenu&) const;
+    void update_action_icons();
 
     Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> session_history_traversal_items(int direction) const;
     Vector<SessionHistoryTraversalMenuItem> session_history_traversal_menu_items(int direction) const;
@@ -280,6 +255,10 @@ public:
     Optional<u64> keep_state_for_discarding();
     void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
     void decline_discard() { HubConnection::the().async_view_decline_discard(view_id()); }
+    // If the user may unload the tab, the views of the other tabs they unload along with it, so that its process can
+    // exit.
+    Optional<Vector<u64>> other_tabs_to_unload_with();
+    void unload_by_user() { HubConnection::the().async_view_unload_by_user(view_id()); }
     // NB: A tab may go away after the connection to the Hub, which takes the state along with it then.
     static void forget_state_of_discarded_tab(u64 discarded_tab_state_id)
     {
@@ -320,8 +299,6 @@ public:
     u64 backing_stores_page_id() const { return m_backing_stores_page_id; }
 
 protected:
-    virtual bool try_show_radial_context_menu(Menu&, WebView::ContextMenuRequest const&) { return false; }
-    virtual void show_context_menu(Menu&, Gfx::IntPoint) { }
     virtual void did_accept_presented_backing_store(i32, Gfx::IntRect) { }
     // The handle's kind is None when the view has no remote layer, and goes on showing backing stores.
     virtual void remote_layer_changed(Compositing::RemoteLayerHostHandle) { }
@@ -332,37 +309,52 @@ protected:
     void set_device_pixel_ratio_and_viewport(double device_pixel_ratio, Web::DevicePixelSize);
     virtual Optional<ScreenRects> screen_rects() const = 0;
     virtual void update_zoom() { }
+    virtual void did_open_view() { }
     static Gfx::IntRect rect_fitting_frame(Gfx::IntSize frame_size, Gfx::IntSize target_size) { return Hub::View::rect_fitting_frame(frame_size, target_size); }
 
 private:
     virtual void bookmarks_changed() override { update_bookmark_action(); }
 
+    bool open_view(Hub::View::InitialState);
+    void retry_opening_view();
+
     void update_view_actions();
     void create_translation_actions();
     void update_translation_actions();
-    void fail_closed_identity_binding(String message);
+    void update_bookmark_icon(bool is_bookmarked);
+    void update_translation_icon();
 
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
     Hub::View* m_view { nullptr };
 #endif
-    bool m_hub_view_destroy_requested { false };
 
-    RefPtr<Action> m_navigate_back_action;
-    RefPtr<Action> m_navigate_forward_action;
-    RefPtr<Action> m_toggle_bookmark_action;
-    RefPtr<Action> m_reset_zoom_action;
-    RefPtr<Action> m_copy_link_to_highlight_action;
+    QWidget& m_widget;
+    QObject m_action_owner;
+    QAction* m_navigate_back_action { nullptr };
+    QAction* m_navigate_forward_action { nullptr };
+    QAction* m_toggle_bookmark_action { nullptr };
+    QAction* m_reset_zoom_action { nullptr };
+    QAction* m_copy_link_to_highlight_action { nullptr };
     Optional<URL::URL> m_link_to_highlight;
-    RefPtr<Action> m_translate_action;
-    RefPtr<Menu> m_translation_menu;
+    QAction* m_translate_action { nullptr };
     // One of each per target language, in the order of the state's translation targets.
-    Vector<NonnullRefPtr<Action>> m_translate_to_actions;
-    Vector<NonnullRefPtr<Action>> m_download_languages_actions;
-    RefPtr<Action> m_show_original_action;
-    RefPtr<Action> m_prefer_higher_quality_action;
-    RefPtr<Menu> m_context_menu;
+    Vector<QAction*> m_translate_to_actions;
+    Vector<QAction*> m_download_languages_actions;
+    QAction* m_show_original_action { nullptr };
+    QAction* m_prefer_higher_quality_action { nullptr };
+    QAction* m_edit_preferred_languages_action { nullptr };
 
+    // 0 names no view: The Hub couldn't open the tab's page, so it keeps what it's asked for until Reload opens one.
     u64 m_view_id { 0 };
+    Optional<Hub::View::InitialState> m_initial_state_to_open_view_with;
+    struct DeferredLoad {
+        URL::URL url;
+        Web::Bindings::NavigationHistoryBehavior navigation_history_behavior;
+    };
+    Optional<Variant<DeferredLoad, Web::HTML::PreparedNavigationDescriptor>> m_navigation_once_opened;
+    bool m_pinned { false };
+    Optional<u64> m_discarded_tab_state_id_once_opened;
+    Optional<WebView::SessionHistorySnapshot> m_session_history_snapshot_once_opened;
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     double m_device_pixel_ratio { 1.0 };
     Optional<u64> m_display_id;
@@ -384,19 +376,9 @@ private:
     bool m_external_url_pending { false };
     bool m_scales_frames_to_fit { false };
     Hub::ViewState m_state;
-    Optional<bool> m_audio_policy_suppression_requested;
     HashMap<u64, NavigationListener> m_navigation_listeners;
     HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_selected_text;
     HashMap<u64, Function<void(bool)>> m_pending_close_preflights;
-    struct HibernationCompletion {
-        u64 operation_nonce { 0 };
-        Hub::HibernationOutcome outcome { Hub::HibernationOutcome::Refused };
-        String message;
-    };
-    Optional<HibernationCompletion> m_early_hibernation_completion;
-    Function<void(u64, Hub::HibernationOutcome, String)> m_on_hibernation_complete;
-    u64 m_hibernation_operation_nonce { 0 };
-    bool m_hibernation_begin_in_flight { false };
     HashMap<u64, NonnullRefPtr<Core::Promise<String>>> m_pending_page_dumps;
     HashMap<u64, Function<void(Optional<Gfx::ShareableBitmap>)>> m_pending_frame_snapshots;
     u64 m_next_request_id { 1 };
@@ -443,12 +425,7 @@ public:
     Function<void(URL::URL const&, URL::Origin const&, String const& application_name, Function<void(bool)>)> on_request_external_url_confirmation;
     decltype(Hub::View::on_request_accept_dialog) on_request_accept_dialog;
     decltype(Hub::View::on_request_website_issue_report) on_request_website_issue_report;
-    Function<void(u64, URL::URL const&, u32, u32, bool)> on_site_customizations_activity_changed;
     decltype(Hub::View::on_request_screenshot) on_request_screenshot;
-    Function<void(u64, Optional<u64>)> on_native_node_picker_result;
-    Function<void(u64, ByteString, String)> on_dom_node_screenshot_ready;
-    Function<void()> on_page_navigation_started;
-    Function<void(WebView::Customization::SiteHotlistPage)> on_site_customizations_result;
     decltype(Hub::View::on_request_dismiss_dialog) on_request_dismiss_dialog;
     decltype(Hub::View::on_accessibility_tree_received) on_accessibility_tree_received;
     decltype(Hub::View::on_accessibility_tree_changed) on_accessibility_tree_changed;
@@ -464,9 +441,18 @@ public:
     decltype(Hub::View::on_request_date_picker) on_request_date_picker;
     decltype(Hub::View::on_request_permission) on_request_permission;
     decltype(Hub::View::on_cancel_permission_prompt) on_cancel_permission_prompt;
+    decltype(Hub::View::on_request_paste_confirmation) on_request_paste_confirmation;
+    decltype(Hub::View::on_cancel_paste_confirmation) on_cancel_paste_confirmation;
+    decltype(Hub::View::on_request_passkey_choice) on_request_passkey_choice;
+    decltype(Hub::View::on_request_security_key_prompt) on_request_security_key_prompt;
+    decltype(Hub::View::on_update_phone_prompt) on_update_phone_prompt;
+    decltype(Hub::View::on_dismiss_passkey_prompt) on_dismiss_passkey_prompt;
+    decltype(Hub::View::on_request_pin) on_request_pin;
+    decltype(Hub::View::on_show_passkey_message) on_show_passkey_message;
     decltype(Hub::View::on_tab_indicator_change) on_tab_indicator_change;
     Function<void(Hub::ViewState const& previous_state)> on_state_change;
     decltype(Hub::View::on_request_file_picker) on_request_file_picker;
+    decltype(Hub::View::on_show_validation_message) on_show_validation_message;
     decltype(Hub::View::on_request_select_dropdown) on_request_select_dropdown;
     decltype(Hub::View::on_finish_handling_key_event) on_finish_handling_key_event;
     decltype(Hub::View::on_finish_handling_mouse_event) on_finish_handling_mouse_event;

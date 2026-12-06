@@ -77,6 +77,12 @@ impl PaintableVisualContextAssignment {
             }
             None => (false, false),
         };
+        let is_scroll_container = crate::painting::style_queries::is_scroll_container(layout_arena, self.slot);
+        let scroll_container_flipped = layout_arena
+            .paintable_data(self.slot)
+            .has_flag(PaintableFlag::ScrollContainer)
+            != is_scroll_container;
+        let enclosing_stacking_context = self.record.stacking_context.enclosing_stacking_context;
         {
             let mut data = layout_arena.paintable_data_mut(self.slot);
             data.establishes_stacking_context = self.record.stacking_context.establishes_stacking_context;
@@ -93,11 +99,15 @@ impl PaintableVisualContextAssignment {
                 PaintableFlag::HiddenByEmptySvgMaskOrClip,
                 self.hidden_by_empty_svg_mask_or_clip,
             );
+            data.set_flag(PaintableFlag::ScrollContainer, is_scroll_container);
         }
         layout_arena.set_paintable_visual_context_record(self.slot, self.record, self.node_handles);
         if scroll_nodes_changed {
             layout_arena.note_paint_change(self.slot, RowPaintChange::EVERYTHING_IT_PAINTS);
             layout_arena.note_paint_change_in_paint_subtree(self.slot, RowPaintChange::SCROLL_METADATA);
+        }
+        if scroll_container_flipped {
+            layout_arena.note_overlays_of_stacking_context_may_move(enclosing_stacking_context);
         }
         if non_invertible_transform_flipped {
             layout_arena.note_paint_change(self.slot, RowPaintChange::ORDER | RowPaintChange::EVERYTHING_IT_PAINTS);
@@ -212,8 +222,10 @@ fn append_anchor_scroll_shift_nodes<Arena: PaintableRowsRead, Sink: VisualContex
     own_state
 }
 
-// Positioned descendants skip intermediate overflow clips. Share the new clip when
-// their spatial and clip chains coincide; otherwise append it under their own chain.
+// Positioned descendants skip intermediate overflow clips. Share the new clip when their spatial and
+// clip chains coincide; otherwise append it under their own clip chain.
+// NB: The clip geometry is in the clipping box's own space, which differs from the chain's space when the
+//     chain skips a scroll node (e.g. fixed position descendants of a box in a scrolled document).
 fn append_clip_to_positioned_chain<Sink: VisualContextNodeSink>(
     sink: &mut Sink,
     chain: PositioningContext,
@@ -224,7 +236,7 @@ fn append_clip_to_positioned_chain<Sink: VisualContextNodeSink>(
     let clip = if chain.spatial == normal_before.spatial && chain.clip == normal_before.clip {
         normal_after.clip
     } else {
-        sink.append_clip_node(data, chain.clip, chain.spatial)
+        sink.append_clip_node(data, chain.clip, normal_before.spatial)
     };
     PositioningContext { clip, ..chain }
 }
@@ -353,8 +365,11 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     let transform_data = facts.transform;
 
     let effects_layer_is_inside_transform_and_clips = facts.effects_layer_is_inside_transform_and_clips();
+    let blend_mode_composited_above_masks = facts.blend_mode_composited_above_masks();
     if facts.effects.is_some() && !effects_layer_is_inside_transform_and_clips {
         append_shared_effect!(EffectNodeData::Effects(facts.effects_data().unwrap()));
+    } else if let Some(blend_mode) = blend_mode_composited_above_masks {
+        append_shared_effect!(EffectNodeData::layer_blending_with(blend_mode));
     }
 
     let flattens_inherited_transform = inherited.flattens_inherited_transform;
@@ -484,7 +499,11 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     // and clip nodes rather than above them. Masks apply to the filtered backdrop too, so the layer
     // also sits under the box's masks, and replay draws the backdrop into the outermost mask's layer.
     if effects_layer_is_inside_transform_and_clips {
-        append_shared_effect!(EffectNodeData::Effects(facts.effects_data().unwrap()));
+        let mut effects = facts.effects_data().unwrap();
+        if blend_mode_composited_above_masks.is_some() {
+            effects.blend_mode = libgfx_rust::CompositingAndBlendingOperator::Normal;
+        }
+        append_shared_effect!(EffectNodeData::Effects(effects));
     }
 
     if facts.needs_compositor_background_color_effect {

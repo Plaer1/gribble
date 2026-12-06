@@ -29,11 +29,11 @@ use crate::embedding::host::class_table::{
     get_cache_metadata_into_abi, host_class_from_abi, host_class_into_abi, lend_object_to_hook, lookup_phase_into_abi,
     optional_object_completion_from_hook, set_cache_metadata_into_abi,
 };
-use crate::embedding::host::host_array::as_host_array;
-use crate::embedding::host::host_function::as_host_function;
+use crate::embedding::host::host_array::{HostArray, as_host_array};
+use crate::embedding::host::host_function::{HostFunction, as_host_function};
 use crate::embedding::host::registry::runtime_class_and_allocator_of_host_class;
 use crate::embedding::object::{property_descriptor_from_abi, property_descriptor_to_abi};
-use crate::gc::class::{Class, Finalize, cast_ref, define_cell};
+use crate::gc::class::{Class, Finalize, cast_ref, define_cell, downcast_ref};
 use crate::gc::class_id::ClassId;
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::root::MarkedVec;
@@ -66,7 +66,7 @@ define_cell!(HostObject, Object, extends: [Object], methods: ORDINARY_OBJECT_MET
 
 // SAFETY: Visits the object and the embedder's two cells, which are all the cells a host object reaches.
 unsafe impl Trace for HostObject {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.base.trace(visitor);
         self.wrappable.trace(visitor);
         self.host_data.trace(visitor);
@@ -516,18 +516,37 @@ pub fn is_host_instance_of(object: &Object, table: &'static JSHostClass) -> bool
 }
 
 /// The slot of an object of any host kind that holds the embedder's companion cell.
+#[inline]
 fn host_data_slot_of(object: &Object) -> Option<&ForeignCellSlot> {
-    match object.class().id {
-        ClassId::HostObject => Some(&as_host_object(object).host_data),
-        ClassId::HostFunction => Some(&as_host_function(object).host_data),
-        ClassId::HostArray => Some(&as_host_array(object).host_data),
-        _ => None,
+    // OPTIMIZATION: The class of the object, which every host class of a kind shares the layout of, tells its kind, so
+    //               the object is not cast with another look at its class.
+    let object = core::ptr::from_ref(object);
+    // SAFETY: Each cast is to the layout of the kind of the object, which its class tells.
+    unsafe {
+        match (*object).class().id {
+            ClassId::HostObject => Some(&(*object.cast::<HostObject>()).host_data),
+            ClassId::HostFunction => Some(&(*object.cast::<HostFunction>()).host_data),
+            ClassId::HostArray => Some(&(*object.cast::<HostArray>()).host_data),
+            _ => None,
+        }
     }
 }
 
 /// host_data_of(): the companion cell of a host object of any kind, or none.
+#[inline]
 pub fn host_data_of(object: &Object) -> Option<NonNull<c_void>> {
     host_data_slot_of(object).and_then(ForeignCellSlot::get)
+}
+
+/// The embedder's implementation object that a platform object wraps, the cell in its wrappable slot, as LibWeb's
+/// C++ wrappable_impl_from() finds it, or none for an object that is no platform object or wraps none, such as a
+/// WindowProxy.
+#[inline(always)]
+pub fn wrappable_of(object: &Object) -> Option<NonNull<c_void>> {
+    if !object.is_platform_object() {
+        return None;
+    }
+    downcast_ref::<Object, HostObject>(object).and_then(|host_object| host_object.wrappable.get())
 }
 
 /// Replaces the companion cell of a host object of any kind.

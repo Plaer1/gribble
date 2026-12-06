@@ -5,9 +5,13 @@
  */
 
 #include <AK/LexicalPath.h>
+#include <AK/String.h>
 #include <AK/StringBuilder.h>
+#include <LibHTTP/ContentDisposition.h>
+#include <LibHTTP/HeaderList.h>
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
-#include <LibHTTP/HTTP.h>
 
 namespace Web {
 
@@ -30,7 +34,7 @@ ByteString truncate_filename_to_byte_length(ByteString filename, size_t maximum_
     return filename.substring(0, length);
 }
 
-ByteString sanitize_suggested_download_filename(ByteString filename)
+static ByteString sanitize_filename_bytes(ByteString filename)
 {
     filename = LexicalPath::basename(move(filename));
 
@@ -59,6 +63,15 @@ ByteString sanitize_suggested_download_filename(ByteString filename)
     return sanitized;
 }
 
+String sanitize_suggested_download_filename(StringView filename)
+{
+    // NB: The filename may come from raw header bytes or percent-decoding, so it is not necessarily valid UTF-8.
+    auto valid_filename = String::from_utf8_with_replacement_character(filename, String::WithBOMHandling::No);
+
+    // NB: Sanitizing replaces only ASCII bytes and truncates at code point boundaries, so the result stays valid UTF-8.
+    return MUST(String::from_byte_string(sanitize_filename_bytes(valid_filename.to_byte_string())));
+}
+
 ByteString numbered_download_filename(ByteString const& filename, u64 index)
 {
     auto lexical_filename = LexicalPath { filename };
@@ -74,122 +87,6 @@ ByteString numbered_download_filename(ByteString const& filename, u64 index)
     return ByteString::formatted("{}{}{}", truncated_title, number, dotted_extension);
 }
 
-}
-
-namespace Web::HTML {
-
-static Vector<StringView> split_content_disposition_parameters(StringView value)
-{
-    Vector<StringView> parameters;
-    bool in_quoted_string = false;
-    bool escaped = false;
-    size_t parameter_start = 0;
-
-    for (size_t i = 0; i < value.length(); ++i) {
-        auto ch = value[i];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-
-        if (in_quoted_string && ch == '\\') {
-            escaped = true;
-            continue;
-        }
-
-        if (ch == '"') {
-            in_quoted_string = !in_quoted_string;
-            continue;
-        }
-
-        if (ch != ';' || in_quoted_string)
-            continue;
-
-        parameters.append(value.substring_view(parameter_start, i - parameter_start).trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both));
-        parameter_start = i + 1;
-    }
-
-    parameters.append(value.substring_view(parameter_start).trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both));
-    return parameters;
-}
-
-static ByteString parse_content_disposition_parameter_value(StringView value)
-{
-    value = value.trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both);
-    if (!value.starts_with('"'))
-        return value;
-
-    StringBuilder builder;
-    bool escaped = false;
-    for (size_t i = 1; i < value.length(); ++i) {
-        auto ch = value[i];
-        if (escaped) {
-            builder.append(ch);
-            escaped = false;
-            continue;
-        }
-
-        if (ch == '\\') {
-            escaped = true;
-            continue;
-        }
-
-        if (ch == '"')
-            break;
-
-        builder.append(ch);
-    }
-    return builder.to_byte_string();
-}
-
-static Optional<ByteString> parse_content_disposition_extended_filename(StringView value)
-{
-    auto decoded_value = parse_content_disposition_parameter_value(value);
-    auto decoded_view = decoded_value.view();
-    auto first_separator = decoded_view.find('\'');
-    if (!first_separator.has_value())
-        return URL::percent_decode(decoded_view);
-
-    auto second_separator = decoded_view.find('\'', *first_separator + 1);
-    if (!second_separator.has_value())
-        return {};
-
-    return URL::percent_decode(decoded_view.substring_view(*second_separator + 1));
-}
-
-ContentDispositionInfo parse_content_disposition(HTTP::HeaderList const& headers)
-{
-    auto header = headers.get("Content-Disposition"sv);
-    if (!header.has_value())
-        return {};
-
-    auto parameters = split_content_disposition_parameters(header->view());
-    if (parameters.is_empty())
-        return {};
-
-    ContentDispositionInfo info;
-    info.is_attachment = parameters.first().equals_ignoring_ascii_case("attachment"sv);
-
-    Optional<ByteString> filename;
-    Optional<ByteString> extended_filename;
-    for (size_t i = 1; i < parameters.size(); ++i) {
-        auto parameter = parameters[i];
-        auto equals_index = parameter.find('=');
-        if (!equals_index.has_value())
-            continue;
-
-        auto name = parameter.substring_view(0, *equals_index).trim(HTTP::HTTP_TAB_OR_SPACE, TrimMode::Both);
-        auto value = parameter.substring_view(*equals_index + 1);
-        if (name.equals_ignoring_ascii_case("filename*"sv))
-            extended_filename = parse_content_disposition_extended_filename(value);
-        else if (name.equals_ignoring_ascii_case("filename"sv))
-            filename = parse_content_disposition_parameter_value(value);
-    }
-
-    info.filename = extended_filename.has_value() ? move(extended_filename) : move(filename);
-    return info;
-}
-
 // https://html.spec.whatwg.org/multipage/links.html#getting-the-suggested-filename
 ByteString suggested_download_filename(URL::URL const& url, HTTP::HeaderList const& headers, Optional<ByteString> const& proposed_filename, Optional<URL::Origin> const& interface_origin)
 {
@@ -199,7 +96,7 @@ ByteString suggested_download_filename(URL::URL const& url, HTTP::HeaderList con
     // 2. If response has a `Content-Disposition` header, that header specifies the attachment disposition type,
     //    and the header includes filename information, then let filename have the value specified by the header,
     //    and jump to the step labeled sanitize below.
-    auto content_disposition = parse_content_disposition(headers);
+    auto content_disposition = HTTP::parse_content_disposition(headers);
     if (content_disposition.is_attachment && content_disposition.filename.has_value()) {
         filename = content_disposition.filename.value();
         goto sanitize;
@@ -269,7 +166,7 @@ no_proposed_filename:
 sanitize:
 
     // 14. Adjust filename to be suitable for the local file system.
-    filename = sanitize_suggested_download_filename(filename.value_or({}));
+    filename = sanitize_suggested_download_filename(filename.value_or({})).to_byte_string();
 
     // FIXME: 15. If the platform conventions do not in any way use extensions to determine the types of file on
     //        the file system, then return filename as the filename.
@@ -292,6 +189,14 @@ sanitize:
 
     // 20. Return filename as the filename.
     return filename.release_value();
+}
+
+Optional<u64> response_content_length(HTTP::HeaderList const& headers)
+{
+    auto extracted_length = headers.extract_length();
+    if (extracted_length.has<u64>())
+        return extracted_length.get<u64>();
+    return {};
 }
 
 }

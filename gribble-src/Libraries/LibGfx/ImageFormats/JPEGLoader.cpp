@@ -5,7 +5,11 @@
  */
 
 #include <LibGfx/CMYKBitmap.h>
+#include <LibGfx/ImageFormats/ExifOrientedBitmap.h>
+#include <LibGfx/ImageFormats/ExifReader.h>
+#include <LibGfx/ImageFormats/JPEGGainMap.h>
 #include <LibGfx/ImageFormats/JPEGLoader.h>
+#include <LibGfx/ImageFormats/TIFFMetadata.h>
 #include <jpeglib.h>
 #include <setjmp.h>
 
@@ -27,22 +31,28 @@ struct JPEGLoadingContext {
 
     ReadonlyBytes data;
     Vector<u8> icc_data;
+    OwnPtr<ExifMetadata> exif_metadata;
+    Optional<GainMap> gain_map;
+    bool looked_for_gain_map { false };
 
     JPEGLoadingContext(ReadonlyBytes data)
         : data(data)
     {
     }
 
-    ErrorOr<void> decode();
+    ErrorOr<void> decode(bool decoding_gain_map = false);
+    ErrorOr<void> decode_gain_map();
+    void read_exif_metadata(jpeg_decompress_struct const&);
+    ErrorOr<void> apply_exif_orientation();
 };
 
 struct JPEGErrorManager : jpeg_error_mgr {
     jmp_buf setjmp_buffer {};
 };
 
-ErrorOr<void> JPEGLoadingContext::decode()
+ErrorOr<void> JPEGLoadingContext::decode(bool decoding_gain_map)
 {
-    struct jpeg_decompress_struct cinfo;
+    struct jpeg_decompress_struct cinfo {};
     ScopeGuard guard { [&]() { jpeg_destroy_decompress(&cinfo); } };
 
     struct JPEGErrorManager jerr;
@@ -79,9 +89,16 @@ ErrorOr<void> JPEGLoadingContext::decode()
 
     cinfo.src = &source_manager;
 
-    jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 0xFFFF);
+    if (!decoding_gain_map) {
+        jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
+        jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 0xFFFF);
+    }
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK)
         return Error::from_string_literal("Failed to read JPEG header");
+    if (!decoding_gain_map)
+        read_exif_metadata(cinfo);
+    else if (cinfo.jpeg_color_space != JCS_GRAYSCALE && cinfo.jpeg_color_space != JCS_RGB && cinfo.jpeg_color_space != JCS_YCbCr)
+        return Error::from_string_literal("Invalid JPEG gain map color space");
 
     if (cinfo.jpeg_color_space == JCS_CMYK) {
         cinfo.out_color_space = JCS_CMYK;
@@ -203,14 +220,90 @@ ErrorOr<void> JPEGLoadingContext::decode()
     if (decode_as_buffered_image)
         jpeg_finish_output(&cinfo);
 
+    bool complete = false;
     if (could_read_all_scanlines && (!decode_as_buffered_image || jpeg_input_complete(&cinfo)))
-        jpeg_finish_decompress(&cinfo);
+        complete = jpeg_finish_decompress(&cinfo);
     else
         jpeg_abort_decompress(&cinfo);
+
+    if (decoding_gain_map && !complete)
+        return Error::from_string_literal("Incomplete JPEG gain map");
 
     if (cmyk_bitmap && !rgb_bitmap)
         rgb_bitmap = TRY(cmyk_bitmap->to_low_quality_rgb());
 
+    if (exif_metadata)
+        TRY(apply_exif_orientation());
+
+    return {};
+}
+
+void JPEGLoadingContext::read_exif_metadata(jpeg_decompress_struct const& cinfo)
+{
+    // The EXIF data of a JPEG is the TIFF structure in an APP1 marker that starts with the "Exif\0\0" identifier.
+    static constexpr auto exif_identifier = "Exif\0\0"sv;
+    for (auto const* marker = cinfo.marker_list; marker; marker = marker->next) {
+        if (marker->marker != JPEG_APP0 + 1)
+            continue;
+        ReadonlyBytes bytes { marker->data, marker->data_length };
+        if (!bytes.starts_with(exif_identifier.bytes()))
+            continue;
+        // NB: EXIF data that can't be read leaves the image as it is, rather than failing it.
+        if (auto metadata = TIFF::read_exif_metadata(bytes.slice(exif_identifier.length())); !metadata.is_error())
+            exif_metadata = metadata.release_value();
+        return;
+    }
+}
+
+static ErrorOr<NonnullRefPtr<Bitmap>> orient_bitmap(Bitmap& bitmap, TIFF::Orientation orientation)
+{
+    if (orientation == TIFF::Orientation::Default)
+        return bitmap;
+
+    auto oriented = TRY(ExifOrientedBitmap::create(orientation, bitmap.size(), bitmap.format(), bitmap.alpha_type()));
+    for (int y = 0; y < bitmap.height(); ++y) {
+        auto const* row = bitmap.scanline(y);
+        for (int x = 0; x < bitmap.width(); ++x)
+            oriented.set_pixel(x, y, row[x]);
+    }
+    return oriented.bitmap();
+}
+
+ErrorOr<void> JPEGLoadingContext::decode_gain_map()
+{
+    auto secondary = JPEGGainMap::find(data);
+    if (!secondary.has_value())
+        return {};
+
+    JPEGLoadingContext secondary_image(secondary->jpeg);
+    TRY(secondary_image.decode(true));
+    auto orientation = exif_metadata ? exif_metadata->orientation().value_or(TIFF::Orientation::Default) : TIFF::Orientation::Default;
+    auto image = TRY(orient_bitmap(*secondary_image.rgb_bitmap, orientation));
+    gain_map = GainMap { move(image), secondary->metadata };
+    return {};
+}
+
+// https://drafts.csswg.org/css-images-3/#propdef-image-orientation
+ErrorOr<void> JPEGLoadingContext::apply_exif_orientation()
+{
+    auto orientation = exif_metadata->orientation().value_or(TIFF::Orientation::Default);
+    if (orientation == TIFF::Orientation::Default)
+        return {};
+
+    rgb_bitmap = TRY(orient_bitmap(*rgb_bitmap, orientation));
+
+    if (cmyk_bitmap) {
+        auto size = cmyk_bitmap->size();
+        auto oriented_cmyk = TRY(CMYKBitmap::create_with_size(ExifOrientedBitmap::oriented_size(size, orientation)));
+        for (int y = 0; y < size.height(); ++y) {
+            auto const* row = cmyk_bitmap->scanline(y);
+            for (int x = 0; x < size.width(); ++x) {
+                auto position = ExifOrientedBitmap::oriented_position({ x, y }, size, orientation);
+                oriented_cmyk->scanline(position.y())[position.x()] = row[x];
+            }
+        }
+        cmyk_bitmap = move(oriented_cmyk);
+    }
     return {};
 }
 
@@ -268,8 +361,28 @@ ErrorOr<ImageFrameDescriptor> JPEGImageDecoderPlugin::frame(size_t index, Option
     return ImageFrameDescriptor { *m_context->rgb_bitmap, 0 };
 }
 
+ErrorOr<Optional<GainMap>> JPEGImageDecoderPlugin::gain_map()
+{
+    if (m_context->state == JPEGLoadingContext::State::NotDecoded)
+        TRY(frame(0));
+    if (m_context->state != JPEGLoadingContext::State::Decoded || m_context->cmyk_bitmap)
+        return OptionalNone {};
+
+    if (!m_context->looked_for_gain_map) {
+        m_context->looked_for_gain_map = true;
+        // A missing or unreadable gain map leaves the primary image usable.
+        (void)m_context->decode_gain_map();
+    }
+    return m_context->gain_map;
+}
+
 Optional<Metadata const&> JPEGImageDecoderPlugin::metadata()
 {
+    if (m_context->state == JPEGLoadingContext::State::NotDecoded)
+        (void)frame(0);
+
+    if (m_context->exif_metadata)
+        return *m_context->exif_metadata;
     return OptionalNone {};
 }
 

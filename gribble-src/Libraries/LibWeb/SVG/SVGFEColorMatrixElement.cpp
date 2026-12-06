@@ -9,14 +9,11 @@
 #include <LibWeb/SVG/SVGAnimatedNumberList.h>
 #include <LibWeb/SVG/SVGAnimatedString.h>
 #include <LibWeb/SVG/SVGFEColorMatrixElement.h>
-#include <LibWeb/SVG/SVGNumber.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGFEColorMatrixElement);
-
-SVGFEColorMatrixElement::SVGFEColorMatrixElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, qualified_name)
+SVGFEColorMatrixElement::SVGFEColorMatrixElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -39,7 +36,7 @@ void SVGFEColorMatrixElement::attribute_changed(Utf16FlyString const& name, Opti
 GC::Ref<SVGAnimatedString> SVGFEColorMatrixElement::in1()
 {
     if (!m_in1)
-        m_in1 = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::in, OptionalNone {}, OptionalNone {} });
+        m_in1 = SVGAnimatedString::create(*this, AttributeNames::in);
     return *m_in1;
 }
 

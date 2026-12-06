@@ -1,42 +1,60 @@
 /*
  * Copyright (c) 2024, Maciej <sppmacd@pm.me>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
-#include <LibWeb/Bindings/DragEvent.h>
+#include <LibWeb/Bindings/RustEventTarget.h>
+#include <LibWeb/HTML/DragDataStore.h>
 #include <LibWeb/HTML/DragEvent.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(DragEvent);
+extern "C" {
 
-GC::Ref<DragEvent> DragEvent::create(Utf16FlyString const& event_name, DragEventInit const& event_init, double page_x, double page_y, double offset_x, double offset_y, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    return GC::Heap::the().allocate<DragEvent>(event_name, event_init, page_x, page_y, offset_x, offset_y, time_stamp);
+void web_rust_initialize_drag_event(DOM::Event const*, UIEvents::MouseEventData const*, RustDragDataStore const*, size_t current_drag_operation);
+void web_rust_finish_drag_event(Bindings::RustInterfaceCell const*);
+FlatPtr web_rust_drag_event_drop_effect(Bindings::RustInterfaceCell const*);
+FlatPtr web_rust_drag_event_operation(Bindings::RustInterfaceCell const*);
 }
 
-WebIDL::ExceptionOr<GC::Ref<DragEvent>> DragEvent::create_for_constructor(Utf16FlyString const& event_name, Bindings::DragEventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+GC::Ref<DOM::Event> create_drag_event(Utf16FlyString const& name, UIEvents::MouseEventOptions const& options, double page_x, double page_y, double offset_x, double offset_y, HighResolutionTime::DOMHighResTimeStamp time_stamp, DragDataStore const& store, Utf16FlyString const& current_drag_operation)
 {
-    DragEventInit options;
-    static_cast<UIEvents::MouseEventOptions&>(options) = UIEvents::mouse_event_options_from_bindings(event_init);
-    options.data_transfer = event_init.data_transfer;
-    return create(event_name, options, event_init.client_x, event_init.client_y, event_init.client_x, event_init.client_y, time_stamp);
+    auto event = UIEvents::create_event_for_mouse_event(name, options, time_stamp);
+    auto data = UIEvents::mouse_event_data(options, page_x, page_y, offset_x, offset_y);
+    web_rust_initialize_drag_event(event.ptr(), &data, store.rust_store(), current_drag_operation.raw_identity());
+    return event;
 }
 
-DragEvent::DragEvent(Utf16FlyString const& event_name, DragEventInit const& event_init, double page_x, double page_y, double offset_x, double offset_y, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : MouseEvent(event_name, event_init, page_x, page_y, offset_x, offset_y, time_stamp)
-    , m_data_transfer(event_init.data_transfer)
+GC::Ref<DOM::Event> create_drag_event_for_create_event(HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
+    auto event = UIEvents::create_event_for_mouse_event(Utf16FlyString {}, {}, time_stamp);
+    UIEvents::MouseEventData data;
+    web_rust_initialize_drag_event(event.ptr(), &data, nullptr, "none"_utf16_fly_string.raw_identity());
+    return event;
 }
 
-DragEvent::~DragEvent() = default;
-
-void DragEvent::visit_edges(GC::Cell::Visitor& visitor)
+static Bindings::RustInterfaceCell const* drag_event_owner(DOM::Event const& event)
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_data_transfer);
+    auto* owner = event.rust_event_owner(Bindings::InterfaceName::DragEvent);
+    VERIFY(owner);
+    return owner;
+}
+
+void finish_drag_event(DOM::Event const& event)
+{
+    web_rust_finish_drag_event(drag_event_owner(event));
+}
+
+Utf16FlyString drag_event_drop_effect(DOM::Event const& event)
+{
+    return Utf16FlyString::adopt_raw(web_rust_drag_event_drop_effect(drag_event_owner(event)));
+}
+
+Utf16FlyString drag_event_operation(DOM::Event const& event)
+{
+    return Utf16FlyString::adopt_raw(web_rust_drag_event_operation(drag_event_owner(event)));
 }
 
 }

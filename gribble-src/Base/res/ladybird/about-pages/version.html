@@ -3,7 +3,7 @@
     <head>
         <meta charset="UTF-8" />
         <meta name="color-scheme" content="light dark" />
-        <title>About Gribble</title>
+        <title>About Ladybird</title>
         <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <style>
@@ -19,7 +19,21 @@
             .logomark {
                 width: 168px;
                 height: 141px;
-                object-fit: contain;
+            }
+
+            .logomark path {
+                stroke: var(--brand-mark);
+                stroke-width: 0.95;
+            }
+
+            :root {
+                --brand-mark: #6a39db;
+            }
+
+            @media (prefers-color-scheme: dark) {
+                :root {
+                    --brand-mark: #b496ff;
+                }
             }
 
             .name {
@@ -147,8 +161,7 @@
             />
         </svg>
         <div class="name">
-            <h1 id="browser-name">Gribble</h1>
-            <p class="tagline">Built on Ladybird.</p>
+            <h1 id="browser-name">Ladybird</h1>
             <span class="badge" id="release-stage" hidden></span>
         </div>
         <p class="tagline">A truly independent web browser.</p>

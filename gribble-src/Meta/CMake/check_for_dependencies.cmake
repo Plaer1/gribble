@@ -24,8 +24,6 @@ find_package(PDFJS QUIET)
 find_package(WebP REQUIRED)
 find_path(WUFFS_INCLUDE_DIR NAMES wuffs/wuffs-v0.3.c REQUIRED)
 
-pkg_check_modules(WOFF2 REQUIRED IMPORTED_TARGET libwoff2dec)
-
 # TODO: Figure out if we can do this the same way on all platforms
 if (NOT ANDROID)
     pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec-ladybird)
@@ -106,6 +104,20 @@ else()
     set(USE_VULKAN_DMABUF_IMAGES OFF CACHE BOOL "" FORCE)
 endif()
 
+# Video decoded through VA-API reaches the Compositor as dma-bufs, which it imports through Vulkan. Only libva's headers
+# are needed, since the library itself is loaded at runtime. AV1 needs VA-API 1.8, from libva 2.8.
+set(USE_VAAPI OFF CACHE BOOL "" FORCE)
+if (ENABLE_VAAPI AND USE_VULKAN_DMABUF_IMAGES AND LINUX AND NOT ANDROID)
+    pkg_check_modules(LIBVA IMPORTED_TARGET libva>=1.8 libva-drm>=1.8)
+    if (NOT LIBVA_FOUND)
+        message(FATAL_ERROR "Decoding video through VA-API needs the headers of libva 2.8 or newer, but pkg-config found no "
+            "libva.pc and libva-drm.pc of that version. Install libva's development package, or configure with "
+            "-DENABLE_VAAPI=OFF to build without VA-API.")
+    endif()
+    set(USE_VAAPI ON CACHE BOOL "" FORCE)
+    add_cxx_compile_definitions(USE_VAAPI=1)
+endif()
+
 find_package(CURL REQUIRED)
 find_package(ICU 78.3 EXACT REQUIRED COMPONENTS data i18n uc)
 find_package(OpenSSL REQUIRED)
@@ -123,11 +135,6 @@ if(unofficial-angle_FOUND)
 else()
     pkg_check_modules(angle REQUIRED IMPORTED_TARGET angle)
     set(ANGLE_TARGETS PkgConfig::angle)
-endif()
-
-if (WIN32)
-    find_package(pthread REQUIRED)
-    find_package(mman REQUIRED)
 endif()
 
 find_package(Git REQUIRED)
@@ -177,8 +184,7 @@ if (WIN32)
         set(HAS_DIRECTX ON CACHE BOOL "" FORCE)
         add_cxx_compile_definitions(USE_DIRECTX=1)
     else()
-        set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
-        message(WARNING "Skia was not built with Direct3D support; Windows GPU painting will be disabled")
+        message(FATAL_ERROR "Skia must be built with Direct3D support, which GPU painting and hardware video decoding on Windows need")
     endif()
 else()
     set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
@@ -190,8 +196,8 @@ if (ENABLE_GUI_TARGETS AND NOT ANDROID)
         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
     endif()
 
-    if (APPLE OR HAS_DIRECTX)
-        # The native presentation paths use platform GPU buffer handles directly instead of copying frames through CPU
+    if (APPLE)
+        # The native presentation path uses platform GPU buffer handles directly instead of copying frames through CPU
         # memory.
         list(APPEND LADYBIRD_QT_COMPONENTS GuiPrivate)
         set(QT_NO_PRIVATE_MODULE_WARNING ON)

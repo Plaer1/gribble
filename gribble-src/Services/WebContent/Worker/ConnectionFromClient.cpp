@@ -7,6 +7,7 @@
 #include <AK/Debug.h>
 #include <LibCompositing/FontServiceClient.h>
 #include <LibCore/EventLoop.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Function.h>
 #include <LibImageDecoderClient/Client.h>
 #include <LibJS/Runtime/ArrayBuffer.h>
@@ -25,18 +26,16 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
 #include <LibWeb/WebRTC/RTCEncodedAudioFrame.h>
+#include <LibWeb/WebRTC/RTCEncodedVideoFrame.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/RTCTransformEvent.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
@@ -79,10 +78,16 @@ void ConnectionFromClient::simulate_request_server_connection_loss_and_reconnect
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_media_server_transport()
 {
-    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::RequestMediaServerConnection>();
-    if (!response || !response->handle().has_value())
+    async_request_media_server_connection();
+    auto answer = wait_for_specific_endpoint_message<Messages::WebWorkerServer::MediaServerConnectionReady>(MayCancel::Yes);
+    if (!answer || !answer->handle().has_value())
         return Error::from_string_literal("The Browser did not connect a media server");
-    return response->take_handle()->create_transport();
+    return answer->take_handle()->create_transport();
+}
+
+void ConnectionFromClient::media_server_connection_ready(Optional<IPC::TransportHandle>)
+{
+    dbgln("The Browser connected a media server that nothing is waiting for");
 }
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_image_decoder_transport()
@@ -166,22 +171,6 @@ void ConnectionFromClient::set_preferred_languages(Vector<String> preferred_lang
     Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
 }
 
-void ConnectionFromClient::set_content_blocking_policy(bool enabled, Vector<String> disabled_sites)
-{
-    if (m_page_host)
-        m_page_host->page().set_content_blocking_policy(enabled, disabled_sites);
-}
-
-void ConnectionFromClient::set_identity(String identity)
-{
-    if (m_encoded_identity.has_value()) {
-        m_identity_invalid = true;
-        did_misbehave("set_identity"sv, "worker identity snapshot already set"sv);
-        return;
-    }
-    m_encoded_identity = move(identity);
-}
-
 void ConnectionFromClient::close_worker()
 {
     m_was_told_to_close = true;
@@ -222,6 +211,7 @@ void ConnectionFromClient::did_lose_peer_during_sync_request()
 void ConnectionFromClient::set_up_agent_services()
 {
     m_page_host->ensure_compositor_host();
+    Web::IndexedDB::set_indexed_db_client(this);
 
     MediaClient::Client::set_transport_factory([this] {
         return request_media_server_transport();
@@ -325,7 +315,33 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     });
 }
 
-ConnectionFromClient::~ConnectionFromClient() = default;
+ConnectionFromClient::~ConnectionFromClient()
+{
+    Web::IndexedDB::set_indexed_db_client(nullptr);
+}
+
+void ConnectionFromClient::indexed_db_events(u64 client_id, ByteBuffer events)
+{
+    Web::IndexedDB::indexed_db_did_receive_events(client_id, events);
+}
+
+Optional<u64> ConnectionFromClient::connect_to_indexed_db(Web::PageId, Web::HTML::EnvironmentId const& environment_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::ConnectToIndexedDb>(environment_id);
+    if (!response)
+        return {};
+    return response->client_id();
+}
+
+void ConnectionFromClient::indexed_db_request(u64 client_id, ReadonlyBytes request)
+{
+    async_indexed_db_request(client_id, request);
+}
+
+void ConnectionFromClient::disconnect_from_indexed_db(u64 client_id)
+{
+    async_disconnect_from_indexed_db(client_id);
+}
 
 Web::Page& ConnectionFromClient::page()
 {
@@ -343,31 +359,6 @@ void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type
     // the client sent before the worker was closed. Then there's no page to run the worker in, and nobody waits for it.
     if (!m_page_host)
         return;
-
-    if (!m_encoded_identity.has_value() || m_identity_invalid) {
-        warnln("Refusing to start worker without its browser-selected identity snapshot");
-        async_did_fail_loading_worker_script();
-        begin_closing();
-        return;
-    }
-    RefPtr<Web::Identity::SharedDocumentIdentity const> identity;
-    if (!m_encoded_identity->is_empty()) {
-        auto decoded_identity = Web::Identity::DocumentIdentityCodec::decode(*m_encoded_identity);
-        if (decoded_identity.is_error()) {
-            warnln("Refusing to start worker with an invalid identity snapshot: {}", decoded_identity.error());
-            async_did_fail_loading_worker_script();
-            begin_closing();
-            return;
-        }
-        identity = adopt_ref(*new Web::Identity::SharedDocumentIdentity(decoded_identity.release_value()));
-    }
-    // The worker's initial script fetch uses its remote outside settings as the client, while the WorkerHost's local
-    // inside settings already exist. This thread-local resolver returns the one immutable browser-authorized identity
-    // for both that fetch and every environment created by this worker thread. A null identity is an explicit native
-    // identity snapshot.
-    Web::Identity::set_identity_resolver([identity = move(identity)](Web::Page&, URL::URL const&) {
-        return identity;
-    });
 
     m_worker_host = make_ref_counted<WorkerHost>(move(url), type, move(name));
 
@@ -401,7 +392,7 @@ void ConnectionFromClient::handle_file_return(i32 error, Optional<IPC::File> fil
     VERIFY(file_request.has_value());
     VERIFY(file_request.value().on_file_request_finish);
 
-    file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<i32> { file->take_fd() });
+    file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<Core::Handle> { file->take_handle() });
 }
 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
@@ -449,17 +440,22 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
     auto options = deserialized_or_err.release_value().deserialized;
 
     // Spec step 8.2: create an RTCRtpScriptTransformer with the deserialized options.
-    auto transformer_or_err = Web::WebRTC::RTCRtpScriptTransformer::create(realm, options);
-    if (transformer_or_err.is_exception()) {
-        dbgln("ConnectionFromClient::rtc_transform_init: failed to construct transformer for id={}", transform_id);
-        return;
-    }
-    auto transformer = transformer_or_err.release_value();
+    auto transformer = Web::WebRTC::RTCRtpScriptTransformer::create(realm, options);
     m_transformers.set(transform_id, GC::make_root(transformer));
 
     auto write_encoded_data = GC::create_function(realm.heap(), GC::captures(NonnullRefPtr { *m_dedicated_worker_thread_link }, transform_id), [](auto& link, auto& transform_id, JS::Value chunk) {
-        auto* frame = chunk.is_object() ? Web::Bindings::impl_from<Web::WebRTC::RTCEncodedAudioFrame>(&chunk.as_object()) : nullptr;
-        if (!frame) {
+        Optional<Web::WebRTC::EncodedFrame> written;
+        if (auto* frame = chunk.is_object() ? Web::Bindings::impl_from<Web::WebRTC::RTCEncodedAudioFrame>(&chunk.as_object()) : nullptr) {
+            written = frame->to_encoded_frame().release_value_but_fixme_should_propagate_errors();
+        } else if (auto* frame = chunk.is_object() ? Web::Bindings::impl_from<Web::WebRTC::RTCEncodedVideoFrame>(&chunk.as_object()) : nullptr) {
+            auto encoded_frame = frame->to_encoded_frame();
+            if (encoded_frame.is_error()) {
+                dbgln("worker: Unable to copy the data of a written video frame for id={}: {}", transform_id, encoded_frame.error());
+                return;
+            }
+            written = encoded_frame.release_value();
+        }
+        if (!written.has_value()) {
             dbgln_if(WEBRTC_DEBUG, "worker: write algorithm got non-frame value (chunk_is_object={}, class={}) for id={}",
                 chunk.is_object(),
                 chunk.is_object() ? chunk.as_object().class_name() : "n/a"sv,
@@ -467,15 +463,8 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
             return;
         }
         dbgln_if(WEBRTC_DEBUG, "worker: write algorithm received frame id={}", transform_id);
-        auto data = frame->data();
-        auto bytes = data->copy_to_byte_buffer(0, data->byte_length()).release_value_but_fixme_should_propagate_errors();
-        auto metadata = frame->get_metadata();
-        u32 ssrc = metadata.synchronization_source.value_or(0);
-        u8 payload_type = metadata.payload_type.value_or(0);
-        u32 rtp_timestamp = metadata.rtp_timestamp.value_or(0);
-        u16 sequence_number = static_cast<u16>(metadata.sequence_number.value_or(0));
-        link->post_to_owner([owner_token = link->owner_token(), transform_id, payload = move(bytes), ssrc, payload_type, rtp_timestamp, sequence_number]() mutable {
-            Web::HTML::WorkerAgentParent::did_write_rtc_transform_encoded_audio_frame(owner_token, transform_id, move(payload), ssrc, payload_type, rtp_timestamp, sequence_number);
+        link->post_to_owner([owner_token = link->owner_token(), transform_id, frame = written.release_value()]() mutable {
+            Web::HTML::WorkerAgentParent::did_write_rtc_transform_encoded_frame(owner_token, transform_id, move(frame));
         });
     });
     transformer->set_write_encoded_data_algorithm(write_encoded_data);
@@ -486,31 +475,33 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
     Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_global_object(*global_scope),
         GC::create_function(realm.heap(), GC::captures(global_scope, transformer, realm), [](auto& global_scope, auto& transformer, auto& realm) {
             Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            auto event = Web::WebRTC::RTCTransformEvent::create(Web::HTML::EventNames::rtctransform, transformer,
-                Web::HighResolutionTime::current_high_resolution_time(Web::HTML::relevant_global_object(*global_scope)));
-            global_scope->dispatch_event(event);
+            global_scope->dispatch_event(Web::WebRTC::create_rtc_transform_event(realm, transformer));
         }));
 }
 
-void ConnectionFromClient::rtc_transform_encoded_audio_frame(u64 transform_id, ByteBuffer payload, u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number)
+void ConnectionFromClient::rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame encoded_frame)
 {
     auto entry = m_transformers.get(transform_id);
     if (!entry.has_value()) {
-        dbgln_if(WEBRTC_DEBUG, "worker: rtc_transform_encoded_audio_frame for unknown id={} (have {} transformers)", transform_id, m_transformers.size());
+        dbgln_if(WEBRTC_DEBUG, "worker: rtc_transform_encoded_frame for unknown id={} (have {} transformers)", transform_id, m_transformers.size());
         return;
     }
     auto transformer = *entry;
-    dbgln_if(WEBRTC_DEBUG, "worker: rtc_transform_encoded_audio_frame id={} ssrc={} seq={} len={}", transform_id, ssrc, sequence_number, payload.size());
+    dbgln_if(WEBRTC_DEBUG, "worker: rtc_transform_encoded_frame id={} ssrc={} seq={} len={}", transform_id, encoded_frame.ssrc, encoded_frame.sequence_number, encoded_frame.payload.size());
 
     if (!m_worker_host || !m_worker_host->global_scope())
         return;
     auto& realm = Web::HTML::relevant_realm(*m_worker_host->global_scope());
     Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
-    auto frame = Web::WebRTC::RTCEncodedAudioFrame::create_from_packet(realm, move(payload), ssrc, payload_type, rtp_timestamp, sequence_number);
-    auto wrapped_frame = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, frame);
-    if (auto result = transformer->enqueue_encoded_frame(wrapped_frame); result.is_exception())
-        dbgln_if(WEBRTC_DEBUG, "rtc_transform_encoded_audio_frame: enqueue failed for transform_id={}", transform_id);
+    JS::Value wrapped_frame;
+    if (encoded_frame.video.has_value()) {
+        wrapped_frame = Web::WebRTC::RTCEncodedVideoFrame::create_from_encoded_frame(realm, move(encoded_frame));
+    } else {
+        wrapped_frame = Web::WebRTC::RTCEncodedAudioFrame::create_from_encoded_frame(realm, move(encoded_frame));
+    }
+    if (!transformer->enqueue_encoded_frame(wrapped_frame))
+        dbgln_if(WEBRTC_DEBUG, "rtc_transform_encoded_frame: enqueue failed for transform_id={}", transform_id);
 }
 
 }

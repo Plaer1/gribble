@@ -12,13 +12,14 @@
 #include <AK/Assertions.h>
 #include <AK/ByteBuffer.h>
 #include <AK/Function.h>
-#include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Queue.h>
+#include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <LibAudio/Forward.h>
+#include <LibCamera/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
 #include <LibGC/Root.h>
@@ -37,6 +38,7 @@
 #include <LibIPC/Forward.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibMedia/Forward.h>
+#include <LibMedia/PlaybackMode.h>
 #include <LibMediaClient/Forward.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
@@ -70,21 +72,18 @@
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
-#include <LibWebCommon/ContentBlockingLogTransport.h>
-#include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
+#include <LibWebCommon/FileSystem/FileSystemRequest.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
-#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/POSTResource.h>
-#include <LibWebCommon/HTML/PopulatedDocumentOrigin.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
@@ -105,6 +104,7 @@
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 #include <LibWebCommon/Page/SpellingError.h>
 #include <LibWebCommon/Page/TextEditingCommand.h>
+#include <LibWebCommon/Page/TextReplacement.h>
 #include <LibWebCommon/Page/Translation.h>
 #include <LibWebCommon/Page/ViewportIsFullscreen.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
@@ -112,16 +112,12 @@
 #include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
+#include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
 
 namespace Web {
 
 class PageClient;
-namespace HTML {
-
-class CheckUnloadingCanceledState;
-
-}
 
 namespace Bindings {
 
@@ -143,8 +139,8 @@ struct MediaSessionState;
 
 }
 
-class WEB_API Page final : public JS::Cell {
-    GC_CELL(Page, JS::Cell);
+class WEB_API Page final : public GC::Cell {
+    GC_CELL(Page, GC::Cell);
     GC_DECLARE_ALLOCATOR(Page);
 
 public:
@@ -173,10 +169,6 @@ public:
     bool has_local_traversable() const;
     GC::RootVector<GC::Ref<HTML::LocalNavigable>> local_roots() const;
     Vector<GC::Root<HTML::LocalNavigable>> hosted_navigables() const;
-    void set_native_appearance_policy(JsonObject context, String data_id);
-    void clear_native_appearance_policy();
-    void update_native_appearance_for(HTML::LocalNavigable&);
-    void set_native_appearance_preferred_color_scheme(Optional<CSS::PreferredColorScheme>);
     GC::Ptr<HTML::Navigable> navigable_with_id(HTML::CrossProcessId) const;
 
     void hold_navigable_being_destroyed(Badge<HTML::NavigableContainer>, GC::Ref<HTML::Navigable>);
@@ -246,17 +238,15 @@ public:
     EventResult handle_mouseleave();
     EventResult handle_mousecancel();
     void set_mouse_event_tracking_navigable(Badge<EventHandler>, HTML::LocalNavigable&);
-#if defined(AK_OS_MACOS)
     bool select_word_for_dictionary_lookup(DevicePixelPoint);
-#endif
     UniqueNodeID node_id_at_position(DevicePixelPoint);
     EventResult handle_mousewheel(DevicePixelPoint, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision = Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase = Web::ScrollGesturePhase::None, bool async_scroll_performed_default_action = false, Optional<AsyncScrollOperation>* async_scroll_operation = nullptr);
 
     EventResult handle_drag_and_drop_event(DragEvent::Type, DevicePixelPoint, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Vector<HTML::SelectedFile> files);
     EventResult handle_pinch_event(DevicePixelPoint point, unsigned modifiers, double scale);
 
-    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, Optional<u64> user_input_scroll_count_with_nothing_to_scroll = {});
-    EventResult handle_keyup(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat);
+    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, Optional<u64> user_input_scroll_count_with_nothing_to_scroll = {}, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid);
+    EventResult handle_keyup(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid);
 
     void handle_gamepad_connected(Gamepad::GamepadDescription const&);
     void handle_gamepad_updated(Gamepad::GamepadState const&);
@@ -273,11 +263,6 @@ public:
     bool is_scripting_enabled() const { return m_is_scripting_enabled; }
     void set_is_scripting_enabled(bool b) { m_is_scripting_enabled = b; }
 
-    // Sticky page aggregate used by the browser's conservative root-only hibernation check. It survives detaching a local
-    // child document whose Window environment may remain alive through references held by author script.
-    void note_hibernation_sensitive_activity(u8 flags) { m_hibernation_sensitive_activity_flags |= flags; }
-    u8 hibernation_sensitive_activity_flags() const { return m_hibernation_sensitive_activity_flags; }
-
     bool should_block_pop_ups() const { return m_should_block_pop_ups; }
     void set_should_block_pop_ups(bool b) { m_should_block_pop_ups = b; }
 
@@ -290,6 +275,9 @@ public:
     // Whether the UI process replaces self-signed certificate error pages with trust prompts.
     bool offers_to_trust_self_signed_certificates() const { return m_offers_to_trust_self_signed_certificates; }
     void set_offers_to_trust_self_signed_certificates(bool b) { m_offers_to_trust_self_signed_certificates = b; }
+    // The same, for certificates that fail verification for any other reason.
+    bool offers_to_trust_invalid_certificates() const { return m_offers_to_trust_invalid_certificates; }
+    void set_offers_to_trust_invalid_certificates(bool b) { m_offers_to_trust_invalid_certificates = b; }
 
     u64 wheel_event_listener_state_generation() const { return m_wheel_event_listener_state_generation; }
     u64 keyboard_scroll_state_generation() const { return m_keyboard_scroll_state_generation; }
@@ -330,7 +318,7 @@ public:
     void did_complete_window_rect_request(u64 completion_id);
     void set_window_rect_observer(GC::Ptr<GC::Function<void(DevicePixelRect, u64)>> window_rect_observer) { m_window_rect_observer = window_rect_observer; }
 
-    void did_receive_network_activity(Fetch::Engine::Event::NetworkActivity const&);
+    void did_receive_network_activity(Fetch::Engine::Event::TransportActivity const&);
 
     void did_request_alert(Utf16String const& message);
     void alert_closed();
@@ -413,6 +401,16 @@ public:
     // For tests: Calls the callback when the next writing suggestion request goes to the UI process.
     void when_writing_suggestion_requested(GC::Ref<GC::Function<void()>>);
 
+    using TextReplacementRequest = GC::Ref<GC::Function<void(Optional<TextReplacement>)>>;
+    void request_text_replacement(Utf16String const& text, TextReplacementRequest);
+    void did_find_text_replacement(u64 request_id, Optional<TextReplacement>);
+    // For tests.
+    void when_text_replacements_settled(GC::Ref<GC::Function<void()>>);
+    // So an answer can find its word where an earlier replacement moved it.
+    u64 text_replacement_serial() const { return m_text_replacement_serial; }
+    void record_text_replacement(DOM::Text const&, size_t old_end, i64 delta);
+    i64 text_replacement_shift_since(DOM::Text const&, u64 serial, size_t position) const;
+
     using GeolocationPositionResult = Variant<Geolocation::CoordinatesData, Geolocation::GeolocationPositionErrorCode>;
     using GeolocationPositionCallback = GC::Ref<GC::Function<void(GeolocationPositionResult)>>;
     enum class GeolocationRequestType : u8 {
@@ -426,7 +424,9 @@ public:
 
     // The browser-process bridge for the Permissions spec's "ask the user for express permission" step.
     using PermissionPromptCallback = GC::Ref<GC::Function<void(Web::Permissions::EffectiveState)>>;
-    void request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, PermissionPromptCallback);
+    // The requester names the device where it has said which camera (e.g.) it wants, which leaves the user no choice of one
+    // to be offered.
+    void request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, bool names_device, PermissionPromptCallback);
     void permission_request_completed(u64 request_id, Web::Permissions::EffectiveState);
 
     // The list of notifications (https://notifications.spec.whatwg.org/#list-of-notifications) this page has asked
@@ -441,6 +441,18 @@ public:
     // The document whose script created notifications is gone: Their objects can't get events any more, and the UI
     // process hears that, so a later click opens the site instead.
     void notifications_document_destroyed(DOM::Document const&);
+
+    // The WebAuthn ceremonies that this page asked the browser process for, which holds the authenticators.
+    using MakeCredentialCallback = GC::Ref<GC::Function<void(WebAuthentication::MakeCredentialResult const&)>>;
+    u64 make_credential(HTML::CrossProcessId document_id, WebAuthentication::MakeCredentialRequest const&, MakeCredentialCallback);
+    void make_credential_completed(u64 request_id, WebAuthentication::MakeCredentialResult const&);
+    using GetAssertionCallback = GC::Ref<GC::Function<void(WebAuthentication::GetAssertionResult const&)>>;
+    u64 get_assertion(HTML::CrossProcessId document_id, WebAuthentication::GetAssertionRequest const&, GetAssertionCallback);
+    // The page gave up on the ceremony, such as when script aborted it.
+    void cancel_web_authentication_request(u64 request_id);
+    // NB: A document that goes away gets no answer, and the user is no longer asked for it.
+    void cancel_web_authentication_requests_of_document(HTML::CrossProcessId document_id);
+    void get_assertion_completed(u64 request_id, WebAuthentication::GetAssertionResult const&);
 
     // https://w3c.github.io/geolocation/#dfn-emulated-position-data
     // NB: The top-level traversable's, which the UI process tells every page representing it.
@@ -478,6 +490,12 @@ public:
     void notify_all_canvas_elements_of_lost_backing_storage();
     void notify_all_webgl_contexts_lost();
 
+    bool is_compositor_lost() const { return m_compositor_lost; }
+    void did_lose_compositor();
+    void did_reconnect_compositor();
+    void when_compositor_reconnects(Function<void()>);
+    void did_finish_reconnecting_compositor();
+
     struct ContextMenuRequest {
         enum class Kind : u8 {
             Page,
@@ -512,9 +530,11 @@ public:
     void toggle_media_play_state();
     void toggle_media_mute_state();
     void toggle_media_loop_state();
+    void toggle_media_statistics_state();
     void toggle_media_fullscreen_state();
     void toggle_media_picture_in_picture_state();
     void toggle_media_controls_state();
+    void set_media_playback_rate(double);
     void set_picture_in_picture_window_controls_in_use(bool);
 
     Optional<Utf16String> const& user_style() const { return m_user_style_sheet_source; }
@@ -538,6 +558,7 @@ public:
         Utf16String string {};
         CaseSensitivity case_sensitivity { CaseSensitivity::CaseInsensitive };
         bool highlight_all_matches { false };
+        bool dim_page { false };
     };
     struct FindInPageResult {
         size_t current_match_index { 0 };
@@ -548,14 +569,24 @@ public:
     FindInPageResult find_in_page_previous_match();
     void find_in_page_end();
     void clear_find_in_page_active_match();
+    bool has_find_in_page_highlighted_matches() const;
+    bool is_dimmed_for_find_in_page(DOM::Document const&) const;
+    void stop_dimming_for_find_in_page();
+    float find_in_page_dim_opacity(DOM::Document const&) const;
+    bool is_fading_find_in_page_dim(DOM::Document const&) const;
+    float find_in_page_current_match_scale(DOM::Document const&) const;
 
     bool listen_for_dom_mutations() const { return m_listen_for_dom_mutations; }
-    void set_listen_for_dom_mutations(bool listen_for_dom_mutations) { m_listen_for_dom_mutations = listen_for_dom_mutations; }
+    void set_listen_for_dom_mutations(bool);
 
     // True once an assistive technology has asked for the accessibility tree. Gates whether focus changes and DOM
     // changes reach the UI, so that only assistive-technology users pay for the focus reports and whole-tree rebuilds.
     bool accessibility_interested() const { return m_accessibility_interested; }
-    void set_accessibility_interested(bool accessibility_interested) { m_accessibility_interested = accessibility_interested; }
+    void set_accessibility_interested(bool);
+
+    // Tells the page's documents whether something but their observers hears of their mutations, see
+    // DOM::Document::has_mutation_listener().
+    void update_documents_with_mutation_listeners();
 
     void enqueue_fullscreen_enter(GC::Ref<DOM::Element>, GC::Ref<DOM::Document>, DOM::RequestFullscreenError, GC::Ptr<WebIDL::Promise>, Fullscreen::RequestType);
     void enqueue_fullscreen_exit(GC::Ref<DOM::Document> doc, bool resize, GC::Ptr<WebIDL::Promise>, Optional<HTML::CrossProcessId> requesting_navigable_id = {});
@@ -578,7 +609,7 @@ private:
     template<typename Callback>
     void for_each_canvas_element(Callback&& callback);
 
-    Vector<GC::Root<DOM::Document>> documents_in_active_window() const;
+    Vector<GC::Root<DOM::Document>> documents_to_search() const;
     void discard_provisional_navigable_of(HTML::RemoteNavigable&);
 
     enum class SearchDirection {
@@ -589,6 +620,11 @@ private:
     void update_find_in_page_active_match(Vector<GC::Root<DOM::Range>> const& matches);
     void update_find_in_page_highlighted_matches(Vector<GC::Root<DOM::Range>> const& matches, bool highlight_all_matches);
     void clear_find_in_page_highlighted_matches();
+    void set_find_in_page_dimmed_document(GC::Ptr<DOM::Document>);
+    void bounce_find_in_page_current_match(bool current_match_moved);
+    void start_find_in_page_current_match_bounce();
+    void fade_find_in_page_dim(DOM::Document&, float start_opacity);
+    void clear_find_in_page_highlighted_matches_once_dim_has_faded();
     GC::Ptr<DOM::Range> find_in_page_active_match();
     void set_find_in_page_active_match(GC::Ptr<DOM::Range>);
 
@@ -629,11 +665,11 @@ private:
     Queue<ScreenshotTask> m_screenshot_tasks;
 
     bool m_is_scripting_enabled { true };
-    u8 m_hibernation_sensitive_activity_flags { 0 };
     bool m_should_block_pop_ups { true };
     bool m_enable_autoscroll { true };
     bool m_enable_primary_paste { true };
     bool m_offers_to_trust_self_signed_certificates { false };
+    bool m_offers_to_trust_invalid_certificates { false };
     u64 m_wheel_event_listener_state_generation { 0 };
     u64 m_keyboard_scroll_state_generation { 0 };
     bool m_keyboard_scroll_state_is_current { false };
@@ -671,6 +707,7 @@ private:
 
     PendingNonBlockingDialog m_pending_non_blocking_dialog { PendingNonBlockingDialog::None };
     GC::Weak<HTML::HTMLElement> m_pending_non_blocking_dialog_target;
+    Optional<Utf16String> m_value_before_color_picker;
     Utf16String m_pending_date_picker_input_type;
 
     HashMap<u64, ClipboardRequest> m_pending_clipboard_requests;
@@ -692,6 +729,17 @@ private:
     u64 m_next_writing_suggestion_request_id { 0 };
     Vector<GC::Ref<GC::Function<void()>>> m_writing_suggestions_settled_callbacks;
     Vector<GC::Ref<GC::Function<void()>>> m_writing_suggestion_requested_callbacks;
+    HashMap<u64, TextReplacementRequest> m_pending_text_replacement_requests;
+    u64 m_next_text_replacement_request_id { 0 };
+    Vector<GC::Ref<GC::Function<void()>>> m_text_replacements_settled_callbacks;
+    struct TextReplacementShift {
+        GC::Weak<DOM::Text const> text;
+        size_t old_end { 0 };
+        i64 delta { 0 };
+        u64 serial { 0 };
+    };
+    Vector<TextReplacementShift> m_text_replacement_shifts;
+    u64 m_text_replacement_serial { 0 };
 
     struct PendingGeolocationRequest {
         GeolocationPositionCallback callback;
@@ -707,6 +755,11 @@ private:
 
     HashMap<u64, GC::Ref<NotificationsAPI::Notification>> m_notifications_list;
     u64 m_next_notification_id { 0 };
+
+    HashMap<u64, MakeCredentialCallback> m_pending_make_credential_requests;
+    HashMap<u64, GetAssertionCallback> m_pending_get_assertion_requests;
+    HashMap<u64, HTML::CrossProcessId> m_documents_of_web_authentication_requests;
+    u64 m_next_web_authentication_request_id { 0 };
 
     // AD-HOC: Denied until the UI process sends the browser-wide setting, so a request cannot observe the test
     //         position in the short window before that arrives.
@@ -743,14 +796,21 @@ private:
     URL::URL m_last_find_in_page_url;
     GC::Weak<DOM::Document> m_find_in_page_active_match_document;
     Vector<GC::Weak<DOM::Document>> m_find_in_page_highlighted_documents;
+    GC::Weak<DOM::Document> m_find_in_page_dimmed_document;
+    Optional<MonotonicTime> m_find_in_page_current_match_bounce_request_time;
+    Optional<MonotonicTime> m_find_in_page_current_match_bounce_start_time;
+    RefPtr<Core::Timer> m_find_in_page_current_match_bounce_timer;
+    RefPtr<Core::Timer> m_find_in_page_current_match_deferred_bounce_timer;
+    GC::Weak<DOM::Document> m_find_in_page_dim_fade_document;
+    Optional<MonotonicTime> m_find_in_page_dim_fade_start_time;
+    float m_find_in_page_dim_fade_start_opacity { 0 };
+    RefPtr<Core::Timer> m_find_in_page_dim_fade_timer;
+    bool m_find_in_page_clears_highlighted_matches_after_dim_fade { false };
 
     bool m_listen_for_dom_mutations { false };
     bool m_accessibility_interested { false };
     Optional<CSS::PreferredColorScheme> m_preferred_color_scheme_override_for_testing;
     bool m_force_dark_for_local_roots { false };
-    Optional<JsonObject> m_native_appearance_policy_context;
-    String m_native_appearance_data_id;
-    Optional<CSS::PreferredColorScheme> m_native_appearance_preferred_color_scheme;
 
     // The chain of containers above a document leaves this process at a hosted root, and the process holding the
     // container above runs the steps for the rest of it.
@@ -785,10 +845,13 @@ private:
     ViewportIsFullscreen m_viewport_is_fullscreen { ViewportIsFullscreen::No };
     bool m_fullscreen_ipc_sent_to_ui { false };
     bool m_processing_fullscreen_operations { false };
+
+    bool m_compositor_lost { false };
+    Vector<Function<void()>> m_waiting_for_compositor_reconnection;
 };
 
-class WEB_API PageClient : public JS::Cell {
-    GC_CELL(PageClient, JS::Cell);
+class WEB_API PageClient : public GC::Cell {
+    GC_CELL(PageClient, GC::Cell);
 
 public:
     virtual PageId id() const = 0;
@@ -805,12 +868,10 @@ public:
     virtual void request_focusing_steps_for_remote_navigable(HTML::RemoteNavigable&, HTML::FocusTrigger) { VERIFY_NOT_REACHED(); }
     virtual void request_window_focus_of_remote_navigable(HTML::RemoteNavigable&) { VERIFY_NOT_REACHED(); }
     virtual void request_set_opener_of_remote_navigable(HTML::RemoteNavigable&, HTML::Navigable const&) { VERIFY_NOT_REACHED(); }
-    virtual void navigation_params_creation_finished(HTML::LocalNavigable&, HTML::NavigationPopulationRequest, HTML::NavigationPopulationResult);
     virtual void changing_navigable_history_job_reached_population(HTML::CrossProcessId operation_id, HTML::CrossProcessId navigable_id, HTML::NavigationSourceSnapshot);
-    virtual void history_navigation_params_creation_finished(HTML::CrossProcessId operation_id, HTML::CrossProcessId navigable_id, HTML::NavigationPopulationResult);
-    virtual void navigation_population_failed(HTML::CrossProcessId, Utf16String const&) { }
-    virtual void page_did_create_populated_document_with_an_origin_of_its_own(HTML::CrossProcessId, HTML::CrossProcessId, HTML::PopulatedDocumentOrigin, HTML::EnvironmentId const&) { }
-    virtual void page_did_create_child_frame(HTML::CrossProcessId, DOM::Document const&, HTML::CrossProcessId, HTML::HostedNavigableState const&, HTML::PendingSessionHistoryEntryDescriptor const&, URL::Origin const&, HTML::EnvironmentId const&, HTML::CrossProcessId) { }
+    virtual void navigation_population_failed(HTML::CrossProcessId, Utf16String const&, HTML::ResponseBodyAdopted) { }
+    virtual void navigation_stopped([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Utf16String const& navigation_id) { }
+    virtual void page_did_create_child_frame(HTML::CrossProcessId, DOM::Document const&, HTML::CrossProcessId, HTML::HostedNavigableState const&, HTML::PendingSessionHistoryEntryDescriptor const&, URL::Origin const&, HTML::EnvironmentId const&, HTML::CrossProcessId, HTML::CrossProcessId) { }
     virtual void page_did_change_hosted_navigable_state([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::HostedNavigableState const& state) { }
     virtual void page_did_set_opener_browsing_context([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Optional<HTML::CrossProcessId> opener_navigable_id) { }
     virtual void page_did_completely_finish_loading([[maybe_unused]] HTML::CrossProcessId navigable_id, DOM::Document const&) { }
@@ -869,19 +930,6 @@ public:
     virtual void set_manual_rendering_opportunities([[maybe_unused]] bool enabled) { }
     virtual void inject_rendering_opportunity([[maybe_unused]] double frame_time, [[maybe_unused]] Optional<double> cadence, [[maybe_unused]] bool is_display_tick) { }
     virtual void page_did_change_title(Utf16String const&) { }
-    // Called once per parser before tokenization begins for a fully active HTML document with scripting enabled.
-    // Consumers should make this idempotent per Document because document.open() can replace its parser.
-    virtual void page_will_parse_document([[maybe_unused]] DOM::Document&) { }
-    // Returns a previously admitted, browser-authorized snapshot for this Document. Implementations must
-    // answer synchronously from in-memory state; this hook must not perform IPC, discovery, or network I/O.
-    virtual Vector<Customization::WireDocumentScriptDescriptor> document_script_descriptors_for_document([[maybe_unused]] DOM::Document&) { return {}; }
-    virtual void discard_document_script_descriptors_for_document([[maybe_unused]] HTML::CrossProcessId) { }
-    virtual void report_document_script_execution_diagnostics([[maybe_unused]] HTML::CrossProcessId, [[maybe_unused]] Utf16String const&, [[maybe_unused]] HTML::CrossProcessId, [[maybe_unused]] String) { }
-    // Forwards a GM API request from an isolated userscript world to the browser. The browser validates
-    // the opaque capability token, the approved grant, and the installation's active revision.
-    virtual void customization_send_gm_request([[maybe_unused]] String const& token, [[maybe_unused]] u64 request_id, [[maybe_unused]] String const& operation, [[maybe_unused]] String const& payload) { }
-    // Applies the browser-supplied enabled user style set to a document before its first parse.
-    virtual void customization_apply_user_styles([[maybe_unused]] DOM::Document&) { }
     virtual void page_did_update_editing_history_state(bool, bool) { }
     virtual void page_did_set_text_fragment_indication_visibility(bool) { }
     virtual void page_did_request_certificate_warning(URL::URL const&, HTML::CrossProcessId) { }
@@ -898,32 +946,7 @@ public:
     virtual void page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document&) { }
     virtual void page_did_change_active_document_in_child_navigable(Web::DOM::Document&) { }
     virtual void page_did_finish_loading(HTML::CrossProcessId, HTML::CrossProcessId) { }
-    virtual Optional<u64> page_did_start_download(HTML::CrossProcessId navigable_id, Optional<Utf16String> const& navigation_id, URL::URL const&, ByteString const& suggested_filename, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response)
-    {
-        (void)navigable_id;
-        (void)navigation_id;
-        (void)suggested_filename;
-        (void)total_size;
-        (void)same_site_context;
-        (void)request_server_client_id;
-        (void)request_server_request_id;
-        (void)initial_data;
-        (void)network_response;
-        return {};
-    }
-    virtual Optional<u64> page_did_start_download(URL::URL const&, ByteString const& suggested_filename, Optional<u64> total_size)
-    {
-        (void)suggested_filename;
-        (void)total_size;
-        return {};
-    }
-    virtual void page_did_receive_download_data([[maybe_unused]] u64 download_id, [[maybe_unused]] ByteBuffer data) { }
-    virtual void page_did_finish_download([[maybe_unused]] u64 download_id) { }
-    virtual void page_did_fail_download([[maybe_unused]] u64 download_id, [[maybe_unused]] String const& error) { }
-    virtual void page_did_register_download_controller([[maybe_unused]] u64 download_id, [[maybe_unused]] GC::Ref<Fetch::Infrastructure::FetchController>) { }
-    virtual void page_did_register_download_reader([[maybe_unused]] u64 download_id, [[maybe_unused]] GC::Ref<Streams::ReadableStreamDefaultReader>) { }
-    virtual void page_did_unregister_download([[maybe_unused]] u64 download_id) { }
-    virtual bool page_is_download_canceled([[maybe_unused]] u64 download_id) const { return false; }
+    virtual void page_did_request_hyperlink_download(HTML::SerializedEnvironmentSettingsObject const&, URL::URL const&, Optional<ByteString> const&, ReferrerPolicy::ReferrerPolicy) { }
     // The node an assistive technology should treat as focused: the focused element, or the document element once
     // nothing in the document is focused.
     virtual void page_did_change_accessibility_focus(Web::UniqueNodeID) { }
@@ -933,7 +956,6 @@ public:
     virtual void page_did_request_media_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, Page::MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>) { }
     virtual void page_did_click_link(HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers) { }
     virtual void page_did_middle_click_link(HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers) { }
-    virtual void page_did_request_external_url([[maybe_unused]] URL::URL const& url, [[maybe_unused]] URL::Origin const& initiator_origin, [[maybe_unused]] bool has_transient_activation) { }
     virtual void page_did_enter_tooltip_area(ByteString const&) { }
     virtual void page_did_leave_tooltip_area() { }
     virtual void page_did_change_favicon(Gfx::Bitmap const&) { }
@@ -959,12 +981,13 @@ public:
     virtual void page_did_expire_cookies_with_time_offset(AK::Duration) { }
     virtual void page_did_delete_all_cookies(URL::URL const&, GC::Ref<WebIDL::Promise>) { }
     virtual void page_did_lose_request_server_connection([[maybe_unused]] Optional<Utf16String> const& top_level_site) { }
-    virtual Loader::BrowserNavigationResult page_request_browser_navigation([[maybe_unused]] Loader::BrowserNavigationCorrelation const&, [[maybe_unused]] String const&) { return {}; }
     virtual void page_did_simulate_worker_request_server_connection_loss() { }
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) { }
     virtual void page_did_request_clear_storage_for_testing(StorageAPI::StorageEndpointType, HTML::EnvironmentSettingsObject const&) { }
-    virtual bool page_did_is_known_hsts_host(String const&) { return false; }
+    virtual ByteString page_did_request_media_device_salt([[maybe_unused]] Web::HTML::EnvironmentId const& environment_id) { return {}; }
     virtual u64 page_did_request_storage_usage([[maybe_unused]] Web::HTML::EnvironmentId const& environment_id) { return {}; }
+
+    virtual FileSystem::Response page_did_request_file_system_operation(HTML::EnvironmentSettingsObject const&, FileSystem::Request const&) { return FileSystem::Response::failure(FileSystem::Error::Failed); }
 
     virtual URL::BlobURLEntry::Token page_did_add_blob_url_entry(HTML::EnvironmentSettingsObject const&, [[maybe_unused]] Utf16String const& url, [[maybe_unused]] FileAPI::SerializedBlobURLEntry const& entry) { return 0; }
     virtual void page_did_remove_blob_url_entries(HTML::EnvironmentSettingsObject const&, [[maybe_unused]] Vector<Utf16String> const& urls) { }
@@ -986,7 +1009,6 @@ public:
     virtual void page_did_update_session_history_entry_navigation_api_state([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::SessionHistoryEntryIdentity const& entry_identity, [[maybe_unused]] HTML::StorageSerializationRecord const& navigation_api_state) { }
     virtual void page_did_update_session_history_entry_scroll_restoration_mode([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::SessionHistoryEntryIdentity const& entry_identity, [[maybe_unused]] HTML::ScrollRestorationMode scroll_restoration_mode) { }
     virtual void page_did_update_session_history_entry_document_state_navigable_target_name([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] HTML::SessionHistoryEntryIdentity const& entry_identity, [[maybe_unused]] Utf16String const& navigable_target_name) { }
-    virtual void page_did_set_session_history_entry_document_state_reload_pending([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Utf16String const& navigation_api_key, [[maybe_unused]] bool reload_pending) { }
     virtual void page_did_request_set_system_focus([[maybe_unused]] bool has_system_focus) { }
     virtual void page_did_change_focused_navigable([[maybe_unused]] HTML::CrossProcessId navigable_id) { }
     virtual void page_did_request_key_event_for_testing([[maybe_unused]] Web::KeyEvent event) { }
@@ -1002,6 +1024,7 @@ public:
     virtual bool page_did_request_tab_is_heard_playing_audio_for_testing() { return false; }
     virtual bool page_did_request_tab_is_using_microphone_for_testing() { return false; }
     virtual bool page_did_request_tab_is_capturing_audio_for_testing() { return false; }
+    virtual bool page_did_request_tab_is_capturing_video_for_testing() { return false; }
     virtual void page_did_report_audio_capture_for_testing([[maybe_unused]] Web::PageId labelled_page_id, [[maybe_unused]] bool capturing) { }
     virtual void page_did_retire_picture_in_picture_window_for_testing() { }
     virtual Vector<bool> page_did_request_tab_audibility_transitions_for_testing() { return {}; }
@@ -1030,18 +1053,23 @@ public:
     virtual void page_did_request_color_picker([[maybe_unused]] Color current_color) { }
     virtual void page_did_request_date_picker([[maybe_unused]] Utf16String input_type, [[maybe_unused]] Utf16String value, [[maybe_unused]] Utf16String minimum, [[maybe_unused]] Utf16String maximum) { }
     virtual void page_did_request_file_picker([[maybe_unused]] HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles) { }
+    virtual void page_did_show_validation_message(HTML::CrossProcessId, CSSPixelPoint, Utf16String) { }
     virtual void page_did_request_select_dropdown([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::CSSPixelPoint content_position, [[maybe_unused]] Web::CSSPixels minimum_width, [[maybe_unused]] Vector<Web::HTML::SelectItem> items) { }
     virtual void page_did_request_geolocation_position([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
     virtual void page_did_cancel_geolocation_position_request([[maybe_unused]] u64 request_id) { }
     virtual void page_did_start_geolocation_position_watch([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
     virtual void page_did_stop_geolocation_position_watch([[maybe_unused]] u64 request_id) { }
-    virtual void page_did_request_permission([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] Utf16String const& name) { }
+    virtual void page_did_request_permission([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] Utf16String const& name, [[maybe_unused]] bool names_device) { }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_request_permission_snapshot([[maybe_unused]] URL::Origin const& top_level_origin) { return {}; }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_set_permission_for_testing([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] String const& name, [[maybe_unused]] String const& state) { return {}; }
     virtual void page_did_set_next_permission_prompt_outcome_for_testing([[maybe_unused]] String const& name, [[maybe_unused]] String const& outcome, [[maybe_unused]] bool held) { }
+    virtual void page_did_set_paste_confirmation_answer_for_testing([[maybe_unused]] String const& answer, [[maybe_unused]] u32 reads) { }
     virtual void page_did_set_system_microphone_authorization_for_testing([[maybe_unused]] String const& authorization, [[maybe_unused]] String const& answer, [[maybe_unused]] bool held) { }
     virtual void page_did_release_system_microphone_answer_for_testing() { }
     virtual String page_did_request_microphone_state_for_testing() { return "{}"_string; }
+    virtual void page_did_set_system_camera_authorization_for_testing([[maybe_unused]] String const& authorization, [[maybe_unused]] String const& answer, [[maybe_unused]] bool held) { }
+    virtual void page_did_release_system_camera_answer_for_testing() { }
+    virtual String page_did_request_camera_state_for_testing() { return "{}"_string; }
     virtual void page_did_release_held_permission_prompt_for_testing([[maybe_unused]] u32 waiters) { }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_advance_permission_clock_for_testing([[maybe_unused]] u64 milliseconds) { return {}; }
     virtual void page_did_request_show_notification([[maybe_unused]] u64 notification_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] NotificationsAPI::NotificationData const&, [[maybe_unused]] RefPtr<Gfx::Bitmap const> icon) { }
@@ -1054,6 +1082,13 @@ public:
     virtual void page_did_request_dismiss_notification_for_testing([[maybe_unused]] u64 notification_id) { }
     virtual void page_did_request_hold_next_notification_show_for_testing() { }
     virtual void page_did_request_fail_held_notification_show_for_testing() { }
+
+    virtual void page_did_request_make_credential([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] WebAuthentication::MakeCredentialRequest const&) { }
+    virtual void page_did_request_get_assertion([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] WebAuthentication::GetAssertionRequest const&) { }
+    virtual void page_did_cancel_web_authentication_request([[maybe_unused]] u64 request_id) { }
+    virtual void page_did_focus_web_authentication_field([[maybe_unused]] HTML::CrossProcessId document_id) { }
+    virtual bool page_did_request_is_user_verifying_platform_authenticator_available() { return false; }
+    virtual String page_did_request_virtual_authenticator_command_for_testing([[maybe_unused]] String const& command, [[maybe_unused]] String const& parameters) { return "{}"_string; }
 
     virtual void page_did_finish_test([[maybe_unused]] Utf16String const& text) { }
     virtual void page_did_set_test_timeout([[maybe_unused]] double milliseconds) { }
@@ -1069,21 +1104,26 @@ public:
     virtual void page_did_request_clipboard_entries_for_paste([[maybe_unused]] u64 request_id) { }
     virtual void page_did_request_clipboard_entries([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId reading_document_id) { }
     virtual void page_did_request_paste_from_clipboard_for_testing() { }
+    virtual void page_did_set_disk_cache_enabled_for_navigations_for_testing(bool) { }
+    virtual void page_did_set_site_compatibility_data_for_testing(JsonValue const&) { }
     virtual void page_did_request_spell_check([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text) { }
     virtual void page_did_request_translation([[maybe_unused]] TranslationUnit const&) { }
     virtual void page_did_request_page_translation_for_testing([[maybe_unused]] String const& target_language) { }
     virtual void page_did_request_writing_suggestion([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text, [[maybe_unused]] u32 caret_offset) { }
+    virtual void page_did_request_text_replacement([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text) { }
     virtual void page_did_request_primary_paste() { }
     virtual void page_did_complete_paste_action() { }
     virtual void page_did_update_primary_selection(Utf16String const&) { }
 
     // Every audio context and media element gets its own, which plays its sound for this page.
     virtual NonnullRefPtr<Media::AudioOutputFactory> create_audio_output_factory();
-    virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager();
+    virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager(Media::PlaybackMode = Media::PlaybackMode::Default);
     // A media element adopted from another page's document plays its sound for this page from then on.
     virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager&);
     // Every microphone track captures through its own, for this page.
-    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&)>);
+    // Every camera track captures through a stream of its source's, for this page.
+    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest, Function<void(Camera::Frame const&)>);
+    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&, MonotonicTime captured_at)>);
     virtual void page_did_change_screen_wake_lock_state(ScreenWakeLockState) { }
 
     virtual void page_did_start_using_gamepads() { }
@@ -1099,7 +1139,6 @@ public:
     virtual void reset_gamepad_access_for_testing() { }
 
     virtual void page_did_block_resource([[maybe_unused]] URL::URL const& url, [[maybe_unused]] StringView kind) { }
-    virtual void page_did_capture_content_blocking_decision([[maybe_unused]] WebCommon::ContentBlockingLogAction action, [[maybe_unused]] WebCommon::ContentBlockingLogRequestType request_type, [[maybe_unused]] u64 generation, [[maybe_unused]] URL::URL const& destination, [[maybe_unused]] URL::URL const& source, [[maybe_unused]] Optional<StringView> attribution) { }
     virtual void page_did_start_network_request([[maybe_unused]] u64 request_id, [[maybe_unused]] URL::URL const& url, [[maybe_unused]] ByteString const& method, [[maybe_unused]] Vector<HTTP::Header> const& request_headers, [[maybe_unused]] ReadonlyBytes request_body, [[maybe_unused]] Optional<String> initiator_type, [[maybe_unused]] String const& referrer_policy, [[maybe_unused]] bool is_navigation_request, [[maybe_unused]] Fetch::Infrastructure::Request::Priority priority) { }
     virtual void page_did_receive_network_response_headers([[maybe_unused]] u64 request_id, [[maybe_unused]] u32 status_code, [[maybe_unused]] Optional<String> reason_phrase, [[maybe_unused]] Vector<HTTP::Header> const& response_headers, [[maybe_unused]] Requests::CacheState cache_state) { }
     virtual void page_did_receive_network_response_body([[maybe_unused]] u64 request_id, [[maybe_unused]] ReadonlyBytes data) { }
@@ -1108,8 +1147,6 @@ public:
     // A fetch whose client another process hosts violated the policy at policy_index in that client's CSP list.
     virtual void page_did_report_violation_of_remote_client([[maybe_unused]] u64 policy_index, [[maybe_unused]] String effective_directive, [[maybe_unused]] URL::URL resource) { }
     // A navigation whose source another process hosts violated the policy at policy_index in the source's CSP list.
-    virtual void page_did_report_navigation_violation_of_remote_client([[maybe_unused]] HTML::RemoteClientNavigation const& navigation, [[maybe_unused]] u64 policy_index, [[maybe_unused]] ContentSecurityPolicy::RemoteViolationDirective directive, [[maybe_unused]] bool url_is_https) { }
-    virtual void page_did_report_navigation_violation_of_container_document([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Utf16String const& navigation_id, [[maybe_unused]] u64 policy_index, [[maybe_unused]] ContentSecurityPolicy::RemoteViolationDirective directive, [[maybe_unused]] bool url_is_https) { }
     virtual void page_did_register_javascript_source([[maybe_unused]] DOM::Document&, [[maybe_unused]] HTML::ScriptRegistry::Description const&) { }
     virtual void page_did_post_broadcast_channel_message([[maybe_unused]] HTML::PostedBroadcastChannelMessage const& message) { }
     virtual void page_did_close_shared_worker() { }
@@ -1128,7 +1165,7 @@ public:
 
     virtual void page_did_take_screenshot(Gfx::ShareableBitmap const&) { }
 
-    virtual void received_message_from_web_ui([[maybe_unused]] Utf16String const& name, [[maybe_unused]] JS::Value data) { }
+    virtual void received_message_from_web_ui([[maybe_unused]] Utf16String const& name, [[maybe_unused]] JsonValue data) { }
 
     virtual bool is_headless() const = 0;
 

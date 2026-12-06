@@ -34,6 +34,8 @@
 #include <LibCore/File.h>
 #include <LibCore/MappedFile.h>
 #include <LibCore/Process.h>
+#include <LibCore/StandardPaths.h>
+#include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibDiff/Format.h>
 #include <LibDiff/Generator.h>
@@ -145,6 +147,10 @@ static ErrorOr<void> load_test_config(StringView test_root_path)
         } else if (group == "RequiresPDFJS"sv) {
             if (!HAS_PDFJS)
                 TRY(add_config_paths(test_root_path, config->keys(group), s_skipped_tests));
+        } else if (group == "SkippedOnWindows"sv) {
+#if defined(AK_OS_WINDOWS)
+            TRY(add_config_paths(test_root_path, config->keys(group), s_skipped_tests));
+#endif
         } else if (group == "LoadFromHttpServer"sv) {
             TRY(add_config_paths(test_root_path, config->keys(group), s_loaded_from_http_server));
         } else if (group == "LoadFromHttpsServer"sv) {
@@ -1104,6 +1110,8 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
 
         bool add_txt_files = accepted_file_types.filters.is_empty();
         bool add_cpp_files = false;
+        bool add_svg_files = false;
+        [[maybe_unused]] bool add_bin_files = false;
 
         for (auto const& filter : accepted_file_types.filters) {
             filter.visit(
@@ -1111,20 +1119,24 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
                 [&](Web::HTML::FileFilter::MimeType const& mime_type) {
                     if (mime_type.value == "text/plain"sv)
                         add_txt_files = true;
+                    if (mime_type.value == "image/svg+xml"sv)
+                        add_svg_files = true;
                 },
                 [&](Web::HTML::FileFilter::Extension const& extension) {
                     if (extension.value == "cpp"sv)
                         add_cpp_files = true;
+                    if (extension.value == "bin"sv)
+                        add_bin_files = true;
                 });
         }
 
         if (add_txt_files) {
-            selected_files.empend("file1"_utf16, MUST(ByteBuffer::copy("Contents for file1"sv.bytes())));
+            selected_files.empend("file1.txt"_utf16, MUST(ByteBuffer::copy("Contents for file1"sv.bytes())));
 
             if (allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes) {
-                selected_files.empend("file2"_utf16, MUST(ByteBuffer::copy("Contents for file2"sv.bytes())));
-                selected_files.empend("file3"_utf16, MUST(ByteBuffer::copy("Contents for file3"sv.bytes())));
-                selected_files.empend("file4"_utf16, MUST(ByteBuffer::copy("Contents for file4"sv.bytes())));
+                selected_files.empend("file2.txt"_utf16, MUST(ByteBuffer::copy("Contents for file2"sv.bytes())));
+                selected_files.empend("file3.txt"_utf16, MUST(ByteBuffer::copy("Contents for file3"sv.bytes())));
+                selected_files.empend("file4.txt"_utf16, MUST(ByteBuffer::copy("Contents for file4"sv.bytes())));
             }
         }
 
@@ -1136,7 +1148,34 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
             }
         }
 
+        if (add_svg_files)
+            selected_files.empend("icon.svg"_utf16, MUST(ByteBuffer::copy(R"(<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="green"/></svg>)"sv.bytes())));
+
+#if !defined(AK_OS_WINDOWS)
+        // A file on disk, for its modification time, and a new one for each pick, since views run in parallel.
+        if (add_bin_files) {
+            static size_t pick_count = 0;
+            auto directory = LexicalPath::join(Core::StandardPaths::tempfile_directory(), ByteString::formatted("ladybird-test-web-{}-{}", Core::System::getpid(), ++pick_count));
+            MUST(Core::System::mkdir(directory.string(), 0700));
+            auto path = LexicalPath::join(directory.string(), "old.bin"sv);
+            auto file = MUST(Core::File::open(path.string(), Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew));
+            MUST(file->write_until_depleted("\x81\x00\x44\xfe"sv.bytes()));
+            file->close();
+
+            struct timespec times[2] = { { 1443210987, 123'000'000 }, { 1443210987, 123'000'000 } };
+            MUST(Core::System::utimensat(AT_FDCWD, path.string(), times, 0));
+            selected_files.append(MUST(WebView::create_selected_file(path.string())));
+            MUST(Core::System::unlink(path.string()));
+            MUST(Core::System::rmdir(path.dirname()));
+        }
+#endif
+
         view.file_picker_closed(move(selected_files));
+    };
+
+    view.on_request_color_picker = [&](auto) {
+        view.color_picker_update(Color(255, 0, 0), Web::HTML::ColorPickerUpdateState::Update);
+        view.color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
     };
 
     view.on_request_alert = [&](auto const&) {
@@ -1354,6 +1393,9 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
             // A test's ignored and learned words live in this process, so they outlive a crashed WebContent.
             view->reset_spell_checking();
 
+            // A test's virtual authenticators live in this process too.
+            view->reset_virtual_authenticators();
+
             // Don't try to reset state if WebContent crashed - it's gone
             if (test_result != TestResult::Crashed) {
                 view->clear_content_blockers();
@@ -1361,6 +1403,8 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
                 view->reset_force_dark();
                 view->reset_line_box_borders();
                 view->reset_user_style();
+                // A test can make the page report DOM mutations, as DevTools has it do, which would outlive the test.
+                view->set_listen_for_dom_mutations(false);
                 view->reset_geolocation_emulated_position();
                 view->reset_permissions();
                 view->reset_notifications();

@@ -13,9 +13,10 @@
 #include <LibCore/File.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Utilities.h>
-
 
 #if defined(AK_OS_WINDOWS)
 #    include <AK/Windows.h>
@@ -40,7 +41,8 @@ ErrorOr<Web::HTML::SelectedFile> create_selected_file(ByteString const& file_pat
     auto name = Utf16String::from_utf8(LexicalPath::basename(file_path));
 
     auto file = TRY(Core::File::open(file_path, Core::File::OpenMode::Read));
-    return Web::HTML::SelectedFile { move(name), IPC::File::adopt_file(move(file)) };
+    auto last_modified = Web::HTML::SelectedFile::last_modified_time_of_file(file->handle());
+    return Web::HTML::SelectedFile { move(name), IPC::File::adopt_file(move(file)), last_modified };
 }
 
 ErrorOr<IPC::File> open_local_file_for_renderer(ByteString const& path)
@@ -49,7 +51,7 @@ ErrorOr<IPC::File> open_local_file_for_renderer(ByteString const& path)
     auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
 
     // Files and directories are disk handles, while devices and pipes are not.
-    if (GetFileType(to_handle(file->fd())) != FILE_TYPE_DISK)
+    if (GetFileType(file->handle().native()) != FILE_TYPE_DISK)
         return Error::from_errno(EACCES);
     return IPC::File::adopt_file(move(file));
 #else
@@ -95,18 +97,23 @@ ErrorOr<JsonObject> read_json_file(ByteString const& path)
 
 ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
 {
-    if (path.is_empty())
-        return Error::from_string_literal("Cannot write JSON to an empty path");
-
     auto directory = LexicalPath { path }.parent();
     TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
 
     auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write));
-
-    auto serialized = value.serialized();
-    TRY(file->write_until_depleted(serialized));
+    TRY(file->write_until_depleted(value.serialized()));
 
     return {};
+}
+
+ByteString sleep_inhibition_reason(StringView activity, URL::URL const& url, IsPrivate is_private)
+{
+    if (is_private == IsPrivate::Yes || !url.host().has_value())
+        return activity;
+    auto host = url.serialized_host();
+    if (host.is_empty())
+        return activity;
+    return ByteString::formatted("{} on {}", activity, host);
 }
 
 }

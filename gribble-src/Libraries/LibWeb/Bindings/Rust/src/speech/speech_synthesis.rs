@@ -18,7 +18,6 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::{CallContext, WebIdlResult};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct SpeechSynthesis {
     event_target: CppEventTarget,
     pending: bool,
@@ -73,7 +72,7 @@ impl SpeechSynthesis {
 
     // https://wicg.github.io/speech-api/#dom-speechsynthesis-cancel
     pub(crate) fn cancel(&self, _: &mut CallContext) -> WebIdlResult<()> {
-        eprintln!("FIXME: Implement SpeechSynthesis::cancel()");
+        ak::warnln!("FIXME: Implement SpeechSynthesis::cancel()");
         Ok(())
     }
 
@@ -90,6 +89,7 @@ impl SpeechSynthesis {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_speech_synthesis_create(vm: &Vm) -> *mut c_void {
+pub extern "C" fn web_rust_speech_synthesis_create() -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(SpeechSynthesis::create(vm))
 }

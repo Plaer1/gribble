@@ -24,11 +24,16 @@ using WebView::CrashReportReview;
 using WebView::ReportSubmission;
 
 static constexpr auto report_text = "Ladybird crash report, format 1\n"
-                                    "Process: WebContent\n"
+                                    "Process: ladybird-render\n"
                                     "Crashed at: 2026-10-01T12:34:56Z\n"
                                     "Version: 1.0\n"
                                     "Platform: macOS 26.0\n"
                                     "Architecture: arm64\n"
+                                    "Kernel release: 25.1.0\n"
+                                    "OS version: 26.1\n"
+                                    "Install method: app\n"
+                                    "UI toolkit: Qt 6.10.1\n"
+                                    "UI platform: cocoa\n"
                                     "Git commit: 9458821e43baaede478000e6e4ab472cc8b98d92\n"
                                     "Build options: BUILD_SHARED_LIBS=ON; ENABLE_FUZZERS=OFF\n"
                                     "Verification failed: value != 0\n"
@@ -56,7 +61,7 @@ static void cleanup()
 
 static ByteString write_report(StringView timestamp, StringView text = report_text)
 {
-    auto name = ByteString::formatted("{}-WebContent-abc123.txt", timestamp);
+    auto name = ByteString::formatted("{}-ladybird-render-abc123.txt", timestamp);
     auto directory = MUST(Core::Directory::create(test_directory(), Core::Directory::CreateDirectories::Yes));
     auto file = MUST(directory.open(name, Core::File::OpenMode::Write | Core::File::OpenMode::Truncate));
     MUST(file->write_until_depleted(text.bytes()));
@@ -91,14 +96,19 @@ TEST_CASE(opening_a_report_shows_what_crashed)
     };
     // A signal's name and number make up one field. What only helps to rebuild the crashed binary, such as its build
     // options, and what repeats another field, such as the captured signal, are left to the report's text.
-    Array<ExpectedField, 8> expected_fields { {
+    Array<ExpectedField, 13> expected_fields { {
         { "Crash date"sv, "2026-10-01 14:34:56"sv, false },
         { "Verification failed"sv, "value != 0"sv, true },
         { "Termination signal"sv, "SIGTRAP (5)"sv, false },
-        { "Gribble version"sv, "1.0"sv, true },
+        { "Ladybird version"sv, "1.0"sv, true },
         { "Platform"sv, "macOS 26.0"sv, false },
-        { "Process"sv, "WebContent"sv, false },
+        { "Process"sv, "ladybird-render"sv, false },
         { "Architecture"sv, "arm64"sv, false },
+        { "Kernel release"sv, "25.1.0"sv, false },
+        { "OS version"sv, "26.1"sv, false },
+        { "Install method"sv, "app"sv, false },
+        { "UI toolkit"sv, "Qt 6.10.1"sv, false },
+        { "UI platform"sv, "cocoa"sv, false },
         { "Git commit"sv, "9458821e43baaede478000e6e4ab472cc8b98d92"sv, true },
     } };
     EXPECT_EQ(report.fields.size(), expected_fields.size());
@@ -138,7 +148,7 @@ TEST_CASE(a_report_that_does_not_say_when_it_crashed_has_no_crash_date)
     cleanup();
     ScopeGuard guard = cleanup;
 
-    auto name = write_report("2026-10-02T00-00-00Z"sv, "Ladybird crash report, format 1\nProcess: WebContent\nCrashed at: yesterday\n"sv);
+    auto name = write_report("2026-10-02T00-00-00Z"sv, "Ladybird crash report, format 1\nProcess: ladybird-render\nCrashed at: yesterday\n"sv);
     WebView::CrashReportStore store { test_directory() };
     CrashReportReview review { store };
     auto report = MUST(review.open(name));
@@ -223,20 +233,6 @@ TEST_CASE(a_website_keeps_its_query_but_not_its_credentials_or_fragment)
     EXPECT(!website(ByteString::formatted("{}a", longest_url)).has_value());
 }
 
-TEST_CASE(crash_issue_draft_is_a_fork_link_without_report_text)
-{
-    auto draft = CrashReportReview::new_issue_draft_url(
-        "The browser closed after I opened a menu."sv,
-        "https://user:private@example.com/path?q=1#local-fragment"sv);
-    VERIFY(draft.has_value());
-    EXPECT(draft->contains("github.com/Plaer1/gribble/issues/new"sv));
-    EXPECT(draft->contains("example.com"sv));
-    EXPECT(!draft->contains("private"sv));
-    EXPECT(!draft->contains("local-fragment"sv));
-    EXPECT(!draft->contains("Native stack"sv));
-    EXPECT(!CrashReportReview::new_issue_draft_url(ByteString::repeated('x', 7000), {}).has_value());
-}
-
 TEST_CASE(a_report_can_be_reopened_by_name_once_seen)
 {
     cleanup();
@@ -281,7 +277,7 @@ TEST_CASE(a_report_that_cannot_be_sent_is_not_sent)
     auto failed = false;
     review.on_failed = [&](auto, String const&) { failed = true; };
 
-    EXPECT_EQ(review.send(""_string, ""_string), "Crash reports stay on this device. Open a Gribble issue draft if you choose to report this crash."sv);
+    EXPECT_EQ(review.send(""_string, ""_string), "Enter a website URL or leave the option unchecked."sv);
     EXPECT(!review.is_sending());
     EXPECT(!failed);
 }
@@ -296,9 +292,17 @@ TEST_CASE(a_report_changed_after_it_was_reviewed_is_not_sent)
     CrashReportReview review { store };
     MUST(review.open(name));
 
-    write_named_report(name, "Ladybird crash report, format 1\nProcess: Browser\n"sv);
+    write_named_report(name, "Ladybird crash report, format 1\nProcess: ladybird\n"sv);
 
-    EXPECT_EQ(review.send(""_string, {}), "Crash reports stay on this device. Open a Gribble issue draft if you choose to report this crash."sv);
+    Optional<ReportSubmission::Failure> failure;
+    String reason;
+    review.on_failed = [&](auto kind, String message) {
+        failure = kind;
+        reason = move(message);
+    };
+
+    EXPECT(!review.send(""_string, {}).has_value());
+    EXPECT(failure == ReportSubmission::Failure::Preparation);
+    EXPECT_EQ(reason, "This report changed after it was reviewed, so it was not sent."sv);
     EXPECT(!review.is_sending());
-    EXPECT(is_pending(name));
 }

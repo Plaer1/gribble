@@ -7,7 +7,7 @@
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
 #include <LibGC/Root.h>
-#include <LibJS/Runtime/Error.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
@@ -18,6 +18,15 @@
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::Fetch::Fetching {
+
+extern "C" {
+
+// Defined in Bindings/Rust/src/fetch/fetching.rs.
+void web_fetch_set_up_body_stream(void* realm, Streams::ReadableStream* stream, Streams::PullAlgorithm* pull_algorithm, BodyStreamPullSource* pull_source);
+
+// Called by Bindings/Rust/src/fetch/fetching.rs.
+Infrastructure::FetchController* web_fetch_body_stream_pull_source_cancel(BodyStreamPullSource*);
+}
 
 GC_DEFINE_ALLOCATOR(BodyStreamPullSource);
 
@@ -72,10 +81,7 @@ BodyStreamWakeSink::BodyStreamWakeSink(BodyStreamWakeToken registry_token)
 
 void BodyStreamWakeSink::wake(Engine::WakeTicket ticket)
 {
-    auto loop = m_loop->take();
-    if (!loop)
-        return;
-    loop->deferred_invoke([token = m_registry_token, ticket] {
+    m_loop->deferred_invoke([token = m_registry_token, ticket] {
         BodyStreamWakeRegistry::the().notify(token, ticket);
     });
 }
@@ -124,9 +130,8 @@ GC::Ref<WebIDL::Promise> BodyStreamPullSource::pull()
     return promise;
 }
 
-GC::Ref<WebIDL::Promise> BodyStreamPullSource::cancel(JS::Value reason)
+GC::Ptr<Infrastructure::FetchController> BodyStreamPullSource::cancel()
 {
-    auto& realm = *m_realm;
     m_channel->cancel();
     BodyStreamWakeRegistry::the().disarm(m_registry_token);
     m_detached = true;
@@ -137,14 +142,16 @@ GC::Ref<WebIDL::Promise> BodyStreamPullSource::cancel(JS::Value reason)
 
     // A pull promise created before the cancellation still settles, and so does a read of the resource header.
     if (auto promise = exchange(m_pending_pull_promise, nullptr))
-        WebIDL::resolve_promise(realm, *promise, JS::js_undefined());
+        WebIDL::resolve_promise(*promise);
     if (auto on_resource_header = exchange(m_on_resource_header, nullptr))
         on_resource_header->function()({}, Infrastructure::Body::SniffOutcome::Failed);
 
-    // cancelAlgorithm: abort fetchParams's controller with reason, given reason.
-    if (m_fetch_controller)
-        m_fetch_controller->abort(realm, reason);
-    return WebIDL::create_resolved_promise(realm, JS::js_undefined());
+    return m_fetch_controller;
+}
+
+Infrastructure::FetchController* web_fetch_body_stream_pull_source_cancel(BodyStreamPullSource* pull_source)
+{
+    return pull_source->cancel().ptr();
 }
 
 void BodyStreamPullSource::watch_channel()
@@ -177,7 +184,7 @@ void BodyStreamPullSource::on_resource_header_wake(Engine::WakeTicket ticket)
     }
 
     Core::ImmutableBytes resource_header;
-    if (outcome == Infrastructure::Body::SniffOutcome::Complete && !kept->taken.is_empty())
+    if (kept.has_value() && !kept->taken.is_empty())
         resource_header = kept->taken.first();
     auto on_resource_header = exchange(m_on_resource_header, nullptr);
     on_resource_header->function()(move(resource_header), outcome);
@@ -298,8 +305,7 @@ void BodyStreamPullSource::settle_stream(Engine::FetchByteChannel::TakeResult co
         [&](Engine::FetchByteChannel::Errored const& errored) {
             // 2. Otherwise, if stream is readable, error stream with a TypeError.
             if (m_stream->is_readable()) {
-                auto message = Utf16String::from_utf8(StringView { errored.message });
-                m_stream->error(JS::TypeError::create(*m_realm, message));
+                m_stream->error_with_type_error(Utf16String::from_utf8(StringView { errored.message }));
             }
             m_detached = true;
         });
@@ -316,7 +322,7 @@ void BodyStreamPullSource::run_pull_task()
     // 3. Resolve promise with undefined.
     auto& realm = *m_realm;
     HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-    WebIDL::resolve_promise(realm, *promise, JS::js_undefined());
+    WebIDL::resolve_promise(*promise);
 }
 
 void BodyStreamPullSource::drain_into_stream()
@@ -339,11 +345,8 @@ void BodyStreamPullSource::drain_into_stream()
         ByteBuffer bytes;
         for (auto const& taken : result.taken)
             bytes.append(taken.bytes());
-        if (auto pull_result = m_stream->pull_from_bytes(bytes); pull_result.is_error()) {
-            // A failed enqueue ends the whole body.
-            auto error = WebIDL::exception_to_throw_completion(realm.vm(), realm, pull_result.release_error());
-            if (m_stream->is_readable())
-                m_stream->error(error.value());
+        // A failed enqueue ends the whole body, erroring stream with the exception if it is readable.
+        if (!m_stream->pull_from_bytes_or_error_if_readable(bytes)) {
             if (m_fetch_controller)
                 m_fetch_controller->terminate();
             m_channel->cancel();
@@ -380,12 +383,9 @@ GC::Ref<Infrastructure::Body> create_body_from_channel(JS::Realm& realm, GC::Ptr
     });
 
     // 12. Let cancelAlgorithm be an algorithm that aborts fetchParams’s controller with reason, given reason.
-    auto cancel_algorithm = GC::create_function(GC::Heap::the(), GC::captures(pull_source), [](GC::Ref<BodyStreamPullSource> pull_source, JS::Value reason) {
-        return pull_source->cancel(reason);
-    });
-
     // 13. Set up stream with byte reading support with pullAlgorithm set to pullAlgorithm, cancelAlgorithm set to cancelAlgorithm.
-    stream->set_up_with_byte_reading_support(realm, pull_algorithm, cancel_algorithm);
+    // NB: The cancelAlgorithm is in Bindings/Rust/src/fetch/fetching.rs, which cancels the pull source first.
+    web_fetch_set_up_body_stream(&realm, stream.ptr(), pull_algorithm.ptr(), pull_source.ptr());
     pull_source->watch_channel();
 
     auto read_resource_header = GC::create_function(GC::Heap::the(), GC::captures(pull_source), [](GC::Ref<BodyStreamPullSource> pull_source, Infrastructure::Body::ResourceHeaderCallback on_resource_header) {

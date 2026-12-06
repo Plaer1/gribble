@@ -48,20 +48,24 @@ public:
     GC::Ptr<DOM::Element> resolve_url_to_element(CSS::URL const& url) const;
 
     // https://svgwg.org/svg2-draft/types.html#InterfaceSVGTests
-    GC::Ref<SVGStringList> required_extensions_for_bindings();
-    GC::Ref<SVGStringList> system_language_for_bindings();
+    // The lists of SVGTests that reflect the requiredExtensions and systemLanguage content attributes, as
+    // svg_graphics_element.rs numbers them.
+    enum class TestsList : u8 {
+        RequiredExtensions,
+        SystemLanguage,
+    };
+    GC::Ptr<SVGStringList> tests_list(TestsList, GC::Ptr<SVGStringList> list_to_keep);
 
     // https://svgwg.org/svg2-draft/struct.html#ConditionalProcessing
     bool conditional_processing_attributes_evaluate_to_true() const;
 
 protected:
-    SVGGraphicsElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGGraphicsElement(DOM::RustMadePrefix);
 
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
 private:
-    virtual bool is_svg_graphics_element() const final { return true; }
     GC::Ptr<DOM::Element> resolve_fragment_identifier_to_element(Utf16String const& fragment) const;
 
     GC::Ptr<SVGStringList> m_required_extensions;
@@ -70,12 +74,5 @@ private:
 };
 
 Gfx::AffineTransform transform_from_transform_list(ReadonlySpan<Transform> transform_list);
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGGraphicsElement>() const { return is_svg_graphics_element(); }
 
 }

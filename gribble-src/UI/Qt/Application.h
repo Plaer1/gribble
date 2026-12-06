@@ -9,32 +9,31 @@
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/Platform.h>
-#include <AK/Vector.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <LibCore/Forward.h>
 #include <LibCore/Platform/ProcessStatistics.h>
 #include <LibCore/Process.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/DashboardStore.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/UpdateCheck.h>
-#include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/HubConnection.h>
 
 #include <QApplication>
-#include <QFont>
 #include <QPointer>
 
 class QAction;
+class QActionGroup;
 class QMenu;
 class QMenuBar;
+class QMimeData;
 class QWidget;
 
 namespace Ladybird {
@@ -64,7 +63,6 @@ class Application final
     : public Hub::ApplicationHost
     , public WebView::AutocompleteHost
     , public WebView::CrashReportOutboxObserver {
-    friend class ApplicationActions;
     friend class Bookmarks;
     friend class BookmarksPage;
     friend class RemoteDownloads;
@@ -83,7 +81,6 @@ public:
 
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
     static Application& the() { return *s_the; }
-    static bool is_initialized() { return s_the != nullptr; }
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     static ErrorOr<ByteString> hub_executable_path();
     static WebView::BrowserOptions const& browser_options() { return s_the->m_browser_options; }
@@ -97,19 +94,17 @@ public:
     bool shows_cpu_painting_bar() const { return !m_gpu_painting_enabled && !m_cpu_painting_bar_dismissed; }
     void dismiss_cpu_painting_bar();
     bool has_translator() const;
-    WebView::MicrophoneAuthorizer* microphone_authorizer() { return m_microphone_authorizer.ptr(); }
+    WebView::CaptureAuthorizer* capture_authorizer() { return m_capture_authorizer.ptr(); }
     WebView::DefaultBrowser* default_browser() { return m_default_browser.ptr(); }
     // The status to exit with right away, if the browser has nothing for this process to do.
     Optional<int> exit_status_if_done() const;
     ErrorOr<int> execute();
 
     Function<void(Vector<URL::URL> const&)> on_new_tab;
-    Function<void(Vector<URL::URL> const&)> on_new_window;
+    Function<void(Vector<URL::URL> const&, WebView::IsPrivate)> on_new_window;
     static WebView::Settings& settings() { return *s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
-    static ErrorOr<WebView::DashboardStore*> dashboard_store(WebView::IsPrivate);
-    Vector<WebView::ProcessSnapshot> process_snapshots_for_dashboard();
 
     // The windows and tabs of each kind of window, which this run keeps for the next one unless they are private.
     static SessionStore& session_store(WebView::IsPrivate);
@@ -134,18 +129,15 @@ public:
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {});
     WindowConfiguration configuration_for_new_window() const;
-    void apply_browser_ui_appearance();
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
     // After the last run ended unexpectedly, offers to restore the tabs it left open that didn't come back by themselves.
-    void offer_to_restore_unexpectedly_closed_tabs(BrowserWindow&);
+    void offer_to_restore_unexpectedly_closed_tabs();
     void open_startup_tabs(BrowserWindow&, Vector<URL::URL> const&);
     SessionLaunchPolicy launch_restore_policy() const;
 
     void open_new_tab();
-    // Opens or refocuses the in-app DevTools panel on the Inspector tab, bound to the given tab (or the active one).
-    void open_devtools_inspector(Optional<u64> target_view_id = {}) const;
     void open_new_window(WebView::IsPrivate);
     enum class ReopenClosedWindow {
         InNewWindow,
@@ -181,12 +173,8 @@ public:
     void report_active_view() const;
 
     BrowserWindow& active_window() const { return *m_active_window; }
-    void set_active_window(BrowserWindow& window) { m_active_window = &window; }
+    void set_active_window(BrowserWindow&);
     BrowserWindow* active_window_if_any() const { return m_active_window; }
-    using BookmarkFolderActionScopeToken = u64;
-    BookmarkFolderActionScopeToken begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<String> context_item = {});
-    void end_bookmark_folder_action_scope(BookmarkFolderActionScopeToken);
-    void open_bookmark_folder_as_stack(String const&, BookmarkStackPlan::OpenMode) const;
     BrowserWindow* non_private_window_if_any() const;
 
 #if defined(LADYBIRD_HAS_SPARKLE)
@@ -195,56 +183,81 @@ public:
 
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
     void update_reopen_recently_closed_actions() const;
+    void update_actions_for_active_view() const;
+    void update_vertical_tabs_action() const;
 
     enum class ForBrowserWindow : u8 {
         No,
         Yes,
     };
-    QMenuBar* create_application_menu_bar(ForBrowserWindow, BrowserWindow* browser_window = nullptr);
+    QMenuBar* create_application_menu_bar(ForBrowserWindow);
+    void add_global_application_actions(QWidget& parent);
 
-    QMenu* bookmarks_menu();
-    QMenu* history_menu();
-    QMenu* inspect_menu();
-    QMenu* debug_menu();
-    QMenu* help_menu();
+    QMenu* bookmarks_menu() const { return m_bookmarks_menu; }
+    QMenu* history_menu() const { return m_history_menu; }
+    QMenu* inspect_menu() const { return m_inspect_menu; }
+    QMenu* debug_menu() const { return m_debug_menu; }
+    QMenu* help_menu() const { return m_help_menu; }
 
-    QAction* new_tab_action();
-    QAction* new_window_action();
-    QAction* new_private_window_action();
-    QAction* reopen_recently_closed_tab_action();
-    QAction* close_current_tab_action();
-    QAction* open_next_tab_action();
-    QAction* open_previous_tab_action();
-    QAction* search_tabs_action();
-    QAction* move_focus_action();
-    QAction* open_file_action();
-    QAction* open_settings_action();
-    QAction* open_downloads_action();
-    QAction* toggle_bookmark_bar_action();
-    QAction* toggle_sidebar_action();
-    QAction* open_location_action();
-    QAction* navigate_back_action();
-    QAction* navigate_forward_action();
-    QAction* reload_action();
-    QAction* reload_bypassing_cache_action();
-    QAction* stop_action();
-    QAction* find_next_action();
-    QAction* find_previous_action();
-    QAction* find_in_page_action();
-    QAction* zoom_in_action();
-    QAction* zoom_out_action();
-    QAction* reset_zoom_action();
-    QAction* quit_action();
+    QAction* new_tab_action() const { return m_new_tab_action; }
+    QAction* new_window_action() const { return m_new_window_action; }
+    QAction* new_private_window_action() const { return m_new_private_window_action; }
+    QAction* reopen_recently_closed_tab_action() const { return m_reopen_recently_closed_tab_action; }
+    QAction* search_tabs_action() const { return m_search_tabs_action; }
+
+    QAction* open_settings_action() const { return m_open_settings_action; }
+    QAction* open_downloads_action() const { return m_open_downloads_action; }
+    QAction* view_source_action() const { return m_view_source_action; }
+
+    QAction* navigate_back_action() const { return m_navigate_back_action; }
+    QAction* navigate_forward_action() const { return m_navigate_forward_action; }
+    QAction* reload_action() const { return m_reload_action; }
+    QAction* reload_bypassing_cache_action() const { return m_reload_bypassing_cache_action; }
+
+    QAction* find_in_page_action() const { return m_find_in_page_action; }
+
+    QAction* zoom_in_action() const { return m_zoom_in_action; }
+    QAction* zoom_out_action() const { return m_zoom_out_action; }
+    QAction* reset_zoom_action() const { return m_reset_zoom_action; }
+
+    QAction* cut_selection_action() const { return m_cut_selection_action; }
+    QAction* copy_selection_action() const { return m_copy_selection_action; }
+    QAction* paste_action() const { return m_paste_action; }
+    QAction* paste_and_match_style_action() const { return m_paste_and_match_style_action; }
+    QAction* select_all_action() const { return m_select_all_action; }
+
+    QAction* report_website_issue_action() const { return m_report_website_issue_action; }
+    QAction* quit_action() const { return m_quit_action; }
 
     void set_clipboard_text(String, ClipboardType = ClipboardType::Text);
     void insert_clipboard_item(Web::Clipboard::SystemClipboardItem);
     virtual bool supports_private_browsing_windows() const override { return true; }
 
 private:
-    friend class DownloadCompletionObserver;
+    class ActionSettingsObserver;
+
+    explicit Application();
 
     void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow);
-    explicit Application();
+
+    // The page settings the Hub had in effect when this process started.
+    struct PageOptions {
+        String user_agent;
+        Web::NavigatorCompatibilityMode navigator_compatibility_mode;
+        bool scripting_enabled { false };
+        bool blocks_pop_ups { false };
+        bool devtools_enabled { false };
+    };
+    void initialize_platform_actions(PageOptions const&);
+    void create_application_actions(PageOptions const&);
+    void create_view_actions();
+    void create_history_actions();
+    void create_debug_actions(PageOptions const&);
+    void create_help_actions();
+
+    void update_review_crash_reports_action();
+    void update_devtools_action(bool enabled);
+    void update_website_color_scheme_actions();
 
     void ask_next_window_to_close_for_private_session_restart();
     void finish_private_session_restart();
@@ -254,21 +267,18 @@ private:
     bool ask_windows_yet_to_agree_to_quit();
     void finish_quit();
     void cancel_quit();
-    void retain_private_session_store_until_windows_destroyed(Vector<QPointer<BrowserWindow>> const&);
 
     virtual void will_create_event_loop(Main::Arguments&) override;
     virtual void did_create_event_loop(Core::EventLoop&) override;
     virtual void create_platform_actions() override;
 
     virtual Optional<String> ui_font_family() const override;
-    virtual Vector<String> available_ui_font_families() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     void show_bookmark_popover();
     virtual Optional<String> system_font_family() const override;
 
     OwnPtr<WebView::NotificationBackend> create_notification_backend();
     WebView::NotificationBackend& notification_backend();
-    void show_download_completion_notification(u32 completed_count, bool is_private, bool sound_enabled);
     OwnPtr<WebView::MediaSessionPlatformBackend> create_media_session_platform_backend();
     WebView::MediaSessionPlatformBackend* media_session_platform_backend();
     void focus_view_from_notification(u64 view_id);
@@ -329,6 +339,7 @@ private:
     virtual bool platform_reports_scroll_momentum() const override;
     virtual bool platform_scrolls_elastically() const override;
     virtual bool platform_scrollbar_track_press_jumps() const override;
+    virtual bool platform_scrollbars_always_shown() const override;
     virtual bool platform_prefers_reduced_motion() const override;
     virtual bool platform_prefers_more_contrast() const override;
     virtual Vector<String> platform_preferred_languages() const override;
@@ -385,22 +396,14 @@ private:
 
     OwnPtr<WebView::Translator> m_translator;
     OwnPtr<WebView::SpellChecker> m_spell_checker;
-    OwnPtr<WebView::MicrophoneAuthorizer> m_microphone_authorizer;
+    OwnPtr<WebView::CaptureAuthorizer> m_capture_authorizer;
     OwnPtr<WebView::DefaultBrowser> m_default_browser;
     OwnPtr<WebView::Settings> m_settings;
-    ByteString m_data_directory;
-    OwnPtr<WebView::DashboardStore> m_dashboard_store;
-    OwnPtr<WebView::DashboardStore> m_private_dashboard_store;
 #if defined(LADYBIRD_HAS_SPARKLE)
     OwnPtr<SoftwareUpdater> m_software_updater;
 #endif
     OwnPtr<SessionStore> m_session_store;
     OwnPtr<SessionStore> m_private_session_store;
-    struct RetiredPrivateSessionStore {
-        OwnPtr<SessionStore> store;
-        size_t windows_remaining { 0 };
-    };
-    Vector<RetiredPrivateSessionStore> m_retired_private_session_stores;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
     OwnPtr<BookmarkStore> m_bookmark_store;
@@ -411,38 +414,90 @@ private:
     OwnPtr<Bookmarks> m_bookmarks;
     // NB: Declared after the stores and the bookmarks, so the pages that show them are gone first.
     OwnPtr<WebUIPages> m_web_ui_pages;
-    OwnPtr<ApplicationActions> m_application_actions;
     RefPtr<HubConnection> m_hub_connection;
     OwnPtr<QApplication> m_application;
-    Optional<QFont> m_platform_ui_font;
+
+    // A widget owns the application menus and actions, including while no browser window is open.
+    OwnPtr<QWidget> m_application_menu_owner;
+    OwnPtr<ActionSettingsObserver> m_action_settings_observer;
+
+    QMenu* m_bookmarks_menu { nullptr };
+    QMenu* m_history_menu { nullptr };
+    QMenu* m_inspect_menu { nullptr };
+    QMenu* m_debug_menu { nullptr };
+    QMenu* m_help_menu { nullptr };
+
+    QAction* m_new_tab_action { nullptr };
+    QAction* m_new_window_action { nullptr };
+    QAction* m_new_private_window_action { nullptr };
+    QAction* m_reopen_recently_closed_tab_action { nullptr };
+    QAction* m_close_current_tab_action { nullptr };
+
+    QAction* m_open_next_tab_action { nullptr };
+    QAction* m_open_previous_tab_action { nullptr };
+    QAction* m_search_tabs_action { nullptr };
+
+    QAction* m_open_file_action { nullptr };
+    QAction* m_open_settings_action { nullptr };
+    QAction* m_open_downloads_action { nullptr };
+
+    QAction* m_navigate_back_action { nullptr };
+    QAction* m_navigate_forward_action { nullptr };
+    QAction* m_reload_action { nullptr };
+    QAction* m_reload_bypassing_cache_action { nullptr };
+    QAction* m_stop_action { nullptr };
+
+    QAction* m_focus_location_action { nullptr };
+    QAction* m_move_focus_action { nullptr };
+
+    QAction* m_toggle_sidebar_action { nullptr };
+    QAction* m_toggle_menu_bar_action { nullptr };
+
+    QAction* m_find_in_page_action { nullptr };
+    QAction* m_find_next_action { nullptr };
+    QAction* m_find_previous_action { nullptr };
+
+    QAction* m_zoom_in_action { nullptr };
+    QAction* m_zoom_out_action { nullptr };
+    QAction* m_reset_zoom_action { nullptr };
+
+    QAction* m_undo_action { nullptr };
+    QAction* m_redo_action { nullptr };
+    QAction* m_cut_selection_action { nullptr };
+    QAction* m_copy_selection_action { nullptr };
+    QAction* m_paste_action { nullptr };
+    QAction* m_paste_and_match_style_action { nullptr };
+    QAction* m_select_all_action { nullptr };
+
+    QAction* m_view_source_action { nullptr };
+    QAction* m_toggle_devtools_action { nullptr };
+    QAction* m_open_task_manager_action { nullptr };
+
+    QAction* m_show_compositor_layers_action { nullptr };
+    QAction* m_show_tab_performance_monitor_action { nullptr };
+
+    QAction* m_report_website_issue_action { nullptr };
+    QAction* m_review_crash_reports_action { nullptr };
+
+    QAction* m_quit_action { nullptr };
+
+    QActionGroup* m_color_scheme_actions { nullptr };
+    QActionGroup* m_contrast_actions { nullptr };
+    QActionGroup* m_motion_actions { nullptr };
+
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     OwnPtr<WebView::NotificationBackend> m_notification_backend;
-    OwnPtr<WebView::NotificationBackend> m_download_notification_backend;
-    u64 m_next_download_notification_id { 1 };
-    Optional<u64> m_last_normal_download_notification_id;
-    Optional<u64> m_last_private_download_notification_id;
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
     HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;
     u64 m_next_external_url_handler_id { 1 };
     BrowserWindow* m_active_window { nullptr };
-    struct BookmarkFolderActionScope {
-        BookmarkFolderActionScopeToken token { 0 };
-        QPointer<QObject> menu;
-        QPointer<BrowserWindow> origin;
-        Optional<String> context_item;
-    };
-    Vector<BookmarkFolderActionScope> m_bookmark_folder_action_scopes;
-    BookmarkFolderActionScopeToken m_next_bookmark_folder_action_scope_token { 1 };
-    QPointer<BrowserWindow> m_bookmark_folder_action_origin;
     OwnPtr<ProcessManagerWindow> m_process_manager_window;
     OwnPtr<CompositorLayersWindow> m_compositor_layers_window;
     QPointer<WebContentView> m_view_picking_compositor_layer;
-    RefPtr<Action> m_open_task_manager_action;
 
     bool m_private_session_restart_in_progress { false };
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
-    bool m_session_store_fallback_warning_shown { false };
     Vector<QPointer<BrowserWindow>> m_windows_awaiting_quit_preflight;
 
 #if defined(AK_OS_LINUX)
@@ -466,5 +521,7 @@ private:
     // Kept until a window shows it: on macOS, the last window can close while the system probe is still running.
     Optional<OpenSSLMismatch> m_openssl_mismatch_awaiting_window;
 };
+
+Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData const&);
 
 }

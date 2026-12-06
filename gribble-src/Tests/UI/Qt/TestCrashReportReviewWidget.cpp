@@ -5,7 +5,6 @@
  */
 
 #include <AK/LexicalPath.h>
-#include <AK/Optional.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
 #include <LibCore/Directory.h>
@@ -13,7 +12,6 @@
 #include <LibCore/StandardPaths.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
-#include <LibURL/URL.h>
 #include <LibWebView/Settings.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
 #include <UI/Qt/StringUtils.h>
@@ -35,7 +33,7 @@ using Ladybird::CrashReportReviewWidget;
 using WebView::ReportSubmission;
 
 static constexpr auto report_text = "Ladybird crash report, format 1\n"
-                                    "Process: WebContent\n"
+                                    "Process: ladybird-render\n"
                                     "Version: 1.0\n"
                                     "Termination signal: SIGSEGV\n"
                                     "Termination signal number: 11\n"
@@ -57,7 +55,7 @@ static void cleanup()
 
 static ByteString write_report(StringView timestamp)
 {
-    auto name = ByteString::formatted("{}-WebContent-abc123.txt", timestamp);
+    auto name = ByteString::formatted("{}-ladybird-render-abc123.txt", timestamp);
     auto directory = MUST(Core::Directory::create(test_directory(), Core::Directory::CreateDirectories::Yes));
     auto file = MUST(directory.open(name, Core::File::OpenMode::Write));
     MUST(file->write_until_depleted(report_text.bytes()));
@@ -97,7 +95,7 @@ TEST_CASE(a_crash_screen_offers_the_website_without_including_it)
     EXPECT(website.isEnabled());
 
     child<QPushButton>(widget, "CrashReportDeclineButton").click();
-    EXPECT_EQ(status_title(widget), "Report remains local");
+    EXPECT_EQ(status_title(widget), "Report not sent");
 }
 
 // The offscreen platform keeps Qt's light palette whatever color scheme is asked for, as some platform themes do.
@@ -116,7 +114,7 @@ TEST_CASE(the_details_of_a_report_take_the_dark_interface_theme_where_qt_keeps_a
 
     QLabel* process = nullptr;
     for (auto* label : widget.findChildren<QLabel*>()) {
-        if (label->text() == QStringLiteral("WebContent"))
+        if (label->text() == QStringLiteral("ladybird-render"))
             process = label;
     }
     VERIFY(process);
@@ -166,7 +164,7 @@ TEST_CASE(the_review_offers_to_exit_before_and_after_answering)
 
     auto& review_exit = child<QPushButton>(widget, "CrashReportReviewExitButton");
     EXPECT(review_exit.isVisible());
-    EXPECT(!child<QPushButton>(widget, "CrashReportDraftButton").isDefault());
+    EXPECT(child<QPushButton>(widget, "CrashReportSendButton").isDefault());
     review_exit.click();
     EXPECT_EQ(exits, 1);
 
@@ -180,13 +178,12 @@ TEST_CASE(the_review_offers_to_exit_before_and_after_answering)
 
     // A report that may still be sent offers to try again, or to go back to the review.
     widget.show_failure(ReportSubmission::Failure::Sending, "Network error while contacting the report server."_string);
-    EXPECT_EQ(status_title(widget), "Crash report remains local");
-    EXPECT(exit_button.isVisible());
-    EXPECT(!child<QPushButton>(widget, "CrashReportRetryButton").isVisible());
-    EXPECT(!child<QPushButton>(widget, "CrashReportCancelButton").isVisible());
+    EXPECT(child<QPushButton>(widget, "CrashReportRetryButton").isVisible());
+    EXPECT(child<QPushButton>(widget, "CrashReportCancelButton").isVisible());
+    EXPECT(!exit_button.isVisible());
 }
 
-TEST_CASE(review_status_never_offers_an_upload_or_retry)
+TEST_CASE(sending_can_be_canceled_until_the_report_is_sent)
 {
     cleanup();
     ScopeGuard guard = cleanup;
@@ -194,15 +191,27 @@ TEST_CASE(review_status_never_offers_an_upload_or_retry)
     auto name = write_report("2026-10-01T12-00-00Z"sv);
     WebView::CrashReportStore store { test_directory() };
     CrashReportReviewWidget widget { QStringLiteral("Reload page"), nullptr, store };
+    auto answers = 0;
+    widget.on_answered = [&] { ++answers; };
     MUST(widget.open_report(name));
     widget.show();
 
+    auto& description = child<QPlainTextEdit>(widget, "CrashReportDescription");
+    description.setPlainText("Opening a menu");
     widget.show_progress(ReportSubmission::Stage::SolvingProof);
-    EXPECT_EQ(status_title(widget), "Crash report stays on this device");
-    EXPECT(child<QPushButton>(widget, "CrashReportExitButton").isVisible());
-    EXPECT(!child<QPushButton>(widget, "CrashReportRetryButton").isVisible());
-    EXPECT(!child<QPushButton>(widget, "CrashReportCancelButton").isVisible());
-    EXPECT(FileSystem::exists(LexicalPath::join(test_directory(), name).string()));
+    auto& cancel = child<QPushButton>(widget, "CrashReportCancelButton");
+    EXPECT(cancel.isVisible());
+    EXPECT(!cancel.isDefault());
+    EXPECT(!child<QPushButton>(widget, "CrashReportExitButton").isVisible());
+
+    cancel.click();
+    EXPECT(child<QPushButton>(widget, "CrashReportSendButton").isVisible());
+    EXPECT_EQ(description.toPlainText(), "Opening a menu");
+    EXPECT_EQ(answers, 0);
+
+    widget.show_sent();
+    EXPECT_EQ(answers, 1);
+    EXPECT(!cancel.isVisible());
 }
 
 TEST_CASE(a_choice_that_cannot_be_sent_is_explained_in_place)
@@ -218,12 +227,12 @@ TEST_CASE(a_choice_that_cannot_be_sent_is_explained_in_place)
 
     child<QCheckBox>(widget, "CrashReportIncludeWebsite").setChecked(true);
     child<QLineEdit>(widget, "CrashReportWebsite").setText("  ");
-    child<QPushButton>(widget, "CrashReportDraftButton").click();
+    child<QPushButton>(widget, "CrashReportSendButton").click();
 
     auto& validation = child<QLabel>(widget, "CrashReportValidation");
     EXPECT(validation.isVisible());
     EXPECT_EQ(validation.text(), "Enter a website URL or leave the option unchecked.");
-    EXPECT(child<QPushButton>(widget, "CrashReportDraftButton").isVisible());
+    EXPECT(child<QPushButton>(widget, "CrashReportSendButton").isVisible());
 }
 
 TEST_CASE(without_a_website_there_is_nothing_to_include)
@@ -240,7 +249,7 @@ TEST_CASE(without_a_website_there_is_nothing_to_include)
     EXPECT(!child<QCheckBox>(widget, "CrashReportIncludeWebsite").isVisible());
 }
 
-TEST_CASE(local_report_outcome_is_clear)
+TEST_CASE(sending_shows_its_progress_and_outcome)
 {
     cleanup();
     ScopeGuard guard = cleanup;
@@ -251,37 +260,28 @@ TEST_CASE(local_report_outcome_is_clear)
     MUST(widget.open_report(name));
     widget.show();
 
-    widget.show_failure(ReportSubmission::Failure::Sending, "ignored"_string);
-    EXPECT_EQ(status_title(widget), "Crash report remains local");
+    auto& message = child<QLabel>(widget, "CrashReportStatusMessage");
+    auto& retry = child<QPushButton>(widget, "CrashReportRetryButton");
+
+    widget.show_progress(ReportSubmission::Stage::SolvingProof);
+    EXPECT_EQ(status_title(widget), "Sending crash report");
+    EXPECT_EQ(message.text(), "Preparing report…");
+
+    widget.show_retry("Report server returned 503 while sending the report."_string, 2, 5, 3);
+    EXPECT_EQ(message.text(), "Report server returned 503 while sending the report. Trying again in 3 seconds (2 of 5)…");
+
+    // Only a report that failed to reach the server can be sent again.
+    widget.show_failure(ReportSubmission::Failure::Sending, "Network error while contacting the report server."_string);
+    EXPECT_EQ(status_title(widget), "Couldn’t send report");
+    EXPECT(retry.isVisible());
+
+    widget.show_failure(ReportSubmission::Failure::Preparation, "Could not prepare this report."_string);
+    EXPECT(!retry.isVisible());
     EXPECT(child<QPushButton>(widget, "CrashReportExitButton").isVisible());
-    EXPECT(!child<QPushButton>(widget, "CrashReportRetryButton").isVisible());
+
     widget.show_sent();
-    EXPECT_EQ(status_title(widget), "Report remains local");
-    EXPECT_EQ(child<QLabel>(widget, "CrashReportStatusMessage").text(), "This fork does not submit crash reports.");
-}
-
-TEST_CASE(issue_draft_action_opens_fork_link_without_sending_local_report)
-{
-    cleanup();
-    ScopeGuard guard = cleanup;
-
-    auto name = write_report("2026-10-01T12-00-00Z"sv);
-    WebView::CrashReportStore store { test_directory() };
-    CrashReportReviewWidget widget { QStringLiteral("Continue"), nullptr, store };
-    MUST(widget.open_report(name, "https://user:secret@example.com/path#private"_string));
-    Optional<String> opened_url;
-    widget.on_open_issue_draft = [&](URL::URL const& url) { opened_url = url.serialize(); };
-    widget.show();
-    child<QPlainTextEdit>(widget, "CrashReportDescription").setPlainText("Open a menu");
-    child<QCheckBox>(widget, "CrashReportIncludeWebsite").setChecked(true);
-    child<QPushButton>(widget, "CrashReportDraftButton").click();
-
-    EXPECT(opened_url.has_value());
-    EXPECT(opened_url->contains("github.com/Plaer1/gribble/issues/new"sv));
-    EXPECT(!opened_url->contains("secret"sv));
-    EXPECT(!opened_url->contains("private"sv));
-    EXPECT(FileSystem::exists(LexicalPath::join(test_directory(), name).string()));
-    EXPECT_EQ(status_title(widget), "Issue draft opened");
+    EXPECT_EQ(status_title(widget), "Report sent");
+    EXPECT_EQ(message.text(), "Thank you for helping Ladybird.");
 }
 
 TEST_CASE(the_full_report_is_shown_in_place_of_the_review)
@@ -297,7 +297,7 @@ TEST_CASE(the_full_report_is_shown_in_place_of_the_review)
     widget.on_report_text_visibility_change = [&](bool visible) { text_visibility.append(visible); };
     widget.show();
 
-    auto& send = child<QPushButton>(widget, "CrashReportDraftButton");
+    auto& send = child<QPushButton>(widget, "CrashReportSendButton");
     child<QPushButton>(widget, "CrashReportShowReportButton").click();
     EXPECT_EQ(text_visibility, (Vector<bool> { true }));
     auto& text = child<QPlainTextEdit>(widget, "ReportText");
@@ -366,7 +366,7 @@ TEST_CASE(tab_moves_through_every_control_and_wraps_around)
 
     auto& description = child<QPlainTextEdit>(widget, "CrashReportDescription");
     auto& include_website = child<QCheckBox>(widget, "CrashReportIncludeWebsite");
-    auto& send = child<QPushButton>(widget, "CrashReportDraftButton");
+    auto& send = child<QPushButton>(widget, "CrashReportSendButton");
     auto& exit_button = child<QPushButton>(widget, "CrashReportReviewExitButton");
     description.setFocus();
 
@@ -407,7 +407,7 @@ TEST_CASE(answering_the_report_is_announced_once_the_choice_is_made)
     // A choice that cannot be sent is not an answer yet.
     child<QCheckBox>(widget, "CrashReportIncludeWebsite").setChecked(true);
     child<QLineEdit>(widget, "CrashReportWebsite").clear();
-    child<QPushButton>(widget, "CrashReportDraftButton").click();
+    child<QPushButton>(widget, "CrashReportSendButton").click();
     EXPECT_EQ(answers, 0);
 
     child<QPushButton>(widget, "CrashReportDeclineButton").click();
@@ -432,5 +432,5 @@ TEST_CASE(a_report_that_cannot_be_declined_stays_unanswered)
     child<QPushButton>(widget, "CrashReportDeclineButton").click();
     EXPECT_EQ(answers, 0);
     EXPECT(child<QLabel>(widget, "CrashReportValidation").isVisible());
-    EXPECT(child<QPushButton>(widget, "CrashReportDraftButton").isVisible());
+    EXPECT(child<QPushButton>(widget, "CrashReportSendButton").isVisible());
 }

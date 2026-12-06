@@ -47,8 +47,13 @@
         "swresample",
         "dav1d",
         "opus",
+        "vpx",
         "zlib",
         "ladybird-components",
+        {
+          "name": "vaapi",
+          "platform": "linux"
+        },
         {
           "name": "vulkan",
           "platform": "linux"
@@ -100,11 +105,8 @@
         "simd"
       ]
     },
+    "libyuv",
     "llvm-libc",
-    {
-      "name": "mman",
-      "platform": "windows"
-    },
     {
       "name": "mimalloc",
       "features": [
@@ -113,10 +115,6 @@
     },
     "openssl",
     "pdfjs",
-    {
-      "name": "pthread",
-      "platform": "windows"
-    },
     {
       "name": "qtbase",
       "platform": "freebsd",
@@ -256,7 +254,6 @@
       "name": "vulkan-memory-allocator",
       "platform": "linux | bsd | android"
     },
-    "woff2",
     "wuffs",
     "zlib",
     "zmij"
@@ -408,6 +405,10 @@
       "version": "1.6.0#3"
     },
     {
+      "name": "libyuv",
+      "version": "1916#0"
+    },
+    {
       "name": "llvm-libc",
       "version": "e54169423e7ee5d8b41c2f1b6f7a59000c901ee0#0"
     },
@@ -418,11 +419,7 @@
     },
     {
       "name": "mimalloc",
-      "version": "2.2.7#1"
-    },
-    {
-      "name": "mman",
-      "version": "git-f5ff813#5"
+      "version": "2.2.7#2"
     },
     {
       "name": "nghttp2",
@@ -435,10 +432,6 @@
     {
       "name": "pdfjs",
       "version": "6.5.438#0"
-    },
-    {
-      "name": "pthread",
-      "version": "3.0.0#2"
     },
     {
       "name": "qtbase",
@@ -470,7 +463,7 @@
     },
     {
       "name": "skia",
-      "version": "148#0"
+      "version": "148#3"
     },
     {
       "name": "sparkle",
@@ -500,10 +493,6 @@
     {
       "name": "vulkan-memory-allocator",
       "version": "3.5.0#0"
-    },
-    {
-      "name": "woff2",
-      "version": "1.0.2#5"
     },
     {
       "name": "wuffs",

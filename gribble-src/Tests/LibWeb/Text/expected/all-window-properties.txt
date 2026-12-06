@@ -27,6 +27,9 @@ AudioTrack
 AudioTrackList
 AudioWorklet
 AudioWorkletNode
+AuthenticatorAssertionResponse
+AuthenticatorAttestationResponse
+AuthenticatorResponse
 BarProp
 BaseAudioContext
 BeforeUnloadEvent
@@ -88,6 +91,7 @@ CSSScopeRule
 CSSSkew
 CSSSkewX
 CSSSkewY
+CSSStartingStyleRule
 CSSStyleDeclaration
 CSSStyleProperties
 CSSStyleRule
@@ -103,6 +107,7 @@ CSSUnparsedValue
 CSSVariableReferenceValue
 Cache
 CacheStorage
+CanvasCaptureMediaStreamTrack
 CanvasGradient
 CanvasPattern
 CanvasRenderingContext2D
@@ -174,7 +179,12 @@ FederatedCredential
 File
 FileList
 FileReader
+FileSystemDirectoryHandle
 FileSystemEntry
+FileSystemFileEntry
+FileSystemFileHandle
+FileSystemHandle
+FileSystemWritableFileStream
 FinalizationRegistry
 Float16Array
 Float32Array
@@ -351,7 +361,6 @@ NavigationHistoryEntry
 NavigationPrecommitController
 NavigationTransition
 Navigator
-NavigatorUAData
 Node
 NodeIterator
 NodeList
@@ -396,6 +405,7 @@ ProcessingInstruction
 ProgressEvent
 Promise
 PromiseRejectionEvent
+PublicKeyCredential
 QuotaExceededError
 RTCCertificate
 RTCDTMFSender

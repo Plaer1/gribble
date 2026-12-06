@@ -26,7 +26,6 @@ use crate::streams::underlying_source::{ReadableStreamController, UnderlyingSour
 
 // https://streams.spec.whatwg.org/#readablestreamdefaultcontroller
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ReadableStreamDefaultController {
     // https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-cancelalgorithm
     cancel_algorithm: GcRefCell<Option<CancelAlgorithm>>,
@@ -513,7 +512,7 @@ pub(crate) fn set_up_readable_stream_default_controller(
     )));
 
     // 9. Let startResult be the result of performing startAlgorithm. (This might throw an exception.)
-    let start_result = start_algorithm.run()?;
+    let start_result = start_algorithm.run(cx.vm())?;
 
     // 10. Let startPromise be a promise resolved with startResult.
     let start_promise = create_resolved_promise(vm, cx.realm(), start_result);

@@ -347,6 +347,10 @@ pub fn get_by_value(
         values.dst = value;
         return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
     }
+    if let Some(value) = try_get_indexed_element_without_lookup(base_value, property_key_value) {
+        values.dst = value;
+        return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
+    }
     let object = asm_try!(
         vm,
         pc,
@@ -1411,32 +1415,27 @@ pub fn object_property_iterator_next(
     SlowPathControl::continue_at(pc + op::ObjectPropertyIteratorNext::LENGTH)
 }
 
-/// Answers `false` for `lhs in rhs` where the handler's inline path could not: an index that the simple indexed
-/// storage of an array lacks, and that only a prototype chain with indexed properties of its own could make present.
-/// Returns whether it answered, leaving anything else to the In slow path.
-pub fn try_in_indexed_array(values: &mut op::InValues) -> bool {
-    let key = values.lhs;
-    if !key.is_int32() || key.as_i32() < 0 {
-        return false;
+/// The value that reading the element at the index `property` of `base` gives, where the indexed storage of `base`
+/// alone decides it: an element that an ordinary object holds in packed or holey storage, or undefined for an element
+/// that an array lacks while nothing above it in its default prototype chain can hold one.
+fn try_get_indexed_element_without_lookup(base: Value, property: Value) -> Option<Value> {
+    if !base.is_object() || !is_non_negative_int32(property) {
+        return None;
     }
-    let rhs = values.rhs;
-    if !rhs.is_object() {
-        return false;
-    }
-    if let Some(array) = rhs.as_object().downcast::<Array>()
-        && !array.is_proxy_target()
-        && !array.may_interfere_with_indexed_property_access()
-        && matches!(
-            array.indexed_storage_kind(),
-            IndexedStorageKind::None | IndexedStorageKind::Packed | IndexedStorageKind::Holey
-        )
-        && !array.has_stored_indexed_element(key.as_i32() as u32)
-        && array.default_prototype_chain_intact()
+    let object = base.as_object();
+    if object.may_interfere_with_indexed_property_access()
+        || object.indexed_storage_kind() == IndexedStorageKind::Dictionary
     {
-        values.dst = Value::FALSE;
-        return true;
+        return None;
     }
-    false
+    if let Some(element) = object.indexed_get(property.as_i32() as u32) {
+        return Some(element.value);
+    }
+    let array = object.downcast::<Array>()?;
+    if array.is_proxy_target() || !array.default_prototype_chain_intact() {
+        return None;
+    }
+    Some(Value::UNDEFINED)
 }
 
 pub fn try_put_by_value_holey_array(values: &op::PutByValueValues) -> bool {

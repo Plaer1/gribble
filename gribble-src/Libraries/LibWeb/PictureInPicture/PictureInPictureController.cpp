@@ -14,6 +14,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/PictureInPicture/PictureInPictureEvent.h>
@@ -51,7 +52,7 @@ static void resolve_promise(WebIDL::Promise& promise, GC::Ptr<PictureInPictureWi
     auto& realm = WebIDL::promise_realm(promise);
     HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     if (window)
-        WebIDL::resolve_promise(promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *window }));
+        WebIDL::resolve_promise(promise, GC::Ref<Bindings::Wrappable> { *window });
     else
         WebIDL::resolve_promise(promise);
 }
@@ -65,7 +66,7 @@ static void reject_promise_with_invalid_state_error(WebIDL::Promise& promise, Ut
 
 static void fire_picture_in_picture_event(DOM::Element& element, Utf16FlyString const& event_name, PictureInPictureWindow& window)
 {
-    auto event = create_picture_in_picture_event(HTML::relevant_realm(element), event_name, { .bubbles = true }, window);
+    auto event = create_picture_in_picture_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element)), event_name, { .bubbles = true }, window);
     element.dispatch_event(event);
 }
 

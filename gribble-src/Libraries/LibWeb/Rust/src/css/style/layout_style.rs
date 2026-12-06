@@ -78,7 +78,7 @@ pub(crate) fn fieldset_content_display_inside(fieldset_display: FfiDisplay) -> u
         display_inside::GRID_LANES
     } else if fieldset_display.is_grid_inside() {
         display_inside::GRID
-    } else if fieldset_display.is_flex_inside() {
+    } else if fieldset_display.is_flex_inside() && !fieldset_display.is_webkit_box_inside() {
         display_inside::FLEX
     } else {
         display_inside::FLOW_ROOT
@@ -463,6 +463,9 @@ impl LayoutStyle {
             target.column_rule_style = misc_layout.column_rule_style;
             target.column_rule_width = misc_layout.column_rule_width;
             target.column_rule_color = misc_layout.column_rule_color;
+            target.column_rules = misc_layout.column_rules.clone();
+            target.row_rules = misc_layout.row_rules.clone();
+            target.rule_overlap = misc_layout.rule_overlap;
         });
         let alignment = source.group::<AlignmentValues>();
         self.edit::<AlignmentValues>(|target| target.column_gap = alignment.column_gap.clone());

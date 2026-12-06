@@ -6,31 +6,18 @@
 
 #pragma once
 
+#include <AK/ByteString.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
 #include <AK/String.h>
-#include <AK/StringView.h>
-#include <AK/Types.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibDatabase/Forward.h>
 #include <LibHTTP/Cookie/Cookie.h>
-#include <LibHTTP/Cookie/IncludeCredentials.h>
-#include <LibHTTP/Header.h>
 #include <LibWebView/Export.h>
-#include <LibURL/URL.h>
 
 namespace WebView {
-
-struct WEBVIEW_API DownloadRequestContext {
-    Vector<HTTP::Header> headers;
-    Optional<URL::URL> referrer {};
-    HTTP::Cookie::IncludeCredentials include_credentials { HTTP::Cookie::IncludeCredentials::Yes };
-    // Retry cap is per range segment; the delay is the initial exponential-backoff base.
-    u8 maximum_retries { 5 };
-    u32 retry_delay_ms { 0 };
-};
 
 struct DownloadSegmentRecord {
     u64 start_offset { 0 };
@@ -44,8 +31,8 @@ struct WEBVIEW_API DownloadRecord {
     String url;
     String display_url;
 
-    String destination;
-    String temporary_destination;
+    ByteString destination;
+    ByteString temporary_destination;
     i64 total_size { 0 };
     Optional<String> etag;
     Optional<String> last_modified;
@@ -55,12 +42,8 @@ struct WEBVIEW_API DownloadRecord {
     bool can_restart_from_zero { false };
     // Whether the user chose to replace a file at the destination.
     bool may_replace_destination { false };
-    Optional<DownloadRequestContext> request_context {};
     HTTP::Cookie::SameSiteContext same_site_context { HTTP::Cookie::SameSiteContext::same_site() };
 };
-
-WEBVIEW_API ErrorOr<String> serialize_download_request_context(DownloadRequestContext const&);
-WEBVIEW_API ErrorOr<DownloadRequestContext> parse_download_request_context(StringView);
 
 class WEBVIEW_API DownloadStore {
     AK_MAKE_NONCOPYABLE(DownloadStore);

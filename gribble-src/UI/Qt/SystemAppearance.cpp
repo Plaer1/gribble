@@ -4,21 +4,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/ByteString.h>
 #include <AK/HashTable.h>
 #include <AK/Platform.h>
 #include <AK/kmalloc.h>
-#include <UI/Qt/ChromeStyle.h>
+#include <LibCore/Environment.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 
-#include <QAbstractAnimation>
 #include <QAccessibilityHints>
 #include <QApplication>
-#include <QPointer>
-#include <QSet>
+#include <QFont>
 #include <QStyleHints>
-#include <QVector>
 #include <QWidget>
 
 #if defined(AK_OS_LINUX)
@@ -30,71 +28,6 @@
 #endif
 
 namespace Ladybird {
-
-static bool s_user_prefers_reduced_motion { false };
-static QString s_open_clank_scrollbar_rules;
-
-static void update_open_clank_scrollbar_rules(bool enabled)
-{
-    if (!qApp)
-        return;
-
-    auto style_sheet = qApp->styleSheet();
-    if (!s_open_clank_scrollbar_rules.isEmpty())
-        style_sheet.replace(s_open_clank_scrollbar_rules, QString {});
-
-    s_open_clank_scrollbar_rules = enabled ? QStringLiteral("\n") + ChromeStyle::open_clank_scrollbar_style_sheet() : QString {};
-    if (enabled)
-        style_sheet += s_open_clank_scrollbar_rules;
-
-    if (qApp->styleSheet() != style_sheet)
-        qApp->setStyleSheet(style_sheet);
-}
-
-static void settle_running_animations()
-{
-    if (!qApp)
-        return;
-
-    QVector<QPointer<QAbstractAnimation>> animations;
-    QSet<QAbstractAnimation*> seen;
-    auto append_animations = [&](QObject& owner) {
-        for (auto* animation : owner.findChildren<QAbstractAnimation*>()) {
-            if (!seen.contains(animation)) {
-                seen.insert(animation);
-                animations.append(animation);
-            }
-        }
-    };
-    for (auto* window : QApplication::topLevelWidgets())
-        append_animations(*window);
-    append_animations(*qApp);
-
-    for (auto animation : animations) {
-        if (!animation || animation->state() != QAbstractAnimation::Running || animation->totalDuration() < 0)
-            continue;
-        // Continuous indicators have owners that re-evaluate their state when motion preferences change. Do not stop
-        // unrelated infinite animations here, since most have no resume hook.
-        animation->setCurrentTime(animation->totalDuration());
-        if (animation && animation->state() == QAbstractAnimation::Running)
-            animation->stop();
-    }
-}
-
-bool SystemAppearance::user_prefers_reduced_motion()
-{
-    return s_user_prefers_reduced_motion;
-}
-
-void SystemAppearance::set_user_prefers_reduced_motion(bool enabled)
-{
-    if (s_user_prefers_reduced_motion == enabled)
-        return;
-    s_user_prefers_reduced_motion = enabled;
-    if (enabled)
-        settle_running_animations();
-    emit the().motion_preference_changed();
-}
 
 SystemAppearance& SystemAppearance::the()
 {
@@ -129,17 +62,9 @@ SystemAppearance::SystemAppearance()
         }
     });
     // The chrome's colors depend on the contrast preference, but changing it does not change the application palette.
-    QObject::connect(QGuiApplication::styleHints()->accessibility(), &QAccessibilityHints::contrastPreferenceChanged, this, [] {
-        notify_widgets_of_palette_change();
-    });
+    QObject::connect(QGuiApplication::styleHints()->accessibility(), &QAccessibilityHints::contrastPreferenceChanged, this, notify_widgets_of_palette_change);
+    // Pages that follow the system's contrast preference learn of the change too.
     QObject::connect(QGuiApplication::styleHints()->accessibility(), &QAccessibilityHints::contrastPreferenceChanged, this, &SystemAppearance::contrast_changed);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-    QObject::connect(QGuiApplication::styleHints()->accessibility(), &QAccessibilityHints::motionPreferenceChanged, this, [this] {
-        if (prefers_reduced_motion())
-            settle_running_animations();
-        emit motion_preference_changed();
-    });
-#endif
     observe_platform_changes();
 }
 
@@ -150,8 +75,6 @@ void SystemAppearance::update()
         return;
 
     m_prefers_dark = prefers_dark;
-    if (m_color_theme == WebView::ColorTheme::OpenClank)
-        update_open_clank_scrollbar_rules(true);
     emit changed();
 }
 
@@ -178,8 +101,6 @@ void SystemAppearance::apply_interface_theme(WebView::ThemePreference theme)
     // NB: Some platform themes, such as KDE's, ignore requests for a color scheme. Qt then neither changes its color
     //     scheme nor tells anyone, so the chrome learns of the switch from us instead.
     update_interface_appearance(was_dark);
-    if (m_color_theme == WebView::ColorTheme::OpenClank)
-        update_open_clank_scrollbar_rules(true);
 }
 
 void SystemAppearance::update_interface_appearance(bool was_dark)
@@ -200,23 +121,15 @@ void SystemAppearance::apply_color_theme(WebView::ColorTheme theme)
         return;
     m_color_theme = theme;
     Theme::set_color_theme(theme);
-    update_open_clank_scrollbar_rules(theme == WebView::ColorTheme::OpenClank);
     notify_widgets_of_palette_change();
 }
 
 #if !defined(AK_OS_MACOS)
-#    if defined(AK_OS_LINUX)
-// The color scheme the settings portal reports. Unlike Qt's, it stays the system's while the interface theme overrides
-// Qt's color scheme.
-static Optional<bool> s_portal_prefers_dark;
-#    endif
-
 bool SystemAppearance::query_system_prefers_dark() const
 {
-#    if defined(AK_OS_LINUX)
-    if (s_portal_prefers_dark.has_value())
-        return *s_portal_prefers_dark;
-#    endif
+    // NB: Unlike Qt's color scheme, the portal's stays the system's while the interface theme overrides Qt's.
+    if (auto prefers_dark = Theme::desktop_prefers_dark(); prefers_dark.has_value())
+        return *prefers_dark;
     // FIXME: Ask the platform directly where there is no settings portal. While the interface theme overrides Qt's
     //        color scheme, Qt reports the override, so we keep the appearance we last saw from the system.
     if (m_interface_theme != WebView::ThemePreference::System)
@@ -239,6 +152,120 @@ static constexpr auto GNOME_INTERFACE_NAMESPACE = "org.gnome.desktop.interface"s
 static constexpr auto ENABLE_ANIMATIONS_KEY = "enable-animations"sv;
 static constexpr auto KDE_GLOBALS_NAMESPACE = "org.kde.kdeglobals.KDE"sv;
 static constexpr auto ANIMATION_DURATION_FACTOR_KEY = "AnimationDurationFactor"sv;
+static constexpr auto FONT_NAME_KEY = "font-name"sv;
+
+// NB: Only Qt's GTK platform theme reads GNOME's interface font, and where Qt cannot load it, such as with the Qt
+//     we bundle, Qt falls back to a font of its own. The font then comes from the portal, which serves GNOME's settings
+//     on GNOME and on the desktops that use its portal, such as Hyprland and niri.
+static constexpr char QT_FALLBACK_FONT_FAMILY[] = "Sans Serif";
+static constexpr auto QT_FALLBACK_FONT_POINT_SIZE = 9;
+static bool s_qt_has_desktop_font { true };
+
+struct PangoFontWord {
+    char const* name;
+    int value;
+};
+
+// https://docs.gtk.org/Pango/type_func.FontDescription.from_string.html
+// The words are lowercase and without dashes, as Pango ignores case and dashes in them.
+static constexpr Array<PangoFontWord, 20> PANGO_WEIGHTS { {
+    { "thin", 100 },
+    { "ultralight", 200 },
+    { "extralight", 200 },
+    { "light", 300 },
+    { "semilight", 350 },
+    { "demilight", 350 },
+    { "book", 380 },
+    { "regular", 400 },
+    { "normal", 400 },
+    { "medium", 500 },
+    { "semibold", 600 },
+    { "demibold", 600 },
+    { "bold", 700 },
+    { "ultrabold", 800 },
+    { "extrabold", 800 },
+    { "heavy", 900 },
+    { "black", 900 },
+    { "ultraheavy", 1000 },
+    { "ultrablack", 1000 },
+    { "extrablack", 1000 },
+} };
+
+static constexpr Array<PangoFontWord, 8> PANGO_STRETCHES { {
+    { "ultracondensed", QFont::UltraCondensed },
+    { "extracondensed", QFont::ExtraCondensed },
+    { "condensed", QFont::Condensed },
+    { "semicondensed", QFont::SemiCondensed },
+    { "semiexpanded", QFont::SemiExpanded },
+    { "expanded", QFont::Expanded },
+    { "extraexpanded", QFont::ExtraExpanded },
+    { "ultraexpanded", QFont::UltraExpanded },
+} };
+
+static bool apply_pango_font_word(QFont& font, QString word)
+{
+    word = word.remove('-').toLower();
+    for (auto const& weight : PANGO_WEIGHTS) {
+        if (word == QLatin1StringView(weight.name)) {
+            font.setWeight(static_cast<QFont::Weight>(weight.value));
+            return true;
+        }
+    }
+    for (auto const& stretch : PANGO_STRETCHES) {
+        if (word == QLatin1StringView(stretch.name)) {
+            font.setStretch(stretch.value);
+            return true;
+        }
+    }
+    if (word == QLatin1StringView("italic")) {
+        font.setStyle(QFont::StyleItalic);
+        return true;
+    }
+    if (word == QLatin1StringView("oblique")) {
+        font.setStyle(QFont::StyleOblique);
+        return true;
+    }
+    return word == QLatin1StringView("roman");
+}
+
+// The font name is a Pango font description: a comma-separated list of families, then words for the style, such as
+// "Bold Italic", then the size in points, and maybe variations and features, which start with "@" and "#".
+static bool apply_desktop_font(GVariant* value)
+{
+    if (s_qt_has_desktop_font || !g_variant_is_of_type(value, G_VARIANT_TYPE_STRING))
+        return false;
+    auto words = QString::fromUtf8(g_variant_get_string(value, nullptr)).split(' ', Qt::SkipEmptyParts);
+    while (!words.isEmpty() && (words.last().startsWith('@') || words.last().startsWith('#')))
+        words.removeLast();
+    if (words.size() < 2)
+        return false;
+    auto point_size = words.takeLast().toDouble();
+    if (point_size <= 0)
+        return false;
+
+    // NB: A QFont starts out as the application font, which can have the styles of an earlier desktop font, so the
+    //     styles start out as Pango's defaults.
+    QFont font;
+    font.setWeight(QFont::Normal);
+    font.setStyle(QFont::StyleNormal);
+    font.setStretch(QFont::Unstretched);
+
+    // The style words are those at the end that Pango knows, up to a comma, which ends the list of families.
+    while (words.size() > 1 && !words.last().endsWith(',') && apply_pango_font_word(font, words.last()))
+        words.removeLast();
+
+    QStringList families;
+    for (auto const& family : words.join(' ').split(',')) {
+        if (auto trimmed = family.trimmed(); !trimmed.isEmpty())
+            families.append(trimmed);
+    }
+    if (families.isEmpty())
+        return false;
+    font.setFamilies(families);
+    font.setPointSizeF(point_size);
+    QApplication::setFont(font);
+    return true;
+}
 
 // The motion settings the portal reports: its own reduced-motion setting, and where a portal has none, GNOME's switch
 // for animations and KDE's animation speed, where 0 is "Instant". Either of those turned all the way down asks for less
@@ -295,14 +322,19 @@ static Optional<double> animation_duration_factor_from_variant(GVariant* value)
 void SystemAppearance::apply_portal_setting(StringView namespace_, StringView key, GVariant* value)
 {
     if (namespace_ == APPEARANCE_NAMESPACE && key == COLOR_SCHEME_KEY) {
-        s_portal_prefers_dark = prefers_dark_from_variant(value);
+        auto was_dark = Theme::is_dark();
+        Theme::set_desktop_prefers_dark(prefers_dark_from_variant(value));
         update();
+        update_interface_appearance(was_dark);
     } else if (namespace_ == APPEARANCE_NAMESPACE && key == ACCENT_COLOR_KEY) {
         auto accent = accent_color_from_variant(value);
         if (accent == Theme::desktop_accent())
             return;
         Theme::set_desktop_accent(move(accent));
         notify_widgets_of_palette_change();
+    } else if (namespace_ == GNOME_INTERFACE_NAMESPACE && key == FONT_NAME_KEY) {
+        if (apply_desktop_font(value))
+            emit interface_font_changed();
     } else if ((namespace_ == APPEARANCE_NAMESPACE && key == REDUCED_MOTION_KEY) || (namespace_ == GNOME_INTERFACE_NAMESPACE && key == ENABLE_ANIMATIONS_KEY) || (namespace_ == KDE_GLOBALS_NAMESPACE && key == ANIMATION_DURATION_FACTOR_KEY)) {
         auto prefers_reduced_motion = SystemAppearance::prefers_reduced_motion();
         if (key == REDUCED_MOTION_KEY) {
@@ -419,6 +451,8 @@ static void did_get_session_bus(GObject*, GAsyncResult* result, gpointer)
     read_portal_setting(connection, APPEARANCE_NAMESPACE, ACCENT_COLOR_KEY);
     read_portal_setting(connection, APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY);
     read_portal_setting(connection, GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY);
+    if (!s_qt_has_desktop_font)
+        read_portal_setting(connection, GNOME_INTERFACE_NAMESPACE, FONT_NAME_KEY);
     read_portal_setting(connection, KDE_GLOBALS_NAMESPACE, ANIMATION_DURATION_FACTOR_KEY);
 }
 
@@ -427,6 +461,13 @@ static void did_get_session_bus(GObject*, GAsyncResult* result, gpointer)
 //     asynchronous, so a missing portal or session bus never holds up startup.
 void SystemAppearance::observe_platform_changes()
 {
+    // NB: On KDE, Qt's KDE platform theme reads KDE's own font, and falls back to the same font where KDE's settings
+    //     name none. GNOME's font is not KDE's, so it is never taken there.
+    auto desktop = Core::Environment::get("XDG_CURRENT_DESKTOP"sv);
+    auto is_kde = desktop.has_value() && desktop->split_view(Core::Environment::PATH_SEPARATOR).contains_slow("KDE"sv);
+    auto font = QApplication::font();
+    s_qt_has_desktop_font = is_kde || font.family() != QLatin1StringView(QT_FALLBACK_FONT_FAMILY) || font.pointSizeF() != QT_FALLBACK_FONT_POINT_SIZE;
+
     g_bus_get(G_BUS_TYPE_SESSION, nullptr, did_get_session_bus, nullptr);
 
     // KDE's portals report no change to the animation speed, which is set in another application. So where the portal
@@ -454,12 +495,8 @@ bool SystemAppearance::prefers_reduced_motion()
 #    else
 bool SystemAppearance::prefers_reduced_motion()
 {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
-    auto platform_prefers_reduced_motion = QGuiApplication::styleHints()->accessibility()->motionPreference() == Qt::MotionPreference::ReducedMotion;
-#else
-    auto platform_prefers_reduced_motion = false;
-#endif
-    return user_prefers_reduced_motion() || platform_prefers_reduced_motion;
+    // FIXME: Ask the platform.
+    return false;
 }
 #    endif
 #endif

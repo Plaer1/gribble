@@ -7,9 +7,9 @@
 #pragma once
 
 #include <AK/Utf16String.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/Forward.h>
@@ -18,8 +18,8 @@
 
 namespace Web::HTML {
 
-class SharedResourceRequest final : public JS::Cell {
-    GC_CELL(SharedResourceRequest, JS::Cell);
+class SharedResourceRequest final : public GC::Cell {
+    GC_CELL(SharedResourceRequest, GC::Cell);
     GC_DECLARE_ALLOCATOR(SharedResourceRequest);
 
 public:
@@ -88,7 +88,7 @@ private:
     explicit SharedResourceRequest(GC::Ref<Page>, Key, GC::Ref<DOM::Document>);
 
     virtual void finalize() override;
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
 
     enum class IsSVGImage {
         No,
@@ -110,6 +110,10 @@ private:
     };
 
     State m_state { State::New };
+
+    // NB: Set once a user waits for the fetch without callbacks.
+    bool m_fetch_has_user_without_callbacks { false };
+
     Optional<String> m_image_mime_type;
 
     GC::Ref<Page> m_page;
@@ -124,9 +128,6 @@ private:
     };
     Vector<Callbacks> m_callbacks;
     u64 m_next_callbacks_id { 1 };
-
-    // NB: Set once a user waits for the fetch without callbacks.
-    bool m_fetch_has_user_without_callbacks { false };
 
     Key m_key;
     bool m_can_be_shared { true };

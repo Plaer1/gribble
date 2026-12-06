@@ -14,37 +14,28 @@ endif()
 
 add_library(ladybird_impl STATIC
     AllTabsPopover.cpp
-    Actions.cpp
     Application.cpp
     ApplicationActions.cpp
     Autocomplete.cpp
     BookmarkDialog.cpp
     BookmarkStore.cpp
-    BookmarkStackImport.cpp
-    BookmarkStackPlan.cpp
     BookmarkPopover.cpp
     Bookmarks.cpp
     BookmarksBar.cpp
     BookmarksPage.cpp
     DownloadPresentation.cpp
-    DownloadCenterWindow.cpp
-    DownloadPickerDialog.cpp
     DownloadsPage.cpp
     BrowserWindow.cpp
-    BrowserCommandDispatcher.cpp
     ChromeStyle.cpp
-    CloseFade.cpp
     CompositorLayersWindow.cpp
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
-    DashboardMemoryDiagnostics.cpp
+    DevToolsBanner.cpp
     ElidedLabel.cpp
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp
     FeedbackPopover.cpp
     FindInPageWidget.cpp
-    GestureInputFilter.cpp
-    GestureRecognizer.cpp
     HiddenPageSizing.cpp
     HistoryPage.cpp
     HubConnection.cpp
@@ -54,44 +45,31 @@ add_library(ladybird_impl STATIC
     LadybirdButton.cpp
     LocationEdit.cpp
     Menu.cpp
-    MagicBoxDialog.cpp
     NativeTextEditingLineEdit.cpp
     NativeWindowContainer.cpp
-    NewTabPage.cpp
     NotificationBar.cpp
     PageCard.cpp
     PerformanceMonitorWidget.cpp
+    PasskeyPopover.cpp
     PermissionPromptPopover.cpp
     PictureInPictureWindow.cpp
     PlainText.cpp
     Popover.cpp
     ProcessManagerWindow.cpp
     RemoteDownloads.cpp
-    RadialMenuController.cpp
-    RadialMenuGeometry.cpp
-    RadialMenuStructure.cpp
-    RadialMenuWidget.cpp
     RemoteView.cpp
-    RemoteDownloadCenter.cpp
     ReportReview.cpp
     ScreenshotSelectionOverlay.cpp
     ScreenshotViewer.cpp
+    SessionHistorySnapshotStorage.cpp
     SessionStore.cpp
     SelectDropdown.cpp
-    SiteCustomizationsButton.cpp
-    SiteCustomizationsPopover.cpp
     SiteSettingsPopover.cpp
     StringUtils.cpp
     SuggestionProvider.cpp
     SystemAppearance.cpp
     Tab.cpp
     TabBar.cpp
-    TileHost.cpp
-    TabStackDragIntent.cpp
-    TabStackStrip.cpp
-    TabStripView.cpp
-    TabStripAddressEditor.cpp
-    TabWindowDragRegistry.cpp
     Theme.cpp
     VersionPage.cpp
     WebCompatReportReview.cpp
@@ -110,7 +88,7 @@ if (NOT APPLE AND NOT WIN32 AND NOT ANDROID)
 endif()
 
 target_link_libraries(ladybird_impl PUBLIC Qt::Core Qt::Gui Qt::Widgets)
-target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibUnicode session_history_snapshot_storage)
+target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibUnicode)
 
 if (TARGET Qt6::Positioning)
     target_sources(ladybird_impl PRIVATE GeolocationProviderQt.cpp GeolocationProviderQt.h)
@@ -179,6 +157,7 @@ endif()
 if (APPLE)
     target_sources(ladybird_impl PRIVATE
         ApplicationIcon.mm
+        CaptureAuthorizerMacOS.mm
         Conversions.mm
         DefaultBrowserMacOS.mm
         DictionaryLookup.mm
@@ -187,10 +166,10 @@ if (APPLE)
         LadybirdAccessibilityElement.mm
         MacWindow.mm
         MacWindowFocus.mm
-        MicrophoneAuthorizerMacOS.mm
         NativeTextEditingBindings.mm
         Menu.mm
         PlatformColorsMac.mm
+        PlaybackSpeedMenuItemMac.mm
         ScrollbarPreferencesMac.mm
         SpellCheckerMac.mm
         SystemAppearanceMac.mm
@@ -200,10 +179,11 @@ if (APPLE)
     )
     target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate "-framework ApplicationServices" "-framework AVFoundation" "-framework Carbon" "-framework Cocoa" "-framework CoreServices" "-framework IOSurface" "-framework QuartzCore")
     set_source_files_properties(
+        CaptureAuthorizerMacOS.mm
         DefaultBrowserMacOS.mm
         LadybirdAccessibilityElement.mm
-        MicrophoneAuthorizerMacOS.mm
         PlatformColorsMac.mm
+        PlaybackSpeedMenuItemMac.mm
         SoftwareUpdaterMac.mm
         SpellCheckerMac.mm
         TranslateIconMac.mm
@@ -302,18 +282,20 @@ if (NOT APPLE AND USE_VULKAN_DMABUF_IMAGES)
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(ladybird_impl PRIVATE WebContentViewWindows.cpp)
-    target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate d3d11)
+    target_sources(ladybird_impl PRIVATE FloatingSurfaceLayerWindows.cpp WebContentViewWindows.cpp)
+    target_link_libraries(ladybird_impl PRIVATE d3d11 dcomp dxgi)
+endif()
+
+if (WIN32)
+    target_link_libraries(ladybird_impl PRIVATE dwmapi)
 endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)
 target_link_libraries(ladybird PRIVATE ladybird_impl)
 
-if (BUILD_TESTING OR BUILD_BROWSER_TESTS_ONLY)
-    ladybird_utility(SeedQtTabSession
-        SOURCES "${LADYBIRD_SOURCE_DIR}/Tests/LibWebView/SeedQtTabSession.cpp"
-        LIBS LibDatabase LibMain LibURL LibWebCommon LibWebView ladybird_impl
-    )
+if (LINUX AND TARGET TestUIQt)
+    # TestUIQt also launches the browser offscreen. Static Qt needs the plugin in both executables.
+    ladybird_import_qt_plugin(ladybird QOffscreenIntegrationPlugin)
 endif()
 
 if (LINUX AND NOT BUILD_SHARED_LIBS AND NOT (ENABLE_ADDRESS_SANITIZER OR ENABLE_MEMORY_SANITIZER OR ENABLE_THREAD_SANITIZER OR ENABLE_UNDEFINED_SANITIZER))
@@ -322,12 +304,8 @@ endif()
 
 create_ladybird_bundle(ladybird)
 
-if (BUILD_TESTING AND LINUX AND NOT BUILD_BROWSER_TESTS_ONLY)
-    include(BrowserWindowTabsTest.cmake)
-endif()
-
 if (WIN32)
-    ladybird_windows_bin(ladybird CONSOLE)
+    ladybird_windows_bin(ladybird MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird.manifest")
     qt_generate_deploy_script(
         TARGET ladybird
         OUTPUT_SCRIPT ladybird_deploy_script

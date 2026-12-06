@@ -8,9 +8,6 @@
 #include <AK/Array.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
-#include <Hub/DownloadCandidateCollector.h>
-#include <Hub/DownloadCenter.h>
-#include <Hub/SiteHotlist.h>
 #include <Hub/Proxies.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
@@ -18,15 +15,14 @@
 #include <LibRequests/RequestClient.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/GamepadManager.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
 #include <LibWebView/Settings.h>
-#include <LibWebView/Application.h>
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/WebCompatReport.h>
@@ -40,10 +36,6 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
     : IPC::ConnectionFromClient<HubClientEndpoint, HubServerEndpoint>(*this, move(transport), 1)
 {
     s_the = this;
-    DownloadCenter::the().set_change_callback([this](JsonValue event) {
-        async_download_center_changed(move(event));
-    });
-    DownloadCenter::the().initialize_after_connection();
 
     // NB: The UI reads the gamepads.
     WebView::GamepadManager::the().set_source(make<GamepadSourceInUI>());
@@ -51,7 +43,7 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
         async_settings_changed(settings.serialized().to_byte_string(), m_last_applied_settings_change_id);
     };
     WebView::ApplicationWebUI::set_callbacks({
-        .on_open = [this](u64 id, String const& host, WebView::IsPrivate is_private, Optional<u64> owner_view_id) { async_web_ui_opened(id, host, is_private, owner_view_id); },
+        .on_open = [this](u64 id, String const& host, WebView::IsPrivate is_private) { async_web_ui_opened(id, host, is_private); },
         .on_message = [this](u64 id, String name, JsonValue data) { async_web_ui_message(id, move(name), move(data)); },
         .on_close = [this](u64 id) { async_web_ui_closed(id); },
     });
@@ -59,13 +51,11 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
 
     auto& browser_process = Application::the().browser_process();
     browser_process.on_new_tab = [this](auto const& urls) { async_app_open_new_tab(urls); };
-    browser_process.on_new_window = [this](auto const& urls) { async_app_open_new_window(urls); };
+    browser_process.on_new_window = [this](auto const& urls, WebView::IsPrivate is_private) { async_app_open_new_window(urls, is_private); };
 }
 
 ConnectionFromUI::~ConnectionFromUI()
 {
-    DownloadCenter::the().flush_before_shutdown();
-    DownloadCenter::the().set_change_callback({});
     WebView::ApplicationWebUI::set_callbacks({});
     Application::settings().on_persist = nullptr;
     auto& browser_process = Application::the().browser_process();
@@ -172,89 +162,21 @@ void ConnectionFromUI::view_answer_permission_request(u64 view_id, u64 answer_id
     }
 }
 
+void ConnectionFromUI::view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index)
+{
+    if (auto* view = find_view(view_id))
+        view->did_get_passkey_choice(answer_id, index);
+}
+
+void ConnectionFromUI::view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin)
+{
+    if (auto* view = find_view(view_id))
+        view->did_get_pin(answer_id, move(pin));
+}
+
 void ConnectionFromUI::active_view_changed(Optional<u64> view_id)
 {
     Application::the().set_active_view(view_id);
-}
-
-Messages::HubServer::DownloadCenterRequestResponse ConnectionFromUI::download_center_request(JsonValue request)
-{
-    if (!request.is_object()) {
-        JsonObject error;
-        error.set("ok"sv, false);
-        error.set("error"sv, "The Download Center request must be an object."sv);
-        return { JsonValue { move(error) } };
-    }
-    auto const& object = request.as_object();
-    auto view_id = object.get_integer<u64>("viewId"sv);
-    if (!view_id.has_value()) {
-        JsonObject error;
-        error.set("ok"sv, false);
-        error.set("error"sv, "A live tab is required for this Download Center operation."sv);
-        return { JsonValue { move(error) } };
-    }
-    auto* view = find_view(*view_id);
-    if (!view) {
-        JsonObject error;
-        error.set("ok"sv, false);
-        error.set("error"sv, "The tab is no longer available."sv);
-        return { JsonValue { move(error) } };
-    }
-    auto operation = object.get_string("operation"sv);
-    if (operation == "enqueue"sv) {
-        auto items = object.get_array("items"sv);
-        if (!items.has_value() || items->size() > 10'000) {
-            JsonObject error;
-            error.set("ok"sv, false);
-            error.set("error"sv, "The Download Center items are missing or exceed the 10000-item request bound."sv);
-            return { JsonValue { move(error) } };
-        }
-        for (auto const& value : items->values()) {
-            if (!value.is_object())
-                continue;
-            auto const& item = value.as_object();
-            if (!item.has("viewId"sv))
-                continue; // Manual and imported rows are explicitly authorized by this enqueue action.
-            auto source_view_id = item.get_integer<u64>("viewId"sv);
-            if (!source_view_id.has_value()) {
-                JsonObject error;
-                error.set("ok"sv, false);
-                error.set("error"sv, "A source tab identifier is invalid."sv);
-                return { JsonValue { move(error) } };
-            }
-            auto* source_view = find_view(*source_view_id);
-            if (!source_view || source_view->is_private() != view->is_private() || &source_view->session() != &view->session()) {
-                JsonObject error;
-                error.set("ok"sv, false);
-                error.set("error"sv, "A collected item came from a tab whose session is no longer available."sv);
-                return { JsonValue { move(error) } };
-            }
-        }
-    }
-    return { DownloadCenter::the().request(object, *view) };
-}
-
-void ConnectionFromUI::view_collect_download_candidates(u64 view_id, u64 request_id, bool selection_only, bool text_links)
-{
-    auto* view = find_view(view_id);
-    if (!view) {
-        JsonObject result;
-        result.set("ok"sv, false);
-        result.set("error"sv, "The tab is no longer available."sv);
-        async_download_candidates_collected(view_id, request_id, JsonValue { move(result) });
-        return;
-    }
-
-    DownloadCandidateCollector::collect(*view, selection_only, text_links, [this, view_id, request_id](JsonValue result) {
-        if (!find_view(view_id)) {
-            JsonObject stale;
-            stale.set("ok"sv, false);
-            stale.set("error"sv, "The tab closed while links were being collected."sv);
-            async_download_candidates_collected(view_id, request_id, JsonValue { move(stale) });
-            return;
-        }
-        async_download_candidates_collected(view_id, request_id, move(result));
-    });
 }
 
 void ConnectionFromUI::answer_clipboard_text(u64 request_id, Utf16String text)
@@ -303,19 +225,16 @@ Vector<DownloadState> ConnectionFromUI::downloads()
 void ConnectionFromUI::download_added(WebView::FileDownloader::Download const& download)
 {
     async_download_added(state_of_download(download));
-    DownloadCenter::the().did_download_change(download);
 }
 
 void ConnectionFromUI::download_updated(WebView::FileDownloader::Download const& download)
 {
     async_download_updated(state_of_download(download));
-    DownloadCenter::the().did_download_change(download);
 }
 
 void ConnectionFromUI::download_removed(u64 id, WebView::IsPrivate is_private)
 {
     async_download_removed(id, is_private);
-    DownloadCenter::the().did_download_remove(id, is_private);
 }
 
 void ConnectionFromUI::cancel_download(u64 id)
@@ -378,10 +297,12 @@ void ConnectionFromUI::geolocation_authorization_changed(Core::GeolocationAuthor
         provider->did_change_authorization(authorization);
 }
 
-void ConnectionFromUI::microphone_authorization_changed(WebView::MicrophoneAuthorization authorization)
+void ConnectionFromUI::capture_authorization_changed(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization)
 {
-    if (auto* authorizer = MicrophoneAuthorizerInUI::the())
-        authorizer->did_change_authorization(authorization);
+    // The authorizer starts from what the UI reported when it connected, so it has to exist to take a change.
+    Application::the().capture_authorizer();
+    if (auto* authorizer = CaptureAuthorizerInUI::the())
+        authorizer->did_change_authorization(device, authorization);
 }
 
 void ConnectionFromUI::default_browser_status_changed(WebView::DefaultBrowserStatus status)
@@ -455,6 +376,12 @@ void ConnectionFromUI::spell_checker_suggested(u64 request_id, Optional<Web::Wri
         spell_checker->did_suggest(request_id, move(suggestion));
 }
 
+void ConnectionFromUI::spell_checker_found_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement)
+{
+    if (auto* spell_checker = SpellCheckerInUI::the())
+        spell_checker->did_find_text_replacement(request_id, move(replacement));
+}
+
 void ConnectionFromUI::system_time_zone_changed()
 {
     WebView::WebContentClient::for_each_client([](WebView::WebContentClient& client) {
@@ -514,6 +441,12 @@ void ConnectionFromUI::view_did_show_permission_prompt(u64 view_id, WebView::Per
 {
     if (auto* view = find_view(view_id))
         view->did_show_permission_prompt(request);
+}
+
+void ConnectionFromUI::view_did_choose_permission_prompt_device(u64 view_id, WebView::PermissionPromptRequest request, ByteString device_id)
+{
+    if (auto* view = find_view(view_id))
+        view->did_choose_permission_prompt_device(request, device_id);
 }
 
 void ConnectionFromUI::view_load_navigation(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation)
@@ -704,6 +637,7 @@ Messages::HubServer::InitializeResponse ConnectionFromUI::initialize()
     state.downloads = downloads();
     state.urls = options.urls;
     state.raw_urls = options.raw_urls;
+    state.new_window = options.new_window;
     state.crash_report_directory = WebView::CrashReportStore::the().directory();
     state.devtools_port = options.devtools_port;
     auto const& profile = Application::profile();
@@ -719,108 +653,28 @@ Messages::HubServer::InitializeResponse ConnectionFromUI::initialize()
 
 Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewViewRequest request)
 {
-    auto& view = Application::the().create_view({
+    auto* view = Application::the().create_view_for_new_tab({
         .is_private = request.is_private,
         .device_pixel_ratio = request.device_pixel_ratio,
         .maximum_frames_per_second = request.maximum_frames_per_second,
         .display_id = request.display_id,
-        .screen_shows_high_dynamic_range = request.screen_shows_high_dynamic_range,
+        .high_dynamic_range_headroom = request.high_dynamic_range_headroom,
         .system_theme = move(request.system_theme),
         .screen_rects = move(request.screen_rects),
         .owner_view_id = request.owner_view_id,
         .websites_prefer_dark = request.websites_prefer_dark,
         .is_tab = request.is_tab,
-        .logical_tab_identity = move(request.logical_tab_identity),
-        .logical_window_id = request.logical_window_id,
-        .requires_logical_tab_identity_binding = request.requires_logical_tab_identity_binding,
-        .restore_failure_message = {},
-        .initial_session_storage = {},
     });
-    return { view.view_id(), view.current_state() };
-}
-
-Messages::HubServer::ViewBindLogicalTabIdentityResponse ConnectionFromUI::view_bind_logical_tab_identity(u64 view_id, WebView::LogicalTabIdentity identity, WebView::SessionWindowId window_id)
-{
-    return { Application::the().bind_view_logical_tab_identity(view_id, identity, window_id) };
-}
-
-Messages::HubServer::ViewUpdateLogicalTabWindowResponse ConnectionFromUI::view_update_logical_tab_window(u64 view_id, WebView::LogicalTabIdentity identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id)
-{
-    return { Application::the().update_view_logical_tab_window(view_id, identity, expected_window_id, new_window_id) };
-}
-
-Messages::HubServer::ForgetLogicalTabIdentityResponse ConnectionFromUI::forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity identity)
-{
-    return { Application::the().forget_logical_tab_identity(is_private, identity) };
-}
-
-Messages::HubServer::ViewBeginHibernationResponse ConnectionFromUI::view_begin_hibernation(u64 view_id)
-{
-    auto operation = Application::the().begin_hibernation(view_id, [view_id](HibernationCoordinator::Result result) mutable {
-        auto* ui = ConnectionFromUI::the();
-        if (!ui)
-            return;
-        Hub::HibernationOutcome outcome;
-        switch (result.outcome) {
-        case HibernationCoordinator::Outcome::Refused:
-            outcome = Hub::HibernationOutcome::Refused;
-            break;
-        case HibernationCoordinator::Outcome::Aborted:
-            outcome = Hub::HibernationOutcome::Aborted;
-            break;
-        case HibernationCoordinator::Outcome::Hibernated:
-            outcome = Hub::HibernationOutcome::Hibernated;
-            break;
-        case HibernationCoordinator::Outcome::CommittedPendingRecovery:
-            outcome = Hub::HibernationOutcome::CommittedPendingRecovery;
-            break;
-        case HibernationCoordinator::Outcome::RecoveryRequired:
-            outcome = Hub::HibernationOutcome::RecoveryRequired;
-            break;
-        }
-        ui->async_view_hibernation_finished(view_id, result.operation_nonce, outcome, move(result.message));
-    });
-    if (operation.is_error())
-        return { false, 0, MUST(String::from_utf8(operation.error().string_literal())) };
-    return { true, operation.release_value(), {} };
-}
-
-Messages::HubServer::ViewCancelHibernationResponse ConnectionFromUI::view_cancel_hibernation(u64 view_id, u64 operation_nonce)
-{
-    return { !Application::the().hibernation_coordinator().cancel(view_id, operation_nonce).is_error() };
-}
-
-void ConnectionFromUI::view_fast_forward(u64 view_id)
-{
-    Application::the().fast_forward_view(view_id);
-}
-
-void ConnectionFromUI::view_start_content_blocker_element_picker(u64 view_id, bool zapper)
-{
-    Application::the().start_element_picker(view_id, zapper);
-}
-
-Messages::HubServer::ViewMenuCommandsResponse ConnectionFromUI::view_menu_commands(u64 view_id)
-{
-    auto result = Application::the().menu_commands(view_id);
-    return { move(result.rows), result.omitted_count };
-}
-
-Messages::HubServer::ViewInvokeMenuCommandResponse ConnectionFromUI::view_invoke_menu_command(u64 view_id, String token, String command_id)
-{
-    auto result = Application::the().invoke_menu_command(view_id, move(token), move(command_id));
-    return { result.invoked, move(result.error_message) };
-}
-
-Messages::HubServer::ViewIdentityMenuStateResponse ConnectionFromUI::view_identity_menu_state(u64 view_id)
-{
-    return { Application::the().identity_menu_state(view_id) };
-}
-
-Messages::HubServer::ViewApplyTabIdentityResponse ConnectionFromUI::view_apply_tab_identity(u64 view_id, u64 expected_revision, bool follow_settings, Optional<String> profile_id)
-{
-    auto result = Application::the().apply_tab_identity(view_id, expected_revision, follow_settings, move(profile_id));
-    return { result.applied, move(result.error_message) };
+    if (!view) {
+        Hub::ViewState state {};
+        // IPC can't carry an empty URL.
+        state.url = URL::about_blank();
+        state.displayed_url = URL::about_blank();
+        state.permission_origin = URL::Origin::create_opaque();
+        state.crash_overlay_active = true;
+        return { 0, move(state) };
+    }
+    return { view->view_id(), view->current_state() };
 }
 
 Messages::HubServer::ViewDescriptionResponse ConnectionFromUI::view_description(u64 view_id)
@@ -844,10 +698,10 @@ void ConnectionFromUI::ui_did_start()
 
 // NB: The UI makes no requests of its own choosing. It names a search engine and a query, and the Hub makes the request
 //     for that engine's suggestions, as the UI's own settings say.
-void ConnectionFromUI::fetch_search_suggestions(u64 request_id, String engine_id, String query, WebView::IsPrivate is_private)
+void ConnectionFromUI::fetch_search_suggestions(u64 request_id, String engine_name, String query, WebView::IsPrivate is_private)
 {
     Optional<URL::URL> url;
-    if (auto engine = Application::settings().find_search_engine_by_id(engine_id); engine.has_value())
+    if (auto engine = Application::settings().find_search_engine_by_name(engine_name); engine.has_value())
         url = engine->suggestions_url_for_query(query);
     if (!url.has_value()) {
         async_request_finished(request_id, true, {}, {}, {});
@@ -991,9 +845,14 @@ void ConnectionFromUI::crash_compositor_process()
     Application::the().crash_compositor_process();
 }
 
+void ConnectionFromUI::launch_devtools_client()
+{
+    if (auto result = Application::the().launch_devtools_client(); result.is_error())
+        WebView::Application::the().display_error_dialog(MUST(String::formatted("Unable to launch the DevTools client: {}", result.error())));
+}
+
 void ConnectionFromUI::reset_private_browsing_session()
 {
-    DownloadCenter::the().discard_private_queue();
     Application::the().reset_private_browsing_session();
 }
 
@@ -1004,9 +863,7 @@ void ConnectionFromUI::notify_compositor_gpu_presentation_unavailable()
 
 void ConnectionFromUI::ui_info_changed(Hub::UIInfo info)
 {
-    auto system_prefers_dark = info.system_prefers_dark;
     Application::the().set_ui_info(move(info));
-    WebView::Application::the().set_system_prefers_dark(system_prefers_dark);
 }
 
 Messages::HubServer::ProcessSnapshotsResponse ConnectionFromUI::process_snapshots()
@@ -1073,6 +930,20 @@ void ConnectionFromUI::view_decline_discard(u64 view_id)
 {
     if (auto* view = find_view(view_id))
         view->did_decline_discard();
+}
+
+Messages::HubServer::ViewUnloadByUserCheckResponse ConnectionFromUI::view_unload_by_user_check(u64 view_id)
+{
+    auto* view = find_view(view_id);
+    if (!view)
+        return Optional<Vector<u64>> {};
+    return view->other_tabs_to_unload_by_user(MonotonicTime::now());
+}
+
+void ConnectionFromUI::view_unload_by_user(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->unload_by_user();
 }
 
 void ConnectionFromUI::forget_state_of_discarded_tab(u64 discarded_tab_state_id)
@@ -1176,10 +1047,10 @@ void ConnectionFromUI::view_load_html(u64 view_id, ByteString html)
     }
 }
 
-void ConnectionFromUI::view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity, bool highlight_all_matches)
+void ConnectionFromUI::view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity)
 {
     if (auto* view = find_view(view_id)) {
-        view->find_in_page(query, case_sensitivity, highlight_all_matches);
+        view->find_in_page(query, case_sensitivity);
         view->push_state_to_ui();
     }
 }
@@ -1422,6 +1293,12 @@ void ConnectionFromUI::view_do_context_menu_media_action(u64 view_id, WebView::C
         view->do_context_menu_media_action(action);
 }
 
+void ConnectionFromUI::view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate)
+{
+    if (auto* view = find_view(view_id))
+        view->set_context_menu_media_playback_rate(playback_rate);
+}
+
 void ConnectionFromUI::view_debug_request(u64 view_id, ByteString request, ByteString argument)
 {
     if (auto* view = find_view(view_id))
@@ -1476,10 +1353,10 @@ void ConnectionFromUI::view_reset_zoom(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range)
+void ConnectionFromUI::view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
 {
     if (auto* view = find_view(view_id)) {
-        view->set_display_metadata(display_id, maximum_frames_per_second, screen_shows_high_dynamic_range);
+        view->set_display_metadata(display_id, maximum_frames_per_second, high_dynamic_range_headroom);
         view->push_state_to_ui();
     }
 }
@@ -1548,10 +1425,10 @@ void ConnectionFromUI::view_request_accessibility_tree(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action)
+void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value)
 {
     if (auto* view = find_view(view_id)) {
-        view->perform_accessibility_action(node_id, action);
+        view->perform_accessibility_action(node_id, action, value);
         view->push_state_to_ui();
     }
 }
@@ -1594,75 +1471,6 @@ void ConnectionFromUI::view_node_picker_cancel(u64 view_id)
         view->node_picker_cancel();
         view->push_state_to_ui();
     }
-}
-
-void ConnectionFromUI::view_start_native_node_picker(u64 view_id, u64 generation)
-{
-    if (auto* view = find_view(view_id))
-        view->start_native_node_picker(generation);
-}
-
-void ConnectionFromUI::view_stop_native_node_picker(u64 view_id, u64 generation)
-{
-    if (auto* view = find_view(view_id))
-        view->stop_native_node_picker(generation);
-}
-
-void ConnectionFromUI::view_cancel_native_node_capture(u64 view_id, u64 generation)
-{
-    if (auto* view = find_view(view_id))
-        view->cancel_native_node_capture(generation);
-}
-
-void ConnectionFromUI::view_capture_node_screenshot(u64 view_id, u64 generation, u64 node_id)
-{
-    if (auto* view = find_view(view_id))
-        view->capture_native_node_screenshot(generation, node_id);
-}
-
-void ConnectionFromUI::view_request_site_customizations(u64 view_id, u64 request_id, String expected_url, u64 offset)
-{
-    auto* view = find_view(view_id);
-    if (!view)
-        return;
-
-    auto page = Hub::query_site_customization_hotlist(*view, request_id, expected_url, offset);
-    WebView::Customization::SiteHotlistPage result;
-    if (page.is_error()) {
-        result.request_id = request_id;
-        result.current_url = move(expected_url);
-        result.error = MUST(String::formatted("{}", page.error()));
-    } else {
-        result = page.release_value();
-    }
-    if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_site_customizations_result(view_id, move(result));
-}
-
-void ConnectionFromUI::view_set_site_customization_disabled(u64 view_id, u64 request_id, String expected_url, String installation_id, String installation_incarnation, u32 active_revision, bool disabled)
-{
-    auto* view = find_view(view_id);
-    if (!view)
-        return;
-
-    auto mutation = Hub::set_site_customization_disabled(*view, expected_url, installation_id, installation_incarnation, active_revision, disabled);
-    WebView::Customization::SiteHotlistPage result;
-    if (mutation.is_error()) {
-        result.request_id = request_id;
-        result.current_url = move(expected_url);
-        result.error = MUST(String::formatted("{}", mutation.error()));
-    } else {
-        auto page = Hub::query_site_customization_hotlist(*view, request_id, expected_url, 0);
-        if (page.is_error()) {
-            result.request_id = request_id;
-            result.current_url = move(expected_url);
-            result.error = MUST(String::formatted("{}", page.error()));
-        } else {
-            result = page.release_value();
-        }
-    }
-    if (auto* ui = ConnectionFromUI::the())
-        ui->async_view_site_customizations_result(view_id, move(result));
 }
 
 void ConnectionFromUI::view_alert_closed(u64 view_id)
@@ -1733,14 +1541,6 @@ void ConnectionFromUI::view_toggle_page_mute_state(u64 view_id)
 {
     if (auto* view = find_view(view_id)) {
         view->toggle_page_mute_state();
-        view->push_state_to_ui();
-    }
-}
-
-void ConnectionFromUI::view_set_audio_policy_suppressed(u64 view_id, bool suppressed)
-{
-    if (auto* view = find_view(view_id)) {
-        view->set_audio_policy_suppressed(suppressed);
         view->push_state_to_ui();
     }
 }

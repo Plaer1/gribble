@@ -6,10 +6,12 @@
 
 #include <AK/LexicalPath.h>
 #include <LibAudio/ClientConnection.h>
+#include <LibCamera/ClientConnection.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/InheritedHandles.h>
 #include <LibCore/LocalServer.h>
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
@@ -20,6 +22,7 @@
 #include <LibCore/TimeZone.h>
 #include <LibCrypto/OpenSSL.h>
 #include <LibCrypto/OpenSSLForward.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGfx/Font/SystemFallbackFonts.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibIPC/TransportHandle.h>
@@ -31,15 +34,12 @@
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Internals/Internals.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -235,12 +235,20 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
     args_parser.parse(arguments);
 
-    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "WebContent"sv));
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-render"sv));
 
+#if defined(AK_OS_WINDOWS)
+    if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error()) {
+        if (auto result = Core::CrashHandler::initialize(crash_report.value()); result.is_error())
+            warnln("Could not install crash report handler: {}", result.error());
+        (void)crash_report.release_value().release();
+    }
+#else
     if (crash_report_fd >= 0) {
         if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
             warnln("Could not install crash report handler: {}", result.error());
     }
+#endif
 
     if (wait_for_debugger) {
         Core::Process::wait_for_debugger_and_break();
@@ -287,13 +295,6 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     Web::HTML::Window::set_internals_object_exposed(expose_internals_object);
     Web::HTML::WindowOrWorkerGlobalScopeMixin::set_experimental_interfaces_exposed(expose_experimental_interfaces);
 
-    // A page's identity comes from the browser, which resolves it from the user's identity policy.
-    Web::Identity::set_identity_resolver([](Web::Page& page, URL::URL const& top_level_url) -> RefPtr<Web::Identity::SharedDocumentIdentity const> {
-        if (auto* page_client = dynamic_cast<WebContent::PageClient*>(&page.client()))
-            return page_client->resolve_identity(top_level_url);
-        return nullptr;
-    });
-
     Web::Bindings::set_collect_garbage_on_every_allocation_in_new_agents(collect_garbage_on_every_allocation);
     Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
     auto& agent = Web::HTML::surrounding_agent();
@@ -310,6 +311,8 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     // WebRTC and Web Audio encode and convert audio through FFmpeg, whose libraries load before the sandbox would keep
     // them from reading their files.
     TRY(Media::FFmpeg::load_bundled_ffmpeg());
+
+    Core::CrashHandler::refresh_loaded_images();
 
     if (!disable_sandbox)
         TRY(RendererSandbox::apply_sandbox(mach_server_name));
@@ -335,6 +338,10 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     Audio::ClientConnection::set_transport_factory([webcontent_client] {
         return webcontent_client->request_audio_server_transport();
     });
+    // Likewise for cameras, which the CameraServer opens.
+    Camera::ClientConnection::set_transport_factory([webcontent_client] {
+        return webcontent_client->request_camera_server_transport();
+    });
     // The sandbox keeps this process from spawning the WebRTC helper, so the Browser launches one for it.
     Web::WebRTC::WebRTCAgent::set_transport_factory([webcontent_client] {
         return webcontent_client->request_webrtc_client_transport();
@@ -354,6 +361,10 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
     install_crash_signal_handlers();

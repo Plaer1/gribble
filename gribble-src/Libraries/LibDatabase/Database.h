@@ -241,6 +241,14 @@ public:
 
     ErrorOr<void> transaction(Function<ErrorOr<void>()> callback);
 
+    // Runs the callback in a transaction whose commit returns only once the changes have reached the disk, whatever the
+    // database's synchronous pragma.
+    ErrorOr<void> durable_transaction(Function<ErrorOr<void>()> callback);
+
+    // Runs the callback's reads against one snapshot of the database, without taking the write lock, so it doesn't wait
+    // for another writer to start. Outside WAL mode, a writer that's committing can still make it fail.
+    ErrorOr<void> read_transaction(Function<ErrorOr<void>()> callback);
+
     // Error-returning sibling of execute_statement, for callers that must handle failures
     // (e.g. migration backfills, which roll the migration transaction back) instead of
     // aborting the process.
@@ -274,10 +282,6 @@ public:
     // migrations use CREATE ... IF NOT EXISTS so pre-versioning databases adopt them as a
     // no-op; later migrations must not.
     ErrorOr<MigrationOutcome> migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode = MigrationMode::Apply);
-    // Runs `pre_migration_check` under the same BEGIN IMMEDIATE transaction that
-    // will apply migrations, after re-reading the schema version and before any
-    // schema changes. Returning an error rolls the transaction back.
-    ErrorOr<MigrationOutcome> migrate(StringView store_name, ReadonlySpan<Migration> migrations, MigrationMode, Function<ErrorOr<void>(Database&)> pre_migration_check);
 
     ErrorOr<bool> table_exists(StringView table);
 
@@ -314,8 +318,14 @@ private:
 
     class Transaction {
     public:
-        explicit Transaction(Database& database)
+        enum class Kind {
+            Write,
+            Read,
+        };
+
+        explicit Transaction(Database& database, Kind kind = Kind::Write)
             : m_database(database)
+            , m_kind(kind)
         {
         }
         ~Transaction();
@@ -330,6 +340,7 @@ private:
 
     private:
         Database& m_database;
+        Kind m_kind { Kind::Write };
         bool m_active { false };
     };
 

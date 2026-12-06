@@ -189,20 +189,24 @@ fn checked_double(graph: &Graph, value: NodeId) -> Option<NodeId> {
     (boxed.op == Op::BoxFloat64).then(|| boxed.inputs[0])
 }
 
-/// Whether a fold may replace an operation with `value`, which leaves
-/// `value` standing for the operation's result. An int32 check of a boxed
+/// Whether a fold (or the graph builder) may replace an operation with
+/// `value`, which leaves `value` standing for the operation's result. An int32 check of a boxed
 /// double may not, nor one of what may become a boxed double (a phi that
 /// representation selection unboxes, or a boxing of a check that goes): only
 /// the check's exit makes the double the result (like ToInt32 of a double
 /// for `x | 0`, and +0 for `-0 + 0`), while the check goes where its users
 /// all take the double (see `dissolvable_checks()`).
-fn may_stand_for_result(graph: &Graph, value: NodeId) -> bool {
+pub(crate) fn may_stand_for_result(graph: &Graph, value: NodeId) -> bool {
     let check = graph.node(graph.unrefined(value));
-    check.op != Op::CheckInt32
-        || !matches!(
-            graph.node(graph.unrefined(check.inputs[0])).op,
-            Op::BoxFloat64 | Op::Phi | Op::BoxInt32
-        )
+    if check.op != Op::CheckInt32 {
+        return true;
+    }
+    // An inlined callee's return value folds to the box it wraps.
+    let mut checked = graph.unrefined(check.inputs[0]);
+    while graph.node(checked).op == Op::EmptyToUndefined {
+        checked = graph.unrefined(graph.node(checked).inputs[0]);
+    }
+    !matches!(graph.node(checked).op, Op::BoxFloat64 | Op::Phi | Op::BoxInt32)
 }
 
 /// The checks of doubles to be int32 values whose users all take the
@@ -361,6 +365,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
                     | Op::UnboxInt32
                     | Op::EmptyToUndefined
                     | Op::CheckNonNegativeInt32
+                    | Op::CheckUint32IsInt32
                     | Op::CheckBounds
                     | Op::Int32ToFloat64
                     | Op::Float64ToInt32
@@ -567,6 +572,19 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
                 let data = &mut graph.nodes[node.index()];
                 data.op = Op::CheckFloat64Int32;
                 data.inputs.assign(&[double]);
+                inputs.clear();
+                inputs.push(double);
+            }
+            // OPTIMIZATION: The double of a uint32 is an int32 exactly when the sign bit of the uint32 is clear, which
+            //               is checked without the double.
+            if graph.node(node).op == Op::CheckFloat64Int32
+                && let conversion = graph.node(inputs[0])
+                && conversion.op == Op::Uint32ToFloat64
+            {
+                let bits = conversion.inputs[0];
+                let data = &mut graph.nodes[node.index()];
+                data.op = Op::CheckUint32IsInt32;
+                data.inputs.assign(&[bits]);
                 continue;
             }
             // NB: Int32 operations take constant right-hand sides as

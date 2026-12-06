@@ -4,13 +4,16 @@ set(SOURCES
     ApplyHistoryStep.cpp
     AudioServerActivity.cpp
     AudioServerControlClient.cpp
+    Authenticator.cpp
+    AuthenticatorManager.cpp
+    BluetoothAdvertScanner.cpp
     Autocomplete.cpp
     AutocompleteMuxer.cpp
     AutocompleteRanker.cpp
     AutocompleteService.cpp
     BlobURLStore.cpp
     BrowsingSession.cpp
-    BrowserOwnedNavigation.cpp
+    CameraServerControlClient.cpp
     CanonicalBrowsingContext.cpp
     CanonicalBrowsingContextGroup.cpp
     CanonicalDocument.cpp
@@ -22,11 +25,6 @@ set(SOURCES
     BrowserProcess.cpp
     CompositorClient.cpp
     CompositorPresentationClient.cpp
-    ContentBlockingCatalog.cpp
-    ContentBlockingLog.cpp
-    ContentBlocking/PickedFilter.cpp
-    ContentBlocking/ResourcePack.cpp
-    ContentBlocking/ScriptletAdmission.cpp
     CookieJar.cpp
     CrashReport.cpp
     CrashReportDiagnostics.cpp
@@ -34,24 +32,13 @@ set(SOURCES
     CrashReportReview.cpp
     CrashReportStore.cpp
     CrashReportSubmission.cpp
-    Customization/ExecutionRegistry.cpp
-    Customization/DocumentScriptSnapshotIssueReport.cpp
-    Customization/DocumentScriptSnapshot.cpp
-    Customization/DependencyPlan.cpp
-    Customization/DependencyBatch.cpp
-    Customization/Manager.cpp
-    Customization/NetworkFetch.cpp
-    Customization/Runtime.cpp
-    Customization/Store.cpp
-    Customization/UserCSSCompilerDispatcher.cpp
-    Customization/ValueBroker.cpp
-    DashboardStore.cpp
-    Customization/UserscriptMetadata.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
     ExternalURLHandler.cpp
     FaviconStore.cpp
+    FetchController.cpp
     FileDownloader.cpp
+    FileSystemStore.cpp
     FontService.cpp
     FontServiceHost.cpp
     GamepadManager.cpp
@@ -59,23 +46,15 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
+    HybridSession.cpp
     HSTSStore.cpp
-    Identity/Profile.cpp
-    Identity/Policy.cpp
-    Identity/GoogleConfiguration.cpp
-    Identity/GoogleConfigurationImport.cpp
-    Identity/RayConfigurationImport.cpp
-    Identity/NativeTemplate.cpp
-    Identity/NavigatorOverrides.cpp
-    Identity/PolicyConfigurationCodec.cpp
-    Identity/PolicyStore.cpp
-    Identity/DocumentIdentityResolver.cpp
-    Identity/Service.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
     LingeringIndicator.cpp
     MediaSessionCoordinator.cpp
     NavigationLoader.cpp
+    NavigationParamsCreation.cpp
+    NavigationRequest.cpp
     Omnibox.cpp
     OmniboxEngagement.cpp
     NotificationAttribution.cpp
@@ -84,30 +63,23 @@ set(SOURCES
     NowPlayingInfo.cpp
     PageBackingStores.cpp
     PageTranslation.cpp
+    PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     PermissionManager.cpp
+    PlatformAuthenticatorBackend.cpp
     PlatformFeatureDecisions.cpp
     Process.cpp
     ProcessManager.cpp
     ProcessSnapshot.cpp
-    HibernationProcessHandle.cpp
+    SecurityKey.cpp
     TabDiscarder.cpp
     TabIndicators.cpp
     TabPerformanceStats.cpp
-    TabActivitySnapshot.cpp
-    TabCaptureReadiness.cpp
-    TabFormCaptureTicket.cpp
-    TabModel.cpp
-    TraversableCloseBarrier.cpp
-    TabHibernationPolicy.cpp
-    TabFormRestoreSnapshot.cpp
-    TabFormRestoreTargetMatcher.cpp
-    TabModelSnapshot.cpp
-    ViewportScrollCapture.cpp
     TabPerformanceMonitor.cpp
     ProcessMonitor.cpp
     Profile.cpp
+    RecentLossCounter.cpp
     ReportSubmission.cpp
     RecordingNotificationBackend.cpp
     RequestServerManager.cpp
@@ -117,9 +89,11 @@ set(SOURCES
     SessionHistoryTraversalQueue.cpp
     Settings.cpp
     SiteCompatibility.cpp
+    IndexedDBRegistry.cpp
+    IndexedDBStore.cpp
     StorageAreaRegistry.cpp
     StorageJar.cpp
-    StorageWriteBarrier.cpp
+    SystemDescription.cpp
     SystemProbeClient.cpp
     TestSpellChecker.cpp
     TestTranslator.cpp
@@ -136,43 +110,48 @@ set(SOURCES
     WebContentTestClient.cpp
     WebDriverBiDi.cpp
     WebDriverBiDiNetwork.cpp
+    WebDriverBiDiNetworkEvents.cpp
     WebDriverBrowserConnection.cpp
     WebUI.cpp
     WebUI/AboutUI.cpp
-    WebUI/CustomizationUI.cpp
-    WebUI/DevToolsUI.cpp
-    WebUI/IdentityUI.cpp
-    WebUI/SettingsUI.cpp
     WebUI/ApplicationWebUI.cpp
     WebUI/CertificateUI.cpp
     WebUI/CrashReportsUI.cpp
     WebUI/SupportUI.cpp
+    WebUI/SettingsUI.cpp
     WebWorkerClient.cpp
     WorkerAgentManager.cpp
 )
 
 if (APPLE)
     list(APPEND SOURCES
+        BluetoothAdvertScannerMacOS.mm
         CrashReportPOSIX.cpp
+        FidoHIDDeviceMacOS.cpp
         MediaSessionPlatformBackendMacOS.mm
         NotificationBackendMacOS.mm
+        PlatformAuthenticatorBackendMacOS.mm
         ProcessReaper.cpp
         QuarantineMacOS.mm
         StringConversionsMacOS.mm
     )
-    set_source_files_properties(MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
-    list(APPEND SOURCES AudioDaemonSocket.cpp CrashReportPOSIX.cpp)
+    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
 endif()
 
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
+else()
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
-    # Web notifications reach the desktop's notification daemon over the session bus.
+    # Web notifications reach the desktop's notification daemon over the session bus. On Linux, the passkeys of the
+    # browser reach the keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth
+    # daemon over the system bus.
     pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
-    list(APPEND SOURCES NotificationBackendFreedesktop.cpp)
+    list(APPEND SOURCES DBusEventLoopConnection.cpp NotificationBackendFreedesktop.cpp)
 endif()
 
 set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
@@ -184,6 +163,8 @@ set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
     ../../Services/AudioServer/AudioServerControlClientEndpoint.h
     ../../Services/AudioServer/AudioServerControlEndpoint.h
+    ../../Services/CameraServer/CameraServerControlClientEndpoint.h
+    ../../Services/CameraServer/CameraServerControlEndpoint.h
     ../../Services/ImageDecoder/ImageDecoderControlClientEndpoint.h
     ../../Services/ImageDecoder/ImageDecoderControlEndpoint.h
     ../../Services/RequestServer/RequestClientEndpoint.h
@@ -227,8 +208,29 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
     target_compile_definitions(LibWebView PUBLIC LADYBIRD_HAS_UPDATE_CHECK)
 endif()
 
-target_link_libraries(LibWebView PUBLIC LibCompositing LibPlatformFeatures LibSandbox LibWebCommon LibRegex)
-target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibUserCSSCompilerClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading)
+target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
+target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
+
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
+# The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
+target_link_libraries(libwebview_rust INTERFACE OpenSSL::Crypto)
+target_link_libraries(LibWebView PRIVATE libwebview_rust)
+if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+    # NB: The crate is an implementation detail of this library. Keep its symbols, including its copy of the Rust
+    #     standard library, out of the dynamic symbol table, as ELF symbol interposition would otherwise let the other
+    #     copies in the process bind to this one.
+    target_link_options(LibWebView PRIVATE LINKER:--exclude-libs=liblibwebview_rust.a)
+endif()
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust)
+
+get_target_property(_libwebview_rust_lib libwebview_rust IMPORTED_LOCATION)
+set_property(SOURCE Authenticator.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE AuthenticatorManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE HybridSession.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+if (LINUX)
+    set_property(SOURCE PlatformAuthenticatorBackendLinux.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+endif()
 
 if (LINUX)
     # The connect broker asks the audio library where the daemon is before connecting a helper to it.
@@ -240,7 +242,7 @@ if (LINUX)
 endif()
 
 if (APPLE)
-    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreServices" "-framework Foundation" "-framework MediaPlayer" "-framework UserNotifications")
+    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreBluetooth" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")

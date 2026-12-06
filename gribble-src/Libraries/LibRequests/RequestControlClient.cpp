@@ -38,6 +38,13 @@ void RequestControlClient::die()
         });
     }
 
+    if (!m_pending_response_body_prefix_reads.is_empty()) {
+        Core::deferred_invoke([pending_response_body_prefix_reads = move(m_pending_response_body_prefix_reads)] {
+            for (auto& [id, promise] : pending_response_body_prefix_reads)
+                promise->reject(Error::from_string_literal("RequestServer process died"));
+        });
+    }
+
     if (auto request_server_died_callback = move(on_request_server_died)) {
         Core::deferred_invoke([request_server_died_callback = move(request_server_died_callback)]() mutable {
             request_server_died_callback();
@@ -51,10 +58,10 @@ void RequestControlClient::network_usage(Vector<NetworkUsage> usage, u64 interva
         on_network_usage(move(usage), interval_microseconds);
 }
 
-void RequestControlClient::rejected_self_signed_certificate(ByteString host, u16 port, ByteString fingerprint)
+void RequestControlClient::rejected_certificate(ByteString host, u16 port, ByteString fingerprint, CertificateError errors, ByteString details)
 {
-    if (on_rejected_self_signed_certificate)
-        on_rejected_self_signed_certificate(host, port, fingerprint);
+    if (on_rejected_certificate)
+        on_rejected_certificate(host, port, fingerprint, errors, details);
 }
 
 void RequestControlClient::client_disconnected(int client_id)
@@ -71,6 +78,12 @@ void RequestControlClient::retrieve_http_cookie(int client_id, u64 request_id, R
         cookie = on_retrieve_http_cookie(client_id, url, partition_context, same_site_context);
 
     async_retrieved_http_cookie(client_id, request_id, request_type, cookie_request_id, cookie);
+}
+
+void RequestControlClient::look_up_known_hsts_host(int client_id, u64 lookup_id, String host)
+{
+    auto is_known = on_look_up_known_hsts_host ? on_look_up_known_hsts_host(client_id, host) : true;
+    async_looked_up_known_hsts_host(client_id, lookup_id, is_known);
 }
 
 // RequestServer gives up on a system lookup once it has waited this long for the answer, the same deadline that its
@@ -96,10 +109,7 @@ void RequestControlClient::resolve_host_with_system_resolver(u64 resolution_id, 
             }
         }
 
-        auto origin_event_loop = event_loop->take();
-        if (!origin_event_loop.is_alive())
-            return;
-        origin_event_loop->deferred_invoke([weak_this = move(weak_this), resolution_id, addresses = move(addresses)] mutable {
+        event_loop->deferred_invoke([weak_this = move(weak_this), resolution_id, addresses = move(addresses)] mutable {
             if (auto self = weak_this.strong_ref())
                 self->async_resolved_host_with_system_resolver(resolution_id, move(addresses));
         });
@@ -194,6 +204,28 @@ void RequestControlClient::request_adopter_designated(u64 designation_id)
 {
     if (auto promise = m_pending_adopter_designations.take(designation_id); promise.has_value())
         (*promise)->resolve({});
+}
+
+NonnullRefPtr<Core::Promise<RequestControlClient::ResponseBodyPrefix>> RequestControlClient::read_response_body_prefix(RequestTransferLeaseKey transfer_lease, u32 byte_count)
+{
+    auto promise = Core::Promise<ResponseBodyPrefix>::construct();
+    if (!is_open()) {
+        promise->reject(Error::from_string_literal("RequestServer process died"));
+        return promise;
+    }
+
+    auto read_id = m_next_response_body_prefix_read_id++;
+    m_pending_response_body_prefix_reads.set(read_id, promise);
+
+    async_read_response_body_prefix(read_id, transfer_lease.source_client_id, transfer_lease.source_request_id, byte_count);
+
+    return promise;
+}
+
+void RequestControlClient::response_body_prefix_read(u64 read_id, Optional<ByteBuffer> prefix, Optional<RequestTimingInfo> timing_info)
+{
+    if (auto promise = m_pending_response_body_prefix_reads.take(read_id); promise.has_value())
+        (*promise)->resolve({ move(prefix), timing_info });
 }
 
 }

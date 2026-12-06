@@ -5,16 +5,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ffi::c_void;
+use libjs_rust::api::{Trace, Value, Vm};
 
-use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
-
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct AbortController {
     signal: Ref<AbortSignal>,
 }
@@ -29,6 +26,10 @@ impl AbortController {
 
         // 2. Set this’s signal to signal.
         allocate(vm, |_| Self { signal })
+    }
+
+    pub(crate) fn signal(&self) -> Ref<AbortSignal> {
+        self.signal
     }
 
     pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<Ref<Self>> {
@@ -53,28 +54,4 @@ impl AbortController {
         // To signal abort on an AbortController controller with an optional reason, signal abort on controller’s signal with reason if it is given.
         self.signal.signal_abort(cx.vm(), reason, cx.realm());
     }
-}
-
-/// Creates an AbortController.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_abort_controller_create(vm: &Vm) -> *mut c_void {
-    cell_into_abi(AbortController::create(vm))
-}
-
-/// Returns the controller’s signal.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_abort_controller_signal(controller: &InterfaceCell) -> *mut c_void {
-    cell_into_abi(controller.object::<AbortController>().signal)
-}
-
-/// Aborts the controller with the reason in the realm.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_abort_controller_abort(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    controller: &InterfaceCell,
-    reason: Value,
-) {
-    let controller = controller.object::<AbortController>();
-    controller.signal_abort(&CallContext::new(vm, realm), Some(reason));
 }

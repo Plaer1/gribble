@@ -5,8 +5,8 @@
  */
 
 use ak::{Utf16FlyString, Utf16String};
+use libgc_api::Trace;
 use libjs_abi::Builtin;
-use libjs_runtime_macros::Trace;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::gc::class::{GcCell, define_cell};
@@ -306,7 +306,12 @@ impl StringPrototype {
             1,
             Some(Builtin::StringPrototypeCharCodeAt),
         );
-        define(&names.codePointAt, raw_native!(StringPrototype::code_point_at), 1, None);
+        define(
+            &names.codePointAt,
+            raw_native!(StringPrototype::code_point_at),
+            1,
+            Some(Builtin::StringPrototypeCodePointAt),
+        );
         define(&names.concat, raw_native!(StringPrototype::concat), 1, None);
         define(&names.endsWith, ENDS_WITH_FUNCTION, 1, None);
         define(&names.includes, INCLUDES_FUNCTION, 1, None);
@@ -735,7 +740,7 @@ impl StringPrototype {
                 return Ok(Value::from_i32(0));
             }
             // NB: The views are taken again after making the collator, which may collect garbage.
-            let collator = realm.intrinsics().default_collator(vm);
+            let collator = realm.intrinsics().default_collator(vm)?;
             return Ok(Value::from_i32(compare_strings(
                 &collator,
                 string.utf16_string_view(),
@@ -769,7 +774,7 @@ impl StringPrototype {
             {
                 return Ok(Value::from_i32(result));
             }
-            realm.intrinsics().default_collator(vm)
+            realm.intrinsics().default_collator(vm)?
         } else {
             construct(
                 vm,

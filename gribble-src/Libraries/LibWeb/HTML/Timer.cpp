@@ -6,7 +6,6 @@
 
 #include <LibCore/Timer.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/HTML/Timer.h>
 
 namespace Web::HTML {
@@ -36,8 +35,6 @@ Timer::Timer(i32 milliseconds, Callback callback, i32 id, Repeating repeating, T
 void Timer::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_initiating_world);
-    visitor.visit(m_callback_world);
     visitor.visit(m_callback);
 }
 
@@ -85,16 +82,6 @@ bool Timer::is_active() const
     return m_timer->is_active();
 }
 
-void Timer::set_script_worlds(GC::Ptr<Bindings::WrapperWorld> initiating_world, GC::Ptr<Bindings::WrapperWorld> callback_world)
-{
-    m_initiating_world = initiating_world;
-    m_callback_world = callback_world;
-}
-
-bool Timer::is_owned_by_world(Bindings::WrapperWorld const& world) const
-{
-    return m_initiating_world.ptr() == &world || m_callback_world.ptr() == &world;
-}
 void Timer::set_interval(i32 milliseconds)
 {
     if (m_timer->interval() != AK::Duration::from_milliseconds(milliseconds))

@@ -123,7 +123,7 @@ impl GraphBuilder<'_, '_> {
                     builder.emit(Op::TypedArrayDataAddress, &[offset], Some(Repr::Pointer))
                 };
                 match fixed_length {
-                    Some(length) if self.may_speculate(ExitKind::OutOfBounds) => {
+                    Some(length) if i32::try_from(length).is_ok() && self.may_speculate(ExitKind::OutOfBounds) => {
                         let offset = offset(self);
                         let offset = self.emit_checked(Op::CheckTypedArrayStorage, &[offset], Some(Repr::Pointer));
                         (data(self, offset), self.int32_constant(length as i32))
@@ -141,6 +141,14 @@ impl GraphBuilder<'_, '_> {
     /// The element at `index` of the elements of `kind` with the `storage`
     /// that `element_storage_and_bound()` gave, with doubles boxed.
     pub(super) fn load_element(&mut self, kind: ElementsKind, storage: NodeId, index: NodeId) -> NodeId {
+        // OPTIMIZATION: A Uint32 element is read as its bits and converted, so that the uses that only want the bits
+        //               back (bitwise operations, stores to integer typed arrays) take them without the double.
+        if kind == ElementsKind::TypedArray(TypedArrayElement::Uint32) {
+            let bits = ElementsKind::TypedArray(TypedArrayElement::Int32);
+            let element = self.emit(Op::LoadElementAt { kind: bits }, &[storage, index], Some(Repr::Int32));
+            let number = self.emit(Op::Uint32ToFloat64, &[element], Some(Repr::Float64));
+            return self.emit(Op::BoxFloat64, &[number], Some(Repr::Tagged));
+        }
         let element = self.emit(Op::LoadElementAt { kind }, &[storage, index], Some(kind.loaded_repr()));
         match kind.loaded_repr() {
             Repr::Float64 => self.emit(Op::BoxFloat64, &[element], Some(Repr::Tagged)),

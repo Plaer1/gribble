@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
 #include <AK/Checked.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
@@ -14,19 +15,14 @@
 
 namespace Requests {
 
-static Optional<Core::ImmutableBytes> map_body_file(int fd, u64 offset, u64 size)
+static Optional<Core::ImmutableBytes> map_body_file(Core::Handle file, u64 offset, u64 size)
 {
-    ArmedScopeGuard close_fd = [fd] {
-        (void)Core::System::close(fd);
-    };
-
     if (!AK::is_within_range<off_t>(offset) || !AK::is_within_range<size_t>(size)) {
         dbgln("Request: Received body file outside mappable range");
         return {};
     }
 
-    close_fd.disarm();
-    auto payload = Core::ImmutableBytes::map_from_fd_range_and_close(fd, "request response"sv, static_cast<off_t>(offset), static_cast<size_t>(size));
+    auto payload = Core::ImmutableBytes::map_from_handle_range(move(file), "request response"sv, static_cast<off_t>(offset), static_cast<size_t>(size));
     if (payload.is_error()) {
         dbgln("Request: Failed to map body file: {}", payload.error());
         return {};
@@ -35,33 +31,29 @@ static Optional<Core::ImmutableBytes> map_body_file(int fd, u64 offset, u64 size
     return payload.release_value();
 }
 
-ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(int reader_fd)
+#if !defined(AK_OS_WINDOWS)
+ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(IPC::File reader)
 {
-#if defined(AK_OS_WINDOWS)
-    auto local_socket = TRY(Core::LocalSocket::adopt_fd(reader_fd));
-    auto notifier = local_socket->notifier();
-    VERIFY(notifier);
-    return adopt_own(*new ReadStream(move(local_socket), notifier.release_nonnull()));
-#else
+    auto reader_fd = reader.take_fd();
     auto file = TRY(Core::File::adopt_fd(reader_fd, Core::File::OpenMode::Read));
     auto notifier = Core::Notifier::construct(reader_fd, Core::Notifier::Type::Read);
     return adopt_own(*new ReadStream(move(file), move(notifier)));
+}
 #endif
+
+ReadStream::~ReadStream()
+{
+    m_notifier->close();
 }
 
 Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransferLeaseKey> transfer_lease)
     : m_client(client)
     , m_request_id(request_id)
-    , m_transport_epoch(client.transport_epoch())
     , m_transfer_lease(move(transfer_lease))
 {
 }
 
-Request::~Request()
-{
-    if (m_fd != -1 && !m_fd_is_owned_by_read_stream)
-        (void)Core::System::close(m_fd);
-}
+Request::~Request() = default;
 
 int Request::request_server_client_id() const
 {
@@ -89,7 +81,6 @@ bool Request::stop()
 
     return had_active_request;
 }
-
 
 void Request::set_body_delivery_paused(bool paused)
 {
@@ -198,10 +189,10 @@ void Request::schedule_file_backed_delivery()
     });
 }
 
-void Request::set_request_fd(Badge<Requests::RequestClient>, int fd)
+void Request::set_response_pipe(Badge<Requests::RequestClient>, IPC::File response_pipe)
 {
-    VERIFY(m_fd == -1);
-    m_fd = fd;
+    VERIFY(!m_response_pipe.has_value() && !m_response_pipe_is_owned_by_read_stream);
+    m_response_pipe = move(response_pipe);
 
     if (m_internal_stream_data)
         attach_read_stream();
@@ -210,11 +201,11 @@ void Request::set_request_fd(Badge<Requests::RequestClient>, int fd)
 void Request::attach_read_stream()
 {
     VERIFY(m_internal_stream_data);
-    if (m_fd == -1 || m_fd_is_owned_by_read_stream)
+    if (!m_response_pipe.has_value())
         return;
 
-    auto read_stream = MUST(ReadStream::create(m_fd));
-    m_fd_is_owned_by_read_stream = true;
+    auto read_stream = MUST(ReadStream::create(m_response_pipe.release_value()));
+    m_response_pipe_is_owned_by_read_stream = true;
     auto notifier = read_stream->notifier();
     notifier->on_activation = move(m_internal_stream_data->read_notifier->on_activation);
     notifier->set_enabled(!m_body_delivery_paused);
@@ -222,9 +213,9 @@ void Request::attach_read_stream()
     m_internal_stream_data->read_stream = move(read_stream);
 }
 
-void Request::set_request_body_file(Badge<Requests::RequestClient>, int fd, u64 offset, u64 size)
+void Request::set_request_body_file(Badge<Requests::RequestClient>, Core::Handle file, u64 offset, u64 size)
 {
-    auto payload = map_body_file(fd, offset, size);
+    auto payload = map_body_file(move(file), offset, size);
     if (!payload.has_value()) {
         if (m_internal_stream_data)
             m_body_delivery_error = NetworkError::CacheReadFailed;
@@ -245,9 +236,9 @@ void Request::set_request_body_file(Badge<Requests::RequestClient>, int fd, u64 
     deliver_file_backed_payload();
 }
 
-void Request::set_request_cached_body_file(Badge<Requests::RequestClient>, int fd, u64 offset, u64 size)
+void Request::set_request_cached_body_file(Badge<Requests::RequestClient>, Core::Handle file, u64 offset, u64 size)
 {
-    auto payload = map_body_file(fd, offset, size);
+    auto payload = map_body_file(move(file), offset, size);
     if (!payload.has_value())
         return;
 
@@ -332,11 +323,9 @@ void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo
         on_finish(total_size, timing_info, effective_network_error);
 }
 
-void Request::did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version)
+void Request::did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version)
 {
-    m_server_response_request_url = server_request_url;
-    m_server_response_status_code = response_code;
-    m_response_url = move(server_request_url);
+    m_response_url = move(url);
     m_http_version = move(http_version);
     if (on_headers_received)
         on_headers_received(move(response_headers), response_code, reason_phrase, cache_state);
@@ -376,7 +365,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
     m_internal_stream_data = make<InternalStreamData>();
     m_internal_stream_data->on_data_available = move(on_data_available);
-    m_internal_stream_data->read_notifier = Core::Notifier::construct(fd(), Core::Notifier::Type::Read);
+    m_internal_stream_data->read_notifier = Core::Notifier::construct(Core::Notifier::Kind::Pipe, Core::Handle {}, Core::Notifier::Type::Read);
     m_internal_stream_data->read_notifier->set_enabled(!m_body_delivery_paused);
     attach_read_stream();
 
@@ -420,8 +409,12 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         static constexpr size_t buffer_size = 256 * KiB;
         // NB: The buffer lives on the heap, as a thread_local array this large would be static TLS that every thread
         //     of the process zeroes as it starts, reading requests or not. It is allocated the first time a thread
-        //     reads a response and kept for the life of that thread's event loop.
-        static thread_local u8* buffer = nullptr;
+        //     reads a response and freed when that thread exits.
+#ifdef AK_COMPILER_CLANG
+        AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local ByteBuffer buffer)
+#else
+        static thread_local ByteBuffer buffer;
+#endif
 
         // If the request was stopped while this IPC was in-flight, just bail.
         if (!m_internal_stream_data || !m_internal_stream_data->read_stream)
@@ -429,8 +422,8 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
         NonnullRefPtr protector { *this };
 
-        if (!buffer)
-            buffer = new u8[buffer_size];
+        if (buffer.is_empty())
+            buffer.resize(buffer_size);
 
         do {
             auto bytes_to_read = buffer_size;
@@ -442,7 +435,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
                 bytes_to_read = min(bytes_to_read, *m_internal_stream_data->body_delivery_remaining_byte_count);
             }
 
-            auto result = m_internal_stream_data->read_stream->read_some({ buffer, bytes_to_read });
+            auto result = m_internal_stream_data->read_stream->read_some(buffer.bytes().trim(bytes_to_read));
             if (result.is_error() && (!result.error().is_errno() || (result.error().is_errno() && result.error().code() != EINTR)))
                 break;
             if (result.is_error())

@@ -18,10 +18,7 @@
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Popover.h>
 
-class QCheckBox;
-class QComboBox;
 class QLabel;
-class QScrollArea;
 class QPushButton;
 class QToolButton;
 class QVBoxLayout;
@@ -40,16 +37,13 @@ public:
         URL::Origin origin;
         String host_for_settings;
         bool is_private { false };
-        bool site_specific_settings_available { true };
-        bool is_browser_page { false };
-        String page_url;
         QIcon favicon;
         WebView::ContentBlockingSnapshot content_blocking;
         Vector<WebView::SitePermissionRow> permissions;
     };
     void set_site(Site);
-    bool site_specific_settings_available() const { return m_site_specific_settings_available; }
-    String const& site_origin_url() const { return m_origin; }
+    // A page that is not from a website, such as about:blank or a file, has no settings, so the popover says so
+    // instead.
     void set_page_without_site(QString const& title, QString const& explanation, QIcon const& favicon);
     void set_content_blocking(WebView::ContentBlockingSnapshot const&);
     void set_permissions(Vector<WebView::SitePermissionRow> const&);
@@ -60,12 +54,8 @@ public:
     Function<void(Web::Permissions::PermissionName, Optional<WebView::PermissionDecision>)> on_permission_change;
     Function<void()> on_reset_permissions;
     Function<void()> on_open_all_site_settings;
-    Function<void()> on_open_force_dark_settings;
     Function<void()> on_report_broken_site;
     Function<void()> on_open_filter_lists;
-    Function<void()> on_open_site_customizations;
-    Function<void()> on_pick_element;
-    Function<void()> on_zap_element;
 
 private:
     virtual void content_settings_changed() override;
@@ -86,12 +76,9 @@ private:
     WebView::Settings& m_settings;
     String m_origin;
     String m_host;
-    String m_page_url;
     bool m_is_private { false };
-    bool m_site_specific_settings_available { true };
-    bool m_is_browser_page { false };
     QLabel* m_force_dark_icon { nullptr };
-    QComboBox* m_force_dark_override { nullptr };
+    PopoverSwitch* m_force_dark_switch { nullptr };
     QWidget* m_site_page { nullptr };
     QWidget* m_blocked_page { nullptr };
     QWidget* m_no_site_page { nullptr };
@@ -101,8 +88,6 @@ private:
     QLabel* m_favicon { nullptr };
     QLabel* m_host_label { nullptr };
     QLabel* m_security_label { nullptr };
-    QScrollArea* m_site_page_scroll_area { nullptr };
-    QPushButton* m_site_customizations_link { nullptr };
     QWidget* m_permission_rows { nullptr };
     Vector<PermissionRow> m_permissions;
     bool m_has_decided_permissions { false };
@@ -114,12 +99,9 @@ private:
     QPushButton* m_blocked_row { nullptr };
     QLabel* m_blocked_row_chevron { nullptr };
     QToolButton* m_back_button { nullptr };
-    QLabel* m_content_blocking_status { nullptr };
     QLabel* m_blocked_count { nullptr };
     QLabel* m_blocked_page_count { nullptr };
     QVBoxLayout* m_blocked_list { nullptr };
-    QPushButton* m_block_element_link { nullptr };
-    QPushButton* m_zap_element_link { nullptr };
 };
 
 }

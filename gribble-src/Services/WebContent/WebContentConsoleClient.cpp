@@ -40,7 +40,7 @@ void WebContentConsoleClient::visit_edges(JS::Cell::Visitor& visitor)
 Optional<Web::HTML::ConsoleInputCompletion> WebContentConsoleClient::complete_input(StringView input)
 {
     auto& settings = Web::HTML::relevant_settings_object(m_console_global_environment_extensions->binding_object());
-    return Web::HTML::complete_console_input(settings.realm(), input);
+    return Web::HTML::complete_console_input(settings, input);
 }
 
 void WebContentConsoleClient::handle_input(StringView js_source)
@@ -52,7 +52,7 @@ void WebContentConsoleClient::handle_input(StringView js_source)
     auto with_scope = JS::new_object_environment(m_console_global_environment_extensions->binding_object(), true, &settings.realm().global_environment());
 
     // FIXME: Add parse error printouts back once ClassicScript can report parse errors.
-    auto result = script->run(Web::HTML::ClassicScript::RethrowErrors::No, with_scope);
+    auto result = script->run_with_lexical_environment_override(*with_scope);
 
     if (!result.is_error()) {
         m_console_global_environment_extensions->set_most_recent_result(result.value());

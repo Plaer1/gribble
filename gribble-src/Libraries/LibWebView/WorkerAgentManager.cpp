@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Error.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
@@ -14,7 +13,6 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/HelperProcess.h>
-#include <LibWebView/Identity/Service.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Utilities.h>
@@ -30,22 +28,6 @@ WorkerAgentManager& WorkerAgentManager::the()
 {
     static auto& manager = *new WorkerAgentManager;
     return manager;
-}
-
-static ErrorOr<String> identity_snapshot_for_worker(CanonicalEnvironmentSettingsObject const& settings, WebContentClient* owner_client, Optional<Web::PageId> page_id)
-{
-    if (auto identity = settings.document_identity(); identity.has_value())
-        return identity.release_value();
-
-    // Initial documents can predate browser-issued navigation identity snapshots. Resolve their identity at the
-    // browser-owned page boundary, using the canonical site URL (never the worker request's renderer data).
-    if (!owner_client || !page_id.has_value())
-        return Error::from_string_literal("Worker owner has no browser-owned page for identity resolution");
-    auto* page = owner_client->page(*page_id);
-    auto site_url = settings.content_blocking_site_url();
-    if (!page || !site_url.has_value())
-        return Error::from_string_literal("Worker owner has no canonical source URL for identity resolution");
-    return page->view().session().identity_service().encoded_document_identity_for_view(page->view().view_id(), *site_url);
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworker
@@ -69,14 +51,6 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     if (request.agent_type != Web::HTML::AgentType::SharedWorker)
         return {};
 
-    auto identity_snapshot = identity_snapshot_for_worker(*outside_settings, &owner_client, page_id);
-    if (identity_snapshot.is_error()) {
-        warnln("Unable to resolve shared worker identity: {}", identity_snapshot.error());
-        return {};
-    }
-    auto identity = identity_snapshot.release_value();
-    request.outside_settings.content_blocking_site_url = outside_settings->content_blocking_site_url();
-
     // NB: A worker shares the ancestors of the environment that creates it.
     auto has_cross_site_ancestor = page_environment_has_cross_site_ancestor(owner_client, page_id, *outside_settings);
 
@@ -86,14 +60,12 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
 
     // 11.1. Let workerGlobalScope be null.
     SharedWorkerKey key {
-        .is_private = is_private,
         .session_id = owner_client.session().id(),
         .storage_key = outside_storage_key,
         .url = request.url,
         .name = Utf16String::from_utf8(request.name),
         .top_level_site = network_isolation_top_level_site(*outside_settings),
         .has_cross_site_ancestor = has_cross_site_ancestor,
-        .identity = identity,
     };
 
     // 11.2. For each scope in the list of all SharedWorkerGlobalScope objects: if workerStorageKey
@@ -158,11 +130,7 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     bool const host_has_only_this_worker = !host;
     Optional<IPC::TransportHandle> thread_transport;
     auto client_or_error = [&]() -> ErrorOr<NonnullRefPtr<WebWorkerClient>> {
-        // NB: Only the transport of the worker goes on the shared IO thread. The others here have owners of their own.
-        auto transport = TRY([] {
-            IPC::ScopedSharedIOThread shared_io_thread;
-            return IPC::Transport::create_paired();
-        }());
+        auto transport = TRY(IPC::Transport::create_paired());
         if (host_has_only_this_worker) {
             host = TRY(Application::the().launch_web_content_process_without_page(owner_client.session()));
             host->async_start_worker_thread(move(transport.remote_handle), request.agent_type);
@@ -202,7 +170,7 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
     m_shared_workers.set(agent.shared_worker_key, agent_id);
     m_agents.set(agent_id, move(agent));
 
-    start_worker(*client, move(request), *outside_settings, move(identity), has_cross_site_ancestor, owner_client.may_read_local_files(), host_has_only_this_worker);
+    start_worker(*client, move(request), *outside_settings, has_cross_site_ancestor, owner_client.may_read_local_files(), host_has_only_this_worker);
 
     // NB: The task manager lists a process with the site of its pages. One that has none left only runs on for its shared
     //     workers, so it goes by the site of their origin.
@@ -218,17 +186,10 @@ void WorkerAgentManager::register_dedicated_worker(WebContentClient& owner_clien
 {
     if (!outside_settings.has_value())
         return;
-    auto identity_snapshot = identity_snapshot_for_worker(*outside_settings, &owner_client, page_id);
-    if (identity_snapshot.is_error()) {
-        warnln("Unable to resolve dedicated worker identity: {}", identity_snapshot.error());
-        return;
-    }
     DedicatedWorkerOwner owner {
         .is_private = owner_client.is_private(),
         .process = owner_client,
-        .session = NonnullRefPtr<BrowsingSession>(owner_client.session()),
         .request_server_site_bindings = owner_client.request_server_site_bindings(),
-        .document_identity = identity_snapshot.release_value(),
         .may_read_local_files = owner_client.may_read_local_files(),
         .has_cross_site_ancestor = page_environment_has_cross_site_ancestor(owner_client, page_id, *outside_settings),
     };
@@ -240,20 +201,10 @@ void WorkerAgentManager::register_dedicated_worker(WebWorkerClient& owner_client
     auto host = owner_client.host();
     if (!outside_settings.has_value() || !host)
         return;
-    auto document_identity = outside_settings->document_identity();
-    if (!document_identity.has_value()) {
-        warnln("Refusing dedicated worker without its inherited identity snapshot");
-        return;
-    }
-    auto session = owner_client.session();
-    if (!session)
-        return;
     DedicatedWorkerOwner owner {
         .is_private = owner_client.is_private(),
         .process = *host,
-        .session = NonnullRefPtr<BrowsingSession>(*session),
         .request_server_site_bindings = owner_client.request_server_site_bindings(),
-        .document_identity = document_identity.release_value(),
         .may_read_local_files = owner_client.may_read_local_files(),
         .has_cross_site_ancestor = static_cast<CanonicalWorkerEnvironmentSettingsObject const&>(*outside_settings).has_cross_site_ancestor(),
     };
@@ -271,10 +222,7 @@ void WorkerAgentManager::register_dedicated_worker(DedicatedWorkerOwner const& o
         return;
 
     auto client_or_error = [&]() -> ErrorOr<NonnullRefPtr<WebWorkerClient>> {
-        auto transport = TRY([&] {
-            IPC::ScopedSharedIOThread shared_io_thread;
-            return worker_transport.create_transport();
-        }());
+        auto transport = TRY(worker_transport.create_transport());
         return create_worker_client(move(transport), 0, owner.process, owner.request_server_site_bindings);
     }();
     if (client_or_error.is_error()) {
@@ -283,7 +231,7 @@ void WorkerAgentManager::register_dedicated_worker(DedicatedWorkerOwner const& o
     }
 
     auto client = client_or_error.release_value();
-    start_worker(*client, move(request), outside_settings, owner.document_identity, owner.has_cross_site_ancestor, owner.may_read_local_files, false);
+    start_worker(*client, move(request), outside_settings, owner.has_cross_site_ancestor, owner.may_read_local_files, false);
 }
 
 bool WorkerAgentManager::page_environment_has_cross_site_ancestor(WebContentClient& client, Web::PageId page_id, CanonicalEnvironmentSettingsObject const& environment)
@@ -329,13 +277,12 @@ ErrorOr<NonnullRefPtr<WebWorkerClient>> WorkerAgentManager::create_worker_client
     client->async_set_user_agent(Application::the().user_agent_string());
     client->async_set_navigator_compatibility_mode(Application::the().navigator_compatibility_mode());
     client->async_set_preferred_languages(Application::settings().languages());
-    client->async_set_content_blocking_policy(Application::the().content_blocking_enabled(), Application::settings().content_blocker_disabled_sites().values());
 
     m_clients.append(client);
     return client;
 }
 
-void WorkerAgentManager::start_worker(WebWorkerClient& client, Web::HTML::WorkerAgentStartRequest request, CanonicalEnvironmentSettingsObject const& outside_settings, String document_identity, bool has_cross_site_ancestor, bool owner_may_read_local_files, bool has_process_to_itself)
+void WorkerAgentManager::start_worker(WebWorkerClient& client, Web::HTML::WorkerAgentStartRequest request, CanonicalEnvironmentSettingsObject const& outside_settings, bool has_cross_site_ancestor, bool owner_may_read_local_files, bool has_process_to_itself)
 {
     // https://html.spec.whatwg.org/multipage/workers.html#set-up-a-worker-environment-settings-object
     // 3. Let origin be a unique opaque origin if worker global scope's url's scheme is "data"; otherwise outside
@@ -348,9 +295,7 @@ void WorkerAgentManager::start_worker(WebWorkerClient& client, Web::HTML::Worker
     // 7. Otherwise, set settings object's top-level origin to an implementation-defined value.
     // NB: As storage partitioning in other browsers does, a shared worker takes the top-level origin of the outside
     //     settings it is created for, too.
-    auto content_blocking_site_url = outside_settings.content_blocking_site_url();
-    request.outside_settings.content_blocking_site_url = content_blocking_site_url;
-    auto inside_settings = make<CanonicalWorkerEnvironmentSettingsObject>(move(origin), outside_settings.top_level_origin(), move(content_blocking_site_url), document_identity, has_cross_site_ancestor, Web::HTML::EnvironmentId::generate());
+    auto inside_settings = make<CanonicalWorkerEnvironmentSettingsObject>(move(origin), outside_settings.top_level_origin(), has_cross_site_ancestor, Web::HTML::EnvironmentId::generate());
     auto environment_id = inside_settings->id();
     auto inside_origin = inside_settings->origin();
 
@@ -364,7 +309,6 @@ void WorkerAgentManager::start_worker(WebWorkerClient& client, Web::HTML::Worker
     if (auto session = client.session())
         client.keep_script_blob_url_until_script_loads(BlobURLHandle::for_url(session->blob_url_store.ptr(), request.url));
 
-    client.async_set_identity(document_identity);
     client.async_start_worker(request.url, request.type, request.credentials, request.name, move(request.outside_port), request.outside_settings, request.agent_type, move(inside_origin), move(environment_id), has_process_to_itself);
 }
 
@@ -387,13 +331,6 @@ bool WorkerAgentManager::hosts_shared_worker(WebContentClient const& process) co
 {
     return any_of(m_agents, [&](auto const& entry) {
         return entry.value.client->host() == &process;
-    });
-}
-
-bool WorkerAgentManager::hosts_worker_for_hibernation(WebContentClient const& process) const
-{
-    return any_of(m_clients, [&](auto const& client) {
-        return client->host() == &process;
     });
 }
 
@@ -445,14 +382,6 @@ void WorkerAgentManager::update_preferred_languages(Vector<String> const& prefer
 {
     for_each_client_with_inside_settings([&](WebWorkerClient& client, auto const&) {
         client.async_set_preferred_languages(preferred_languages);
-        return IterationDecision::Continue;
-    });
-}
-
-void WorkerAgentManager::update_content_blocking_policy(bool enabled, Vector<String> const& disabled_sites)
-{
-    for_each_client_with_inside_settings([&](WebWorkerClient& client, auto const&) {
-        client.async_set_content_blocking_policy(enabled, disabled_sites);
         return IterationDecision::Continue;
     });
 }

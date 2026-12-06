@@ -152,7 +152,6 @@ pub unsafe extern "C" fn style_engine_view_has_matching_transition_entries(
 /// style update's would be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 #[expect(clippy::enum_variant_names, reason = "each is a read of the element")]
 pub enum FfiRecordDemand {
     /// A read-only read of the element's record.
@@ -163,13 +162,30 @@ pub enum FfiRecordDemand {
     /// A read-only read of the element's record, driven in full against the parent as it is now,
     /// which the reader assigned a record of its own.
     ElementReadAgainstParent,
+    /// A read-only read of the element's starting style: what it computes to with the rules inside
+    /// `@starting-style` applied as well, driven in full against the parent as it is now.
+    /// https://drafts.csswg.org/css-transitions-2/#starting-style
+    ElementStartingStyle,
+}
+
+impl FfiRecordDemand {
+    const ALL: [Self; 4] = [
+        Self::ElementRead,
+        Self::ElementReadWithoutInlineStyle,
+        Self::ElementReadAgainstParent,
+        Self::ElementStartingStyle,
+    ];
+
+    /// The demand numbered `raw`, as the host passes it.
+    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|&value| value as u32 == raw)
+    }
 }
 
 /// What a read of one of an element's pseudo-elements the host makes before the next style update
 /// asks of the engine, as `FfiRecordDemand` does of an element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum FfiPseudoElementRecordDemand {
     /// A CSSOM read of the pseudo-element, settled against its element's installed record.
     CssomRead,
@@ -177,12 +193,20 @@ pub enum FfiPseudoElementRecordDemand {
     ReadOnly,
 }
 
+impl FfiPseudoElementRecordDemand {
+    const ALL: [Self; 2] = [Self::CssomRead, Self::ReadOnly];
+
+    /// The demand numbered `raw`, as the host passes it.
+    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|&value| value as u32 == raw)
+    }
+}
+
 /// A pseudo-element a record demand may read: a synthetic one, which the engine settles beside its
 /// element, or, for a read-only read, one an element in the shadow tree backs or a named view
 /// transition one, which it computes from the element's rules for it. Each is numbered as its kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum FfiDemandedPseudoElement {
     After = 0,
     Backdrop = 1,
@@ -211,6 +235,41 @@ pub enum FfiDemandedPseudoElement {
     ViewTransitionOld = 26,
 }
 
+impl FfiDemandedPseudoElement {
+    const ALL: [Self; 25] = [
+        Self::After,
+        Self::Backdrop,
+        Self::Before,
+        Self::FirstLetter,
+        Self::FirstLine,
+        Self::Marker,
+        Self::SearchText,
+        Self::SearchTextCurrent,
+        Self::Selection,
+        Self::SpellingError,
+        Self::ViewTransition,
+        Self::WebkitColorSwatchWrapper,
+        Self::WebkitSearchCancelButton,
+        Self::ColorSwatch,
+        Self::DetailsContent,
+        Self::FileSelectorButton,
+        Self::Placeholder,
+        Self::SliderFill,
+        Self::SliderThumb,
+        Self::SliderTrack,
+        Self::Highlight,
+        Self::ViewTransitionGroup,
+        Self::ViewTransitionImagePair,
+        Self::ViewTransitionNew,
+        Self::ViewTransitionOld,
+    ];
+
+    /// The pseudo-element numbered `raw`, as the host passes it.
+    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|&value| value as u32 == raw)
+    }
+}
+
 /// The answer to a record demand: the record, or that the pseudo-element read generates no box
 /// with the custom-property environment its rules resolve to (zero where none styles it). A zero
 /// `style_record` that is not absent leaves the read to C++.
@@ -223,18 +282,12 @@ pub struct FfiRecordDemandAnswer {
 }
 
 /// Answer a read of one element's style, or one of its pseudo-elements', the host makes before
-/// the next style update. One that would read an input the next transaction has yet to take, as an
-/// ancestor owes a computation, is deferred instead: it answers nothing, which leaves the read to
-/// the host and the element keeps what it holds until a style update takes the input. The strict
-/// demand below asserts in that state rather than answer a record the pending input would move.
+/// the next style update.
 pub(crate) fn answer_record_demand(
     engine: &mut StyleEngine,
     style_node: StyleNodeID,
     demand: crate::css::style::publication::RecordDemand,
 ) -> FfiRecordDemandAnswer {
-    if !engine.record_demand_reads_current_inputs(style_node, &engine.host) {
-        return FfiRecordDemandAnswer::default();
-    }
     let answer = engine.answer_record_demand(style_node, demand);
     ffi_record_demand_answer(engine, answer)
 }

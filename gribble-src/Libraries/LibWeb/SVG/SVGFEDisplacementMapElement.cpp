@@ -11,10 +11,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGFEDisplacementMapElement);
-
-SVGFEDisplacementMapElement::SVGFEDisplacementMapElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, qualified_name)
+SVGFEDisplacementMapElement::SVGFEDisplacementMapElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -31,7 +29,7 @@ void SVGFEDisplacementMapElement::visit_edges(Cell::Visitor& visitor)
 GC::Ref<SVGAnimatedString> SVGFEDisplacementMapElement::in1()
 {
     if (!m_in1)
-        m_in1 = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::in, OptionalNone {}, OptionalNone {} });
+        m_in1 = SVGAnimatedString::create(*this, AttributeNames::in);
 
     return *m_in1;
 }
@@ -40,7 +38,7 @@ GC::Ref<SVGAnimatedString> SVGFEDisplacementMapElement::in1()
 GC::Ref<SVGAnimatedString> SVGFEDisplacementMapElement::in2()
 {
     if (!m_in2)
-        m_in2 = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::in2, OptionalNone {}, OptionalNone {} });
+        m_in2 = SVGAnimatedString::create(*this, AttributeNames::in2);
 
     return *m_in2;
 }
@@ -49,7 +47,7 @@ GC::Ref<SVGAnimatedString> SVGFEDisplacementMapElement::in2()
 GC::Ref<SVGAnimatedNumber> SVGFEDisplacementMapElement::scale()
 {
     if (!m_scale)
-        m_scale = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::scale, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_scale = SVGAnimatedNumber::create(*this, AttributeNames::scale, 0.f);
 
     return *m_scale;
 }

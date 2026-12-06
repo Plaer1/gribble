@@ -12,7 +12,6 @@
 #include <LibGfx/Size.h>
 #include <LibURL/Origin.h>
 #include <LibWebCommon/NotificationsAPI/NotificationData.h>
-#include <Hub/TabIdentityCodecs.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
@@ -20,42 +19,24 @@
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Page/SpellingError.h>
 #include <LibWebCommon/Page/Translation.h>
+#include <LibWebCommon/Page/TextReplacement.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebView/AccessibilityTreeManager.h>
-#include <LibWebView/Customization/SiteHotlist.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HistoryVisitTransition.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/SessionHistory.h>
-#include <LibWebView/SessionIds.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ViewImplementation.h>
-
-enum Hub::HibernationOutcome : u8 {
-    Refused,
-    Aborted,
-    Hibernated,
-    CommittedPendingRecovery,
-    RecoveryRequired,
-}
-
-enum Hub::HibernationStatus : u8 {
-    Idle,
-    Preparing,
-    Aborting,
-    Waking,
-    CommittedPendingRecovery,
-    RecoveryRequired,
-}
 
 [ExistingCpp]
 struct WebView::BlockedResource {
@@ -71,12 +52,20 @@ struct WebView::ContentBlockingSnapshot {
 }
 
 [ExistingCpp]
+struct WebView::PermissionPromptDevice {
+    ByteString id;
+    String label;
+    bool is_default;
+}
+
+[ExistingCpp]
 struct WebView::PermissionPromptRequest {
     Web::Permissions::PermissionName name;
     URL::Origin top_level_origin;
     bool is_file;
     bool show_os_hint;
     WebView::PermissionPromptKind kind;
+    Vector<WebView::PermissionPromptDevice> devices;
 }
 
 [ExistingCpp]
@@ -97,42 +86,6 @@ struct WebView::SitePermissionRow {
     Optional<WebView::PermissionDecision> decision;
     bool one_time_grant_is_live;
     bool requested_by_page;
-}
-
-[ExistingCpp]
-struct WebView::Customization::SiteHotlistRow {
-    String installation_id;
-    String installation_incarnation;
-    u32 active_revision;
-    bool is_style;
-    String name;
-    bool enabled;
-    bool site_disabled;
-    bool metadata_matches;
-    bool metadata_preview_unavailable;
-    u64 matching_style_sections;
-    u64 total_style_sections;
-    String script_activity;
-    bool style_active_here;
-    bool style_activity_known;
-}
-
-[ExistingCpp]
-struct WebView::Customization::SiteHotlistPage {
-    u64 request_id;
-    String current_url;
-    bool is_private;
-    bool scripts_globally_enabled;
-    bool styles_globally_enabled;
-    u64 activity_revision;
-    u32 executed_script_count;
-    u32 active_style_count;
-    bool activity_complete;
-    Vector<WebView::Customization::SiteHotlistRow> rows;
-    u64 offset;
-    u64 next_offset;
-    bool has_more;
-    String error;
 }
 
 [ExistingCpp]
@@ -172,17 +125,16 @@ struct Hub::DownloadState {
 // What only the UI can tell, which the Hub needs from the start.
 struct Hub::UIInfo {
     Optional<String> ui_font_family;
-    Vector<String> available_ui_font_families;
     Optional<String> system_font_family;
     Web::CSS::PreferredColorScheme interface_color_scheme;
-    bool system_prefers_dark;
     bool supports_picture_in_picture;
     bool has_location_source;
     bool has_translator;
     bool has_spell_checker;
     bool spell_checker_learns_for_every_tag;
     bool spell_checker_can_suggest;
-    Optional<WebView::MicrophoneAuthorization> microphone_authorization;
+    Optional<WebView::CaptureAuthorization> microphone_authorization;
+    Optional<WebView::CaptureAuthorization> camera_authorization;
     Optional<Core::GeolocationAuthorization> location_authorization;
     bool supports_selection_clipboard;
     bool supports_system_menu_bar;
@@ -192,6 +144,7 @@ struct Hub::UIInfo {
     bool reports_scroll_momentum;
     bool scrolls_elastically;
     bool scrollbar_track_press_jumps;
+    bool scrollbars_always_shown;
     bool prefers_reduced_motion;
     bool prefers_more_contrast;
     Vector<String> preferred_languages;
@@ -216,6 +169,7 @@ struct Hub::InitialState {
     Vector<Hub::DownloadState> downloads;
     Vector<URL::URL> urls;
     Vector<ByteString> raw_urls;
+    WebView::NewWindow new_window;
     ByteString crash_report_directory;
     Optional<u16> devtools_port;
     ByteString profile_identifier;
@@ -289,20 +243,11 @@ struct Hub::ViewState {
     bool translation_prefers_higher_quality;
     WebView::ContentBlockingSnapshot content_blocking_snapshot;
     WebView::ViewImplementation::InputMethodState input_method_state;
-    Optional<WebView::LogicalTabIdentity> logical_tab_identity;
-    Optional<WebView::SessionWindowId> logical_window_id;
     Web::HTML::MuteState page_mute_state;
-    bool audio_policy_suppressed;
-    bool plays_audio_indicator_active;
-    WebView::TabRestoreDisposition tab_restore_disposition;
-    String restore_failure_message;
-    Optional<u64> hibernation_operation_nonce;
-    Hub::HibernationStatus hibernation_status;
-    String hibernation_status_message;
-    bool candidate_wake_retry_ready;
     bool plays_audio_indicator_visible;
     bool uses_location_indicator_visible;
     bool uses_microphone_indicator_visible;
+    bool uses_camera_indicator_visible;
     Gfx::Color page_background_color;
     Optional<URL::Origin> permission_origin;
     Vector<WebView::SitePermissionRow> site_permission_rows;
@@ -314,7 +259,7 @@ endpoint HubClient
     crash_reports_changed() =|
     request_finished(u64 request_id, bool had_network_error, Optional<u32> response_code, Vector<HTTP::Header> response_headers, ByteString body) =|
     app_open_new_tab(Vector<URL::URL> urls) =|
-    app_open_new_window(Vector<URL::URL> urls) =|
+    app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private) =|
     view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text) =|
     view_close_preflight_finished(u64 view_id, u64 request_id, bool may_close) =|
     view_page_dumps(u64 view_id, u64 request_id, Optional<String> dumps) =|
@@ -338,7 +283,7 @@ endpoint HubClient
     translator_close_session(u64 session_id) =|
     translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) =|
     translator_open_language_download_settings() =|
-    microphone_request_authorization() =|
+    capture_request_authorization(WebView::CaptureDevice device) =|
     default_browser_make_default() =|
     gamepad_start(bool ignore_system_gamepads) =|
     gamepad_set_polling(bool polling) =|
@@ -350,6 +295,7 @@ endpoint HubClient
     spell_checker_ignore(i64 document_tag, Utf16String word) =|
     spell_checker_learn(i64 document_tag, Utf16String word) =|
     spell_checker_suggest(u64 request_id, i64 document_tag, Utf16String text, u32 caret_offset) =|
+    spell_checker_find_text_replacement(u64 request_id, i64 document_tag, Utf16String text) =|
     app_focus_view_from_notification(u64 view_id) =|
     app_open_url_in_new_tab_from_notification(URL::URL url, Optional<u64> view_id, WebView::IsPrivate is_private) =|
     external_url_resolve_handler(u64 request_id, URL::URL url) =|
@@ -358,8 +304,6 @@ endpoint HubClient
     download_added(Hub::DownloadState download) =|
     download_updated(Hub::DownloadState download) =|
     download_removed(u64 id, WebView::IsPrivate is_private) =|
-    download_center_changed(JsonValue snapshot) =|
-    download_candidates_collected(u64 view_id, u64 request_id, JsonValue result) =|
     app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) =|
     app_open_url_in_new_window(URL::URL url, WebView::IsPrivate is_private) =|
     app_open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) =|
@@ -383,7 +327,7 @@ endpoint HubClient
     app_read_clipboard_item(u64 request_id) =|
     app_ask_user_for_download_path(u64 request_id, ByteString file) =|
     settings_changed(ByteString settings_json, u64 last_applied_change_id) =|
-    web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private, Optional<u64> owner_view_id) =|
+    web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) =|
     web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_closed(u64 web_ui_id) =|
     view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) =|
@@ -395,6 +339,12 @@ endpoint HubClient
     view_request_before_unload(u64 view_id, u64 answer_id, String source) =|
     view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name) =|
     view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request) =|
+    view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options) =|
+    view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code) =|
+    view_update_phone_prompt(u64 view_id, WebView::PhonePromptState state) =|
+    view_dismiss_passkey_prompt(u64 view_id) =|
+    view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason reason, String rp_id) =|
+    view_show_passkey_message(u64 view_id, WebView::PasskeyMessage message, String rp_id) =|
     view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum) =|
     view_request_dictionary_lookup(u64 view_id, WebView::DictionaryLookup lookup, Gfx::IntPoint position) =|
     view_open_new_view(u64 view_id, u64 new_view_id, Hub::ViewState new_view_state, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints) =|
@@ -420,7 +370,6 @@ endpoint HubClient
     view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_release_input(u64 view_id, u64 input_id) =|
     view_state_changed(u64 view_id, Hub::ViewState state) =|
-    view_hibernation_finished(u64 view_id, u64 operation_nonce, Hub::HibernationOutcome outcome, String message) =|
     view_load_start(u64 view_id) =|
     view_load_finish(u64 view_id, URL::URL url) =|
     view_activate_tab(u64 view_id) =|
@@ -447,12 +396,8 @@ endpoint HubClient
     view_request_dismiss_dialog(u64 view_id) =|
     view_request_website_issue_report(u64 view_id) =|
     view_request_screenshot(u64 view_id) =|
-    view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id) =|
-    view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) =|
-    view_site_customizations_result(u64 view_id, WebView::Customization::SiteHotlistPage page) =|
-    view_site_customizations_activity_changed(u64 view_id, u64 revision, URL::URL current_url, u32 executed_script_count, u32 active_style_count, bool complete) =|
-    view_accessibility_tree_received(u64 view_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes) =|
-    view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::AccessibilityTreeDelta delta) =|
+    view_accessibility_tree_received(u64 view_id, u64 sequence, WebView::EncodedAccessibilityTree tree) =|
+    view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::EncodedAccessibilityTreeDelta delta) =|
     view_accessibility_focus_changed(u64 view_id, i64 node_id) =|
     view_restore_window(u64 view_id) =|
     view_reposition_window(u64 view_id, Gfx::IntPoint position) =|
@@ -463,8 +408,11 @@ endpoint HubClient
     view_exit_fullscreen_window(u64 view_id) =|
     view_request_color_picker(u64 view_id, Color current_color) =|
     view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) =|
+    view_request_paste_confirmation(u64 view_id, u64 answer_id) =|
+    view_cancel_paste_confirmation(u64 view_id) =|
     view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) =|
     view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) =|
+    view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) =|
     view_request_select_dropdown(u64 view_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
     view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control) =|
     view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count) =|

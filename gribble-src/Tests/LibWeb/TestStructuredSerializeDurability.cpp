@@ -6,8 +6,8 @@
 
 #include "StructuredSerializeTestHelpers.h"
 
-#include <AK/FlyString.h>
 #include <AK/NumericLimits.h>
+#include <AK/Utf16FlyString.h>
 #include <LibJS/Forward.h>
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/Array.h>
@@ -603,7 +603,7 @@ TEST_CASE(crypto_key_with_an_invalid_ec_point_is_a_data_clone_error)
     Array<u8, 32> zero {};
     auto record = crypto_key_full_record("public"sv, "verify"sv, alg_ec_key_algorithm("ECDSA"sv, "P-256"sv), handle_ec_public_key(zero, zero));
     auto& realm = principal_test_realm();
-    auto result = Web::WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&] {
+    auto result = Web::WebIDL::throw_dom_exception_if_needed(realm, [&] {
         return principal_storage_deserialize(record);
     });
     EXPECT(result.is_error());
@@ -617,7 +617,7 @@ TEST_CASE(crypto_key_with_an_ml_dsa_seed_that_does_not_match_its_public_key_is_a
     auto other_key = mldsa_44_key(0xff);
     auto record = crypto_key_full_record("private"sv, "sign"sv, alg_key_algorithm("ML-DSA-44"sv), handle_triple_buffer(6, key.seed, other_key.public_key, key.expanded_key));
     auto& realm = principal_test_realm();
-    auto result = Web::WebIDL::throw_dom_exception_if_needed(realm.vm(), realm, [&] {
+    auto result = Web::WebIDL::throw_dom_exception_if_needed(realm, [&] {
         return principal_storage_deserialize(record);
     });
     EXPECT(result.is_error());
@@ -778,6 +778,16 @@ TEST_CASE(file_name_with_lone_surrogate_round_trips)
     EXPECT_EQ(file.name(), Utf16String::from_utf16({ expected_name_units.data(), expected_name_units.size() }));
 }
 
+TEST_CASE(file_system_handles_decode_from_frozen_bytes)
+{
+    for (auto const& golden : file_system_handle_goldens())
+        EXPECT(MUST(principal_storage_deserialize(golden.record)).is_object());
+
+    // A FileSystemFileHandle does not locate a directory entry.
+    Array path { ""sv, "directory"sv };
+    EXPECT(principal_storage_deserialize(file_system_handle_record("FileSystemFileHandle"sv, FileSystemHandleRecordKind::Directory, path)).is_error());
+}
+
 TEST_CASE(serializable_registry_completeness)
 {
     // Every registry entry must have a decode golden.
@@ -794,6 +804,9 @@ TEST_CASE(serializable_registry_completeness)
         "DOMRectReadOnly"sv,
         "File"sv,
         "FileList"sv,
+        "FileSystemDirectoryHandle"sv,
+        "FileSystemFileHandle"sv,
+        "FileSystemHandle"sv,
         "ImageBitmap"sv,
         "ImageData"sv,
         "Module"sv,

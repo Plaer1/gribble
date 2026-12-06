@@ -5,13 +5,13 @@ set(SOURCES
     Canvas2DCommandPlayer.cpp
     CanvasHost.cpp
     ColorSpaceSkia.cpp
-    CompositorCore.cpp
     CompositorState.cpp
     ContextRasterTargets.cpp
     DisplayListPlayerSkia.cpp
     DisplayListRasterCache.cpp
     DrawnResources.cpp
     FontSkia.cpp
+    GainMapSkia.cpp
     ConnectionFromClient.cpp
     ConnectionFromPresentation.cpp
     ConnectionFromWebContent.cpp
@@ -24,7 +24,6 @@ set(SOURCES
     VideoFrameHolds.cpp
     VideoFrameSkia.cpp
     VSyncScheduler.cpp
-    WindowServer.cpp
 )
 
 set(GENERATED_SOURCES
@@ -40,6 +39,8 @@ set(GENERATED_SOURCES
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core FEATURES allocator FFI_HEADER CompositorCoreRustFFI.h)
 target_link_libraries(compositor_core INTERFACE LibGfx)
+# The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
+target_link_libraries(compositor_core INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
 
 add_library(compositorservice STATIC ${SOURCES} ${GENERATED_SOURCES})
@@ -51,8 +52,6 @@ if (LINUX)
     target_sources(Compositor PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(Compositor PRIVATE SandboxMacOS.cpp)
-else()
-    target_sources(Compositor PRIVATE SandboxUnimplemented.cpp)
 endif()
 
 target_include_directories(compositorservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
@@ -72,6 +71,10 @@ if (HAS_FONTCONFIG)
     target_link_libraries(Compositor PRIVATE Fontconfig::Fontconfig)
 endif()
 
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp)
+endif()
+
 if (HAS_VULKAN)
     target_sources(compositorservice PRIVATE SkiaVulkanMemoryAllocator.cpp)
     target_link_libraries(compositorservice PRIVATE Vulkan::Vulkan GPUOpen::VulkanMemoryAllocator)
@@ -81,20 +84,19 @@ if (USE_VULKAN_DMABUF_IMAGES)
     target_sources(compositorservice PRIVATE VideoFrameSkiaVulkan.cpp)
 endif()
 
-if (APPLE)
-    target_sources(compositorservice PRIVATE CoreAnimationWindowServer.mm MainDispatchQueue.mm VideoFrameSkia.mm)
-    target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework QuartzCore")
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE VideoFrameSkiaDirect3D.cpp)
 endif()
 
-if (WIN32 AND HAS_DIRECTX)
-    target_sources(compositorservice PRIVATE DirectCompositionWindowServer.cpp)
-    # dcomp.h declares composition textures only from NTDDI_WIN10_NI on.
-    set_source_files_properties(DirectCompositionWindowServer.cpp PROPERTIES COMPILE_DEFINITIONS NTDDI_VERSION=0x0A00000C)
-    target_link_libraries(compositorservice PRIVATE LibThreading d3d11 dcomp)
+if (APPLE)
+    target_sources(compositorservice PRIVATE MainDispatchQueue.mm VideoFrameSkia.mm)
+    target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
 endif()
 
 if (WIN32)
+    target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
     ladybird_windows_bin(Compositor CONSOLE)
 endif()
 
+set_target_properties(Compositor PROPERTIES OUTPUT_NAME ladybird-gpu)
 ladybird_sign_helper_process(Compositor)

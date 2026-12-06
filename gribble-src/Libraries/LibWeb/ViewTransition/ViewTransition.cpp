@@ -659,7 +659,7 @@ void ViewTransition::call_the_update_callback()
 
     // 5. Otherwise, set callbackPromise to the result of invoking transition’s update callback.
     else {
-        callback_promise = GC::make_root(WebIDL::invoke_promise_callback(*m_update_callback, {}, {}));
+        callback_promise = WebIDL::web_webidl_invoke_promise_callback(*m_update_callback, JS::js_special_empty_value(), nullptr, 0);
     }
 
     // 6. Let fulfillSteps be to following steps:
@@ -757,7 +757,7 @@ void ViewTransition::skip_the_view_transition(JS::Value reason)
 
     // 8. Resolve transition’s finished promise with the result of reacting to transition’s update callback done promise:
     //    - If the promise was fulfilled, then return undefined.
-    WebIDL::resolve_promise(m_finished_promise, WebIDL::react_to_promise(m_update_callback_done_promise, GC::create_function(GC::Heap::the(), [](JS::Value) -> WebIDL::ExceptionOr<JS::Value> { return JS::js_undefined(); }), nullptr)->promise());
+    WebIDL::resolve_promise(m_finished_promise, *WebIDL::upon_fulfillment(m_update_callback_done_promise, nullptr));
 }
 
 void ViewTransition::skip_the_view_transition(GC::Ref<WebIDL::DOMException> reason)

@@ -12,6 +12,7 @@ use libjs_rust::api::{EmbedderCell, Gc, Realm, Trace, Value, Vm, create_iterator
 
 use crate::bindings::interface::Ref;
 use crate::bindings::promise::{WebIdlPromise, reject_promise, resolve_promise};
+use crate::fetch::fetching::ResponseBodyForwarding;
 use crate::streams::cpp::CppReadRequest;
 use crate::streams::readable_stream::async_iterator_read_request_steps;
 use crate::streams::readable_stream_default_reader::{ReadLoop, ReadableStreamDefaultReader};
@@ -20,7 +21,6 @@ use crate::streams::readable_stream_tee::{ByteTeeBYOBReadRequest, ByteTeeState, 
 
 /// A read request, https://streams.spec.whatwg.org/#read-request
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum ReadRequest {
     /// The read request of ReadableStreamDefaultReader's read(), https://streams.spec.whatwg.org/#default-reader-read
     DefaultReaderRead(WebIdlPromise),
@@ -40,6 +40,12 @@ pub(crate) enum ReadRequest {
     PipeTo(Gc<EmbedderCell<PipeTo>>),
     /// A read request of LibWeb's C++ code.
     Cpp(CppReadRequest),
+    /// The read request through which the stream that the chunks of a response body are forwarded into reads a chunk,
+    /// given the promise of its pull.
+    ForwardResponseBody {
+        forwarding: Gc<EmbedderCell<ResponseBodyForwarding>>,
+        promise: WebIdlPromise,
+    },
 }
 
 impl ReadRequest {
@@ -59,6 +65,9 @@ impl ReadRequest {
             Self::ByteTee(state) => ByteTeeState::default_read_request_chunk_steps(*state, vm, chunk),
             Self::PipeTo(pipe_to) => PipeTo::read_request_chunk_steps(*pipe_to, vm, chunk),
             Self::Cpp(read_request) => read_request.chunk_steps(chunk),
+            Self::ForwardResponseBody { forwarding, promise } => {
+                forwarding.read_request_chunk_steps(vm, *promise, chunk);
+            }
         }
     }
 
@@ -70,7 +79,7 @@ impl ReadRequest {
                 let result = create_iterator_result_object(vm, current_realm(vm), Value::UNDEFINED, true);
                 resolve_promise(vm, *promise, Value::from_object(result));
             }
-            Self::ReadLoop(read_loop) => read_loop.close_steps(),
+            Self::ReadLoop(read_loop) => read_loop.close_steps(vm),
             Self::AsyncIterator { reader, promise } => {
                 async_iterator_read_request_steps::close_steps(vm, *reader, *promise);
             }
@@ -78,6 +87,7 @@ impl ReadRequest {
             Self::ByteTee(state) => ByteTeeState::default_read_request_close_steps(*state, vm),
             Self::PipeTo(pipe_to) => PipeTo::read_request_close_steps(*pipe_to, vm),
             Self::Cpp(read_request) => read_request.close_steps(),
+            Self::ForwardResponseBody { forwarding, promise } => forwarding.read_request_close_steps(vm, *promise),
         }
     }
 
@@ -86,7 +96,7 @@ impl ReadRequest {
         match self {
             // Reject promise with e.
             Self::DefaultReaderRead(promise) => reject_promise(vm, *promise, error),
-            Self::ReadLoop(read_loop) => read_loop.error_steps(error),
+            Self::ReadLoop(read_loop) => read_loop.error_steps(vm, error),
             Self::AsyncIterator { reader, promise } => {
                 async_iterator_read_request_steps::error_steps(vm, *reader, *promise, error);
             }
@@ -94,13 +104,15 @@ impl ReadRequest {
             Self::ByteTee(state) => ByteTeeState::default_read_request_error_steps(*state, vm, error),
             Self::PipeTo(pipe_to) => PipeTo::read_request_error_steps(*pipe_to, vm, error),
             Self::Cpp(read_request) => read_request.error_steps(error),
+            Self::ForwardResponseBody { forwarding, promise } => {
+                forwarding.read_request_error_steps(vm, *promise, error);
+            }
         }
     }
 }
 
 /// A read-into request, https://streams.spec.whatwg.org/#read-into-request
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum ReadIntoRequest {
     /// The read-into request of ReadableStreamBYOBReader's read(), https://streams.spec.whatwg.org/#byob-reader-read
     BYOBReaderRead(WebIdlPromise),

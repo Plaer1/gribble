@@ -8,15 +8,17 @@
 //! or a specification that sets a stream up, defines one, holding what its steps refer to. The steps of a variant are
 //! next to the abstract operation that defines them.
 
-use libjs_rust::api::{EmbedderCell, Gc, IteratorRecord, ThrowCompletionOr, Trace, Value};
+use libjs_rust::api::{EmbedderCell, Gc, IteratorRecord, ThrowCompletionOr, Trace, Value, Vm};
 
 use crate::bindings::callback::{CallbackFunction, PromiseCallbackFunction};
 use crate::bindings::conversions::to_unrestricted_double;
 use crate::bindings::interface::{Ref, wrap};
 use crate::bindings::promise::{WebIdlPromise, create_rejected_promise, create_resolved_promise};
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::fetch::fetching::{CppBodyStreamPullSource, ResponseBodyForwarding};
+use crate::file_system::file_system_writable_file_stream::{FileSystemWritableFileStream, write_a_chunk};
 use crate::html::message_port::MessagePort;
-use crate::streams::cpp::{CppPromiseAlgorithm, CppPromiseAlgorithmWithArgument};
+use crate::streams::cpp::{CppPromiseAlgorithm, CppSteps};
 use crate::streams::cross_realm_transform::{
     CrossRealmWritableState, cross_realm_transform_abort_algorithm, cross_realm_transform_cancel_algorithm,
     cross_realm_transform_close_algorithm, cross_realm_transform_pull_algorithm,
@@ -36,6 +38,7 @@ use crate::streams::transform_stream_default_controller::{
 };
 use crate::streams::underlying_source::ReadableStreamController;
 use crate::streams::writable_stream_default_controller::WritableStreamDefaultController;
+use crate::web_rtc::rtc_rtp_script_transformer::RTCRtpScriptTransformer;
 
 /// A promise resolved with undefined in the realm of the context.
 fn resolved_with_undefined(cx: &CallContext) -> WebIdlPromise {
@@ -58,14 +61,14 @@ pub(crate) enum StartAlgorithm {
 }
 
 impl StartAlgorithm {
-    pub(crate) fn run(self) -> WebIdlResult<Value> {
+    pub(crate) fn run(self, vm: &Vm) -> WebIdlResult<Value> {
         match self {
             Self::ReturnsUndefined => Ok(Value::UNDEFINED),
             Self::Callback {
                 start,
                 this_value,
                 controller,
-            } => Ok(start.invoke(Some(this_value), &[controller])?),
+            } => Ok(start.invoke(vm, Some(this_value), &[controller])?),
             Self::ReturnsPromise(promise) => Ok(Value::from_object(promise.promise())),
         }
     }
@@ -73,7 +76,6 @@ impl StartAlgorithm {
 
 /// The pullAlgorithm of a readable stream's controller, https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-pullalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum PullAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -103,6 +105,8 @@ pub(crate) enum PullAlgorithm {
     /// The pullAlgorithmWrapper of setting up a ReadableStream with byte reading support, given the pullAlgorithm that
     /// C++ set the stream up with, if any.
     WithByteReadingSupport(Option<CppPromiseAlgorithm>),
+    /// The pullAlgorithm of the stream that the chunks of a response body are forwarded into.
+    ForwardResponseBody(Gc<EmbedderCell<ResponseBodyForwarding>>),
 }
 
 impl PullAlgorithm {
@@ -114,7 +118,7 @@ impl PullAlgorithm {
                 pull,
                 underlying_source,
                 controller,
-            } => pull.invoke(Some(*underlying_source), &[controller.to_js(cx)]),
+            } => pull.invoke(cx.vm(), Some(*underlying_source), &[controller.to_js(cx)]),
             Self::FromIterable {
                 stream,
                 iterator_record,
@@ -140,6 +144,7 @@ impl PullAlgorithm {
                 // 3. Return a promise resolved with undefined.
                 resolved_with_undefined(cx)
             }
+            Self::ForwardResponseBody(forwarding) => ResponseBodyForwarding::pull_algorithm(*forwarding, cx),
         }
     }
 }
@@ -147,7 +152,6 @@ impl PullAlgorithm {
 /// The cancelAlgorithm of a readable stream's controller or of a TransformStreamDefaultController,
 /// https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-cancelalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum CancelAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -173,9 +177,10 @@ pub(crate) enum CancelAlgorithm {
     TransformStream(Ref<TransformStream>),
     /// The cancelAlgorithm of SetUpCrossRealmTransformReadable.
     CrossRealm(Ref<MessagePort>),
-    /// The cancelAlgorithmWrapper of setting up a ReadableStream with byte reading support or a TransformStream, given
-    /// the cancelAlgorithm that C++ set the stream up with, if any.
-    Wrapper(Option<CppPromiseAlgorithmWithArgument>),
+    /// The cancelAlgorithm of the body stream of an HTTP-network fetch.
+    BodyStreamPullSource(CppBodyStreamPullSource),
+    /// The cancelAlgorithm of the stream that the chunks of a response body are forwarded into.
+    ForwardResponseBody(Gc<EmbedderCell<ResponseBodyForwarding>>),
 }
 
 impl CancelAlgorithm {
@@ -183,7 +188,7 @@ impl CancelAlgorithm {
     pub(crate) fn run(&self, cx: &CallContext, reason: Value) -> WebIdlPromise {
         match self {
             Self::ReturnsResolvedUndefined => resolved_with_undefined(cx),
-            Self::Callback { cancel, this_value } => cancel.invoke(Some(*this_value), &[reason]),
+            Self::Callback { cancel, this_value } => cancel.invoke(cx.vm(), Some(*this_value), &[reason]),
             Self::FromIterable { iterator_record } => {
                 readable_stream_from_iterable_cancel_algorithm(cx, *iterator_record, reason)
             }
@@ -203,24 +208,14 @@ impl CancelAlgorithm {
             }
             Self::TransformStream(stream) => transform_stream_default_source_cancel_algorithm(cx, *stream, reason),
             Self::CrossRealm(port) => cross_realm_transform_cancel_algorithm(cx, *port, reason),
-            Self::Wrapper(cancel_algorithm) => {
-                // 1. Let result be the result of running cancelAlgorithm given reason, if cancelAlgorithm was given,
-                //    or null otherwise. If this throws an exception e, return a promise rejected with e.
-                // 2. If result is a Promise, then return result.
-                if let Some(cancel_algorithm) = cancel_algorithm {
-                    return cancel_algorithm.call(reason);
-                }
-
-                // 3. Return a promise resolved with undefined.
-                resolved_with_undefined(cx)
-            }
+            Self::BodyStreamPullSource(pull_source) => pull_source.cancel_algorithm(cx, reason),
+            Self::ForwardResponseBody(forwarding) => forwarding.cancel_algorithm(cx.vm(), reason),
         }
     }
 }
 
 /// The strategySizeAlgorithm of a controller, https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-strategysizealgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum SizeAlgorithm {
     /// An algorithm that returns 1.
     ReturnsOne,
@@ -233,7 +228,7 @@ impl SizeAlgorithm {
         match self {
             Self::ReturnsOne => Ok(Value::from_i32(1)),
             Self::Strategy(size) => {
-                let size = size.invoke(None, &[chunk])?;
+                let size = size.invoke(cx.vm(), None, &[chunk])?;
                 Ok(Value::from_f64(to_unrestricted_double(cx.vm(), size)?))
             }
         }
@@ -242,7 +237,6 @@ impl SizeAlgorithm {
 
 /// The writeAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-writealgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum WriteAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -257,8 +251,10 @@ pub(crate) enum WriteAlgorithm {
     TransformStream(Ref<TransformStream>),
     /// The writeAlgorithm of SetUpCrossRealmTransformWritable.
     CrossRealm(Gc<EmbedderCell<CrossRealmWritableState>>),
-    /// The writeAlgorithm of setting up a WritableStream, given by C++.
-    CppWrapper(CppPromiseAlgorithmWithArgument),
+    /// The writeAlgorithm of creating a new FileSystemWritableFileStream.
+    FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
+    /// The writeAlgorithm of the [[writable]] of an RTCRtpScriptTransformer.
+    RTCRtpScriptTransformer(Ref<RTCRtpScriptTransformer>),
 }
 
 impl WriteAlgorithm {
@@ -272,18 +268,18 @@ impl WriteAlgorithm {
                 controller,
             } => {
                 let controller = Value::from_object(wrap(cx, *controller));
-                write.invoke(Some(*underlying_sink), &[chunk, controller])
+                write.invoke(cx.vm(), Some(*underlying_sink), &[chunk, controller])
             }
             Self::TransformStream(stream) => transform_stream_default_sink_write_algorithm(cx, *stream, chunk),
             Self::CrossRealm(state) => CrossRealmWritableState::write_algorithm(*state, cx, chunk),
-            Self::CppWrapper(write_algorithm) => write_algorithm.call(chunk),
+            Self::FileSystemWritableFileStream(stream) => write_a_chunk(cx, *stream, chunk),
+            Self::RTCRtpScriptTransformer(transformer) => transformer.write_algorithm(cx, chunk),
         }
     }
 }
 
 /// The closeAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-closealgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum CloseAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -297,6 +293,8 @@ pub(crate) enum CloseAlgorithm {
     TransformStream(Ref<TransformStream>),
     /// The closeAlgorithm of SetUpCrossRealmTransformWritable.
     CrossRealm(Ref<MessagePort>),
+    /// The closeAlgorithm of creating a new FileSystemWritableFileStream.
+    FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
 }
 
 impl CloseAlgorithm {
@@ -304,16 +302,16 @@ impl CloseAlgorithm {
     pub(crate) fn run(&self, cx: &CallContext) -> WebIdlPromise {
         match self {
             Self::ReturnsResolvedUndefined => resolved_with_undefined(cx),
-            Self::Callback { close, underlying_sink } => close.invoke(Some(*underlying_sink), &[]),
+            Self::Callback { close, underlying_sink } => close.invoke(cx.vm(), Some(*underlying_sink), &[]),
             Self::TransformStream(stream) => transform_stream_default_sink_close_algorithm(cx, *stream),
             Self::CrossRealm(port) => cross_realm_transform_close_algorithm(cx, *port),
+            Self::FileSystemWritableFileStream(stream) => FileSystemWritableFileStream::close_algorithm(*stream, cx),
         }
     }
 }
 
 /// The abortAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-abortalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum AbortAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -327,6 +325,8 @@ pub(crate) enum AbortAlgorithm {
     TransformStream(Ref<TransformStream>),
     /// The abortAlgorithm of SetUpCrossRealmTransformWritable.
     CrossRealm(Ref<MessagePort>),
+    /// The abortAlgorithm of creating a new FileSystemWritableFileStream.
+    FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
 }
 
 impl AbortAlgorithm {
@@ -334,16 +334,16 @@ impl AbortAlgorithm {
     pub(crate) fn run(&self, cx: &CallContext, reason: Value) -> WebIdlPromise {
         match self {
             Self::ReturnsResolvedUndefined => resolved_with_undefined(cx),
-            Self::Callback { abort, underlying_sink } => abort.invoke(Some(*underlying_sink), &[reason]),
+            Self::Callback { abort, underlying_sink } => abort.invoke(cx.vm(), Some(*underlying_sink), &[reason]),
             Self::TransformStream(stream) => transform_stream_default_sink_abort_algorithm(cx, *stream, reason),
             Self::CrossRealm(port) => cross_realm_transform_abort_algorithm(cx, *port, reason),
+            Self::FileSystemWritableFileStream(stream) => FileSystemWritableFileStream::abort_algorithm(*stream, cx),
         }
     }
 }
 
 /// The transformAlgorithm of a TransformStreamDefaultController, https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-transformalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum TransformAlgorithm {
     /// An algorithm that takes an argument chunk and returns the result of invoking `transform` with argument list
     /// « chunk, controller » and callback this value `transformer`.
@@ -355,11 +355,11 @@ pub(crate) enum TransformAlgorithm {
     /// The transformAlgorithm of SetUpTransformStreamDefaultControllerFromTransformer for a transformer without a
     /// transform member, which enqueues the chunk.
     Enqueue(Ref<TransformStreamDefaultController>),
-    /// The transformAlgorithmWrapper of setting up a TransformStream, given the transformAlgorithm that C++ set the
-    /// stream up with.
-    CppWrapper(CppPromiseAlgorithmWithArgument),
     /// The transformAlgorithmWrapper of setting up a TransformStream, given steps of an implementation in Rust.
     RustWrapper(RustTransformSteps),
+    /// The transformAlgorithm of an identity TransformStream, which enqueues the chunk in the stream,
+    /// https://streams.spec.whatwg.org/#create-an-identity-transformstream
+    Identity(Ref<TransformStream>),
 }
 
 impl TransformAlgorithm {
@@ -372,7 +372,7 @@ impl TransformAlgorithm {
                 controller,
             } => {
                 let controller = Value::from_object(wrap(cx, *controller));
-                transform.invoke(Some(*transformer), &[chunk, controller])
+                transform.invoke(cx.vm(), Some(*transformer), &[chunk, controller])
             }
             Self::Enqueue(controller) => {
                 // 1. Let result be TransformStreamDefaultControllerEnqueue(controller, chunk).
@@ -385,18 +385,22 @@ impl TransformAlgorithm {
                 // 3. Otherwise, return a promise resolved with undefined.
                 resolved_with_undefined(cx)
             }
-            // 1. Let result be the result of running transformAlgorithm given chunk. If this throws an exception e,
-            //    return a promise rejected with e.
-            // 2. If result is a Promise, then return result.
-            Self::CppWrapper(transform_algorithm) => transform_algorithm.call(chunk),
             Self::RustWrapper(steps) => steps.transform(cx, chunk),
+            Self::Identity(stream) => {
+                // NB: The result of an algorithm that is not a promise is a promise resolved with undefined, and an
+                //     exception that it throws rejects the promise.
+                if let Err(exception) = TransformStream::enqueue(*stream, cx.vm(), chunk) {
+                    let reason = crate::bindings::promise::exception_value(cx.vm(), cx.realm(), exception);
+                    return create_rejected_promise(cx.vm(), cx.realm(), reason);
+                }
+                resolved_with_undefined(cx)
+            }
         }
     }
 }
 
 /// The flushAlgorithm of a TransformStreamDefaultController, https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-flushalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum FlushAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -407,11 +411,10 @@ pub(crate) enum FlushAlgorithm {
         transformer: Value,
         controller: Ref<TransformStreamDefaultController>,
     },
-    /// The flushAlgorithmWrapper of setting up a TransformStream, given the flushAlgorithm that C++ set the stream up
-    /// with, if any.
-    CppWrapper(Option<CppPromiseAlgorithm>),
     /// The flushAlgorithmWrapper of setting up a TransformStream, given steps of an implementation in Rust.
     RustWrapper(RustTransformSteps),
+    /// An algorithm that runs steps of LibWeb's C++ code and returns a promise resolved with undefined.
+    RunSteps(CppSteps),
 }
 
 impl FlushAlgorithm {
@@ -425,20 +428,13 @@ impl FlushAlgorithm {
                 controller,
             } => {
                 let controller = Value::from_object(wrap(cx, *controller));
-                flush.invoke(Some(*transformer), &[controller])
-            }
-            Self::CppWrapper(flush_algorithm) => {
-                // 1. Let result be the result of running flushAlgorithm, if flushAlgorithm was given, or null
-                //    otherwise. If this throws an exception e, return a promise rejected with e.
-                // 2. If result is a Promise, then return result.
-                if let Some(flush_algorithm) = flush_algorithm {
-                    return flush_algorithm.call();
-                }
-
-                // 3. Return a promise resolved with undefined.
-                resolved_with_undefined(cx)
+                flush.invoke(cx.vm(), Some(*transformer), &[controller])
             }
             Self::RustWrapper(steps) => steps.flush(cx),
+            Self::RunSteps(steps) => {
+                steps.call();
+                resolved_with_undefined(cx)
+            }
         }
     }
 }

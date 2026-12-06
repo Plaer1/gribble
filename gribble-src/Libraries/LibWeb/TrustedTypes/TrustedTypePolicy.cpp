@@ -39,43 +39,17 @@ struct ParserOptionsInput {
 
 extern "C" {
 // Defined in Bindings/Rust/src/trusted_types/trusted_type_policy.rs.
-CompliantParserOptionsResult web_rust_trusted_types_get_trusted_type_compliant_parser_options(JSVM*, JSObject* global, ParserOptionsInput const*, bool throw_if_missing, FlatPtr sink, bool options_from_author, TrustedHTMLParserOptions** options, FlatPtr* message, JSValue* exception);
-u8 web_rust_trusted_types_get_trusted_type_compliant_string(JSVM*, u8 expected_type, JSObject* global, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr sink, FlatPtr sink_group, FlatPtr* string, JSValue* exception);
-u8 web_rust_trusted_types_get_trusted_types_compliant_attribute_value(JSVM*, FlatPtr attribute_name, FlatPtr attribute_ns, FlatPtr element_local_name, FlatPtr element_namespace, JSObject* global, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr* string, JSValue* exception);
-bool web_rust_trusted_types_process_value_with_a_default_policy(JSVM*, u8 trusted_type_name, JSObject* global, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr sink, void** result, JSValue* exception);
-}
-
-static TrustedScript* trusted_script_from_value(JS::Value value)
-{
-    if (!value.is_object())
-        return nullptr;
-    return Bindings::impl_from<TrustedScript>(&value.as_object());
-}
-
-bool trusted_script_value_matches(JS::Value value, StringView expected)
-{
-    auto* trusted_script = trusted_script_from_value(value);
-    return trusted_script && trusted_script->to_string() == expected;
-}
-
-bool trusted_script_values_match(ReadonlySpan<JS::Value> values, ReadonlySpan<String> expected)
-{
-    if (values.size() != expected.size())
-        return false;
-
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (!trusted_script_value_matches(values[i], expected[i]))
-            return false;
-    }
-
-    return true;
+CompliantParserOptionsResult web_rust_trusted_types_get_trusted_type_compliant_parser_options(JSObject* global, ParserOptionsInput const*, bool throw_if_missing, FlatPtr sink, bool options_from_author, TrustedHTMLParserOptions** options, FlatPtr* message, JSValue* exception);
+u8 web_rust_trusted_types_get_trusted_type_compliant_string(u8 expected_type, JSObject* global, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr sink, FlatPtr sink_group, FlatPtr* string, JSValue* exception);
+u8 web_rust_trusted_types_get_trusted_types_compliant_attribute_value(FlatPtr attribute_name, FlatPtr attribute_ns, FlatPtr element_local_name, FlatPtr element_namespace, JSObject* global, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr* string, JSValue* exception);
+bool web_rust_trusted_types_process_value_with_a_default_policy(u8 trusted_type_name, HTML::EnvironmentSettingsObject& global_settings_object, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr sink, void** result, JSValue* exception);
 }
 
 template<typename Options>
 WebIDL::ExceptionOr<CompliantParserOptions<Options>> get_trusted_type_compliant_parser_options(JS::Object& global, CompliantParserOptions<Options> const& input, ThrowIfCallbackMissing throw_if_missing, InjectionSink sink, OptionsFromAuthor options_from_author)
 {
     // NB: Steps 1 to 3, so that pages that don't require Trusted Types never call into Rust.
-    if (input.template has<GC::Ref<TrustedHTMLParserOptions>>() || !does_sink_require_trusted_types(global, Script.view(), IncludeReportOnlyPolicies::Yes))
+    if (input.template has<GC::Ref<TrustedHTMLParserOptions>>() || !does_sink_require_trusted_types(HTML::relevant_settings_object(global), Script.view(), IncludeReportOnlyPolicies::Yes))
         return input;
     auto const& dictionary = input.template get<Options>();
 
@@ -84,7 +58,7 @@ WebIDL::ExceptionOr<CompliantParserOptions<Options>> get_trusted_type_compliant_
     JSValue exception {};
     auto result = CompliantParserOptionsResult::Input;
     auto get_compliant_parser_options = [&](ParserOptionsInput const& input_abi) {
-        result = web_rust_trusted_types_get_trusted_type_compliant_parser_options(JS::HostABI::vm_to_abi(global.vm()), JS::HostABI::object_to_abi(&global), &input_abi, throw_if_missing == ThrowIfCallbackMissing::Yes, to_string(sink).into_raw(), options_from_author == OptionsFromAuthor::Yes, &options, &message, &exception);
+        result = web_rust_trusted_types_get_trusted_type_compliant_parser_options(JS::HostABI::object_to_abi(&global), &input_abi, throw_if_missing == ThrowIfCallbackMissing::Yes, to_string(sink).into_raw(), options_from_author == OptionsFromAuthor::Yes, &options, &message, &exception);
     };
     bool run_scripts = false;
     if constexpr (requires { dictionary.run_scripts; })
@@ -185,12 +159,12 @@ static WebIDL::ExceptionOr<Utf16String> result_from_abi(u8 result, FlatPtr strin
 }
 
 // https://w3c.github.io/trusted-types/dist/spec/#process-value-with-a-default-policy-algorithm
-WebIDL::ExceptionOr<Optional<TrustedType>> process_value_with_a_default_policy(TrustedTypeName trusted_type_name, JS::Object& global, Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> input, InjectionSink sink)
+WebIDL::ExceptionOr<Optional<TrustedType>> process_value_with_a_default_policy(TrustedTypeName trusted_type_name, HTML::EnvironmentSettingsObject& global_settings_object, Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> input, InjectionSink sink)
 {
     auto input_abi = input_to_abi(input);
     void* result = nullptr;
     JSValue exception {};
-    if (web_rust_trusted_types_process_value_with_a_default_policy(JS::HostABI::vm_to_abi(global.vm()), to_underlying(trusted_type_name), JS::HostABI::object_to_abi(&global), input_abi.kind, input_abi.cell, input_abi.string, to_string(sink).into_raw(), &result, &exception))
+    if (web_rust_trusted_types_process_value_with_a_default_policy(to_underlying(trusted_type_name), global_settings_object, input_abi.kind, input_abi.cell, input_abi.string, to_string(sink).into_raw(), &result, &exception))
         return JS::throw_completion(JS::HostABI::value_from_abi(exception));
     if (!result)
         return Optional<TrustedType> {};
@@ -214,14 +188,21 @@ WebIDL::ExceptionOr<Utf16String> get_trusted_type_compliant_string(TrustedTypeNa
         [&](GC::Ref<TrustedScript> const&) { return expected_type == TrustedTypeName::TrustedScript; },
         [&](GC::Ref<TrustedScriptURL> const&) { return expected_type == TrustedTypeName::TrustedScriptURL; },
         [](Utf16String const&) { return false; });
-    if (input_is_expected_type || !does_sink_require_trusted_types(global, sink_group, IncludeReportOnlyPolicies::Yes))
+    if (input_is_expected_type || !does_sink_require_trusted_types(HTML::relevant_settings_object(global), sink_group, IncludeReportOnlyPolicies::Yes))
         return stringified(input);
 
     auto input_abi = input_to_abi(input);
     FlatPtr string = 0;
     JSValue exception {};
-    auto result = web_rust_trusted_types_get_trusted_type_compliant_string(JS::HostABI::vm_to_abi(global.vm()), to_underlying(expected_type), JS::HostABI::object_to_abi(&global), input_abi.kind, input_abi.cell, input_abi.string, to_string(sink).into_raw(), Utf16String::from_utf16(sink_group).into_raw(), &string, &exception);
+    auto result = web_rust_trusted_types_get_trusted_type_compliant_string(to_underlying(expected_type), JS::HostABI::object_to_abi(&global), input_abi.kind, input_abi.cell, input_abi.string, to_string(sink).into_raw(), Utf16String::from_utf16(sink_group).into_raw(), &string, &exception);
     return result_from_abi(result, string, exception);
+}
+
+// NB: Unless 'script' requires Trusted Types, every step of get_trusted_types_compliant_attribute_value() returns
+//     stringified newValue.
+static bool attribute_values_require_trusted_types(DOM::Element const& element)
+{
+    return does_sink_require_trusted_types(HTML::relevant_settings_object(element.document()), Script.view(), IncludeReportOnlyPolicies::Yes);
 }
 
 // https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation
@@ -230,15 +211,13 @@ WebIDL::ExceptionOr<Utf16String> get_trusted_types_compliant_attribute_value(Utf
     auto& global = HTML::relevant_global_object(element.document());
 
     // NB: Unless 'script' requires Trusted Types, every step returns stringified newValue.
-    if (!does_sink_require_trusted_types(global, Script.view(), IncludeReportOnlyPolicies::Yes))
+    if (!attribute_values_require_trusted_types(element))
         return stringified(new_value);
 
     auto input_abi = input_to_abi(new_value);
     FlatPtr string = 0;
     JSValue exception {};
-    auto result = web_rust_trusted_types_get_trusted_types_compliant_attribute_value(
-        JS::HostABI::vm_to_abi(global.vm()),
-        attribute_name.to_utf16_string().into_raw(),
+    auto result = web_rust_trusted_types_get_trusted_types_compliant_attribute_value(attribute_name.to_utf16_string().into_raw(),
         attribute_ns.has_value() ? attribute_ns->to_utf16_string().into_raw() : 0,
         element.local_name().to_utf16_string().into_raw(),
         element.namespace_uri().has_value() ? element.namespace_uri()->to_utf16_string().into_raw() : 0,

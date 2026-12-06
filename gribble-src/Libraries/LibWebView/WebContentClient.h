@@ -10,7 +10,6 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullRawPtr.h>
-#include <AK/NumericLimits.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
 #include <AK/SourceLocation.h>
@@ -20,6 +19,7 @@
 #include <AK/WeakPtr.h>
 #include <LibAudio/Audibility.h>
 #include <LibAudio/PlaybackGroupId.h>
+#include <LibCamera/DeviceInfo.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
 #include <LibGfx/Point.h>
@@ -40,21 +40,21 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
-#include <LibWebCommon/HTML/FormStructureObservation.h>
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/MuteState.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
 #include <LibWebCommon/HTML/SameDocumentNavigationEntry.h>
+#include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
-#include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/HTML/WebViewHints.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
+#include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
 #include <LibWebCommon/Page/EventResult.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
@@ -66,9 +66,11 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ChildIdentity.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/WebContentPage.h>
+#include <LibWebView/WebDriverBiDiNetworkEvents.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentServerEndpoint.h>
 
@@ -76,204 +78,11 @@ namespace WebView {
 
 class ViewImplementation;
 
-struct HibernationPrepareReply {
-    bool captured { false };
-    Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state;
-    Web::HTML::FormStructureObservation::ActivityPageReply activity;
-    Web::HTML::FormStructureObservation::FormStatePageReply form_state;
-};
-
-enum class ContentBlockerSnapshotAcknowledgement {
-    Stale,
-    Applied,
-    Superseded,
-    Failed,
-};
-
-enum class ContentBlockerSnapshotSyncState {
-    Current,
-    Updating,
-    Degraded,
-};
-
-enum class ContentBlockerProceduralCosmeticStatus {
-    Unknown,
-    Updating,
-    Available,
-    Unavailable,
-};
-
-class ContentBlockerSnapshotTracker {
-public:
-    struct Snapshot {
-        u64 request_id { 0 };
-        u64 policy_revision { 0 };
-        bool debug_attribution { false };
-        u8 active_tag_mask { 0 };
-    };
-
-    using Acknowledgement = ContentBlockerSnapshotAcknowledgement;
-    using SyncState = ContentBlockerSnapshotSyncState;
-    static constexpr u8 maximum_retries = 3;
-
-    Optional<Snapshot> begin(u64 policy_revision, bool debug_attribution, u8 active_tag_mask, bool force)
-    {
-        bool desired_changed = !m_desired.has_value()
-            || m_desired->policy_revision != policy_revision
-            || m_desired->debug_attribution != debug_attribution
-            || m_desired->active_tag_mask != active_tag_mask;
-        if (desired_changed) {
-            m_desired = Snapshot { .policy_revision = policy_revision, .debug_attribution = debug_attribution, .active_tag_mask = active_tag_mask };
-            m_retry_count = 0;
-        }
-
-        // Keep only one snapshot in flight. Later settings replace the desired tuple
-        // and are sent with the latest retained buffers after this reply arrives.
-        if (m_pending.has_value())
-            return {};
-        if (!force && m_applied.has_value()
-            && m_applied->policy_revision == policy_revision
-            && m_applied->debug_attribution == debug_attribution
-            && m_applied->active_tag_mask == active_tag_mask)
-            return {};
-        if (m_next_request_id == NumericLimits<u64>::max())
-            return {};
-
-        Snapshot snapshot {
-            .request_id = ++m_next_request_id,
-            .policy_revision = policy_revision,
-            .debug_attribution = debug_attribution,
-            .active_tag_mask = active_tag_mask,
-        };
-        m_pending = snapshot;
-        return snapshot;
-    }
-
-    Optional<Snapshot> begin(u64 policy_revision, bool debug_attribution, bool force)
-    {
-        return begin(policy_revision, debug_attribution, 0, force);
-    }
-
-    Acknowledgement acknowledge(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask)
-    {
-        if (!m_pending.has_value()
-            || m_pending->request_id != request_id
-            || m_pending->policy_revision != requested_revision)
-            return Acknowledgement::Stale;
-
-        auto completed = *m_pending;
-        m_pending.clear();
-        m_applied = Snapshot { .policy_revision = applied_revision, .debug_attribution = applied_debug_attribution, .active_tag_mask = applied_tag_mask };
-        m_applied_engine_generation = engine_generation;
-        if (accepted && applied_revision == completed.policy_revision)
-            m_applied_procedural_snapshot = ProceduralSnapshot { .policy_revision = applied_revision, .incomplete = applied_procedural_snapshot_incomplete };
-
-        if (m_desired.has_value()
-            && (m_desired->policy_revision != completed.policy_revision
-                || m_desired->debug_attribution != completed.debug_attribution
-                || m_desired->active_tag_mask != completed.active_tag_mask))
-            return Acknowledgement::Superseded;
-
-        if (accepted && applied_revision == completed.policy_revision && applied_debug_attribution == completed.debug_attribution && applied_tag_mask == completed.active_tag_mask) {
-            m_retry_count = 0;
-            return Acknowledgement::Applied;
-        }
-        return Acknowledgement::Failed;
-    }
-
-    Acknowledgement acknowledge(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation)
-    {
-        return acknowledge(request_id, requested_revision, accepted, applied_revision, applied_debug_attribution, applied_procedural_snapshot_incomplete, engine_generation, 0);
-    }
-
-    bool expire(u64 request_id)
-    {
-        if (!m_pending.has_value() || m_pending->request_id != request_id)
-            return false;
-        m_pending.clear();
-        return true;
-    }
-
-    bool reserve_retry()
-    {
-        if (m_retry_count >= maximum_retries)
-            return false;
-        ++m_retry_count;
-        return true;
-    }
-
-    bool desired_matches(u64 policy_revision, bool debug_attribution, u8 active_tag_mask) const
-    {
-        return m_desired.has_value()
-            && m_desired->policy_revision == policy_revision
-            && m_desired->debug_attribution == debug_attribution
-            && m_desired->active_tag_mask == active_tag_mask;
-    }
-
-    bool has_pending_request() const { return m_pending.has_value(); }
-    Optional<Snapshot> const& pending_request() const { return m_pending; }
-    Optional<Snapshot> const& applied_snapshot() const { return m_applied; }
-    u64 applied_engine_generation() const { return m_applied_engine_generation; }
-    u8 retry_count() const { return m_retry_count; }
-
-    ContentBlockerProceduralCosmeticStatus procedural_cosmetic_status(u64 policy_revision) const
-    {
-        if (m_applied_procedural_snapshot.has_value() && m_applied_procedural_snapshot->policy_revision == policy_revision)
-            return m_applied_procedural_snapshot->incomplete ? ContentBlockerProceduralCosmeticStatus::Unavailable : ContentBlockerProceduralCosmeticStatus::Available;
-        if ((m_pending.has_value() && m_pending->policy_revision == policy_revision)
-            || (m_desired.has_value() && m_desired->policy_revision == policy_revision && m_retry_count < maximum_retries))
-            return ContentBlockerProceduralCosmeticStatus::Updating;
-        return ContentBlockerProceduralCosmeticStatus::Unknown;
-    }
-
-    SyncState sync_state(u64 policy_revision, bool debug_attribution, u8 active_tag_mask) const
-    {
-        if (m_pending.has_value())
-            return SyncState::Updating;
-        if (m_retry_count >= maximum_retries)
-            return SyncState::Degraded;
-        if (m_applied.has_value()
-            && m_applied->policy_revision == policy_revision
-            && m_applied->debug_attribution == debug_attribution
-            && m_applied->active_tag_mask == active_tag_mask)
-            return SyncState::Current;
-        return SyncState::Updating;
-    }
-
-    SyncState sync_state(u64 policy_revision, bool debug_attribution) const
-    {
-        return sync_state(policy_revision, debug_attribution, 0);
-    }
-
-    void reset()
-    {
-        m_pending.clear();
-        m_desired.clear();
-        m_applied.clear();
-        m_applied_procedural_snapshot.clear();
-        m_applied_engine_generation = 0;
-        m_retry_count = 0;
-    }
-
-private:
-    struct ProceduralSnapshot {
-        u64 policy_revision { 0 };
-        bool incomplete { false };
-    };
-
-    u64 m_next_request_id { 0 };
-    Optional<Snapshot> m_desired;
-    Optional<Snapshot> m_pending;
-    Optional<Snapshot> m_applied;
-    Optional<ProceduralSnapshot> m_applied_procedural_snapshot;
-    u64 m_applied_engine_generation { 0 };
-    u8 m_retry_count { 0 };
-};
-
 class WEBVIEW_API WebContentClient final
     : public IPC::ConnectionToServer<WebContentClientEndpoint, WebContentServerEndpoint, WebContentClientPageRoutingStub>
     , public WebContentClientEndpoint
-    , public StorageAreaListener {
+    , public StorageAreaListener
+    , public IndexedDBClientOwner {
     C_OBJECT_ABSTRACT(WebContentClient);
 
     friend class WebContentTestClient;
@@ -285,39 +94,18 @@ public:
     static size_t client_count() { return clients().size(); }
     static Optional<WebContentClient&> client_for_compositor_context_id(Web::CompositorContextId);
 
+    virtual Messages::WebContentClient::DidRequestFileSystemOperationResponse did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request) override;
     virtual Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) override;
     virtual void did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) override;
     virtual void close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) override;
     virtual Messages::WebContentClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;
-    virtual Messages::WebContentClient::DidRequestBrowserNavigationResponse did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint) override;
 
     WebContentClient(NonnullOwnPtr<IPC::Transport>, BrowsingSession&, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
     ~WebContentClient();
 
     IsPrivate is_private() const { return m_is_private; }
     BrowsingSession& session() const { return *m_session; }
-    u64 connection_incarnation() const { return m_connection_incarnation; }
-    ErrorOr<void> request_storage_write_drain(u64 operation_nonce);
-    ErrorOr<void> prepare_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
-        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity,
-        Function<void(HibernationPrepareReply)>, Function<void()> on_resumed);
-    // Call only after the exact child is terminal or the coordinator has completed the abort/resume handshake.
-    // This drops callbacks; it is not evidence that a renderer stopped, resumed, or was released.
-    void retire_hibernation_prepare(u64 operation_nonce);
-    // The coordinator may call this only after ProcessManager proves the exact child reached AbortResumed.
-    // The previous nonce remains a replay floor; the next prepare must use a greater nonce.
-    ErrorOr<void> rearm_hibernation_prepare_after_abort(u64 operation_nonce);
-    Function<void(WebContentClient&, u64 operation_nonce)> on_storage_write_drain_acknowledged;
-    bool has_enabled_content_blocking_log();
-    Optional<ContentBlockerSnapshotTracker::Snapshot> begin_content_blocker_snapshot(u64 policy_revision, bool debug_attribution, u8 active_tag_mask, bool force);
-    ContentBlockerSnapshotTracker::Acknowledgement acknowledge_content_blocker_snapshot(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask);
-    bool expire_content_blocker_snapshot(u64 request_id);
-    bool reserve_content_blocker_snapshot_retry() { return m_content_blocker_snapshot_tracker.reserve_retry(); }
-    ContentBlockerSnapshotTracker const& content_blocker_snapshot_tracker() const { return m_content_blocker_snapshot_tracker; }
-    void schedule_content_blocker_snapshot_retry();
-    void cancel_content_blocker_snapshot_retry();
-    void cancel_content_blocker_snapshot_ack_timeout();
 
     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
     RequestServerSiteBindings const& request_server_site_bindings() const { return m_request_server_site_bindings; }
@@ -327,12 +115,13 @@ public:
     // Null outside test mode: the test endpoint is only connected when the UI process runs tests.
     WebContentTestClient* test_connection() { return m_test_connection; }
 
-    void set_initial_top_level_history_entry(Badge<Application>, Web::HTML::SessionHistoryEntryDescriptor entry, Web::HTML::CrossProcessId document_id)
+    void set_initial_top_level_history_entry(Badge<Application>, Web::HTML::SessionHistoryEntryDescriptor entry, Web::HTML::CrossProcessId document_id, Web::HTML::EnvironmentId environment_id)
     {
         m_initial_top_level_history_entry = move(entry);
         m_initial_top_level_document_id = document_id;
+        m_initial_top_level_environment_id = move(environment_id);
     }
-    WebContentPage& open_initial_page_for_new_top_level_traversable(Optional<NonnullOwnPtr<StorageJar>> initial_session_storage = {});
+    WebContentPage& open_initial_page_for_new_top_level_traversable();
     WebContentPage& open_page_for_new_top_level_traversable(Web::PageId, CanonicalTraversable&);
     void discard_page_of_undisplayed_top_level_traversable(Web::PageId);
     void close_page_of_closed_tab(Web::PageId page_id);
@@ -354,6 +143,11 @@ public:
     HTTPCookieAccess http_cookie_access_for(URL::URL const&) const;
     static bool renderers_may_synthesize_input_for_testing();
     bool may_read_local_files() const;
+
+    // The site compatibility data a test gave the process, which the navigations the UI process fetches for its pages
+    // read too.
+    RefPtr<Web::SharedSiteCompatibilityData const> const& site_compatibility_data_for_testing() const { return m_site_compatibility_data_for_testing; }
+    void set_site_compatibility_data_for_testing(NonnullRefPtr<Web::SharedSiteCompatibilityData const> data) { m_site_compatibility_data_for_testing = move(data); }
     // Documents with no site, such as those of an opaque origin, come with whatever made them, so they do not count.
     void did_host_document_of_site(Utf16String site);
 
@@ -400,7 +194,7 @@ public:
     Vector<u64> performance_owners() const;
     Optional<u64> exclusive_performance_owner() const;
 
-    void did_lose_process(bool expected_hibernation_release = false);
+    void did_lose_process();
     void did_save_crash_report(ByteString const& report_name);
     ErrorOr<void> reconnect_to_compositor_process(Badge<Application>);
     ErrorOr<void> recreate_compositor_contexts(Badge<Application>);
@@ -415,6 +209,17 @@ public:
     void add_permission_origin(URL::Origin const&);
     // The permission follows the origins the process's open pages show, so it goes with a navigation away.
     void update_audio_capture_permission();
+    // The same for the camera, whose permission is another: the process's CameraServer hears of it.
+    ErrorOr<void> grant_camera_capture_to_file(URL::URL const&);
+    void update_camera_capture_permission();
+    // The cameras by name, the default one marked, if the process has looked for cameras; none otherwise.
+    Vector<Camera::DeviceInfo> camera_devices() const;
+    // The camera the user chose, which every process's pages get from here on when they name none. It lasts as long as
+    // the browser runs.
+    // FIXME: Keep it with the settings, and offer the choice there too.
+    static void set_preferred_camera(ByteString device_id);
+    // Both, for a change that says nothing of which.
+    void update_capture_permissions();
     u64 audio_capture_decision_count() const { return m_audio_capture_decision_count; }
     u64 audio_capture_refusal_count() const { return m_audio_capture_refusal_count; }
     // Stands in for the AudioServer reporting a capture stream with the given label, which the renderer chooses.
@@ -454,49 +259,49 @@ private:
     virtual Messages::WebContentClient::DidRequestPermissionSnapshotResponse did_request_permission_snapshot(Web::PageId, URL::Origin top_level_origin) override;
     virtual Messages::WebContentClient::DidRequestNamedCookieResponse did_request_named_cookie(URL::URL, String) override;
     virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
+    virtual Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvailableResponse did_request_is_user_verifying_platform_authenticator_available(Web::PageId) override;
+    virtual Messages::WebContentClient::DidRequestVirtualAuthenticatorCommandForTestingResponse did_request_virtual_authenticator_command_for_testing(Web::PageId, String command, String parameters) override;
     virtual Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Web::PageId page_id, Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::Source) override;
     virtual void did_close_browsing_context(Web::PageId page_id) override;
+    virtual Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
     virtual Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
     virtual Messages::WebContentClient::ConnectToStorageAreaResponse connect_to_storage_area(Web::PageId page_id, Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentId environment_id) override;
     virtual void disconnect_from_storage_area(Web::StorageAPI::StorageAreaId) override;
     virtual void set_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, Utf16String value, String url) override;
     virtual void remove_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, String url) override;
     virtual void clear_storage_area(Web::StorageAPI::StorageAreaId, String url) override;
-    virtual void did_drain_storage_writes(u64 operation_nonce) override;
-    virtual void did_prepare_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
-        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity,
-        bool captured, Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state,
-        Optional<Web::HTML::FormStructureObservation::ActivityPageReply> activity, Optional<Web::HTML::FormStructureObservation::FormStatePageReply> form_state) override;
-    virtual void did_resume_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
-        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) override;
+    virtual Messages::WebContentClient::ConnectToIndexedDbResponse connect_to_indexed_db(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
+    virtual void indexed_db_request(u64 client_id, ByteBuffer request) override;
+    virtual void disconnect_from_indexed_db(u64 client_id) override;
+    virtual Messages::WebContentClient::IndexedDbInspectResponse indexed_db_inspect(u64 client_id, ByteBuffer inspection) override;
+    virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
 
     // StorageAreaListener: what the registry tells this process about the areas it mirrors.
     virtual void storage_area_changed(Web::StorageAPI::StorageAreaId, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url) override;
     virtual void storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId) override;
     virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
     virtual void storage_area_reset(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
-    virtual Messages::WebContentClient::DidStartDownloadWithoutRequestResponse did_start_download_without_request(Web::PageId page_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size) override;
-    virtual Messages::WebContentClient::DidStartDownloadResponse did_start_download(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data, JsonValue network_response) override;
     virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
-    virtual Messages::WebContentClient::DidRequestIdentityResponse did_request_identity(Web::PageId page_id, URL::URL top_level_url) override;
     virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
-    virtual void did_validate_content_blockers(u64 request_id, bool accepted, String error) override;
-    virtual void did_set_content_blockers(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask, String error) override;
-    virtual Messages::WebContentClient::DidIsKnownHstsHostResponse did_is_known_hsts_host(String) override;
     virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
-    virtual Messages::WebContentClient::RequestMediaServerConnectionResponse request_media_server_connection() override;
+    virtual void request_media_server_connection() override;
     virtual Messages::WebContentClient::RequestAudioServerConnectionResponse request_audio_server_connection() override;
+    virtual Messages::WebContentClient::RequestCameraServerConnectionResponse request_camera_server_connection() override;
     virtual Messages::WebContentClient::RequestWebrtcClientConnectionResponse request_webrtc_client_connection() override;
     virtual Messages::WebContentClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
     virtual void did_release_image_decoder() override;
     virtual void request_video_presentation_channel() override;
     virtual void gamepad_play_effect(Web::Gamepad::GamepadHandle handle, Web::Gamepad::GamepadEffect effect) override;
     virtual void gamepad_stop_effects(Web::Gamepad::GamepadHandle handle) override;
+    virtual void did_observe_webdriver_bidi_network_activity(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request, Web::Fetch::Engine::Event::FetchNetworkActivity, double end_time) override;
+    virtual void did_stop_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request_id, Optional<Web::Fetch::Engine::Event::ObservedRequest>, bool request_is_done, String error_text, double end_time) override;
+    virtual void did_forget_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken) override;
+    virtual void did_forget_webdriver_bidi_network_request(u64 request) override;
+    virtual void did_answer_webdriver_bidi_network_interception(u64 answer_id, bool was_taken) override;
 
     void remember_compositor_context(Web::CompositorContextId, Optional<Web::PageId> page_id);
-    void fail_renderer_owned_downloads();
 
     RefPtr<WebContentTestClient> m_test_connection;
 
@@ -505,6 +310,7 @@ private:
     RequestServerSiteBindings m_request_server_site_bindings;
     bool m_requested_close { false };
     bool m_rejected_ipc { false };
+    RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
     bool m_exceeded_memory_limit { false };
     // The site of the documents this process hosts, if it has only hosted those of one.
     Optional<Utf16String> m_site_of_hosted_documents;
@@ -527,29 +333,30 @@ private:
     // because messages the connection sent while it had the page can arrive after the page is gone.
     HashMap<Web::PageId, NonnullRefPtr<WebContentPage>> m_pages;
     HashMap<Web::CompositorContextId, Optional<Web::PageId>> m_compositor_contexts;
+
+    // The fetches of this process whose network activity WebDriver BiDi observes, by their controller's serial.
+    struct WebDriverBiDiObservedFetch {
+        NonnullRefPtr<BiDiObservedFetch> fetch;
+        Web::HTML::CrossProcessId navigable_id;
+    };
+    bool reports_webdriver_bidi_network_navigable(Web::Fetch::Infrastructure::FetchControllerToken, Web::HTML::CrossProcessId) const;
+    bool hosts_or_populates_navigable(Web::HTML::CrossProcessId) const;
+    void forget_webdriver_bidi_observed_fetches();
+    void resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken, Web::Fetch::Engine::ContinuationId, Web::Fetch::Engine::NetworkDecision, Function<void(bool was_taken)> on_answered);
+    void share_webdriver_bidi_network_request(Optional<u64> request, BiDiObservedFetch const&);
+    WebDriverBiDiObservedFetch& ensure_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request, Web::HTML::CrossProcessId navigable_id);
+    HashMap<u64, WebDriverBiDiObservedFetch> m_webdriver_bidi_observed_fetches;
+    // The WebDriver BiDi state of the requests this process names, which their fetches share while the request lives.
+    HashMap<u64, NonnullRefPtr<BiDiNetworkRequest>> m_webdriver_bidi_network_requests;
+    // The answers to network interceptions this process has yet to acknowledge.
+    HashMap<u64, Function<void(bool was_taken)>> m_unacknowledged_webdriver_bidi_network_interception_answers;
+    u64 m_next_webdriver_bidi_network_interception_answer_id { 1 };
     Optional<i32> m_compositor_connection_id;
     Optional<Web::PageId> m_unassigned_initial_page_id;
-    u64 m_connection_incarnation { 0 };
-    struct PendingHibernationPrepare {
-        Web::PageId page_id;
-        i64 session_window_id { 0 };
-        i64 session_tab_id { 0 };
-        u64 host_generation { 0 };
-        u64 operation_nonce { 0 };
-        Web::HTML::CrossProcessId traversable_id;
-        Web::HTML::CrossProcessId document_id;
-        Web::HTML::SessionHistoryEntryIdentity entry_identity;
-        bool prepare_reply_received { false };
-        Function<void(HibernationPrepareReply)> on_prepared;
-        Function<void()> on_resumed;
-    };
-    Optional<PendingHibernationPrepare> m_pending_hibernation_prepare;
-    bool m_hibernation_prepare_attempted { false };
-    u64 m_last_hibernation_prepare_nonce { 0 };
-    u64 m_last_hibernation_resume_ack_nonce { 0 };
     Web::HTML::CrossProcessId m_root_navigable_id;
     Optional<Web::HTML::SessionHistoryEntryDescriptor> m_initial_top_level_history_entry;
     Web::HTML::CrossProcessId m_initial_top_level_document_id;
+    Optional<Web::HTML::EnvironmentId> m_initial_top_level_environment_id;
 
     ChildIdentity m_child_identity;
 
@@ -563,10 +370,21 @@ private:
     bool audio_capture_permitted() const { return page_permitting_audio_capture(); }
     WebContentPage* page_permitting_audio_capture() const;
     bool page_permits_audio_capture(WebContentPage const&) const;
-    bool page_may_capture_audio(WebContentPage const&) const;
     void decide_audio_capture_request(u64 request_id, Audio::PlaybackGroupId);
     void send_audio_capture_decision(u64 request_id, bool allowed);
     void update_audio_capture_indicators();
+    // Whether the tab the page is part of has the permission, by the site's decision or, for a file, by its own grant.
+    bool page_may_capture(WebContentPage const&, Web::Permissions::PermissionName, HashTable<String> const& file_grants) const;
+    // Whether the page's documents may use what the tab was granted, too.
+    bool page_permits_capture(WebContentPage const&, Web::Permissions::PermissionName, Web::PermissionsPolicy::PolicyControlledFeature, HashTable<String> const& file_grants) const;
+
+    ErrorOr<IPC::TransportHandle> connect_camera_server_client();
+    ErrorOr<void> ensure_camera_server_controller();
+    ErrorOr<void> tell_camera_server_of_capture_permission();
+    bool page_permits_camera_capture(WebContentPage const&) const;
+    WebContentPage* page_permitting_camera_capture() const;
+    void decide_camera_capture_request(u64 request_id, u64 page_label);
+    void update_camera_capture_indicators();
 
     // The controller connections to the MediaServer and AudioServer spawned for this process, from its first media use
     // until it exits. The AudioServer mixes for this process alone, so a compromised one hears only its own site.
@@ -588,10 +406,14 @@ private:
         [this](Audio::PlaybackGroupId group, Audio::Audibility audibility) { did_change_audio_playback_audibility(group, audibility); },
         [this] { update_audio_capture_indicators(); },
     };
+    // The CameraServer spawned for this process, from the first time it looks for a camera until it exits; it is told
+    // what the AudioServer is of the microphone, and rules on nothing itself either.
+    RefPtr<CameraServerControlClient> m_camera_server_client;
+    HashTable<String> m_camera_capture_grants;
+    bool m_camera_capture_permitted { false };
+    // The labels the CameraServer holds capture streams for, which the renderer chose.
+    HashTable<u64> m_camera_capturing_labels;
     RefPtr<Core::Timer> m_detached_page_close_timer;
-    ContentBlockerSnapshotTracker m_content_blocker_snapshot_tracker;
-    RefPtr<Core::Timer> m_content_blocker_snapshot_retry_timer;
-    RefPtr<Core::Timer> m_content_blocker_snapshot_ack_timer;
 
     bool all_tabs_are_hidden() const;
     void release_memory_of_hidden_tabs();

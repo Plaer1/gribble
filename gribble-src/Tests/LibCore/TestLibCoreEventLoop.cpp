@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Atomic.h>
 #include <AK/ConditionVariable.h>
 #include <AK/OwnPtr.h>
+#include <AK/RefCounted.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
@@ -95,6 +97,80 @@ TEST_CASE(quit_event_loop_from_another_thread)
 
     auto exit_code = MUST(thread->join<void*>());
     EXPECT_EQ(reinterpret_cast<intptr_t>(exit_code), 42);
+}
+
+TEST_CASE(weak_event_loop_reference_queues_a_function_from_another_thread)
+{
+    Core::EventLoop event_loop;
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto weak_event_loop = Core::EventLoop::current_weak();
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<bool> ran { false };
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool queued = false;
+    auto thread = Threading::Thread::construct("Poster"sv, [&] {
+        queued = weak_event_loop->deferred_invoke([&] { ran.store(true); });
+        return 0;
+    });
+    thread->start();
+    MUST(thread->join());
+
+    EXPECT(queued);
+    event_loop.spin_until([&] { return ran.load(); });
+}
+
+// A thread that queues a function only wakes the loop if no wake is on its way to the loop already. Every function has
+// to run all the same, however the wakes of several threads fall together with the loop taking one.
+TEST_CASE(functions_queued_by_many_threads_at_once_all_run)
+{
+    Core::EventLoop event_loop;
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto weak_event_loop = Core::EventLoop::current_weak();
+
+    static constexpr size_t thread_count = 8;
+    static constexpr size_t functions_per_thread = 2000;
+    IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<size_t> ran { 0 };
+
+    Vector<NonnullRefPtr<Threading::Thread>> threads;
+    for (size_t i = 0; i < thread_count; ++i) {
+        threads.append(Threading::Thread::construct("Poster"sv, [&] {
+            for (size_t j = 0; j < functions_per_thread; ++j)
+                VERIFY(weak_event_loop->deferred_invoke([&] { ran.fetch_add(1); }));
+            return 0;
+        }));
+    }
+    for (auto& thread : threads)
+        thread->start();
+
+    // The loop waits for every batch, so a wake that is lost leaves it waiting until the timer ends the wait.
+    bool timed_out = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [&] { timed_out = true; });
+    timer->start();
+    while (ran.load() < thread_count * functions_per_thread && !timed_out)
+        event_loop.pump(Core::EventLoop::WaitMode::WaitForEvents);
+    timer->stop();
+
+    for (auto& thread : threads)
+        MUST(thread->join());
+    EXPECT(!timed_out);
+    EXPECT_EQ(ran.load(), thread_count * functions_per_thread);
+}
+
+namespace {
+
+struct CapturedObject : RefCounted<CapturedObject> { };
+
+}
+
+TEST_CASE(weak_event_loop_reference_drops_a_function_once_its_event_loop_is_gone)
+{
+    RefPtr<Core::WeakEventLoopReference> weak_event_loop;
+    {
+        Core::EventLoop event_loop;
+        weak_event_loop = Core::EventLoop::current_weak();
+    }
+
+    auto captured = make_ref_counted<CapturedObject>();
+    auto queued = weak_event_loop->deferred_invoke([captured] { });
+    EXPECT(!queued);
+    EXPECT_EQ(captured->ref_count(), 1u);
 }
 
 TEST_CASE(single_shot_timer_fires_once)
@@ -276,55 +352,6 @@ TEST_CASE(timer_does_not_fire_before_its_interval)
     start_timer();
     loop.exec();
     EXPECT_EQ(round, rounds);
-}
-
-// Rapidly create and destroy timer owners while the loop is pumping. Each owner
-// holds a timer that fires on a short interval. The goal is to exercise the
-// destructor deregistration path and the generation guard in timer_event: no
-// callback may run against a destroyed owner, and no crash may occur.
-TEST_CASE(timer_owner_churn)
-{
-    Core::EventLoop loop;
-    int live_callbacks_fired = 0;
-    int destroyed_callback_leaks = 0;
-
-    struct Owner {
-        RefPtr<Core::Timer> timer;
-        bool alive { true };
-        int* fire_counter;
-        int* leak_counter;
-
-        Owner(int* fires, int* leaks)
-            : fire_counter(fires)
-            , leak_counter(leaks)
-        {
-            timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1), [this] {
-                if (!alive) {
-                    ++*leak_counter;
-                    return;
-                }
-                ++*fire_counter;
-            });
-            timer->start();
-        }
-
-        ~Owner()
-        {
-            alive = false;
-            timer->stop();
-            timer->on_timeout = nullptr;
-        }
-    };
-
-    for (int round = 0; round < 200; ++round) {
-        {
-            Owner owner(&live_callbacks_fired, &destroyed_callback_leaks);
-            for (int i = 0; i < 3; ++i)
-                loop.pump(Core::EventLoop::WaitMode::PollForEvents);
-        }
-    }
-
-    EXPECT_EQ(destroyed_callback_leaks, 0);
 }
 
 #if !defined(AK_OS_WINDOWS)

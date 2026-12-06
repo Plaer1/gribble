@@ -7,6 +7,7 @@
 #include <AK/Enumerate.h>
 #include <AK/NumericLimits.h>
 #include <LibCore/EventLoop.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/DeclarativeEnvironment.h>
 #include <LibJS/Runtime/FunctionEnvironment.h>
@@ -185,7 +186,7 @@ ErrorOr<void> DevToolsDebugger::remove_breakpoint(PageClient& page, WebView::Deb
 
 WebView::DebuggerValue DevToolsDebugger::serialize_value(JS::Value value)
 {
-    return m_paused_object_table.serialize_value(value);
+    return m_paused_object_table.serialize_value(JS::HostABI::value_to_abi(value));
 }
 
 Vector<WebView::DebuggerEnvironment> DevToolsDebugger::environments_for_frame(PageClient& page, u64 frame_id)
@@ -201,7 +202,9 @@ Vector<WebView::DebuggerEnvironment> DevToolsDebugger::environments_for_frame(Pa
     auto append_declarative_environment = [&](JS::DeclarativeEnvironment& environment, WebView::DebuggerEnvironmentType type, Optional<Utf16String> function_name = {}) {
         Vector<WebView::DebuggerBinding> bindings;
         for (auto const& name : environment.bindings()) {
-            auto value = environment.get_binding_value(Web::Bindings::main_thread_vm(), name, false);
+            // A module environment asserts that only strict code reads its bindings, and how a declarative environment
+            // reads a binding doesn't otherwise depend on strictness.
+            auto value = environment.get_binding_value(Web::Bindings::main_thread_vm(), name, true);
             auto writable = environment.binding_is_mutable_by_name(name);
             WebView::DebuggerValue debugger_value;
             if (!value.is_error())

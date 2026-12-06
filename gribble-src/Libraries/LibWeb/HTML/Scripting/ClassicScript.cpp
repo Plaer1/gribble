@@ -7,17 +7,19 @@
 #include <AK/Debug.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibGC/Heap.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/ScriptCompilation.h>
-#include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::HTML {
+
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
+extern "C" {
+bool web_html_run_a_classic_script(ClassicScript&);
+bool web_html_run_a_classic_script_for_string_result(ClassicScript&, FlatPtr* result);
+JSCompletion web_html_run_a_classic_script_with_lexical_environment_override(ClassicScript&, JS::Environment&);
+}
 
 GC_DEFINE_ALLOCATOR(ClassicScript);
 
@@ -37,28 +39,7 @@ static void register_source(ClassicScript& script, ScriptRegistry::IsInlineSourc
 // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
 GC::Ref<ClassicScript> ClassicScript::create(ByteString filename, Utf16String source, EnvironmentSettingsObject& settings, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
 {
-    return create_with_realm(move(filename), move(source), settings, settings.realm(), move(base_url), source_line_number, muted_errors, is_inline_source);
-}
-
-ErrorOr<GC::Ref<ClassicScript>, String> ClassicScript::create_in_isolated_world(ByteString filename, Utf16View source, EnvironmentSettingsObject& settings, JS::Realm& isolated_realm, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
-{
-    if (&isolated_realm == &settings.realm() || !isolated_realm.host_defined())
-        return "Isolated script realm is invalid"_string;
-
-    auto& host_defined = Bindings::host_defined_of(isolated_realm);
-    if (host_defined.principal_realm.ptr() != &settings.realm()
-        || &Bindings::principal_host_defined_environment_settings_object(isolated_realm) != &settings
-        || host_defined.wrapper_world->is_main_world()
-        || host_defined.wrapper_world->is_detached())
-        return "Isolated script realm does not belong to the supplied principal settings"_string;
-
-    return create_with_realm(move(filename), Utf16String::from_utf16(source), settings, isolated_realm, move(base_url), source_line_number, muted_errors, is_inline_source);
-}
-
-GC::Ref<ClassicScript> ClassicScript::create_with_realm(ByteString filename, Utf16String source, EnvironmentSettingsObject& settings, JS::Realm& realm, URL::URL base_url, size_t source_line_number, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
-{
-    // 1. If muted errors is true, then set baseURL to about:blank.
-
+    // 1. If mutedErrors is true, then set baseURL to about:blank.
     if (muted_errors == MutedErrors::Yes)
         base_url = URL::about_blank();
 
@@ -78,8 +59,7 @@ GC::Ref<ClassicScript> ClassicScript::create_with_realm(ByteString filename, Utf
     script->m_muted_errors = muted_errors;
 
     // 8. Set script's parse error and error to rethrow to null.
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
+    // NB: A new script starts with both set to null.
 
     // FIXME: 9. Record classic script creation time given script and sourceURLForWindowScripts.
 
@@ -88,8 +68,7 @@ GC::Ref<ClassicScript> ClassicScript::create_with_realm(ByteString filename, Utf
     auto parse_timer = Core::ElapsedTimer::start_new();
     auto source_code = JS::SourceCode::create(script->display_filename(), source);
     auto parsed = JS::ParsedProgram::parse(move(source), JS::ProgramType::Script, source_line_number);
-    auto result = JS::create_script(move(parsed), move(source_code), realm, script->filename(), script.ptr());
-
+    auto result = JS::create_script(move(parsed), move(source_code), settings.realm(), script->filename(), script.ptr());
     dbgln_if(HTML_SCRIPT_DEBUG, "ClassicScript: Parsed {} in {}ms", script->filename(), parse_timer.elapsed_milliseconds());
 
     // 11. If result is a list of errors:
@@ -98,7 +77,7 @@ GC::Ref<ClassicScript> ClassicScript::create_with_realm(ByteString filename, Utf
         dbgln_if(HTML_SCRIPT_DEBUG, "ClassicScript: Failed to parse: {}", parse_error.to_utf16_string());
 
         // 1. Set script's parse error and its error to rethrow to result[0].
-        script->set_parse_error(JS::SyntaxError::create(realm, parse_error.to_utf16_string()), parse_error.position);
+        script->set_parse_error(JS::SyntaxError::create(settings.realm(), parse_error.to_utf16_string()), parse_error.position);
         script->set_error_to_rethrow(script->parse_error());
 
         // 2. Return script.
@@ -123,8 +102,6 @@ GC::Ref<ClassicScript> ClassicScript::create_from_pre_parsed(ByteString filename
     auto script = GC::Heap::the().allocate<ClassicScript>(move(base_url), move(filename), settings);
 
     script->m_muted_errors = muted_errors;
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
 
     auto parse_timer = Core::ElapsedTimer::start_new();
     auto result = JS::create_script(move(parsed), move(source_code), realm, script->filename(), script.ptr());
@@ -156,8 +133,6 @@ GC::Ref<ClassicScript> ClassicScript::create_from_pre_compiled(ByteString filena
     auto script = GC::Heap::the().allocate<ClassicScript>(move(base_url), move(filename), settings);
 
     script->m_muted_errors = muted_errors;
-    script->set_parse_error(JS::js_null());
-    script->set_error_to_rethrow(JS::js_null());
 
     auto parse_timer = Core::ElapsedTimer::start_new();
     auto result = JS::create_script(move(compiled), move(source_code), realm, script->filename(), script.ptr());
@@ -180,81 +155,23 @@ GC::Ref<ClassicScript> ClassicScript::create_from_pre_compiled(ByteString filena
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
-JS::Completion ClassicScript::run(RethrowErrors rethrow_errors, GC::Ptr<JS::Environment> lexical_environment_override)
+// NB: The Rust bindings run the script, in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
+bool ClassicScript::run()
 {
-    // 1. Let settings be the settings object of script.
-    auto& settings = this->settings_object();
-    auto& realm = settings.realm();
+    return web_html_run_a_classic_script(*this);
+}
 
-    // 2. Check if we can run script with settings. If this returns "do not run", then return NormalCompletion(empty).
-    if (can_run_script(settings) == RunScriptDecision::DoNotRun)
-        return JS::normal_completion(JS::js_undefined());
+Optional<Utf16String> ClassicScript::run_for_string_result()
+{
+    FlatPtr result = 0;
+    if (!web_html_run_a_classic_script_for_string_result(*this, &result))
+        return {};
+    return Utf16String::adopt_raw(result);
+}
 
-    // FIXME: 3. Record classic script execution start time given script.
-
-    // 4. Prepare to run script given settings.
-    prepare_to_run_script(settings);
-
-    // 5. Let evaluationStatus be null.
-    JS::Completion evaluation_status;
-
-    // 6. If script's error to rethrow is not null, then set evaluationStatus to ThrowCompletion(script's error to rethrow).
-    if (!error_to_rethrow().is_null()) {
-        evaluation_status = JS::throw_completion(error_to_rethrow());
-    }
-    // 7. Otherwise, set evaluationStatus to ScriptEvaluation(script's record).
-    else {
-        auto timer = Core::ElapsedTimer::start_new();
-
-        evaluation_status = vm().run(*m_script_record, lexical_environment_override);
-
-        // FIXME: If ScriptEvaluation does not complete because the user agent has aborted the running script, leave evaluationStatus as null.
-
-        dbgln_if(HTML_SCRIPT_DEBUG, "ClassicScript: Finished running script {}, Duration: {}ms", filename(), timer.elapsed_milliseconds());
-    }
-
-    // 8. If evaluationStatus is an abrupt completion, then:
-    if (evaluation_status.is_abrupt()) {
-        // 1. If rethrow errors is true and script's muted errors is false, then:
-        if (rethrow_errors == RethrowErrors::Yes && m_muted_errors == MutedErrors::No) {
-            // 1. Clean up after running script with settings.
-            clean_up_after_running_script(settings);
-
-            // 2. Rethrow evaluationStatus.[[Value]].
-            return JS::throw_completion(evaluation_status.value());
-        }
-
-        // 2. If rethrow errors is true and script's muted errors is true, then:
-        if (rethrow_errors == RethrowErrors::Yes && m_muted_errors == MutedErrors::Yes) {
-            // 1. Clean up after running script with settings.
-            clean_up_after_running_script(settings);
-
-            // 2. Throw a "NetworkError" DOMException.
-            return throw_completion(realm, WebIDL::NetworkError::create("Script error."_utf16));
-        }
-
-        // 3. Otherwise, rethrow errors is false. Perform the following steps:
-        VERIFY(rethrow_errors == RethrowErrors::No);
-
-        // 1. Report an exception given by evaluationStatus.[[Value]] for script's settings object's global object.
-        report_an_exception(settings.global_object(), evaluation_status.value(), OmitError::No, this);
-
-        // 2. Clean up after running script with settings.
-        clean_up_after_running_script(settings);
-
-        // 3. Return evaluationStatus.
-        return evaluation_status;
-    }
-
-    // 9. Clean up after running script with settings.
-    clean_up_after_running_script(settings);
-
-    // 10. If evaluationStatus is a normal completion, then return evaluationStatus.
-    VERIFY(!evaluation_status.is_abrupt());
-    return evaluation_status;
-
-    // FIXME: 11. If we've reached this point, evaluationStatus was left as null because the script was aborted prematurely during evaluation.
-    //            Return ThrowCompletion(a new "QuotaExceededError" DOMException).
+JS::Completion ClassicScript::run_with_lexical_environment_override(JS::Environment& lexical_environment_override)
+{
+    return JS::HostABI::completion_from_abi<JS::Value>(web_html_run_a_classic_script_with_lexical_environment_override(*this, lexical_environment_override));
 }
 
 ClassicScript::ClassicScript(URL::URL base_url, ByteString filename, EnvironmentSettingsObject& settings)
@@ -273,6 +190,32 @@ void ClassicScript::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_script_record);
+}
+
+// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/promise_rejection_tracking.rs and
+// Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
+extern "C" {
+bool web_html_classic_script_has_muted_errors(ClassicScript& script);
+bool web_html_classic_script_for_running(ClassicScript&, EnvironmentSettingsObject** settings_object, JSValue* error_to_rethrow, void** record, bool* muted_errors);
+}
+
+// Step 2 of https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script, which checks if we can run
+// script with the script's settings object, and what running the script reads of it.
+bool web_html_classic_script_for_running(ClassicScript& script, EnvironmentSettingsObject** settings_object, JSValue* error_to_rethrow, void** record, bool* muted_errors)
+{
+    auto& settings = script.settings_object();
+    if (can_run_script(settings) == RunScriptDecision::DoNotRun)
+        return false;
+    *settings_object = &settings;
+    *error_to_rethrow = JS::HostABI::value_to_abi(script.error_to_rethrow());
+    *record = script.script_record().ptr();
+    *muted_errors = script.muted_errors() == ClassicScript::MutedErrors::Yes;
+    return true;
+}
+
+bool web_html_classic_script_has_muted_errors(ClassicScript& script)
+{
+    return script.muted_errors() == ClassicScript::MutedErrors::Yes;
 }
 
 }

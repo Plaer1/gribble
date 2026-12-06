@@ -9,12 +9,21 @@
 pub mod character_types;
 mod column;
 mod fast_hash;
+pub mod float_format;
+pub mod format;
 mod generic_lexer;
 pub mod math;
 pub mod perf_map;
 mod region;
 mod row_block;
 mod scope_guard;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_pointer_width = "64",
+    not(miri)
+))]
+pub mod secondary_stack;
 mod slice;
 pub mod stack;
 mod string_conversions;
@@ -74,12 +83,36 @@ const _: () = assert!(std::mem::offset_of!(Utf16StringDataHeader, hash) == 12);
 const _: () = assert!(std::mem::offset_of!(Utf16StringDataHeader, flags) == 16);
 
 /// A borrowed view of an `AK::Utf16String` or `AK::Utf16FlyString`.
+#[derive(Clone, Copy)]
 pub enum Utf16StringUnits<'a> {
     /// One byte per code unit, all of them ASCII.
     Ascii(&'a [u8]),
     /// One byte per code unit, at least one of them above U+007F.
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
+}
+
+impl Utf16StringUnits<'_> {
+    #[inline]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Ascii(units) | Self::Latin1(units) => units.len(),
+            Self::Utf16(units) => units.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn code_unit_at(self, index: usize) -> u16 {
+        match self {
+            Self::Ascii(units) | Self::Latin1(units) => u16::from(units[index]),
+            Self::Utf16(units) => units[index],
+        }
+    }
 }
 
 /// The storage of a long string: one byte per code unit, all of them ASCII or not, or two bytes per code unit.
@@ -291,10 +324,7 @@ macro_rules! impl_utf16_string_owner {
             /// Returns the number of UTF-16 code units, which is the number of bytes of Latin-1 storage.
             #[inline]
             pub fn length_in_code_units(&self) -> usize {
-                match self.as_units() {
-                    Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
-                    Utf16StringUnits::Utf16(units) => units.len(),
-                }
+                self.as_units().len()
             }
         }
 
@@ -381,6 +411,18 @@ impl Utf16String {
 
     pub fn to_ascii_lowercase(&self) -> Self {
         match self.as_units() {
+            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units)
+                if !units.iter().any(u8::is_ascii_uppercase) =>
+            {
+                self.clone()
+            }
+            Utf16StringUnits::Ascii(units) if units.len() < size_of::<usize>() => {
+                let mut bytes = [0; size_of::<usize>()];
+                let bytes = &mut bytes[..units.len()];
+                bytes.copy_from_slice(units);
+                bytes.make_ascii_lowercase();
+                Self::from_short_ascii(bytes)
+            }
             Utf16StringUnits::Ascii(units) => Self::from_ascii(&units.to_ascii_lowercase()),
             Utf16StringUnits::Latin1(units) => Self::from_latin1(&units.to_ascii_lowercase()),
             Utf16StringUnits::Utf16(units) => Self::from_utf16(
@@ -398,6 +440,7 @@ impl Utf16String {
     /// Creates a string in AK's native representation from the Latin-1 bytes of `pieces` one after the other, which
     /// add up to `length` bytes, copying each piece into the string's storage directly. `is_ascii` tells whether
     /// every byte is ASCII.
+    #[inline]
     pub fn from_latin1_concatenation<'a>(
         length: usize,
         is_ascii: bool,
@@ -947,7 +990,7 @@ pub unsafe fn reference_utf16_string(raw: usize) {
     let header = unsafe { &*std::ptr::with_exposed_provenance::<Utf16StringDataHeader>(raw) };
     let result = header
         .reference_count
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count != 0).then(|| count.checked_add(1)).flatten()
         });
     assert!(result.is_ok(), "invalid UTF-16 string reference count");

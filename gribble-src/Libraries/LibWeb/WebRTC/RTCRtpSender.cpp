@@ -11,6 +11,7 @@
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebRTC/RTCPeerConnection.h>
+#include <LibWeb/WebRTC/RTCRtpCapabilities.h>
 #include <LibWeb/WebRTC/RTCRtpReceiver.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransform.h>
 #include <LibWeb/WebRTC/RTCRtpSender.h>
@@ -82,6 +83,12 @@ RTCRtpSenderTransform RTCRtpSender::transform() const
     return Empty {};
 }
 
+// https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-getcapabilities
+Optional<RTCRtpCapabilities> RTCRtpSender::get_capabilities(Utf16View kind)
+{
+    return capabilities_for_sending(kind);
+}
+
 GC::Ptr<RTCRtpScriptTransform> RTCRtpSender::script_transform()
 {
     if (!m_transform)
@@ -131,7 +138,7 @@ GC::Ref<WebIDL::Promise> RTCRtpSender::replace_track(GC::Ptr<MediaCapture::Media
         }
     }
     set_track(with_track);
-    WebIDL::resolve_promise(realm, promise, JS::js_undefined());
+    WebIDL::resolve_promise(promise);
     return promise;
 }
 
@@ -167,7 +174,7 @@ GC::Ref<WebIDL::Promise> RTCRtpSender::set_parameters(RTCRtpSendParameters const
         //   8.1.2. Set sender.[[SendEncodings]] to parameters.encodings.
         self.m_send_encodings = parameters.encodings;
         //   8.1.3. Resolve p with undefined.
-        WebIDL::resolve_promise(realm, p, JS::js_undefined());
+        WebIDL::resolve_promise(p);
         // 8.2. If any error occurred while configuring the media stack, queue a task to run the following steps:
         //   8.2.1. If an error occurred due to hardware resources not being available, reject p with a newly
         //          created RTCError whose errorDetail is set to "hardware-encoder-not-available" and abort
@@ -224,6 +231,17 @@ RTCRtpSendParameters RTCRtpSender::get_parameters()
 
     // 6. Return result.
     return result;
+}
+
+extern "C" {
+
+// Called by the Rust bindings of RTCRtpSender, see Bindings/Rust/src/web_rtc/rtc_rtp_sender.rs.
+WEB_API MediaCapture::MediaStreamTrack* web_rtc_rtp_sender_track(RTCRtpSender const*);
+
+MediaCapture::MediaStreamTrack* web_rtc_rtp_sender_track(RTCRtpSender const* sender)
+{
+    return sender->track().ptr();
+}
 }
 
 }

@@ -17,7 +17,8 @@ use crate::css::color_resolution::{
 };
 use crate::css::computed_value_types::{
     BackgroundValues, BorderValues, ComputedLengthPercentageOrAuto, ComputedShadow, ComputedStyleValueHandle,
-    EffectsValues, InheritedTextValues, InheritedUIValues, MiscLayoutValues, TextResetValues, TransformValues,
+    EffectsValues, FontValues, InheritedTextValues, InheritedUIValues, MiscLayoutValues, TextResetValues,
+    TransformValues,
 };
 use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups, resolve_calc_to_px_without_rounding};
 use crate::css::css_enums::{box_sizing, keyword, positioning, writing_mode};
@@ -442,6 +443,63 @@ fn transformation_value(transform_function: u8, parameters: &[f32]) -> StyleValu
     )))
 }
 
+/// The resolved value of transform, with percentages resolved against the box that `reference_box` gives.
+fn resolved_transform(
+    transform_values: &TransformValues,
+    reference_box: impl FnOnce() -> CssPixelRect,
+) -> StyleValueArc {
+    if transform_values.transformations.pointer.is_null() {
+        return keyword_value(keyword::NONE);
+    }
+
+    // https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value
+    // The transform property is a resolved value special case property. [CSSOM]
+    // When the computed value is a <transform-list>, the resolved value is one <matrix()> function or one
+    // <matrix3d()> function computed by the following algorithm:
+    // 1. Let transform be a 4x4 matrix initialized to the identity matrix.
+    //    The elements m11, m22, m33 and m44 of transform must be set to 1; all other elements of transform must be
+    //    set to 0.
+    // 2. Post-multiply all <transform-function>s in <transform-list> to transform.
+    //    NB: The resolved transforms start with those of the translate, rotate and scale properties.
+    let individual_transform_count = [
+        &transform_values.translate,
+        &transform_values.rotate,
+        &transform_values.scale,
+    ]
+    .iter()
+    .filter(|handle| !handle.pointer.is_null())
+    .count();
+    let resolved_transforms = &transform_values.resolved_transforms;
+    // SAFETY: The list holds `length` transforms while the style lives.
+    let entries =
+        unsafe { ak::slice_from_raw_parts(resolved_transforms.pointer.cast_const(), resolved_transforms.length) };
+    let transform = multiply_transform_functions(
+        libgfx_rust::FloatMatrix4x4::identity(),
+        entries.get(individual_transform_count..).unwrap_or_default(),
+        reference_box(),
+    );
+    let m = &transform.elements;
+
+    // 3. Chose between <matrix()> or <matrix3d()> serialization:
+    // -> If transform is a 2D matrix
+    //        Serialize transform to a <matrix()> function.
+    if is_2d_matrix(&transform) {
+        return transformation_value(
+            transform_function::MATRIX,
+            &[m[0][0], m[1][0], m[0][1], m[1][1], m[0][3], m[1][3]],
+        );
+    }
+    // -> Otherwise
+    //        Serialize transform to a <matrix3d()> function.
+    transformation_value(
+        transform_function::MATRIX3D,
+        &[
+            m[0][0], m[1][0], m[2][0], m[3][0], m[0][1], m[1][1], m[2][1], m[3][1], m[0][2], m[1][2], m[2][2], m[3][2],
+            m[0][3], m[1][3], m[2][3], m[3][3],
+        ],
+    )
+}
+
 /// What the host names for the box of the element whose resolved value is read.
 #[repr(C)]
 pub struct FfiResolvedValueBox {
@@ -622,6 +680,17 @@ impl ResolvedValueBox<'_> {
         used_value: impl FnOnce(&FfiBoxModelMetrics) -> CssPixels,
     ) -> StyleValueArc {
         if self.has_used_box(self.node, self.style) {
+            let display = self.style.display();
+            if !display.is_internal_table()
+                && !display.is_table_inside()
+                && let Some(pixels) = handle_value(&padding.value)
+                    .filter(|_| !padding.is_auto)
+                    .and_then(absolute_length_px)
+                && pixels >= f64::from(MIN_INTEGER_VALUE)
+                && pixels <= f64::from(MAX_INTEGER_VALUE)
+            {
+                return length_value(pixels);
+            }
             return length_value(used_value(&box_model(self.host, self.node)).to_double());
         }
         style_value_for_length_percentage_or_auto(padding)
@@ -639,11 +708,7 @@ impl ResolvedValueBox<'_> {
             return self.computed(property);
         }
         let used_size = if self.style.box_sizing() == box_sizing::BORDER_BOX {
-            let mut size = FfiCssPixelSize::default();
-            crate::layout::script_entries::layout_script_paintable_unbroken_border_box_size(
-                self.host, self.node, &mut size,
-            );
-            size
+            crate::layout::script_entries::paintable_unbroken_border_box_size(self.host, self.node)
         } else {
             content_size(self.host, self.node)
         };
@@ -722,59 +787,15 @@ impl ResolvedValueBox<'_> {
     }
 
     fn resolved_transform(&self) -> StyleValueArc {
-        let transform_values = self.style.transform();
-        if transform_values.transformations.pointer.is_null() {
-            return keyword_value(keyword::NONE);
-        }
-
-        // https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value
-        // The transform property is a resolved value special case property. [CSSOM]
-        // When the computed value is a <transform-list>, the resolved value is one <matrix()> function or one
-        // <matrix3d()> function computed by the following algorithm:
-        // 1. Let transform be a 4x4 matrix initialized to the identity matrix.
-        //    The elements m11, m22, m33 and m44 of transform must be set to 1; all other elements of transform must be
-        //    set to 0.
-        // 2. Post-multiply all <transform-function>s in <transform-list> to transform.
-        //    NB: The resolved transforms start with those of the translate, rotate and scale properties.
-        assert!(has_committed_box(self.host, self.node));
-        let reference_box = transform_reference_box(self.host, self.node);
-        let individual_transform_count = [
-            &transform_values.translate,
-            &transform_values.rotate,
-            &transform_values.scale,
-        ]
-        .iter()
-        .filter(|handle| !handle.pointer.is_null())
-        .count();
-        let resolved_transforms = &transform_values.resolved_transforms;
-        // SAFETY: The list holds `length` transforms while the style lives.
-        let entries =
-            unsafe { ak::slice_from_raw_parts(resolved_transforms.pointer.cast_const(), resolved_transforms.length) };
-        let transform = multiply_transform_functions(
-            libgfx_rust::FloatMatrix4x4::identity(),
-            entries.get(individual_transform_count..).unwrap_or_default(),
-            reference_box,
-        );
-        let m = &transform.elements;
-
-        // 3. Chose between <matrix()> or <matrix3d()> serialization:
-        // -> If transform is a 2D matrix
-        //        Serialize transform to a <matrix()> function.
-        if is_2d_matrix(&transform) {
-            return transformation_value(
-                transform_function::MATRIX,
-                &[m[0][0], m[1][0], m[0][1], m[1][1], m[0][3], m[1][3]],
-            );
-        }
-        // -> Otherwise
-        //        Serialize transform to a <matrix3d()> function.
-        transformation_value(
-            transform_function::MATRIX3D,
-            &[
-                m[0][0], m[1][0], m[2][0], m[3][0], m[0][1], m[1][1], m[2][1], m[3][1], m[0][2], m[1][2], m[2][2],
-                m[3][2], m[0][3], m[1][3], m[2][3], m[3][3],
-            ],
-        )
+        resolved_transform(self.style.transform(), || {
+            assert!(has_committed_box(self.host, self.node));
+            // NB: A non-transformable element resolves its transform against a 0x0 box.
+            //     https://github.com/w3c/csswg-drafts/issues/9121
+            if !crate::painting::ffi::render_state_paintable_is_transformable(self.host, self.node) {
+                return CssPixelRect::default();
+            }
+            transform_reference_box(self.host, self.node)
+        })
     }
 
     fn reference_box_if_used(&self) -> Option<CssPixelRect> {
@@ -783,45 +804,10 @@ impl ResolvedValueBox<'_> {
     }
 
     fn resolved_animation_duration(&self) -> StyleValueArc {
-        // https://drafts.csswg.org/css-animations-2/#animation-duration
-        // For backwards-compatibility with Level 1, when the computed value of animation-timeline is auto (i.e. only
-        // one list value, and that value being auto), the resolved value of auto for animation-duration is 0s whenever
-        // its used value would also be 0s.
-        let is_auto = |value: &RetainedStyleValueData| matches!(value.optional_data(), Some(StyleValueData::Keyword { keyword }) if *keyword == keyword::AUTO);
-        let animation_timeline = self.computed(property_id::ANIMATION_TIMELINE);
-        let animation_duration = self.computed(property_id::ANIMATION_DURATION);
-        let (
-            StyleValueData::ValueList { values: timelines, .. },
-            StyleValueData::ValueList {
-                values: durations,
-                separator,
-                collapsible,
-            },
-        ) = (&*animation_timeline, &*animation_duration)
-        else {
-            unreachable!("the computed animation-timeline and animation-duration are lists");
-        };
-        if !matches!(timelines.as_slice(), [timeline] if is_auto(timeline)) {
-            return animation_duration.clone();
-        }
-        let resolved_durations = durations
-            .as_slice()
-            .iter()
-            .map(|duration| {
-                if !is_auto(duration) {
-                    return duration.clone();
-                }
-                RetainedStyleValueData::from_arc(shared_style_value(StyleValueData::Time {
-                    unit: TIME_UNIT_SECONDS,
-                    value: 0.0,
-                }))
-            })
-            .collect();
-        StyleValueArc::new(StyleValueData::ValueList {
-            values: RetainedStyleValueDataList::from_retained_values(resolved_durations),
-            separator: *separator,
-            collapsible: *collapsible,
-        })
+        resolve_animation_duration_values(
+            &self.computed(property_id::ANIMATION_TIMELINE),
+            &self.computed(property_id::ANIMATION_DURATION),
+        )
     }
 
     fn resolved_min_or_max_size(&self, property: u16, anchor_property: FfiAnchorSizedProperty) -> StyleValueArc {
@@ -1040,10 +1026,7 @@ impl ResolvedValueBox<'_> {
                 // https://drafts.csswg.org/css-text-4/#letter-spacing-property
                 // For legacy reasons, a computed letter-spacing of zero yields a resolved value (getComputedStyle()
                 // return value) of normal.
-                if style.letter_spacing().raw_value() == 0 {
-                    return keyword_value(keyword::NORMAL);
-                }
-                self.computed(property)
+                resolved_letter_spacing(self.computed(property), style.letter_spacing().raw_value() == 0)
             }
             _ => {
                 // For grid-template-columns and grid-template-rows the resolved value is the used value.
@@ -1115,6 +1098,62 @@ pub struct FfiResolvedValueStyle {
     pub computed_value: unsafe extern "C" fn(context: *mut c_void, property: u16) -> *const StyleValueData,
 }
 
+/// For legacy reasons, a computed letter-spacing of zero yields a resolved value of normal.
+///
+/// NB: The style's fixed-point letter-spacing rounds small lengths to zero, so the computed length decides where there is
+///     one. `stored_is_zero` decides for a computed value that is not an absolute length.
+fn resolved_letter_spacing(computed: StyleValueArc, stored_is_zero: bool) -> StyleValueArc {
+    let is_zero = absolute_length_px(&computed).map_or(stored_is_zero, |pixels| pixels == 0.0);
+    if is_zero {
+        keyword_value(keyword::NORMAL)
+    } else {
+        computed
+    }
+}
+
+fn resolve_animation_duration_values(
+    animation_timeline: &StyleValueArc,
+    animation_duration: &StyleValueArc,
+) -> StyleValueArc {
+    // https://drafts.csswg.org/css-animations-2/#animation-duration
+    // For backwards-compatibility with Level 1, when the computed value of animation-timeline is auto (i.e. only
+    // one list value, and that value being auto), the resolved value of auto for animation-duration is 0s whenever
+    // its used value would also be 0s.
+    let is_auto = |value: &RetainedStyleValueData| matches!(value.optional_data(), Some(StyleValueData::Keyword { keyword }) if *keyword == keyword::AUTO);
+    let (
+        StyleValueData::ValueList { values: timelines, .. },
+        StyleValueData::ValueList {
+            values: durations,
+            separator,
+            collapsible,
+        },
+    ) = (&**animation_timeline, &**animation_duration)
+    else {
+        unreachable!("the computed animation-timeline and animation-duration are lists");
+    };
+    if !matches!(timelines.as_slice(), [timeline] if is_auto(timeline)) {
+        return animation_duration.clone();
+    }
+    let resolved_durations = durations
+        .as_slice()
+        .iter()
+        .map(|duration| {
+            if !is_auto(duration) {
+                return duration.clone();
+            }
+            RetainedStyleValueData::from_arc(shared_style_value(StyleValueData::Time {
+                unit: TIME_UNIT_SECONDS,
+                value: 0.0,
+            }))
+        })
+        .collect();
+    StyleValueArc::new(StyleValueData::ValueList {
+        values: RetainedStyleValueDataList::from_retained_values(resolved_durations),
+        separator: *separator,
+        collapsible: *collapsible,
+    })
+}
+
 /// The resolved value of the longhand `property` of a style with no box behind it, as one strong reference.
 /// Resolved value special cases that need a box read the style's own values instead.
 ///
@@ -1134,8 +1173,9 @@ pub unsafe extern "C" fn rust_resolved_value_of_style(
         unsafe { &*(*query.groups.add(index)).cast::<T>() }
     }
     // SAFETY: Each type is the one of its group, and the caller keeps the payloads live.
-    let (text, ui, background, border, misc_layout, text_reset, effects, transform) = unsafe {
+    let (font, text, ui, background, border, misc_layout, text_reset, effects, transform) = unsafe {
         (
+            group::<FontValues>(query, group_index::FONT),
             group::<InheritedTextValues>(query, group_index::INHERITED_TEXT),
             group::<InheritedUIValues>(query, group_index::INHERITED_UI),
             group::<BackgroundValues>(query, group_index::BACKGROUND),
@@ -1151,9 +1191,11 @@ pub unsafe extern "C" fn rust_resolved_value_of_style(
     let color_input = ColorResolutionInput::for_style_groups(Some(ui), Some(text));
     let property = physical_property(property, query.writing_mode, query.direction);
     // SAFETY: The caller passes a context its callback accepts, and the call hands over one strong reference.
-    let computed =
-        || unsafe { StyleValueArc::from_raw((query.computed_value)(query.computed_value_context, property)) };
-    let used_color = |color: u32| resolve_color_style_value(&computed(), Rgba::from_packed(color), None);
+    let computed_for = |property_id: u16| unsafe {
+        StyleValueArc::from_raw((query.computed_value)(query.computed_value_context, property_id))
+    };
+    let computed = || computed_for(property);
+    let used_color = |color: u32| resolve_color_style_value(&computed(), Rgba::from_packed(color), Some(&color_input));
 
     // NB: These are the resolved value special cases of a box, read from the style's own groups.
     let resolved = match property {
@@ -1170,6 +1212,10 @@ pub unsafe extern "C" fn rust_resolved_value_of_style(
         property_id::BORDER_LEFT_COLOR => used_color(border.border_left.color.resolve(current_color)),
         property_id::BORDER_RIGHT_COLOR => used_color(border.border_right.color.resolve(current_color)),
         property_id::BORDER_TOP_COLOR => used_color(border.border_top.color.resolve(current_color)),
+        property_id::BORDER_BOTTOM_WIDTH => length_value(border.border_bottom.width.to_double()),
+        property_id::BORDER_LEFT_WIDTH => length_value(border.border_left.width.to_double()),
+        property_id::BORDER_RIGHT_WIDTH => length_value(border.border_right.width.to_double()),
+        property_id::BORDER_TOP_WIDTH => length_value(border.border_top.width.to_double()),
         property_id::COLUMN_RULE_COLOR if !matches!(&*computed(), StyleValueData::ValueList { .. }) => {
             used_color(misc_layout.column_rule_color.resolve(current_color))
         }
@@ -1194,27 +1240,33 @@ pub unsafe extern "C" fn rust_resolved_value_of_style(
             style_value_for_shadow(SHADOW_TYPE_TEXT, shadows, current)
         }
         property_id::BACKDROP_FILTER | property_id::FILTER => resolve_filter_style_value(&computed(), current),
+        property_id::ANIMATION_DURATION => resolve_animation_duration_values(
+            &computed_for(property_id::ANIMATION_TIMELINE),
+            &computed_for(property_id::ANIMATION_DURATION),
+        ),
+        // https://drafts.csswg.org/css-text-4/#letter-spacing-property
+        property_id::LETTER_SPACING => resolved_letter_spacing(computed(), text.letter_spacing.raw_value() == 0),
+        // https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value
+        // NB: An element without a box resolves its transform against a 0x0 box.
+        //     https://github.com/w3c/csswg-drafts/issues/9121
+        // AD-HOC: For web compatibility, an element that display keeps out of the box tree resolves its transform to
+        //         none instead, as sites expect.
+        property_id::TRANSFORM if query.generates_no_box => keyword_value(keyword::NONE),
+        property_id::TRANSFORM => resolved_transform(transform, CssPixelRect::default),
         // https://drafts.csswg.org/cssom/#resolved-value
         // line-height: The resolved value is normal if the computed value is normal, or the used value otherwise.
-        // NB: Without a box, the used value of a number is that number times the computed font size.
         property_id::LINE_HEIGHT => {
             let line_height = computed();
             match &*line_height {
-                StyleValueData::Number { value } => {
-                    // SAFETY: The caller passes a context its callback accepts, and the call hands over one strong
-                    //         reference.
-                    let font_size = unsafe {
-                        StyleValueArc::from_raw((query.computed_value)(
-                            query.computed_value_context,
-                            property_id::FONT_SIZE,
-                        ))
-                    };
-                    match absolute_length_px(&font_size) {
-                        Some(font_size) => length_value(value * font_size),
-                        None => line_height,
-                    }
-                }
-                _ => line_height,
+                StyleValueData::Keyword { keyword } if *keyword == keyword::NORMAL => line_height,
+                StyleValueData::Number { value } => match absolute_length_px(&computed_for(property_id::FONT_SIZE)) {
+                    Some(font_size) => length_value(value * font_size),
+                    None => length_value(font.line_height_used().to_double()),
+                },
+                other => match absolute_length_px(other) {
+                    Some(length) => length_value(length),
+                    None => length_value(font.line_height_used().to_double()),
+                },
             }
         }
         property_id::TOUCH_ACTION => resolve_touch_action_style_value(&computed()),

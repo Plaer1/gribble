@@ -10,8 +10,6 @@
 #include <LibWebView/AutocompleteMuxer.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/URL.h>
-#include <LibURL/Parser.h>
-#include <LibWebCommon/HTML/POSTResource.h>
 
 static WebView::SearchEngine s_test_engine {
     .name = "Test"_string,
@@ -259,11 +257,11 @@ TEST_CASE(location_to_search_or_url)
     expect_url_equals_sanitized_url("https://example.com/some%20cool%20page"sv, "https://example.com/some cool page"sv);
     expect_url_equals_sanitized_url("https://example.com/%22what%22"sv, "https://example.com/\"what\""sv);
 
-    expect_url_equals_sanitized_url("https://example.org/"sv, "example.org"sv);            // Valid domain.
-    expect_url_equals_sanitized_url("https://example.abc/"sv, "example.abc"sv);            // .abc is a recognized TLD.
-    expect_url_equals_sanitized_url("https://example.test/path"sv, "example.test/path"sv); // Reserved TLDs.
-    expect_url_equals_sanitized_url("https://example.example/path"sv, "example.example/path"sv);
-    expect_url_equals_sanitized_url("https://example.invalid/path"sv, "example.invalid/path"sv);
+    expect_url_equals_sanitized_url("https://example.org/"sv, "example.org"sv);           // Valid domain.
+    expect_url_equals_sanitized_url("https://example.abc/"sv, "example.abc"sv);           // .abc is a recognized TLD.
+    expect_url_equals_sanitized_url("http://example.test/path"sv, "example.test/path"sv); // Reserved TLDs get the http guess below.
+    expect_url_equals_sanitized_url("http://example.example/path"sv, "example.example/path"sv);
+    expect_url_equals_sanitized_url("http://example.invalid/path"sv, "example.invalid/path"sv);
     expect_url_equals_sanitized_url("http://example.localhost/path"sv, "example.localhost/path"sv); // .localhost names get the http guess below.
 
     expect_search_url_equals_sanitized_url("example.def"sv); // Invalid domain but no scheme: search (Like Firefox or Chrome).
@@ -300,6 +298,18 @@ TEST_CASE(location_to_search_or_url)
     expect_url_equals_sanitized_url("http://[fe80::1]/"sv, "[fe80::1]"sv);
     expect_url_equals_sanitized_url("http://[fd00::1]:8080/"sv, "[fd00::1]:8080"sv);
 
+    // Names without a known public suffix only resolve on a local network or the machine itself, so they get http.
+    expect_url_equals_sanitized_url("http://devbox:8080/"sv, "devbox:8080"sv);
+    expect_url_equals_sanitized_url("http://nas.local:8080/"sv, "nas.local:8080"sv);
+    expect_url_equals_sanitized_url("http://box.internal:3000/"sv, "box.internal:3000"sv);
+    expect_url_equals_sanitized_url("http://router.lan:8080/path"sv, "router.lan:8080/path"sv);
+    expect_url_equals_sanitized_url("http://box.localdomain:8000/"sv, "box.localdomain:8000"sv);
+    // Without a port, such a name is still a search.
+    expect_search_url_equals_sanitized_url("nas.local"sv);
+    // A name under a known public suffix keeps the https guess, with a port too: home.arpa is on the list.
+    expect_url_equals_sanitized_url("https://example.org:8080/"sv, "example.org:8080"sv);
+    expect_url_equals_sanitized_url("https://printer.home.arpa:631/"sv, "printer.home.arpa:631"sv);
+
     // Addresses just outside those ranges keep the https guess.
     expect_url_equals_sanitized_url("https://172.32.0.1/"sv, "172.32.0.1"sv);
     expect_url_equals_sanitized_url("https://11.0.0.1/"sv, "11.0.0.1"sv);
@@ -332,7 +342,7 @@ TEST_CASE(location_to_search_or_url)
 
     expect_search_url_equals_sanitized_url("whatever:example.com"sv);
     expect_search_url_equals_sanitized_url("site:example.com"sv);
-    expect_url_equals_sanitized_url("https://host:8080/"sv, "host:8080"sv);
+    expect_url_equals_sanitized_url("https://host:8080/"sv, "host:8080"sv); // .host is a top-level domain, so this keeps the https guess.
     expect_search_url_equals_sanitized_url("steam://launch/1536610"sv);
     expect_search_url_equals_sanitized_url("mailto:hello@example.com"sv);
     expect_search_url_equals_sanitized_url("geo:23.4,12.4"sv);
@@ -355,7 +365,7 @@ TEST_CASE(abbreviated_ipv4_user_input)
     expect_url_equals_sanitized_url("http://0.0.0.127:8000/"sv, "0x7f:8000"sv);
     expect_url_equals_sanitized_url("http://0.0.0.127:8000/notes"sv, "0x7f:8000\\notes"sv);
     expect_context_menu_text_url("0x7f.0.0.1"sv, "http://127.0.0.1/"sv);
-    expect_url_equals_sanitized_url("https://0x7f.example/"sv, "0x7f.example"sv);
+    expect_url_equals_sanitized_url("http://0x7f.example/"sv, "0x7f.example"sv);
 }
 
 TEST_CASE(classify_user_input)
@@ -504,130 +514,4 @@ TEST_CASE(search_query_display_truncation)
 
     // The 32nd byte falls in the middle of the first "é".
     EXPECT_EQ(s_test_engine.format_search_query_for_display("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaéé"sv), "Search Test for “aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé…”"sv);
-}
-
-
-TEST_CASE(search_engine_identifiers_and_query_template_encoding)
-{
-    auto google = WebView::find_builtin_search_engine_by_id("builtin:google"sv);
-    EXPECT(google.has_value());
-    EXPECT_EQ(google->name, "Google"sv);
-    EXPECT_EQ(google->nickname, "google"sv);
-
-    WebView::SearchEngine engine {
-        .name = "Test"_string,
-        .query_url = "https://example.test/search?q=%s&raw=%S"_string,
-    };
-    EXPECT_EQ(engine.format_search_query_for_navigation("a b&c"sv), "https://example.test/search?q=a%20b%26c&raw=a b&c"sv);
-
-    auto navigation = WebView::prepare_search_navigation(engine, "https://user:secret@evil.example/?x=1&y=2"sv);
-    EXPECT(!navigation.is_error());
-    if (!navigation.is_error()) {
-        EXPECT(navigation.value().url.scheme().is_one_of("http"sv, "https"sv));
-        EXPECT(navigation.value().url.username().is_empty());
-        EXPECT(navigation.value().url.password().is_empty());
-    }
-}
-
-TEST_CASE(search_engine_post_template_produces_native_form_navigation)
-{
-    WebView::SearchEngine engine {
-        .name = "Test POST"_string,
-        .query_url = "https://search.example.test/"_string,
-        .query_method = WebView::SearchRequestMethod::PostForm,
-        .query_parameters = { { "q"_string, "{{searchTerms}}"_string }, { "source"_string, "browser ui"_string } },
-    };
-    auto navigation = WebView::prepare_search_navigation(engine, "hello world"sv);
-    EXPECT(!navigation.is_error());
-    if (navigation.is_error())
-        return;
-    EXPECT(navigation.value().document_resource.has<Web::HTML::POSTResource>());
-    auto const& post = navigation.value().document_resource.get<Web::HTML::POSTResource>();
-    EXPECT_EQ(post.request_content_type, Web::HTML::POSTResource::RequestContentType::ApplicationXWWWFormUrlencoded);
-    EXPECT_EQ(ByteString { post.request_body->bytes() }, "q=hello+world&source=browser+ui"sv);
-}
-
-TEST_CASE(image_search_get_and_post_encode_reserved_url_as_single_value)
-{
-    auto image_url = URL::Parser::basic_parse("https://images.example.test/photo.png?x=1&y=2#café"sv);
-    VERIFY(image_url.has_value());
-    auto image_url_text = image_url->serialize();
-
-    WebView::SearchEngine get_engine {
-        .name = "Image GET test"_string,
-        .query_url = "https://search.example.test/?q=%s"_string,
-        .image_search = WebView::ImageSearchTemplate {
-            .action_url = "https://search.example.test/image?source=browser&image={{imageUrl}}"_string,
-            .method = WebView::SearchRequestMethod::Get,
-        },
-    };
-    auto get_navigation = WebView::prepare_image_search_navigation(get_engine, *image_url, {});
-    EXPECT(!get_navigation.is_error());
-    if (get_navigation.is_error())
-        return;
-    // Query delimiters, fragment markers and Unicode remain inside one encoded imageUrl value.
-    auto expected_get_url = MUST(String::formatted("https://search.example.test/image?source=browser&image={}"sv, URL::percent_encode(image_url_text, URL::PercentEncodeSet::Component)));
-    EXPECT_EQ(get_navigation.value().url.serialize(), expected_get_url);
-
-    WebView::SearchEngine post_engine {
-        .name = "Image POST test"_string,
-        .query_url = "https://search.example.test/?q=%s"_string,
-        .image_search = WebView::ImageSearchTemplate {
-            .action_url = "https://search.example.test/image"_string,
-            .method = WebView::SearchRequestMethod::PostForm,
-            .parameters = { { "image_url"_string, "{{imageUrl}}"_string } },
-        },
-    };
-    auto post_navigation = WebView::prepare_image_search_navigation(post_engine, *image_url, {});
-    EXPECT(!post_navigation.is_error());
-    if (post_navigation.is_error())
-        return;
-    EXPECT(post_navigation.value().document_resource.has<Web::HTML::POSTResource>());
-    if (!post_navigation.value().document_resource.has<Web::HTML::POSTResource>())
-        return;
-    auto const& post = post_navigation.value().document_resource.get<Web::HTML::POSTResource>();
-    auto expected_post_body = MUST(String::formatted("image_url={}"sv, URL::percent_encode(image_url_text, URL::PercentEncodeSet::ApplicationXWWWFormUrlencoded, URL::SpaceAsPlus::Yes)));
-    EXPECT_EQ(ByteString { post.request_body->bytes() }, ByteString { expected_post_body.bytes() });
-}
-
-TEST_CASE(image_search_url_only_does_not_require_png_data)
-{
-    auto image_url = URL::Parser::basic_parse("https://images.example.test/large.png?x=1&y=2"sv);
-    VERIFY(image_url.has_value());
-    WebView::SearchEngine engine {
-        .name = "URL-only image search"_string,
-        .query_url = "https://search.example.test/?q=%s"_string,
-        .image_search = WebView::ImageSearchTemplate {
-            .action_url = "https://search.example.test/image?url={{imageUrl}}"_string,
-            .method = WebView::SearchRequestMethod::Get,
-        },
-    };
-    EXPECT(!WebView::prepare_image_search_navigation(engine, *image_url, {}).is_error());
-}
-
-TEST_CASE(image_search_uses_explicit_url_and_png_data_placeholders)
-{
-    WebView::SearchEngine engine {
-        .name = "Image test"_string,
-        .query_url = "https://search.example.test/?q=%s"_string,
-        .image_search = WebView::ImageSearchTemplate {
-            .action_url = "https://search.example.test/image"_string,
-            .method = WebView::SearchRequestMethod::PostForm,
-            .parameters = { { "image_url"_string, "{{imageUrl}}"_string }, { "image_data"_string, "{{imageDataBase64}}"_string } },
-        },
-    };
-    auto image_bytes = MUST(ByteBuffer::copy("png"sv.bytes()));
-    auto image_url = URL::Parser::basic_parse("https://images.example.test/photo.png"sv);
-    VERIFY(image_url.has_value());
-    auto navigation = WebView::prepare_image_search_navigation(engine, *image_url, image_bytes);
-    EXPECT(!navigation.is_error());
-    if (navigation.is_error())
-        return;
-    EXPECT(navigation.value().document_resource.has<Web::HTML::POSTResource>());
-    auto const& post = navigation.value().document_resource.get<Web::HTML::POSTResource>();
-    EXPECT_EQ(ByteString { post.request_body->bytes() }, "image_url=https%3A%2F%2Fimages.example.test%2Fphoto.png&image_data=cG5n"sv);
-
-    auto credentialed = URL::Parser::basic_parse("https://user:secret@images.example.test/photo.png"sv);
-    VERIFY(credentialed.has_value());
-    EXPECT(WebView::prepare_image_search_navigation(engine, *credentialed, image_bytes).is_error());
 }

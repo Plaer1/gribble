@@ -22,7 +22,6 @@ use crate::webidl::dom_exception::DOMExceptionFields;
 use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Crypto {
     subtle: Ref<SubtleCrypto>,
 }
@@ -116,7 +115,7 @@ impl Crypto {
 }
 
 // https://w3c.github.io/webcrypto/#dfn-generate-a-random-uuid
-fn generate_random_uuid() -> Utf16String {
+pub(crate) fn generate_random_uuid() -> Utf16String {
     // 1. Let bytes be a byte sequence of length 16.
     let mut bytes = [0u8; 16];
 
@@ -156,7 +155,8 @@ fn generate_random_uuid() -> Utf16String {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_crypto_create(vm: &Vm) -> *mut c_void {
+pub extern "C" fn web_rust_crypto_create() -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(allocate(vm, |_| Crypto {
         subtle: allocate(vm, |_| SubtleCrypto),
     }))

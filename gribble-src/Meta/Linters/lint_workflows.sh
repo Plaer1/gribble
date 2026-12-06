@@ -3,8 +3,7 @@
 set -e
 
 script_path=$(cd -P -- "$(dirname -- "$0")" && pwd -P)
-source_dir=$(cd "${script_path}/../.." && pwd -P)
-cd "$(git -C "$source_dir" rev-parse --show-toplevel)" || exit 1
+cd "${script_path}/../.." || exit 1
 
 is_workflow_file() {
     case "$1" in
@@ -40,7 +39,7 @@ fi
 if (( ${#files[@]} )); then
     # actionlint hands the contents of `run:` steps to shellcheck and pyflakes when it finds them on the PATH, which
     # makes its output depend on what happens to be installed. Disable both so that everyone sees the same results.
-    python3 "$source_dir/Meta/Linters/run.py" actionlint -shellcheck= -pyflakes= "${files[@]}"
+    python3 Meta/Linters/run.py actionlint -shellcheck= -pyflakes= "${files[@]}"
 else
     echo "No workflow files to check."
 fi

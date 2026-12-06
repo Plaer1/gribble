@@ -18,25 +18,27 @@ mod window_server;
 use crate::backing_stores::{AllocationOutcome, BackingStores, Publication, StorePublication, StoreResizeOutcome};
 use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
-use crate::raster_host::{FfiSublayer, PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
-use crate::remote_layers::{ShowingLayer, WindowServerObject};
-use crate::surfaces::painting_surface::PaintingSurface;
+use crate::raster_host::{PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
+use crate::remote_layers::ShowingLayer;
+use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
-use damage::{PaintedFrame, StoreDamage};
+use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublayers_for_frame};
+use damage::{FrameDamage, PaintedFrame, StoreDamage};
 use layer_overlay::LayerOverlaySwitch;
 use layers::ContextLayers;
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::display_list::layers::SpaceToFrame;
 use libcompositing_rust::display_list::replay::{
-    CompositedContexts, CompositingInsideEffects, NoCompositedContexts, ReplayFrame, ReplaySelection,
-    ResolvedCompositedContext, composite_inside_effects, replay_display_list,
+    CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayCanvas, ReplayFrame,
+    ReplaySelection, ResolvedCompositedContext, composite_inside_effects, replay_display_list,
 };
 use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as CompositorLayersDescription;
 use libcompositing_rust::scrolling::DisplayList;
 use libcompositing_rust::time::{Duration, MonotonicTime};
 use libgfx_rust::{
-    AffineTransform, Color, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntRect, IntSize, enclosing_int_rect,
+    AffineTransform, Color, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect, IntSize,
+    enclosing_int_rect,
 };
 use pacing::PacedTickRequest;
 use std::rc::Rc;
@@ -75,7 +77,7 @@ pub struct PresentingEnvironment<'a> {
 }
 
 impl PresentingEnvironment<'_> {
-    pub fn window_server_showing_context(&self) -> Option<&WindowServerObject> {
+    pub fn window_server_showing_context(&self) -> Option<&dyn WindowServer> {
         self.remote_layer
             .as_ref()
             .map(|remote_layer| &*remote_layer.window_server)
@@ -88,9 +90,8 @@ pub struct PreparedFrame {
     pub bitmap_id: i32,
     pub damage_rect: IntRect,
     pub device_pixel_ratio: f64,
-    /// What the window server shows of the frame by itself, bottom to top, lent by the presenting state until the next
-    /// frame.
-    pub sublayers: Vec<FfiSublayer>,
+    /// What the window server shows of the frame by itself, bottom to top.
+    pub sublayers: Vec<FrameSublayer>,
     /// Whether the sublayers are all of the frame, so that the window server shows no store below them.
     pub window_server_shows_every_layer: bool,
 }
@@ -123,13 +124,6 @@ pub(crate) fn rect_of_raster_shown_through(
     }
 }
 
-/// Whether screenshots paint through the layers and tiles that frames are presented from, so that tests that compare
-/// screenshots check that path.
-fn screenshots_paint_from_layers() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LADYBIRD_SCREENSHOTS_FROM_LAYERS").is_some_and(|value| !value.is_empty()))
-}
-
 /// The state of a context that painting a frame through its layers reads and changes, besides the frame itself.
 struct LayeredPaintState {
     layers: ContextLayers,
@@ -138,13 +132,19 @@ struct LayeredPaintState {
     viewport_size: IntSize,
     shown_in_remote_layer: bool,
     backing_stores: BackingStores,
+    raster_scale: FloatSize,
+    raster_translation: FloatPoint,
+    raster_region: Option<IntRect>,
 }
 
 impl LayeredPaintState {
     /// The state of a first frame of the screenshot's size that the window server and the presentation do not show:
-    /// no layers, tiles or frame from before, and no overlay of the layers. Without published stores, the frame draws
-    /// no LCD text, as a replay of the list into a screenshot does not.
-    fn of_screenshot(target_size: IntSize) -> Self {
+    /// no layers, tiles or frame from before, no overlay of the layers, and a raster at the screenshot's own scale,
+    /// whatever scale the parent draws the context at. Without published stores, the frame draws no LCD text.
+    /// The target's top left corner is at `origin`, in device pixels from the viewport's: the raster holds the part of
+    /// the context's pixels at `origin` with the target's size, and the translation moves that part's corner to the
+    /// target's.
+    fn of_screenshot(target_size: IntSize, origin: IntPoint) -> Self {
         Self {
             layers: ContextLayers::default(),
             painted_frame: None,
@@ -152,6 +152,15 @@ impl LayeredPaintState {
             viewport_size: target_size,
             shown_in_remote_layer: false,
             backing_stores: BackingStores::default(),
+            raster_scale: FloatSize {
+                width: 1.0,
+                height: 1.0,
+            },
+            raster_translation: FloatPoint {
+                x: -(origin.x as f32),
+                y: -(origin.y as f32),
+            },
+            raster_region: Some(IntRect::new(origin.x, origin.y, target_size.width, target_size.height)),
         }
     }
 }
@@ -232,11 +241,11 @@ fn raster_region_around(
     Some(IntRect::new(x, y, width, height))
 }
 
-fn rect_of_size(size: IntSize) -> IntRect {
+pub(crate) fn rect_of_size(size: IntSize) -> IntRect {
     IntRect::new(0, 0, size.width, size.height)
 }
 
-fn size_of(rect: IntRect) -> IntSize {
+pub(crate) fn size_of(rect: IntRect) -> IntSize {
     IntSize {
         width: rect.width,
         height: rect.height,
@@ -254,6 +263,8 @@ pub struct ContextPresenting {
     pub presents_to_client: bool,
     pub display_id: Option<u64>,
     pub display_refresh_rate: f64,
+    /// None on a display that never shows high dynamic range.
+    pub display_high_dynamic_range_headroom: Option<f32>,
     /// Whether the presentation shows this context's frames from CPU memory for now, as when the UI paints it itself.
     pub presents_from_cpu_memory: bool,
     pub scales_frames_to_fit: bool,
@@ -269,12 +280,15 @@ pub struct ContextPresenting {
 
     pending_present_frame: Option<PendingFrame>,
     pending_present_frame_scheduled: bool,
+    /// Whether the next frame painted repaints its store in full, and is presented even where it shows nothing new, as
+    /// when the frames are to be shown in another way than the frame presented last was.
+    presents_next_frame_in_full: bool,
     presented_frame: Option<IntRect>,
     frame_generation: u64,
 
     frame_without_store_in_flight: bool,
     backing_stores: BackingStores,
-    sublayers_of_latest_frame: Vec<FfiSublayer>,
+    sublayers_of_latest_frame: Vec<PlannedSublayer>,
     /// Whether the window server showed every layer of the frame presented last by itself, with no store below them.
     latest_frame_was_presented_without_store_below_sublayers: bool,
     size_of_latest_rendered_frame: IntSize,
@@ -289,7 +303,8 @@ pub struct ContextPresenting {
     raster_scale: FloatSize,
     raster_translation: FloatPoint,
     /// Where the viewport is too large to raster whole at the scale the parent draws it at, the part of it the surface
-    /// the parent draws holds, in viewport pixels. The translation then moves the part's origin to the surface's.
+    /// the parent draws holds, in viewport pixels, and for a screenshot, the part the screenshot shows. The translation
+    /// then moves the part's origin to the surface's.
     raster_region: Option<IntRect>,
 
     painted_frame: Option<PaintedFrame>,
@@ -298,11 +313,20 @@ pub struct ContextPresenting {
 }
 
 impl ContextPresenting {
+    pub fn quantized_high_dynamic_range_headroom(&self) -> Option<f32> {
+        let headroom = self.display_high_dynamic_range_headroom?;
+        // Round down in sixteenths of a stop so small variations do not invalidate tiles.
+        let stops = (ak::math::log2(headroom) * 16.0).floor() / 16.0;
+        // Some screens report 1.0 until a layer requests extended range.
+        Some(ak::math::exp2(stops).min(headroom).max(1.0625))
+    }
+
     pub fn new(presents_to_client: bool) -> Self {
         Self {
             presents_to_client,
             display_id: None,
             display_refresh_rate: 60.0,
+            display_high_dynamic_range_headroom: None,
             presents_from_cpu_memory: false,
             scales_frames_to_fit: false,
             shown_in_remote_layer: false,
@@ -314,6 +338,7 @@ impl ContextPresenting {
             window_resize_in_progress: false,
             pending_present_frame: None,
             pending_present_frame_scheduled: false,
+            presents_next_frame_in_full: false,
             presented_frame: None,
             frame_generation: 0,
             frame_without_store_in_flight: false,
@@ -408,8 +433,7 @@ impl ContextPresenting {
             match self
                 .backing_stores
                 .allocate(allocation, publication, shares_gpu_images, &mut |kind, size| {
-                    env.raster
-                        .create_store(env.context_id, kind, size, env.window_server_showing_context())
+                    env.raster.create_store(env.context_id, kind, size)
                 }) {
                 AllocationOutcome::Offscreen => StoreResizeOutcome::ReallocatedOffscreen,
                 AllocationOutcome::Failed => StoreResizeOutcome::Failed,
@@ -511,12 +535,11 @@ impl ContextPresenting {
         raster: &RasterHost,
         context_id: CompositorContextId,
         publishing_presentation: Option<u64>,
-        window_server: Option<&WindowServerObject>,
     ) -> bool {
         let Some(stores) = self
             .backing_stores
             .add_store_if_window_server_still_reads_every_released_store(&mut |kind, size| {
-                raster.create_store(context_id, kind, size, window_server)
+                raster.create_store(context_id, kind, size)
             })
         else {
             return false;
@@ -557,11 +580,11 @@ impl ContextPresenting {
         raster: &RasterHost,
         context_id: CompositorContextId,
         publishing_presentation: Option<u64>,
-        window_server: Option<&WindowServerObject>,
     ) -> bool {
-        let Some(stores) = self.backing_stores.add_stores_up_to_initial_count(&mut |kind, size| {
-            raster.create_store(context_id, kind, size, window_server)
-        }) else {
+        let Some(stores) = self
+            .backing_stores
+            .add_stores_up_to_initial_count(&mut |kind, size| raster.create_store(context_id, kind, size))
+        else {
             return false;
         };
         Self::publish_added_stores(raster, context_id, publishing_presentation, stores);
@@ -738,20 +761,14 @@ impl ContextPresenting {
         self.frame_generation
     }
 
+    /// Queues a frame, which takes the place of any frame queued before it.
     pub fn queue_present_frame(&mut self, pending_frame: PendingFrame) {
         self.frame_generation += 1;
-        let Some(queued) = &mut self.pending_present_frame else {
-            self.pending_present_frame = Some(pending_frame);
-            return;
-        };
-        if queued.viewport_rect.width != pending_frame.viewport_rect.width
-            || queued.viewport_rect.height != pending_frame.viewport_rect.height
-        {
-            self.pending_present_frame = Some(PendingFrame::repainting_everything(pending_frame.viewport_rect));
-            return;
-        }
-        queued.viewport_rect = pending_frame.viewport_rect;
-        queued.forced_damage_rect = queued.forced_damage_rect.united(pending_frame.forced_damage_rect);
+        self.pending_present_frame = Some(pending_frame);
+    }
+
+    pub fn present_next_frame_in_full(&mut self) {
+        self.presents_next_frame_in_full = true;
     }
 
     pub fn mark_pending_present_frame_scheduled(&mut self) {
@@ -826,10 +843,10 @@ impl ContextPresenting {
         if self.viewport_size.is_empty() {
             return IntSize::default();
         }
-        if self.presents_to_client {
-            return self.viewport_size;
-        }
         let rastered_rect = self.raster_region.unwrap_or_else(|| rect_of_size(self.viewport_size));
+        if self.presents_to_client {
+            return size_of(rastered_rect);
+        }
         IntSize {
             width: ((rastered_rect.x + rastered_rect.width) as f32 * self.raster_scale.width
                 + self.raster_translation.x)
@@ -897,52 +914,81 @@ impl ContextPresenting {
             frame_inputs: &frame_inputs,
         };
         let mut frame_damage = self.frame_damage_for(env, &pending_frame, &frame, &live_content);
-        let mut damage_rect = frame_damage.rect_in_raster_device_pixels;
-        let window_server_shows_every_layer = frame_damage.layers.window_server_shows_every_layer();
         let frame_was_presented_within_same_viewport_rect = self.presented_frame == Some(pending_frame.viewport_rect);
         // NB: A changed content rect must still reach the client even if the pixels are identical.
-        let frame_changes_nothing_it_holds = window_server_shows_every_layer
-            || (damage_rect.is_empty() && frame_was_presented_within_same_viewport_rect);
-        if frame_changes_nothing_it_holds {
-            let only_media_shown_by_window_server_changed =
-                frame_damage.layers.shown_by_window_server() && frame_damage.live_media_changed;
-            let sublayers_of_tiles_rastered_for_frame = if frame_damage.layers.window_server_shows_tiles() {
-                let overlays_draw_same_as_in_latest_frame = self.painted_frame.as_ref().is_some_and(|painted_frame| {
-                    frame_inputs
-                        .overlays
-                        .draws_same_as(&painted_frame.frame_inputs.overlays)
-                });
-                Some(self.present_layers_of_frame_painted_into_no_store(
-                    env,
-                    &frame,
-                    &mut frame_damage.layers,
-                    &live_content,
-                    overlays_draw_same_as_in_latest_frame,
-                ))
-            } else {
-                None
-            };
-            // A frame the window server cannot be given the layers of holds them all, and so is painted in full.
-            let window_server_was_given_layers = !matches!(sublayers_of_tiles_rastered_for_frame, Some(None));
-            if window_server_was_given_layers {
-                self.remember_painted_frame(
-                    env,
-                    pending_frame.viewport_rect,
-                    display_list,
-                    frame_inputs,
-                    &live_content,
-                    frame_damage.layers,
-                );
-                let sublayers = match sublayers_of_tiles_rastered_for_frame {
-                    Some(Some(sublayers)) => sublayers,
-                    _ => self.painted_frame.as_ref().map_or_else(Vec::new, |painted_frame| {
-                        self.sublayers_shown_by_window_server(&painted_frame.layers, &live_content)
-                    }),
-                };
+        let frame_changes_nothing_it_holds = |frame_damage: &FrameDamage| {
+            frame_damage.layers.window_server_shows_every_layer()
+                || (frame_damage.rect_in_raster_device_pixels.is_empty()
+                    && frame_was_presented_within_same_viewport_rect)
+        };
+        let overlays_draw_same_as_in_latest_frame = self.painted_frame.as_ref().is_some_and(|painted_frame| {
+            frame_inputs
+                .overlays
+                .draws_same_as(&painted_frame.frame_inputs.overlays)
+        });
+        // Tiles are made like the store the frame is painted into, before it is known whether the frame needs one.
+        let surface_tiles_are_made_like = self
+            .backing_stores
+            .surface_of_next_render_target()
+            .expect("a frame that is not blocked has a store to render into");
+        let frame_changes_nothing_it_holds_if_window_server_is_given_its_layers =
+            frame_changes_nothing_it_holds(&frame_damage);
+        let (sublayers, rects_painted_straight) = self.raster_and_present_layers(
+            env,
+            &surface_tiles_are_made_like,
+            &frame,
+            &mut frame_damage,
+            &live_content,
+            frame_changes_nothing_it_holds_if_window_server_is_given_its_layers,
+            overlays_draw_same_as_in_latest_frame,
+        );
+        let window_server_shows_every_layer = frame_damage.layers.window_server_shows_every_layer();
+        let presents_frame_in_full = std::mem::take(&mut self.presents_next_frame_in_full);
+        let painted_store = if frame_changes_nothing_it_holds(&frame_damage) {
+            None
+        } else {
+            let (bitmap_id, store) = self
+                .backing_stores
+                .acquire_render_target()
+                .expect("the store tiles were made like is free");
+            let mut damage_rect = frame_damage.rect_in_raster_device_pixels;
+            let repaint_rect = self
+                .store_damage
+                .take(bitmap_id, damage_rect, rect_of_size(store.size()));
+            let painted_rect = self.composite_frame_from_layers(
+                env,
+                &store,
+                &frame,
+                repaint_rect,
+                &frame_damage.layers,
+                &rects_painted_straight,
+                true,
+            );
+            // The other stores miss all of what this one now holds.
+            if painted_rect != repaint_rect {
+                damage_rect = rect_of_size(size_of(pending_frame.viewport_rect));
+                self.store_damage.add_damage_to_other_stores(bitmap_id, painted_rect);
+            }
+            Some((bitmap_id, store, damage_rect))
+        };
+        let only_media_shown_by_window_server_changed = frame_damage.layers.media_shown_by_window_server_changed;
+        self.remember_painted_frame(
+            env,
+            pending_frame.viewport_rect,
+            display_list,
+            frame_inputs,
+            frame_damage.layers,
+        );
+        let (rendered_surface, bitmap_id, damage_rect) = match painted_store {
+            Some((bitmap_id, store, damage_rect)) => {
+                self.latest_frame_was_presented_without_store_below_sublayers = false;
+                (Some(store), bitmap_id, damage_rect)
+            }
+            None => {
                 let window_server_shows_other_sublayers = sublayers != self.sublayers_of_latest_frame;
-                // A frame made to repaint, as one shown in another remote layer than the frame before, is presented
-                // even where the window server already shows its sublayers.
-                let frame_is_made_to_repaint = !pending_frame.forced_damage_rect.is_empty();
+                // A frame presented in full, as one shown in another remote layer than the frame before, or one whose
+                // overlays draw otherwise, is presented even where the window server already shows its sublayers.
+                let frame_is_made_to_repaint = presents_frame_in_full || !overlays_draw_same_as_in_latest_frame;
                 let hides_store_shown_with_latest_frame =
                     window_server_shows_every_layer && !self.latest_frame_was_presented_without_store_below_sublayers;
                 if !only_media_shown_by_window_server_changed
@@ -954,73 +1000,30 @@ impl ContextPresenting {
                     return None;
                 }
                 self.frame_without_store_in_flight = true;
-                self.sublayers_of_latest_frame = sublayers.clone();
                 if window_server_shows_every_layer {
                     // No store holds what the frame shows, so each is painted in full once a frame holds layers again,
                     // and a snapshot of the frame on screen is composited from the layers.
                     self.latest_frame_was_presented_without_store_below_sublayers = true;
                     self.store_damage.forget_every_store();
-                    self.size_of_latest_rendered_frame = IntSize {
-                        width: pending_frame.viewport_rect.width,
-                        height: pending_frame.viewport_rect.height,
-                    };
+                    self.size_of_latest_rendered_frame = size_of(pending_frame.viewport_rect);
                 }
-                return Some(PreparedFrame {
-                    rendered_surface: None,
-                    bitmap_id: -1,
-                    damage_rect: if window_server_shows_other_sublayers {
-                        self.raster_rect()
-                    } else {
-                        IntRect::default()
-                    },
-                    device_pixel_ratio: self.device_pixel_ratio,
-                    sublayers,
-                    window_server_shows_every_layer,
-                });
+                let damage_rect = if window_server_shows_other_sublayers {
+                    self.raster_rect()
+                } else {
+                    IntRect::default()
+                };
+                (None, -1, damage_rect)
             }
-            frame_damage.layers.hold_every_layer_in_frame();
-            damage_rect = self.raster_rect();
-        }
-        let Some((bitmap_id, store)) = self.backing_stores.acquire_render_target() else {
-            self.queue_present_frame(pending_frame);
-            return None;
         };
-        let store_rect = rect_of_size(store.size());
-        let repaint_rect = self.store_damage.take(bitmap_id, damage_rect, store_rect);
-        let (painted_rect, sublayers) = self.paint_layered_frame(
-            env,
-            &store,
-            &frame,
-            repaint_rect,
-            &mut frame_damage.layers,
-            &live_content,
-            true,
-        );
-        // The other stores miss all of what this one now holds.
-        if painted_rect != repaint_rect {
-            damage_rect = rect_of_size(IntSize {
-                width: pending_frame.viewport_rect.width,
-                height: pending_frame.viewport_rect.height,
-            });
-            self.store_damage.add_damage_to_other_stores(bitmap_id, painted_rect);
-        }
-        self.remember_painted_frame(
-            env,
-            pending_frame.viewport_rect,
-            display_list,
-            frame_inputs,
-            &live_content,
-            frame_damage.layers,
-        );
-        self.sublayers_of_latest_frame = sublayers.clone();
-        self.latest_frame_was_presented_without_store_below_sublayers = false;
+        let sublayers_for_frame = sublayers_for_frame(&sublayers, &live_content);
+        self.sublayers_of_latest_frame = sublayers;
         Some(PreparedFrame {
-            rendered_surface: Some(store),
+            rendered_surface,
             bitmap_id,
             damage_rect,
             device_pixel_ratio: self.device_pixel_ratio,
-            sublayers,
-            window_server_shows_every_layer: false,
+            sublayers: sublayers_for_frame,
+            window_server_shows_every_layer,
         })
     }
 
@@ -1037,10 +1040,12 @@ impl ContextPresenting {
         let frame_inputs = frame_inputs.expect("a context with a display list has frame inputs");
         // What the parent draws of the frame can go into the parent's tiles, which the overlay must stay out of.
         self.layer_overlay.switch_for_frame(None);
+        // Without a pending frame, the frame presented last is painted again as the surface or the painted frame was
+        // dropped, which paints it in full.
         let pending_frame = match self.pending_present_frame {
             Some(pending_frame) => pending_frame,
             None => match self.presented_frame {
-                Some(presented_frame) => PendingFrame::repainting_everything(presented_frame),
+                Some(presented_frame) => PendingFrame::within(presented_frame),
                 None => return,
             },
         };
@@ -1049,7 +1054,10 @@ impl ContextPresenting {
         let (surface, holds_earlier_frame) = match self.surface_drawn_by_parent.take() {
             Some(surface) if surface.size() == raster_size => (surface, true),
             _ => {
-                let Some(surface) = env.raster.create_surface(raster_size, None, false) else {
+                let Some(surface) = env
+                    .raster
+                    .create_surface(raster_size, None, false, PixelRange::Standard)
+                else {
                     // The parent draws nothing of the context into the tiles it rasters now. A new generation makes
                     // the next frame of the parent key those tiles again, and so paint the context again.
                     self.frame_generation += 1;
@@ -1064,18 +1072,20 @@ impl ContextPresenting {
             frame_inputs: &frame_inputs,
         };
         let mut frame_damage = self.frame_damage_for(env, &pending_frame, &frame, &live_content);
+        let (_, rects_painted_straight) =
+            self.raster_and_present_layers(env, &surface, &frame, &mut frame_damage, &live_content, false, false);
         let repaint_rect = if holds_earlier_frame {
             frame_damage.rect_in_raster_device_pixels
         } else {
             rect_of_size(raster_size)
         };
-        let _ = self.paint_layered_frame(
+        self.composite_frame_from_layers(
             env,
             &surface,
             &frame,
             repaint_rect,
-            &mut frame_damage.layers,
-            &live_content,
+            &frame_damage.layers,
+            &rects_painted_straight,
             true,
         );
         self.remember_painted_frame(
@@ -1083,7 +1093,6 @@ impl ContextPresenting {
             pending_frame.viewport_rect,
             display_list,
             frame_inputs,
-            &live_content,
             frame_damage.layers,
         );
         env.raster.flush(&surface);
@@ -1091,13 +1100,17 @@ impl ContextPresenting {
         self.presented_frame = Some(pending_frame.viewport_rect);
         self.pending_present_frame = None;
         self.pending_present_frame_scheduled = false;
+        self.presents_next_frame_in_full = false;
     }
 
-    /// Paints a screenshot into the target, without the overlays of the browser and at the raster's own scale.
+    /// Paints a screenshot into the target, without the overlays of the browser and at the raster's own scale: as the
+    /// first frame of a context that only the reader of the screenshot sees, through layers and tiles of its own, so
+    /// that tests that compare screenshots check the path that frames are presented through.
     pub fn paint_screenshot(
         &mut self,
         env: &PresentingEnvironment<'_>,
         target: &Rc<PaintingSurface>,
+        origin: IntPoint,
         display_list: &Rc<DisplayList>,
         frame_inputs: &FrameInputs,
     ) {
@@ -1105,50 +1118,24 @@ impl ContextPresenting {
             display_list,
             frame_inputs,
         };
-        if !screenshots_paint_from_layers() || !self.paint_screenshot_from_layers(env, target, &frame) {
-            let save_count = env.raster.save(target);
-            if let Some(raster_to_frame) = frame_inputs.raster_to_frame {
-                apply_raster_to_frame(env.raster, target, raster_to_frame);
-            }
-            replay_into(env, target, &frame, ReplaySelection::default());
-            env.raster.restore_to_count(target, save_count);
-        }
-        env.raster.flush(target);
-    }
-
-    /// Paints a screenshot as the first frame of a context that only the reader of the screenshot sees, through layers
-    /// and tiles of its own. Answers false, and paints nothing, where the layers cannot paint the screenshot as a replay
-    /// of the list paints it.
-    fn paint_screenshot_from_layers(
-        &mut self,
-        env: &PresentingEnvironment<'_>,
-        target: &Rc<PaintingSurface>,
-        frame: &FrameToPaint<'_>,
-    ) -> bool {
-        // The layers are rastered under the raster transform, which a screenshot does not apply. A screenshot taken
-        // while the frame maps the raster to its pixels through a transform replays the list through it instead.
         let target_size = target.size();
-        if target_size.is_empty()
-            || self.raster_transform() != FloatMatrix4x4::identity()
-            || frame.frame_inputs.raster_to_frame.is_some()
-        {
-            return false;
-        }
-        self.with_layered_paint_state(LayeredPaintState::of_screenshot(target_size), |this| {
+        self.with_layered_paint_state(LayeredPaintState::of_screenshot(target_size, origin), |this| {
             let live_content = this.live_content(env, frame.display_list);
-            let pending_frame = PendingFrame::repainting_everything(rect_of_size(target_size));
-            let mut frame_damage = this.frame_damage_for(env, &pending_frame, frame, &live_content);
-            let _ = this.paint_layered_frame(
+            let pending_frame = PendingFrame::within(rect_of_size(target_size));
+            let mut frame_damage = this.frame_damage_for(env, &pending_frame, &frame, &live_content);
+            let (_, rects_painted_straight) =
+                this.raster_and_present_layers(env, target, &frame, &mut frame_damage, &live_content, false, false);
+            this.composite_frame_from_layers(
                 env,
                 target,
-                frame,
+                &frame,
                 frame_damage.rect_in_raster_device_pixels,
-                &mut frame_damage.layers,
-                &live_content,
+                &frame_damage.layers,
+                &rects_painted_straight,
                 false,
             );
         });
-        true
+        env.raster.flush(target);
     }
 
     /// Runs `paint` with the state that painting through the layers reads and changes swapped for `state`, and then
@@ -1168,6 +1155,9 @@ impl ContextPresenting {
             viewport_size,
             shown_in_remote_layer,
             backing_stores,
+            raster_scale,
+            raster_translation,
+            raster_region,
         } = state;
         std::mem::swap(&mut self.layers, layers);
         std::mem::swap(&mut self.painted_frame, painted_frame);
@@ -1175,6 +1165,9 @@ impl ContextPresenting {
         std::mem::swap(&mut self.viewport_size, viewport_size);
         std::mem::swap(&mut self.shown_in_remote_layer, shown_in_remote_layer);
         std::mem::swap(&mut self.backing_stores, backing_stores);
+        std::mem::swap(&mut self.raster_scale, raster_scale);
+        std::mem::swap(&mut self.raster_translation, raster_translation);
+        std::mem::swap(&mut self.raster_region, raster_region);
     }
 
     /// The surface that holds the frame on screen as a whole, with what the window server shows above the store
@@ -1228,16 +1221,18 @@ impl ContextPresenting {
         if let Some(painted_frame) = painted_frame_shown_by_window_server
             .filter(|painted_frame| painted_frame.layers.window_server_shows_every_layer())
         {
-            let composited = env
-                .raster
-                .create_surface(self.size_of_latest_rendered_frame, None, false)?;
+            let composited =
+                env.raster
+                    .create_surface(self.size_of_latest_rendered_frame, None, false, PixelRange::Standard)?;
             composite_layers_shown_by_window_server(&composited, painted_frame);
             return Some(composited);
         }
         let mut source = self.backing_stores.latest_rendered_surface()?;
         if let Some(painted_frame) = painted_frame_shown_by_window_server {
             let source_size = source.size();
-            let composited = env.raster.create_surface(source_size, Some(&source), false);
+            let composited = env
+                .raster
+                .create_surface(source_size, Some(&source), false, PixelRange::Standard);
             if let Some(composited) = composited {
                 let source_rect = rect_of_size(source_size);
                 env.raster.draw_surface(
@@ -1268,7 +1263,7 @@ impl ContextPresenting {
     }
 
     fn allows_lcd_text(&self, display_list: &DisplayList, frame_inputs: &FrameInputs) -> bool {
-        let tree = frame_inputs.visual_context_tree.as_arc();
+        let tree = &frame_inputs.visual_context_tree;
         // LCD coverage follows the physical pixel grid. Destination blending can erase pixels in the canvas fill.
         self.backing_stores.publication() == StorePublication::Published
             && !self.scales_frames_to_fit
@@ -1287,17 +1282,33 @@ impl ContextPresenting {
         target: &Rc<PaintingSurface>,
         frame_inputs: &FrameInputs,
     ) {
-        env.raster
-            .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
-                frame_inputs.overlays.paint(painter);
-            });
+        env.raster.paint(
+            env.context_id,
+            target,
+            PaintingResources::Overlays,
+            false,
+            None,
+            |painter| {
+                let start = painter.start;
+                frame_inputs.overlays.paint(&mut ReplayCanvas::new(painter, start));
+            },
+        );
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };
-        env.raster
-            .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
-                layer_overlay_frame.records.paint(painter);
-            });
+        env.raster.paint(
+            env.context_id,
+            target,
+            PaintingResources::Overlays,
+            false,
+            None,
+            |painter| {
+                let start = painter.start;
+                layer_overlay_frame
+                    .records
+                    .paint(&mut ReplayCanvas::new(painter, start));
+            },
+        );
     }
 
     /// Until when the compositor layers overlay needs frames without anything else changing.
@@ -1374,13 +1385,14 @@ pub(crate) fn replay_with_scroll_offsets(
     let display_list = frame.display_list;
     assert_eq!(
         display_list.compatible_visual_context_tree_structural_epoch(),
-        frame_inputs.visual_context_tree.structural_epoch()
+        frame_inputs.visual_context_tree.structural_epoch
     );
     env.raster.paint(
         env.context_id,
         target,
         PaintingResources::Page,
         selection.allows_lcd_text,
+        selection.gain_map_headroom,
         |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets,
@@ -1389,31 +1401,38 @@ pub(crate) fn replay_with_scroll_offsets(
                 composited_contexts: env.nested_contexts,
             };
             let storage = display_list.storage();
-            let tree = frame_inputs.visual_context_tree.as_arc();
+            let tree = &frame_inputs.visual_context_tree;
             replay_display_list(
                 tree,
                 storage,
                 display_list.root_group_color(),
                 &replay_frame,
                 selection,
+                painter.start,
                 painter,
             );
         },
     );
 }
 
-/// Composites rasters of the frame into the target through `composite`, which enters the effects the compositor applies
-/// to them as a replay of the frame's list enters them.
+/// Composites rasters of the frame into the target, which is what `composited_into` says, through `composite`, which
+/// enters the effects the compositor applies to them as a replay of the frame's list enters them.
 pub(crate) fn composite_inside_effects_of_frame(
     env: &PresentingEnvironment<'_>,
     target: &Rc<PaintingSurface>,
     frame: &FrameToPaint<'_>,
+    composited_into: CompositedInto,
     composite: impl FnOnce(&mut CompositingInsideEffects<'_, '_, FfiRasterPainter>),
 ) {
     let frame_inputs = frame.frame_inputs;
     let display_list = frame.display_list;
-    env.raster
-        .paint(env.context_id, target, PaintingResources::Page, false, |painter| {
+    env.raster.paint(
+        env.context_id,
+        target,
+        PaintingResources::Page,
+        false,
+        None,
+        |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
                 scrollbars: &frame_inputs.scrollbars,
@@ -1421,16 +1440,19 @@ pub(crate) fn composite_inside_effects_of_frame(
                 composited_contexts: env.nested_contexts,
             };
             let storage = display_list.storage();
-            let tree = frame_inputs.visual_context_tree.as_arc();
+            let tree = &frame_inputs.visual_context_tree;
             composite_inside_effects(
                 tree,
                 storage,
                 display_list.root_group_color(),
                 &replay_frame,
+                composited_into,
+                painter.start,
                 painter,
                 composite,
             );
-        });
+        },
+    );
 }
 
 #[cfg(test)]

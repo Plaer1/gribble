@@ -18,6 +18,13 @@
 
 namespace Web::Streams {
 
+// NB: What LibWeb's C++ code learns of the error that a stream errored with: whether it is an "AbortError"
+//     DOMException, which is all that C++ tells apart.
+enum class StreamError : u8 {
+    AbortError,
+    Other,
+};
+
 struct ReadableStreamPair {
     GC::Ref<ReadableStream> first;
     GC::Ref<ReadableStream> second;
@@ -35,7 +42,7 @@ public:
     [[nodiscard]] static GC::Ref<ReadableStream> create(JS::Realm&);
 
     // https://streams.spec.whatwg.org/#readablestream-set-up-with-byte-reading-support
-    void set_up_with_byte_reading_support(JS::Realm&, GC::Ptr<PullAlgorithm> = {}, GC::Ptr<CancelAlgorithm> = {}, double high_water_mark = 0);
+    void set_up_with_byte_reading_support(GC::Ptr<PullAlgorithm> = {}, double high_water_mark = 0);
 
     // Whether the stream's controller is a ReadableByteStreamController.
     bool is_readable_byte_stream() const;
@@ -61,12 +68,13 @@ public:
     // https://streams.spec.whatwg.org/#readablestream-get-the-desired-size
     Optional<double> desired_size() const;
 
-    // https://streams.spec.whatwg.org/#readablestream-enqueue
-    WebIDL::ExceptionOr<void> enqueue(JS::Value chunk);
-
     // ReadableByteStreamControllerEnqueue on the stream's controller, a ReadableByteStreamController, with a chunk of
     // the bytes.
     WebIDL::ExceptionOr<void> enqueue_bytes(ReadonlyBytes);
+
+    // Enqueues a chunk of the bytes as enqueue_bytes() does, and if that throws, errors the stream with the exception
+    // and returns false.
+    [[nodiscard]] bool enqueue_bytes_or_error(ReadonlyBytes);
 
     // The byte length of https://streams.spec.whatwg.org/#readablestream-current-byob-request-view, if the stream,
     // which is set up with byte reading support, has one.
@@ -77,23 +85,25 @@ public:
     //     having sized them by the current BYOB request view.
     WebIDL::ExceptionOr<void> pull_from_bytes(ReadonlyBytes);
 
+    // Pulls from the bytes into the stream as pull_from_bytes() does, and if that throws, errors the stream with the
+    // exception if it is readable and returns false.
+    [[nodiscard]] bool pull_from_bytes_or_error_if_readable(ReadonlyBytes);
+
     // https://streams.spec.whatwg.org/#readablestream-close
     void close();
 
     // https://streams.spec.whatwg.org/#readablestream-error
+    // NB: Only TestFetchAlgorithms errors a stream with a JS value from C++.
     void error(JS::Value);
 
-    // https://streams.spec.whatwg.org/#readable-stream-cancel
-    GC::Ref<WebIDL::Promise> cancel(JS::Value reason);
+    // https://streams.spec.whatwg.org/#readablestream-error, with a new TypeError in the stream's realm.
+    void error_with_type_error(Utf16String message);
 
     // https://streams.spec.whatwg.org/#readablestream-tee
     WebIDL::ExceptionOr<ReadableStreamPair> tee();
 
     // https://streams.spec.whatwg.org/#readablestream-get-a-reader
     WebIDL::ExceptionOr<GC::Ref<ReadableStreamDefaultReader>> get_a_reader();
-
-    // https://streams.spec.whatwg.org/#readablestream-pipe-through
-    GC::Ref<ReadableStream> piped_through(GC::Ref<TransformStream>, bool prevent_close = false, bool prevent_abort = false, bool prevent_cancel = false);
 };
 
 }

@@ -40,7 +40,7 @@ public:
         No
     };
 
-    GC::Ptr<WebIDL::Promise> run(PreventErrorReporting = PreventErrorReporting::No);
+    void run(PreventErrorReporting = PreventErrorReporting::No);
 
     ModuleScriptRecord record() const { return m_record; }
 
@@ -52,7 +52,7 @@ private:
     static GC::Ref<ModuleScript> create_internal(Optional<URL::URL> base_url, ByteString const& filename, EnvironmentSettingsObject&);
 
     virtual bool is_module_script() const final { return true; }
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
 
     ModuleScriptRecord m_record;
 

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <AK/Vector.h>
 #include <LibWeb/SVG/SVGLengthValue.h>
 #include <LibWeb/SVG/SVGTextContentElement.h>
 
@@ -22,10 +23,10 @@ public:
     // The positioning attributes as written. A relative length follows the element's font rather than its attributes,
     // so the layout stage, not this parse, is what turns one into pixels.
     struct ParsedTextPositioning {
-        Optional<SVGLengthValue> x;
-        Optional<SVGLengthValue> y;
-        Optional<SVGLengthValue> dx;
-        Optional<SVGLengthValue> dy;
+        Vector<SVGLengthValue> x;
+        Vector<SVGLengthValue> y;
+        Vector<SVGLengthValue> dx;
+        Vector<SVGLengthValue> dy;
     };
     ParsedTextPositioning parsed_text_positioning() const;
 
@@ -36,12 +37,10 @@ public:
     GC::Ref<SVGAnimatedNumberList> rotate();
 
 protected:
-    SVGTextPositioningElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGTextPositioningElement(DOM::RustMadePrefix);
     virtual void visit_edges(Visitor&) override;
 
 private:
-    virtual bool is_svg_text_positioning_element() const final { return true; }
-
     GC::Ref<SVGAnimatedLengthList> ensure_length_list(GC::Ptr<SVGAnimatedLengthList>&, Utf16FlyString const& attribute_name, SVGLength::Directionality);
 
     GC::Ptr<SVGAnimatedLengthList> m_x;
@@ -50,12 +49,5 @@ private:
     GC::Ptr<SVGAnimatedLengthList> m_dy;
     GC::Ptr<SVGAnimatedNumberList> m_rotate;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGTextPositioningElement>() const { return is_svg_text_positioning_element(); }
 
 }

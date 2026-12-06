@@ -49,25 +49,17 @@ concept RustInterfaceHandle = IsBaseOf<RustInterfaceCell, T> && GC::IsForeignCel
     { T::wrapper_host_class() } -> SameAs<JSHostClass const&>;
 };
 
-WEB_API GC::Ref<JS::HostObject> wrap_rust_interface_object(WrapperWorld&, JS::Realm& preferred_realm, InterfaceName, RustInterfaceCell&);
+// The wrapper of an object of an interface implemented in Rust, whose cell and Web::Bindings::InterfaceName the C++
+// bindings name, in the wrapper world of the realm, which the Rust bindings generated for those interfaces define.
+extern "C" JS::Object* web_rust_bindings_wrap(void* realm, u16 interface_name, void* cell);
 
-// Whether the object is a wrapper of an object of an interface implemented in Rust that is or inherits from the
-// interface with the name, as Wrappable::implements_interface() says for the objects of the interfaces implemented in
-// C++.
-WEB_API bool rust_interface_object_implements_interface(JS::Object const&, StringView interface_name);
-
-template<RustInterfaceHandle T>
-[[nodiscard]] GC::Ref<JS::HostObject> wrap(WrapperWorld& wrapper_world, JS::Realm& preferred_realm, GC::Ref<T> object)
-{
-    return wrap_rust_interface_object(wrapper_world, preferred_realm, T::s_interface_name, *object);
-}
+// The same, for the code outside of LibWeb, which cannot call the Rust bindings directly on every platform.
+WEB_API JS::Object& wrap(JS::Realm&, InterfaceName, RustInterfaceCell&);
 
 template<RustInterfaceHandle T>
-[[nodiscard]] GC::Ptr<JS::HostObject> wrap(WrapperWorld& wrapper_world, JS::Realm& preferred_realm, GC::Ptr<T> object)
+JS::Object& wrap(JS::Realm& realm, T& object)
 {
-    if (!object)
-        return nullptr;
-    return wrap_rust_interface_object(wrapper_world, preferred_realm, T::s_interface_name, *object);
+    return wrap(realm, T::s_interface_name, object);
 }
 
 // The object that a wrapper of the interface wraps. The cell of an object of an interface implemented in Rust that

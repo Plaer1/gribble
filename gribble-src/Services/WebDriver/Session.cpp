@@ -440,7 +440,7 @@ void Session::close()
     // The browser may have exited on its own already; its death is one of the triggers for
     // closing the session, so the process being gone is not an error here.
     if (m_browser_process.has_value()) {
-        if (auto result = Core::Process::terminate_process(m_browser_process->pid(), Core::Process::TerminationMode::Graceful);
+        if (auto result = m_browser_process->terminate(Core::Process::TerminationMode::Graceful);
             result.is_error() && result.error().code() != ESRCH) {
             dbgln("Unable to terminate the browser process: {}", result.error());
         }
@@ -682,14 +682,6 @@ void Session::remove_window(StringView window_handle)
 
 ErrorOr<void> Session::create_server()
 {
-#if defined(AK_OS_WINDOWS)
-    static_assert(IsSame<IPC::Transport, IPC::TransportWindows>, "Need to handle other IPC transports here");
-#elif defined(AK_OS_MACOS)
-    static_assert(IsSame<IPC::Transport, IPC::TransportMachPort>, "Need to handle other IPC transports here");
-#else
-    static_assert(IsSame<IPC::Transport, IPC::TransportSocket>, "Need to handle other IPC transports here");
-#endif
-
     dbgln("Listening for WebDriver connection on {}", m_browser_endpoint);
 
 #if defined(AK_OS_MACOS)
@@ -770,7 +762,7 @@ ErrorOr<NonnullRefPtr<Session::ServerPromise>> Session::start(LaunchBrowserCallb
 #endif
     TRY(create_server());
 
-    m_browser_process = TRY(launch_browser_callback(m_browser_endpoint, m_options.headless, m_options.enable_content_blocker_validator_test_hook, m_proxy_autoconfig_url));
+    m_browser_process = TRY(launch_browser_callback(m_browser_endpoint, m_options.headless, m_proxy_autoconfig_url));
     arm_browser_startup_timeout(promise);
     return promise;
 }

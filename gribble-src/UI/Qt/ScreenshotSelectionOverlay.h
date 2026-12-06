@@ -48,9 +48,8 @@ public:
     Function<void()> on_close;
     Function<void(QImage)> on_finished;
     Function<void()> on_full_page_requested;
-    // The frame is requested asynchronously from the renderer, which owns the current snapshot.
+    // The frame can arrive later, when the process that holds it sends it.
     Function<void(Function<void(QImage)>)> on_request_page_frame;
-    Function<void()> on_element_requested;
     Function<void()> on_page_visibility_change;
 
 protected:

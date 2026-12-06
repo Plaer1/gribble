@@ -9,10 +9,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGFESpotLightElement);
-
-SVGFESpotLightElement::SVGFESpotLightElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, qualified_name)
+SVGFESpotLightElement::SVGFESpotLightElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -33,7 +31,7 @@ void SVGFESpotLightElement::visit_edges(Cell::Visitor& visitor)
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::x()
 {
     if (!m_x)
-        m_x = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::x, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_x = SVGAnimatedNumber::create(*this, AttributeNames::x, 0.f);
     return *m_x;
 }
 
@@ -41,7 +39,7 @@ GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::x()
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::y()
 {
     if (!m_y)
-        m_y = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::y, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_y = SVGAnimatedNumber::create(*this, AttributeNames::y, 0.f);
     return *m_y;
 }
 
@@ -49,7 +47,7 @@ GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::y()
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::z()
 {
     if (!m_z)
-        m_z = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::z, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_z = SVGAnimatedNumber::create(*this, AttributeNames::z, 0.f);
     return *m_z;
 }
 
@@ -57,7 +55,7 @@ GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::z()
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::points_at_x()
 {
     if (!m_points_at_x)
-        m_points_at_x = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::pointsAtX, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_points_at_x = SVGAnimatedNumber::create(*this, AttributeNames::pointsAtX, 0.f);
     return *m_points_at_x;
 }
 
@@ -65,7 +63,7 @@ GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::points_at_x()
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::points_at_y()
 {
     if (!m_points_at_y)
-        m_points_at_y = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::pointsAtY, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_points_at_y = SVGAnimatedNumber::create(*this, AttributeNames::pointsAtY, 0.f);
     return *m_points_at_y;
 }
 
@@ -73,7 +71,7 @@ GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::points_at_y()
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::points_at_z()
 {
     if (!m_points_at_z)
-        m_points_at_z = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::pointsAtZ, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_points_at_z = SVGAnimatedNumber::create(*this, AttributeNames::pointsAtZ, 0.f);
     return *m_points_at_z;
 }
 
@@ -81,7 +79,7 @@ GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::points_at_z()
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::specular_exponent()
 {
     if (!m_specular_exponent)
-        m_specular_exponent = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::specularExponent, OptionalNone {}, OptionalNone {} }, 1.f);
+        m_specular_exponent = SVGAnimatedNumber::create(*this, AttributeNames::specularExponent, 1.f);
     return *m_specular_exponent;
 }
 
@@ -89,7 +87,7 @@ GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::specular_exponent()
 GC::Ref<SVGAnimatedNumber> SVGFESpotLightElement::limiting_cone_angle()
 {
     if (!m_limiting_cone_angle)
-        m_limiting_cone_angle = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::limitingConeAngle, OptionalNone {}, OptionalNone {} }, 0.f);
+        m_limiting_cone_angle = SVGAnimatedNumber::create(*this, AttributeNames::limitingConeAngle, 0.f);
     return *m_limiting_cone_angle;
 }
 

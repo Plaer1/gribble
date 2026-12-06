@@ -75,12 +75,8 @@ def run_test(webdriver_binary, graphical):
             def select_engine(name):
                 change_settings(
                     """
-                    const select = document.querySelector('#search-engine');
-                    const option = [...select.options].find(candidate =>
-                        candidate.textContent === parameters[0] || candidate.textContent.startsWith(parameters[0] + ' ·'));
-                    if (!option) throw new Error(`No search-engine option for ${parameters[0]}`);
-                    select.value = option.value;
-                    select.dispatchEvent(new Event('change', { bubbles: true }));
+                    [...document.querySelectorAll('#search-engine input')]
+                        .find(radio => radio.value === parameters[0]).click();
                 """,
                     "(settings.searchEngine.engine || '') === parameters[0]",
                     name,
@@ -88,16 +84,16 @@ def run_test(webdriver_binary, graphical):
 
             def toggle_suggestions(enabled):
                 change_settings(
-                    "document.querySelector('#search-address-suggestions').click();",
+                    "document.querySelector('#search-suggestions-enabled').click();",
                     "settings.searchEngine.suggestions === parameters[0]",
                     enabled,
                 )
 
             def state():
                 return script("""
-                    const checkbox = document.querySelector('#search-address-suggestions');
+                    const checkbox = document.querySelector('#search-suggestions-enabled');
                     return [checkbox.checked, checkbox.disabled,
-                            document.querySelector('#search-address-suggestions-description').textContent];
+                            document.querySelector('#search-suggestions-description').textContent];
                 """)
 
             def load_settings(expected_engine):
@@ -110,8 +106,8 @@ def run_test(webdriver_binary, graphical):
                         const done = arguments[1];
                         const list = document.querySelector('#search-engine');
                         function ready() {
-                            const selected = list.selectedOptions[0]?.textContent || '';
-                            return (selected === expectedEngine || selected.startsWith(expectedEngine + ' ·')) && list.options.length > 10;
+                            const radios = list.querySelectorAll('input');
+                            return list.querySelector('input:checked')?.value === expectedEngine && radios.length > 10;
                         }
                         if (ready()) return done();
                         const observer = new MutationObserver(() => {
@@ -126,20 +122,12 @@ def run_test(webdriver_binary, graphical):
                 )
 
             load_settings("Google")
-            assert script("return document.querySelectorAll('#search-list .search-engine-row-summary[aria-pressed]').length > 0")
             assert state() == [True, False, "Sends what you type to Google."]
-            assert script("return document.querySelector('#search-direct-site-suggestions').checked") is True
-            change_settings(
-                "document.querySelector('#search-direct-site-suggestions').click();",
-                "settings.searchEngine.directSiteSuggestionsEnabled === false",
-            )
-            saved = json.loads(settings_file.read_text())
-            assert saved["searchEngine"]["directSiteSuggestionsEnabled"] is False
             for engine in ("Bing", "Ecosia", "Yandex"):
                 select_engine(engine)
                 assert state() == [True, False, f"Sends what you type to {engine}."]
             select_engine("Mojeek")
-            assert state() == [True, True, "Suggestions aren't available for Mojeek."]
+            assert state() == [True, True, "Search suggestions aren't available for Mojeek."]
             select_engine("DuckDuckGo")
             assert state() == [True, False, "Sends what you type to DuckDuckGo."]
             select_engine("Brave")
@@ -151,12 +139,26 @@ def run_test(webdriver_binary, graphical):
             assert state()[:2] == [False, True]
 
             script("document.querySelector('#search-settings').click()")
-            assert script("return location.hash === '#searchEngines' && document.activeElement === document.querySelector('#search-list-filter')")
-            assert script("return document.querySelector('#search-dialog').tagName === 'SECTION' && !document.querySelector('#search-dialog').hidden")
+            command(
+                "execute/async",
+                {
+                    "script": """
+                    const done = arguments[0];
+                    const dialog = document.querySelector('#search-dialog');
+                    if (dialog.open) return done();
+                    const observer = new MutationObserver(() => {
+                        if (!dialog.open) return;
+                        observer.disconnect();
+                        done();
+                    });
+                    observer.observe(dialog, {attributes: true, attributeFilter: ['open']});
+                """,
+                    "args": [],
+                },
+            )
             script("""
                 document.querySelector('#search-custom-name').value = 'Custom suggestions';
-                document.querySelector('#search-custom-nickname').value = 'custom';
-                document.querySelector('#search-custom-url').value = 'https://example.com/search?q=%s';
+                document.querySelector('#search-custom-url').value = 'example.com/search?q=%s';
             """)
             for url in ("https://example.com/suggest", "file:///tmp/%s", "data:text/plain,%s"):
                 script(
@@ -166,86 +168,44 @@ def run_test(webdriver_binary, graphical):
                 """,
                     url,
                 )
-                assert script("return Boolean(document.querySelector('#search-edit-status').textContent)")
+                assert script(
+                    "return document.querySelector('#search-custom-suggestions-url').classList.contains('error')"
+                )
 
             change_settings(
                 """
-                document.querySelector('#search-custom-suggestions-url').value = 'https://example.com/suggest?q=%s';
+                document.querySelector('#search-custom-suggestions-url').value = 'example.com/suggest?q=%s';
                 document.querySelector('#search-custom-add').click();
             """,
                 "settings.searchEngine.custom.some(engine => engine.name === 'Custom suggestions')",
             )
-            engine_row_loaded = command(
-                "execute/async",
-                {
-                    "script": """
-                    const done = arguments[0];
-                    const list = document.querySelector('#search-list');
-                    const ready = () => [...document.querySelectorAll('#search-list .search-engine-row-summary')]
-                        .some(button => button.textContent.includes('Custom suggestions'));
-                    if (ready()) return done({result: true});
-                    if (!list) return done({error: 'Search engine list is missing.'});
-                    const observer = new MutationObserver(() => {
-                        if (!ready()) return;
-                        observer.disconnect();
-                        clearTimeout(timeout);
-                        done({result: true});
-                    });
-                    observer.observe(list, {childList: true, subtree: true, characterData: true});
-                    const timeout = setTimeout(() => {
-                        observer.disconnect();
-                        done({result: false, rows: [...document.querySelectorAll('#search-list .search-engine-row-summary')].map(button => button.textContent)});
-                    }, 5000);
-                    """,
-                    "args": [],
-                },
+            custom = next(
+                engine
+                for engine in json.loads(settings_file.read_text())["searchEngine"]["custom"]
+                if engine["name"] == "Custom suggestions"
             )
-            assert engine_row_loaded.get("result"), f"New search engine did not appear in the workbench: {engine_row_loaded}"
-            assert script("""
-                const row = [...document.querySelectorAll('#search-list .search-engine-row')]
-                    .find(item => item.textContent.includes('Custom suggestions'));
-                row?.querySelector('.search-engine-row-summary')?.click();
-                return Boolean(row) && document.querySelector('#search-custom-name').value === 'Custom suggestions'
-                    && document.querySelector('#search-custom-enabled').checked;
-            """)
-            script("""
-                const filter = document.querySelector('#search-list-filter');
-                filter.value = 'Custom suggestions';
-                filter.dispatchEvent(new Event('input', { bubbles: true }));
-            """)
-            assert script("""
-                const rows = [...document.querySelectorAll('#search-list .search-engine-row')];
-                const moveUp = document.querySelector('#search-engine-move-up');
-                const moveDown = document.querySelector('#search-engine-move-down');
-                return rows.length === 1 && moveUp.disabled && moveDown.disabled
-                    && moveUp.title.includes('Clear the filter') && moveDown.title.includes('Clear the filter');
-            """)
-            script("""
-                const filter = document.querySelector('#search-list-filter');
-                filter.value = '';
-                filter.dispatchEvent(new Event('input', { bubbles: true }));
-            """)
-            assert script("return !document.querySelector('#search-engine-move-up').disabled && document.querySelector('#search-engine-move-down').disabled")
+            assert custom["url"] == "https://example.com/search?q=%s", custom
+            assert custom["suggestionsUrl"] == "https://example.com/suggest?q=%s", custom
+            script("document.querySelector('#search-close').click()")
             select_engine("Custom suggestions")
             assert state()[:2] == [False, False]
             toggle_suggestions(True)
             saved = json.loads(settings_file.read_text())
             assert saved["searchEngine"]["engine"] == "Custom suggestions"
             assert saved["searchEngine"]["suggestions"]
-            assert saved["searchEngine"]["defaultEngineId"] == next(engine["id"] for engine in saved["searchEngine"]["custom"] if engine["name"] == "Custom suggestions")
-            assert saved["searchEngine"]["custom"][1]["nickname"] == "custom"
-            assert "name" not in saved["searchEngine"]
             assert saved["searchEngine"]["custom"][1]["suggestionsUrl"] == "https://example.com/suggest?q=%s"
 
             helpers["request"](port, "DELETE", f"/session/{session}")
             session = helpers["create_session"](port)
             load_settings("Custom suggestions")
             assert state()[:2] == [True, False], "Combined search preference did not survive a new browser process"
-            assert script("return document.querySelector('#search-direct-site-suggestions').checked") is False
             change_settings(
-                "ladybird.sendMessage('removeCustomSearchEngine', { id: parameters[0] });",
+                """
+                ladybird.sendMessage('removeCustomSearchEngine', {
+                    name: 'Custom suggestions', url: 'https://example.com/search?q=%s'
+                });
+            """,
                 "!settings.searchEngine.engine",
-                saved["searchEngine"]["defaultEngineId"],
             )
             assert state() == [True, True, "Choose a search engine to use search suggestions."]
             print("PASS: search and suggestions use one engine and preserve the user's toggle")

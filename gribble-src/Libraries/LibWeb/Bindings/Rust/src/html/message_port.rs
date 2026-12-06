@@ -47,7 +47,6 @@ pub(crate) struct StructuredSerializeOptions<'vm> {
 
 // https://html.spec.whatwg.org/multipage/web-messaging.html#message-ports
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct MessagePort {
     event_target: CppEventTarget,
     realm: Gc<Realm>,
@@ -304,12 +303,22 @@ impl MessagePort {
         message: Value,
         transfer: MarkedVec<'_, Gc<Object>>,
     ) -> WebIdlResult<()> {
+        Self::post_message_steps(*this, cx, message, &transfer.values())
+    }
+
+    // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-postmessage
+    pub(crate) fn post_message_steps(
+        this: Ref<Self>,
+        cx: &CallContext,
+        message: Value,
+        transfer: &[Gc<Object>],
+    ) -> WebIdlResult<()> {
         // 1. Let targetPort be the port with which this is entangled, if any; otherwise let it be null.
         let target_port = this.remote_port.get();
 
         // 2. Let options be «[ "transfer" → transfer ]».
         // 3. Run the message port post message steps providing this, targetPort, message and options.
-        Self::message_port_post_message_steps(*this, cx, target_port, message, &transfer.values())
+        Self::message_port_post_message_steps(this, cx, target_port, message, transfer)
     }
 
     // https://html.spec.whatwg.org/multipage/web-messaging.html#dom-messageport-postmessage-options
@@ -462,7 +471,7 @@ impl MessagePort {
     }
 
     fn post_port_message(this: Ref<Self>, vm: &Vm, serialize_with_transfer_result: TransferRecordRef) {
-        let sent = {
+        let failed_while_open = {
             let transport = this.transport.borrow();
             let Some(transport) = &*transport else {
                 TransferRecord::discard(serialize_with_transfer_result);
@@ -472,9 +481,11 @@ impl MessagePort {
                 TransferRecord::discard(serialize_with_transfer_result);
                 return;
             }
-            transport.send(vm, serialize_with_transfer_result)
+            // NB: A transport refuses a message once its peer is gone, which can happen after the check above. What the
+            //     peer sent before it went is still to be read then, so the port stays entangled until it has been.
+            !transport.send(vm, serialize_with_transfer_result) && transport.is_open()
         };
-        if !sent {
+        if failed_while_open {
             this.disentangle();
         }
     }
@@ -969,23 +980,28 @@ unsafe extern "C" fn run_channel_read_hook(id: u64) {
 }
 
 /// The event loop of a thread as any thread may reach it: Core::WeakEventLoopReference.
-struct EventLoopReference(NonNull<c_void>);
+pub(crate) struct EventLoopReference(NonNull<c_void>);
 
 // SAFETY: The reference counts atomically, and it finds out under a lock whether its event loop is still there.
 unsafe impl Send for EventLoopReference {}
 unsafe impl Sync for EventLoopReference {}
 
 impl EventLoopReference {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         // SAFETY: The call hands over a reference.
         let reference = unsafe { web_bindings_message_port_current_event_loop() };
-        Self(NonNull::new(reference).expect("the thread of a port has an event loop"))
+        Self(NonNull::new(reference).expect("the thread has an event loop"))
+    }
+
+    /// Has the event loop run the steps with the argument, if the event loop is still there.
+    pub(crate) fn post(&self, steps: unsafe extern "C" fn(u64), argument: u64) {
+        // SAFETY: This holds a reference.
+        unsafe { web_bindings_message_port_post_to_event_loop(self.0.as_ptr(), steps, argument) };
     }
 
     /// Has the event loop run the read hook with the id, if the event loop is still there.
     fn post_read_hook(&self, id: u64) {
-        // SAFETY: This holds a reference.
-        unsafe { web_bindings_message_port_post_to_event_loop(self.0.as_ptr(), run_channel_read_hook, id) };
+        self.post(run_channel_read_hook, id);
     }
 }
 
@@ -1057,7 +1073,7 @@ impl SocketTransport {
                     true
                 }
                 Err(error) => {
-                    eprintln!("Failed to decode a MessagePort message: {error:?}");
+                    ak::warnln!("Failed to decode a MessagePort message: {error:?}");
                     false
                 }
             }

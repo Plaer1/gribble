@@ -1,51 +1,48 @@
 set(SOURCES
-    Appearance/DashboardSettings.cpp
-    Appearance/EmojiPack.cpp
-    Appearance/PageAppearance.cpp
-    Downloads/DownloadPlanner.cpp
-    Interaction/GestureConfiguration.cpp
-    Interaction/MouseConfiguration.cpp
-    Interaction/BrowserCommandCatalog.cpp
-    Customization/DocumentScriptDescriptors.cpp
-    Customization/PendingDocumentScriptSnapshotCache.cpp
-    Customization/URLMatcher.cpp
-    Customization/UserCSSMetadata.cpp
-    Customization/UserCSSResourcePolicy.cpp
-    Customization/UserCSSSections.cpp
-    Customization/UserCSSVariables.cpp
-    Customization/UserStyleBundle.cpp
     Clipboard/SystemClipboard.cpp
+    ContentSecurityPolicy/Directives/Directive.cpp
+    ContentSecurityPolicy/Directives/KeywordSources.cpp
+    ContentSecurityPolicy/Directives/Names.cpp
     ContentSecurityPolicy/Directives/SerializedDirective.cpp
+    ContentSecurityPolicy/Directives/SourceExpression.cpp
+    ContentSecurityPolicy/Policy.cpp
+    ContentSecurityPolicy/PolicyList.cpp
     ContentSecurityPolicy/SerializedPolicy.cpp
     CSS/PreferredColorScheme.cpp
     CSS/StyleSheetIdentifier.cpp
     CSS/SystemColor.cpp
     Fetch/Infrastructure/DataURL.cpp
+    Fetch/Infrastructure/HTTP/MIME.cpp
     Fetch/Infrastructure/HTTP/Statuses.cpp
     Fetch/Infrastructure/URL.cpp
     FileAPI/BlobURLStore.cpp
     FileAPI/SerializedBlobURLEntry.cpp
+    FileSystem/FileSystemRequest.cpp
     Gamepad/GamepadInput.cpp
     Gamepad/GamepadSharedState.cpp
     Gamepad/GamepadSnapshot.cpp
     Gamepad/GamepadStateBuffer.cpp
+    HighResolutionTime/Clocks.cpp
     HTML/AutoplayPolicy.cpp
+    IndexedDB/Backend.cpp
     NotificationsAPI/NotificationData.cpp
     HTML/BroadcastChannelMessage.cpp
     HTML/BrowsingContext.cpp
     HTML/CrossOrigin/OpenerPolicy.cpp
     HTML/CrossOrigin/OpenerPolicyEnforcement.cpp
     HTML/CrossProcessId.cpp
+    HTML/DocumentLoading.cpp
     HTML/EmbedderPolicy.cpp
     HTML/FileFilter.cpp
-    HTML/FormStructureObservation.cpp
     HTML/HistoryOperation.cpp
     HTML/NavigationParamsDescriptor.cpp
     HTML/NavigationPopulationRequest.cpp
     HTML/NavigationSourceSnapshot.cpp
+    HTML/PolicyContainers.cpp
     HTML/PostedMessageDescriptor.cpp
     HTML/POSTResource.cpp
     HTML/PreparedNavigationDescriptor.cpp
+    HTML/RegistrableDomainSuffix.cpp
     HTML/ReplicatedNavigableState.cpp
     HTML/SameDocumentNavigationEntry.cpp
     HTML/SandboxingFlagSet.cpp
@@ -58,15 +55,12 @@ set(SOURCES
     HTML/SerializedPolicyContainer.cpp
     HTML/SessionHistoryEntryDescriptor.cpp
     HTML/SessionHistoryEntryIdentity.cpp
+    HTML/URLRewriting.cpp
     HTML/WebViewHints.cpp
     HTML/WorkerAgentTypes.cpp
+    HTML/XFrameOptions.cpp
     Infra/Strings.cpp
     Loader/ContentBlocking.cpp
-    Loader/ContentBlockingSourceBundle.cpp
-    Loader/DynamicContentBlockingRules.cpp
-    Loader/DocumentIdentity.cpp
-    Loader/IdentityClientHints.cpp
-    Loader/BrowserNavigationRequest.cpp
     Loader/DownloadFilename.cpp
     Loader/FileResponseHeaders.cpp
     Loader/LoaderConfigSnapshot.cpp
@@ -80,6 +74,7 @@ set(SOURCES
     Page/InputTrace.cpp
     Page/MediaContextMenu.cpp
     Page/SpellingError.cpp
+    Page/TextReplacement.cpp
     Page/Translation.cpp
     Page/WritingSuggestion.cpp
     Permissions/Permissions.cpp
@@ -89,6 +84,7 @@ set(SOURCES
     SecureContexts/AbstractOperations.cpp
     StorageAPI/StorageEndpoint.cpp
     StorageAPI/StorageKey.cpp
+    UIEvents/PhysicalKey.cpp
     UpgradeInsecureRequests/InsecureRequestsPolicy.cpp
     WebDriver/BiDi.cpp
     WebDriver/Capabilities.cpp
@@ -100,9 +96,11 @@ set(SOURCES
     WebDriver/Response.cpp
     WebDriver/TimeoutsConfiguration.cpp
     WebDriver/UserPrompt.cpp
+    WebView/AccessibilityNodeData.cpp
     WebView/Attribute.cpp
     WebView/BrowsingBehavior.cpp
     WebView/ConsoleOutput.cpp
+    WebAuthentication/AuthenticatorMessages.cpp
     WebView/ConsoleOutputBuffer.cpp
     WebView/Debugger.cpp
     WebView/DOMNodeProperties.cpp
@@ -137,6 +135,7 @@ invoke_py_generator(
 )
 
 compile_ipc(ContentSecurityPolicy/RemoteViolationDirective.ipc ContentSecurityPolicy/RemoteViolationDirectiveCodecs.h)
+compile_ipc(Fetch/Engine/NetworkActivity.ipc Fetch/Engine/NetworkActivityCodecs.h)
 compile_ipc(HTML/NavigationResponse.ipc HTML/NavigationResponseCodecs.h)
 compile_ipc(MixedContent/ProhibitsMixedSecurityContexts.ipc MixedContent/ProhibitsMixedSecurityContextsCodecs.h)
 compile_ipc(Page/AsyncScrollNodeStableID.ipc Page/AsyncScrollNodeStableIDCodecs.h)
@@ -189,22 +188,16 @@ endif()
 ladybird_lib(LibWebCommon webcommon EXPLICIT_SYMBOL_EXPORT)
 # NB: The enumerations of LibWeb's IDL modules are generated into LibWebCommon along with LibWeb's bindings.
 add_dependencies(LibWebCommon generate_bindings)
-target_link_libraries(LibWebCommon PRIVATE LibCore LibCrypto LibFileSystem LibGfx LibHTTP LibIPC LibRegex LibRequests LibURL)
+target_link_libraries(LibWebCommon PRIVATE LibCore LibCrypto LibGfx LibHTTP LibIPC LibRequests LibTextCodec LibURL)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust FEATURES allocator FFI_HEADER RustFFI.h)
 target_link_libraries(LibWebCommon PRIVATE libwebcommon_rust)
 target_link_libraries(libwebcommon_rust INTERFACE LibUnicode LibRegex)
 get_target_property(_libwebcommon_rust_lib libwebcommon_rust IMPORTED_LOCATION)
-set_property(SOURCE Appearance/DashboardSettings.cpp Appearance/EmojiPack.cpp Appearance/PageAppearance.cpp Customization/URLMatcher.cpp Downloads/DownloadPlanner.cpp Interaction/GestureConfiguration.cpp Interaction/MouseConfiguration.cpp Fetch/Infrastructure/DataURL.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
+set_property(SOURCE Fetch/Infrastructure/DataURL.cpp IndexedDB/Backend.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust)
 
-install(FILES Rust/DOWNLOAD_MANAGER_NOTICE.txt Rust/PAGE_APPEARANCE_NOTICE.txt
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/ladybird"
-    COMPONENT ladybird_Runtime
-)
-
 if (ENABLE_INSTALL_HEADERS)
-    install(FILES Appearance/PageAppearance.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWebCommon/Appearance")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/CSS/PropertyList.h" "${CMAKE_CURRENT_BINARY_DIR}/CSS/PseudoElement.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibWebCommon/CSS")
 
     foreach(header ${GENERATED_SOURCES})

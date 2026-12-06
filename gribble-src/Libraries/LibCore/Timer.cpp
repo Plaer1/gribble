@@ -80,9 +80,6 @@ void Timer::set_active(bool active)
 
 void Timer::timer_event(TimerEvent&)
 {
-    if (!m_active)
-        return; // Canceled between event post and dispatch.
-
     if (m_single_shot)
         stop();
     else {

@@ -73,6 +73,7 @@ pub enum NativeRuleType {
     Container = 106,
     Scope = 107,
     PositionTry = 108,
+    StartingStyle = 109,
 }
 
 // Borrowed payload handles used when creating or inspecting a document-local
@@ -138,6 +139,7 @@ pub(crate) enum RulePayload {
     Container(Arc<ContainerConditionsData>),
     /// The scope's selectors, which binding the rule's `&` to what encloses it replaces.
     Scope(RefCell<Arc<ScopeSelectors>>),
+    StartingStyle,
 }
 
 // Parsed data remains immutable and thread-shareable. These records are
@@ -877,7 +879,7 @@ static NEXT_RULE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 fn reserve_rule_identities(count: u64) -> u64 {
     NEXT_RULE_IDENTITY
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(count))
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(count))
         .expect("rule identity overflow")
 }
 
@@ -1032,6 +1034,12 @@ pub extern "C" fn rust_rule_type(rule: &NativeRule) -> NativeRuleType {
     rule.rule_type
 }
 
+/// Whether the rule is a style rule that holds no rule.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_rule_is_style_rule_without_child_rules(rule: &NativeRule) -> bool {
+    rule.rule_type == NativeRuleType::Style && rule.children.get().is_none_or(|children| children.len() == 0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_rule_declarations(rule: &NativeRule) -> *mut DeclarationBlock {
     rule.declaration_block()
@@ -1111,6 +1119,7 @@ pub unsafe extern "C" fn rust_rule_payload(rule: &NativeRule) -> FfiRulePayload<
         RulePayload::Function(data) => result.function_signature = Arc::as_ptr(data),
         RulePayload::Container(data) => result.container = Arc::as_ptr(data),
         RulePayload::Scope(data) => result.scope = Arc::as_ptr(&data.borrow()),
+        RulePayload::StartingStyle => {}
     }
     result
 }

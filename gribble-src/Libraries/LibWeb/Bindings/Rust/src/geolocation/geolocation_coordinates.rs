@@ -32,7 +32,6 @@ pub(crate) struct CoordinatesData {
 
 // https://w3c.github.io/geolocation/#coordinates_interface
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct GeolocationCoordinates {
     #[gc(untraced)]
     accuracy: f64,
@@ -97,6 +96,7 @@ impl GeolocationCoordinates {
 
 /// A new GeolocationCoordinates with the data.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_geolocation_create_geolocation_coordinates(vm: &Vm, data: &CoordinatesData) -> *mut c_void {
+pub extern "C" fn web_rust_geolocation_create_geolocation_coordinates(data: &CoordinatesData) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(GeolocationCoordinates::create(vm, data))
 }

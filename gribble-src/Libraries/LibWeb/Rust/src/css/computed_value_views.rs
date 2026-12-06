@@ -611,6 +611,7 @@ scalar_accessors! {
         display_before_box_type_transformation: FfiDisplay => display_before_box_type_transformation,
         field_sizing: u8 => field_sizing,
         baseline_source: u8 => baseline_source,
+        text_box_trim: u8 => text_box_trim,
         text_overflow: u8 => text_overflow,
         grid_auto_flow_row: bool => grid_auto_flow_row,
         grid_auto_flow_dense: bool => grid_auto_flow_dense,
@@ -631,7 +632,6 @@ scalar_accessors! {
     misc_layout: {
         appearance: u8 => appearance,
         native_appearance_disabled: bool => native_appearance_disabled,
-        native_appearance_ignore_image_analysis: bool => native_appearance_ignore_image_analysis,
         user_agent_margin_sides: u8 => user_agent_margin_sides,
         column_fill: u8 => column_fill,
         column_span: u8 => column_span,
@@ -654,6 +654,8 @@ scalar_accessors! {
     inherited_text: {
         orphans: u64 => orphans,
         widows: u64 => widows,
+        text_box_edge_over: u8 => text_box_edge.over,
+        text_box_edge_under: u8 => text_box_edge.under,
     }
     inherited_text_facts: {
         text_justify: u8 => text_justify,
@@ -1037,11 +1039,6 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    pub(crate) fn color_scheme_only(self) -> bool {
-        self.inherited_ui().color_scheme_only
-    }
-
-    #[inline]
     pub(crate) fn empty_cells(self) -> u8 {
         self.bit(StyleBitField::EmptyCells)
     }
@@ -1160,6 +1157,14 @@ impl<'a> ComputedValuesView<'a> {
         )
     }
 
+    /// Whether `content` computes to `normal`.
+    pub(crate) fn content_keyword_is_normal(self) -> bool {
+        matches!(
+            self.content().content.data(),
+            Some(StyleValueData::Keyword { keyword }) if *keyword == crate::css::css_enums::keyword::NORMAL
+        )
+    }
+
     /// Whether `line-height` computes to `normal`, which sizes an inline box by the metrics of every font its
     /// glyphs are set in rather than by its first available font alone.
     pub(crate) fn line_height_is_normal(self) -> bool {
@@ -1206,6 +1211,7 @@ impl<'a> ComputedValuesView<'a> {
             &self.background().background_image,
             &self.mask().mask_image,
             &self.border().border_image_source,
+            &self.mask().mask_border_source,
             &self.inherited_list().list_style_image,
         ]
         .into_iter()
@@ -1308,12 +1314,27 @@ impl<'a> ComputedValuesView<'a> {
             || misc.scroll_snap_align_inline != crate::css::css_enums::scroll_snap_align::NONE
     }
 
+    pub(crate) fn has_upright_vertical_text(self) -> bool {
+        matches!(
+            self.writing_mode(),
+            writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR
+        ) && self.text_orientation() == crate::css::css_enums::text_orientation::UPRIGHT
+    }
+
+    pub(crate) fn used_direction(self) -> u8 {
+        if self.has_upright_vertical_text() {
+            direction::LTR
+        } else {
+            self.direction()
+        }
+    }
+
     pub(crate) fn inline_axis_is_reverse(self) -> bool {
         match self.writing_mode() {
             writing_mode::HORIZONTAL_TB
             | writing_mode::VERTICAL_RL
             | writing_mode::VERTICAL_LR
-            | writing_mode::SIDEWAYS_RL => self.direction() == direction::RTL,
+            | writing_mode::SIDEWAYS_RL => self.used_direction() == direction::RTL,
             writing_mode::SIDEWAYS_LR => self.direction() == direction::LTR,
             _ => unreachable!("invalid writing mode"),
         }

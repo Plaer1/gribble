@@ -10,18 +10,16 @@ crate-type = ["rlib", "staticlib"]
 ak = { path = "../../../AK/Rust" }
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
 libhttp_rust = { path = "../../LibHTTP/Rust" }
+libipc_rust = { path = "../../LibIPC/Rust" }
 liburl_rust = { path = "../../LibURL/Rust", default-features = false }
 rustc-demangle = "0.1"
-regex = "1"
-serde_json = "1"
-sha2 = "0.10"
 
 [features]
 default = []
 allocator = ["dep:ladybird_allocator"]
 
 [build-dependencies]
-cbindgen = "0.29"
+ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
 
 [lints]
 workspace = true

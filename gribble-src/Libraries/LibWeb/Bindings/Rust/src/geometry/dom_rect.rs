@@ -14,7 +14,6 @@ use crate::bindings::structured_data::{Serializable, SerializationReader, Serial
 use crate::bindings::{CallContext, WebIdlResult};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DOMRect {
     rect: DOMRectReadOnly,
 }
@@ -32,6 +31,14 @@ impl DOMRect {
         Self {
             rect: DOMRectReadOnly::new(x, y, width, height),
         }
+    }
+
+    /// Sets the x coordinate, y coordinate, width dimension and height dimension of the rectangle.
+    pub(crate) fn set(&self, x: f64, y: f64, width: f64, height: f64) {
+        self.rect.set_x_coordinate(x);
+        self.rect.set_y_coordinate(y);
+        self.rect.set_width_dimension(width);
+        self.rect.set_height_dimension(height);
     }
 
     /// https://drafts.fxtf.org/geometry/#dom-domrect-domrect

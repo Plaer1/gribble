@@ -22,6 +22,7 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ParentNode.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -31,11 +32,8 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
-#include <LibWeb/WebDriver/BiDi/BindingsGlue.h>
 #include <LibWeb/WebDriver/BiDi/BrowsingContext.h>
 #include <LibWeb/WebDriver/BiDi/RemoteValue.h>
-#include <LibWeb/XPath/XPath.h>
-#include <LibWeb/XPath/XPathResult.h>
 
 namespace Web::WebDriver::BiDi {
 
@@ -96,26 +94,22 @@ static ErrorOr<void, Error> locate_nodes_using_xpath(NodeList const& context_nod
         //    selector, context node, null, ORDERED_NODE_SNAPSHOT_TYPE, and null. If this throws a "SyntaxError"
         //    DOMException, return error with error code invalid selector; otherwise, if this throws any other exception
         //    return error with error code unknown error.
-        auto evaluate_result = XPath::evaluate(Utf16String::from_utf8(selector), context_node, nullptr, XPath::XPathResult::ORDERED_NODE_SNAPSHOT_TYPE, nullptr);
-        if (evaluate_result.is_exception()) {
-            auto exception = evaluate_result.exception();
-            if (auto* dom_exception = exception.get_pointer<GC::Ref<WebIDL::DOMException>>(); dom_exception && (*dom_exception)->name() == "SyntaxError"sv)
-                return invalid_selector("The selector is not a valid XPath expression"sv);
+        // NB: libweb_rust evaluates the expression, and gives the nodes of the snapshot in order.
+        DOM::RootedNodeList nodes;
+        auto outcome = DOM::RustFFI::rust_dom_xpath_locate_nodes(context_node.ptr(), selector.bytes().data(), selector.bytes().size(), &nodes.core());
+        if (outcome == DOM::RustFFI::LocateNodesOutcome::SyntaxError)
+            return invalid_selector("The selector is not a valid XPath expression"sv);
+        if (outcome == DOM::RustFFI::LocateNodesOutcome::OtherError)
             return Error::from_code(ErrorCode::UnknownError, "Unable to evaluate the XPath expression"sv);
-        }
-        auto result = evaluate_result.release_value();
 
         // 2. Let index be 0.
         // 3. Let length be the result of getting the snapshotLength property from evaluate result.
-        auto nodes = result->nodes();
-        auto length = nodes.size();
+        auto length = nodes.nodes().size();
 
         // 4. Repeat, while index is less than length:
         for (size_t index = 0; index < length; ++index) {
             // 1. Let node be the result of calling snapshotItem with evaluate result as this and index as the argument.
-            auto node = nodes[index];
-            if (!node)
-                continue;
+            auto node = nodes.nodes()[index];
 
             // 2. Append node to returned nodes.
             returned_nodes.append(*node);
@@ -373,12 +367,9 @@ Response locate_nodes(HTML::Navigable& navigable, JsonObject const& params)
 
             // 1. Let start node be the result of trying to deserialize shared reference given serialized start node,
             //    realm and session.
-            auto start_node = TRY(deserialize_shared_reference(serialized_start_node.as_object(), settings));
+            auto node = TRY(deserialize_shared_reference(serialized_start_node.as_object(), settings));
 
             // 2. Append start node to context nodes.
-            auto* node = start_node.is_object() ? Bindings::impl_from<DOM::Node>(&start_node.as_object()) : nullptr;
-            if (!node)
-                return Error::from_code(ErrorCode::NoSuchNode, "Node not found"sv);
 
             // INTEROP: A start node is a node that can have element children: an element, a document, or a document
             //          fragment.
@@ -548,8 +539,7 @@ Response locate_nodes(HTML::Navigable& navigable, JsonObject const& params)
         // 1. Let serialized node be the result of serialize as a remote value with result node, serialization options,
         //    result ownership, a new map as serialization internal map, realm and session.
         // 2. Append serialized node to serialized nodes.
-        auto value = BindingsGlue::wrap_node(settings, result_node);
-        serialized_nodes.must_append(serialize_as_a_remote_value(value, serialization_options, result_ownership, settings));
+        serialized_nodes.must_append(serialize_node_as_a_remote_value(result_node, serialization_options, result_ownership, settings));
     }
 
     // 18. Let result be a map matching the browsingContext.LocateNodesResult production, with the nodes field set
@@ -908,12 +898,12 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
                 // 2. Let realm be environment settings' realm execution context's Realm component.
                 // 3. Let element be the result of trying to deserialize remote reference with clip["element"], realm, and
                 //    session.
-                auto element_value = deserialize_shared_reference(*clip->get_object("element"sv), settings);
-                if (element_value.is_error())
-                    return state->complete(element_value.release_error());
+                auto element_node = deserialize_shared_reference(*clip->get_object("element"sv), settings);
+                if (element_node.is_error())
+                    return state->complete(element_node.release_error());
 
                 // 4. If element doesn't implement Element return error with error code no such element.
-                auto* element = element_value.value().is_object() ? Bindings::impl_from<DOM::Element>(&element_value.value().as_object()) : nullptr;
+                auto* element = as_if<DOM::Element>(*element_node.value());
                 if (!element)
                     return state->complete(Error::from_code(ErrorCode::NoSuchElement, "The clip is not an element"sv));
 
@@ -1019,9 +1009,10 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
 
         // 11. Let source x be rect's x coordinate multiplied by ratio, and let source y be rect's y coordinate multiplied
         //     by ratio.
-        // NB: The compositor captures the viewport, so the source rectangle is measured from the viewport's origin.
-        // FIXME: Paint the parts of the document outside the viewport that the "document" origin includes, which are
-        //        left blank.
+        // NB: The compositor paints the document from the viewport's origin, so the source rectangle is measured from
+        //     there.
+        // FIXME: Paint the parts of the document above and to the left of the viewport that the "document" origin
+        //        includes, which are left blank.
         auto viewport_rect = get_the_origin_rectangle(document, "viewport"sv);
         auto source_x = (rect.x - viewport_rect.x) * ratio;
         auto source_y = (rect.y - viewport_rect.y) * ratio;
@@ -1049,22 +1040,22 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
         if (viewport_device_rect.is_empty())
             return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "The viewport is empty"sv));
 
-        auto framebuffer = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, viewport_device_rect.size());
+        // NB: The compositor paints only the source rectangle, with its top left corner at the framebuffer's.
+        auto framebuffer_size = source_rectangle.size();
+        if (framebuffer_size.width() > MAXIMUM_FRAMEBUFFER_DIMENSION || framebuffer_size.height() > MAXIMUM_FRAMEBUFFER_DIMENSION)
+            return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The screenshot is too large"sv));
+
+        auto framebuffer = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, framebuffer_size);
         if (framebuffer.is_error())
             return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "Unable to allocate the screenshot"sv));
 
         auto bitmap = framebuffer.release_value();
-        HTML::PaintConfig paint_config { .canvas_fill_rect = Gfx::IntRect { {}, viewport_device_rect.size() } };
-        navigable->render_screenshot(bitmap, paint_config, [state, framebuffer = bitmap, source_rectangle, destination_size, format_type = move(format_type), format_quality](auto result) mutable {
+        HTML::PaintConfig paint_config { .canvas_fill_rect = source_rectangle };
+        auto on_screenshot = [state, framebuffer = bitmap, destination_size, format_type = move(format_type), format_quality](auto result) mutable {
             if (result == Compositor::ScreenshotResult::Failed)
                 return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The compositor did not take the screenshot"sv));
 
-            auto cropped = framebuffer->cropped(source_rectangle);
-            // NB: A screenshot too large to allocate is an unsupported operation.
-            if (cropped.is_error())
-                return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The screenshot is too large"sv));
-
-            auto canvas = scale_bitmap(cropped.value(), destination_size);
+            auto canvas = scale_bitmap(framebuffer, destination_size);
             if (canvas.is_error())
                 return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "Unable to scale the screenshot"sv));
 
@@ -1081,7 +1072,8 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
 
             // 17. Return success with data body.
             state->complete(JsonValue { move(body) });
-        });
+        };
+        navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), source_rectangle.location());
     }));
     document->page().client().request_frame();
 }

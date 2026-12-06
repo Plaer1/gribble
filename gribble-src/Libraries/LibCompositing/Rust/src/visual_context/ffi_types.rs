@@ -73,23 +73,3 @@ pub struct FfiCompositorAnimationPublishOutcome {
     pub parameters_changed: bool,
     pub timing_anchors_changed: bool,
 }
-
-/// What a tree reports about the animations it carries, for test introspection.
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub struct FfiVisualAnimationSummary {
-    pub count: usize,
-    pub local_time_at_anchor_ms_of_first: f64,
-    pub share_timing_anchor: bool,
-    pub targets_are_valid: bool,
-}
-
-/// Whether the content the tree's animations move can reach the viewport, and whether that answer
-/// holds until the scene changes: it does once no finite animation is still running, since none can
-/// then stop contributing on its own.
-#[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
-pub struct FfiAnimatedContentViewportEffect {
-    pub may_affect_viewport: bool,
-    pub stable_until_scene_changes: bool,
-}

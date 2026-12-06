@@ -199,7 +199,10 @@ fn parse_function(value: &Value) -> Result<Function, String> {
         .ok_or("an entry of the WebGL functions is not an object")?;
     let name = required_string_member(object, "name", "an entry of the WebGL functions")?;
     reject_unknown_keys(object, &FUNCTION_KEYS, &name)?;
-    let category = match required_string_member(object, "category", &name)?.as_str() {
+    let category = match string_member(object, "category", &name)?
+        .as_deref()
+        .unwrap_or("command")
+    {
         "command" => Category::Command,
         "gen" => Category::Gen,
         "sync" => Category::Sync,
@@ -220,8 +223,12 @@ fn parse_function(value: &Value) -> Result<Function, String> {
             arguments.push(parse_argument(value, &name)?);
         }
     }
+    let return_type = match string_member(object, "return", &name)? {
+        None if category != Category::BuiltinCommand => Some("void".to_string()),
+        return_type => return_type,
+    };
     let function = Function {
-        return_type: string_member(object, "return", &name)?,
+        return_type,
         arguments,
         deletes_objects: flag(object, "deletes_objects", &name)?,
         wire_command: parse_wire_fields(object, "wire_command", &name)?,
@@ -256,17 +263,13 @@ impl Function {
                 }
             }
             Category::Command | Category::Gen | Category::Sync => {
-                if !has_signature || has_wire_structs {
+                if has_wire_structs {
                     return Err(format!(
                         "the structs of {name} follow from its signature, which is all it can have"
                     ));
                 }
             }
-            Category::Custom => {
-                if !has_signature {
-                    return Err(format!("{name} has no \"return\""));
-                }
-            }
+            Category::Custom => {}
         }
         if self.wire_request.is_some() != self.wire_reply.is_some() {
             return Err(format!("{name} has only one of \"wire_request\" and \"wire_reply\""));
@@ -288,12 +291,15 @@ impl Function {
         self.return_type.as_deref() == Some("void")
     }
 
-    pub fn command_name(&self) -> &str {
-        if self.is_builtin() { &self.name } else { &self.name[2..] }
+    /// The name of the function without its "gl" prefix, and without the underscores that some GL names have, such as
+    /// glGetInteger64i_v: The name is the name of Rust types.
+    pub fn command_name(&self) -> String {
+        let name = if self.is_builtin() { &self.name } else { &self.name[2..] };
+        name.replace('_', "")
     }
 
     pub fn method_name(&self) -> String {
-        title_case_to_snake_case(self.command_name())
+        title_case_to_snake_case(&self.command_name())
     }
 
     pub fn is_command_stream_entry(&self) -> bool {

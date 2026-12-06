@@ -20,9 +20,7 @@ use super::effect::{AnimationEffectCell, AnimationEffectId, EffectFlag, EffectHa
 use super::element_animations::{AnimationOwnerSlot, ElementAnimations, StyleEngineTarget, TransitionProperty};
 use super::host_effects::{HostEffectKind, HostEffects, PlaybackEventType};
 use super::host_timing::FfiAnimationKind;
-use super::keyframes::{
-    CompositeOperationOrAuto, KeyframeProperty, KeyframeSet, ProcessedKeyframe, ResourceContext, key_of_offset,
-};
+use super::keyframes::{CompositeOperationOrAuto, KeyframeProperty, KeyframeSet, ProcessedKeyframe, key_of_offset};
 use super::pending_animation_events::{
     FfiPendingAnimationEvent, PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
@@ -265,16 +263,6 @@ fn into_host(set: KeyframeSet) -> *const KeyframeSet {
     Arc::into_raw(Arc::new(set))
 }
 
-/// Takes another reference to a keyframe set the host holds one to.
-///
-/// # Safety
-/// `set` must be a keyframe set the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_keyframe_set_retain(set: *const KeyframeSet) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::increment_strong_count(set) };
-}
-
 /// Gives up one of the references the host holds to a keyframe set.
 ///
 /// # Safety
@@ -283,29 +271,6 @@ pub unsafe extern "C" fn animations_keyframe_set_retain(set: *const KeyframeSet)
 pub unsafe extern "C" fn animations_keyframe_set_release(set: *const KeyframeSet) {
     // SAFETY: Guaranteed by the caller.
     unsafe { Arc::decrement_strong_count(set) };
-}
-
-/// The keyframe set of the `@keyframes` rule `rule` views, from a style sheet whose base URL, where
-/// `has_resource_context`, is `base_url`, with the reference to it the host takes over.
-#[unsafe(no_mangle)]
-pub extern "C" fn animations_keyframe_set_from_keyframes_rule(
-    rule: &crate::css::rule::read::NativeRuleView<'_>,
-    has_resource_context: bool,
-    base_url: ak::Span<'_, u8>,
-    origin_clean: bool,
-) -> *const KeyframeSet {
-    let resource_context = has_resource_context.then(|| ResourceContext {
-        base_url: base_url.as_slice().into(),
-        origin_clean,
-    });
-    let mut blocks = Vec::new();
-    rule.for_each_keyframe(|keys, declarations| blocks.push((keys.to_vec(), declarations)));
-    into_host(KeyframeSet::from_keyframes_rule(
-        blocks
-            .iter()
-            .map(|(keys, declarations)| (keys.as_slice(), &**declarations)),
-        resource_context,
-    ))
 }
 
 /// One keyframe script gave a `KeyframeEffect`, as processing the keyframes argument made it: its computed offset, its
@@ -1776,8 +1741,9 @@ fn transition_target(owner: FfiOwningElement) -> TransitionTarget {
 /// transitions, whether the document has a last animation frame timestamp, the time of the style change event on the
 /// document timeline, in milliseconds, the generation of the transitions it starts, the store of the animation overlay
 /// of the target's custom properties, or null where it has none, the style engine of `host`, which `read` reads, the
-/// records `before` and `after` the target's style changes between, the target's style node, its pseudo-element kind,
-/// or `u8::MAX`, the slot of the row of the box of its element, and the tree order of the host's elements.
+/// records `before` and `after` the target's style changes between, or a null `before` where the target has no
+/// before-change style to start transitions from, the target's style node, its pseudo-element kind, or `u8::MAX`, the
+/// slot of the row of the box of its element, and the tree order of the host's elements.
 #[repr(C)]
 pub struct FfiTransitionStep {
     pub animations: *mut ElementAnimations,
@@ -1809,7 +1775,7 @@ pub struct FfiTransitionStepOutcome {
 }
 
 /// Records the decision `action` for the provisional state at `index` of `document`, which supersedes any an earlier
-/// pass of the epoch made, discarding the transition that one started, if any.
+/// pass of the epoch made, discarding the transition that one started, if any. Returns whether it discarded one.
 ///
 /// # Safety
 /// `document` must be live, and no reference to it may be held across the call.
@@ -1818,7 +1784,7 @@ unsafe fn decide_provisional_transition(
     index: usize,
     action: FfiTransitionActionKind,
     perform: HostEffectPerformer,
-) {
+) -> bool {
     let discarded = {
         // SAFETY: Guaranteed by the caller.
         let state = unsafe { &mut *document }.provisional_transitions.state_mut(index);
@@ -1830,9 +1796,11 @@ unsafe fn decide_provisional_transition(
         state.action = action;
         state.proposed.take()
     };
-    if let Some(discarded) = discarded {
-        discard_provisional_transition(&discarded, perform);
-    }
+    let Some(discarded) = discarded else {
+        return false;
+    };
+    discard_provisional_transition(&discarded, perform);
+    true
 }
 
 /// https://drafts.csswg.org/css-transitions/#starting
@@ -1895,12 +1863,13 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
     let mut timeline = None;
     let mut started: SmallVec<[AnimationHandle; 2]> = SmallVec::new();
     let mut replaced: SmallVec<[AnimationEffectId; 2]> = SmallVec::new();
+    let mut discarded_proposals = false;
     let input = crate::css::transition::FfiTransitionInput {
         target_node: step.target_node,
         target_pseudo_kind: step.target_pseudo_kind,
         element_box_slot: step.element_box_slot,
     };
-    let on_actions = |actions: &[FfiTransitionAction]| {
+    let mut on_actions = |actions: &[FfiTransitionAction]| {
         let mut decided: SmallVec<[usize; 4]> = SmallVec::new();
         for action in actions {
             let property = TransitionProperty {
@@ -1915,7 +1884,7 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
             };
             decided.push(index);
             // SAFETY: Guaranteed by the caller.
-            unsafe { decide_provisional_transition(document, index, action.kind, perform) };
+            discarded_proposals |= unsafe { decide_provisional_transition(document, index, action.kind, perform) };
             if action.kind != FfiTransitionActionKind::None && action.kind != FfiTransitionActionKind::Start {
                 // SAFETY: Guaranteed by the caller.
                 let state = unsafe { &*document }.provisional_transitions.state(index);
@@ -1968,29 +1937,34 @@ pub unsafe extern "C" fn animations_document_animations_run_transition_step(
         for index in indices {
             if !decided.contains(&index) {
                 // SAFETY: Guaranteed by the caller.
-                unsafe {
-                    decide_provisional_transition(document, index, FfiTransitionActionKind::None, perform);
-                };
+                discarded_proposals |=
+                    unsafe { decide_provisional_transition(document, index, FfiTransitionActionKind::None, perform) };
             }
         }
     };
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        crate::css::style::engine_calls::decide_transitions(
-            &*step.host,
-            &*step.read,
-            step.before,
-            step.after,
-            &input,
-            &existing,
-            on_actions,
-        );
+    // NB: A step without a before-change style starts nothing, and withdraws any transitions proposed by earlier
+    //     passes of the epoch.
+    if step.before.is_null() {
+        on_actions(&[]);
+    } else {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            crate::css::style::engine_calls::decide_transitions(
+                &*step.host,
+                &*step.read,
+                step.before,
+                step.after,
+                &input,
+                &existing,
+                &mut on_actions,
+            );
+        }
     }
 
     // NB: A transition action is provisional until the stabilization epoch commits, but the style published by this
     //     pass must already reflect that decision. The effect stack is rebuilt without the transitions being removed,
-    //     and with any proposed replacements on top.
-    if replaced.is_empty() && started.is_empty() {
+    //     and with any proposed replacements on top, but without the discarded proposals of earlier passes.
+    if replaced.is_empty() && started.is_empty() && !discarded_proposals {
         return outcome;
     }
     outcome.changes_effects = true;

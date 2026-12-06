@@ -10,13 +10,14 @@
 use super::{CompositorCore, ContextOwnerCheckResult};
 use crate::async_scroll_update_outbox::FIRST_OPERATION_ID_THE_MAIN_THREAD_REQUESTS;
 use crate::canvas_2d_contexts::ContextCreation;
+use crate::context_state::ContextState;
 use crate::display_list_chunk_stores::chunks_of_list_sent_whole;
 use crate::host::{PresentationId, WebContentClientId};
 use crate::raster_host::SharedMemory;
 use crate::webgl::host::{ContextOptions, MappedMemory};
 use crate::webgl::replay::ReplayError;
 use libcompositing_rust::display_list::commands::CanvasId;
-use libcompositing_rust::display_list::replay::{ReplayFrame, ReplaySelection, replay_display_list};
+use libcompositing_rust::display_list::replay::{ReplayFrame, ReplayPainter, ReplaySelection, replay_display_list};
 use libcompositing_rust::display_list::storage::DisplayListStorage;
 use libcompositing_rust::display_list::window::RecordedWindow;
 use libcompositing_rust::ipc_types::compositor_control_server::messages::{
@@ -28,7 +29,7 @@ use libcompositing_rust::ipc_types::compositor_control_server::messages::{
 use libcompositing_rust::ipc_types::compositor_presentation_client::messages::DidNotDispatchInputEvent;
 use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
     HandleAndDispatchKeyEvent, HandleAndDispatchMouseEvent, HandleAndDispatchPinchEvent, PresentedBitmapReadyToPaint,
-    SetClientGpuPresentationCapability, SetScrollbarTrackPressJumps,
+    SetClientGpuPresentationCapability, SetScrollbarTrackPressJumps, SetScrollbarsAlwaysShown,
 };
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     ApplyScrollRequests, BeginInputTraceForTesting, BeginInputTraceForTestingResponse,
@@ -55,7 +56,7 @@ use libcompositing_rust::ipc_types::{
     SharedDisplayList, compositor_control_server, compositor_presentation_server, compositor_web_content_server,
     render_clock_server,
 };
-use libcompositing_rust::scrolling::{AccumulatedVisualContextTree, DisplayList};
+use libcompositing_rust::scrolling::DisplayList;
 use libcompositing_rust::scrolling::{
     CompositorContextId, KeyEvent, KeyModifier, MouseButton, MouseEvent, MouseEventType, PendingAsyncScrollUpdates,
     PinchEvent, ScrollRequest,
@@ -201,20 +202,6 @@ fn is_valid_pinch_event(event: &PinchEvent) -> bool {
 }
 
 impl CompositorCore {
-    fn context_is_owned_by(
-        &self,
-        context_id: CompositorContextId,
-        client_id: WebContentClientId,
-    ) -> Result<bool, Misbehavior> {
-        match self.check_context_owner(context_id, client_id) {
-            ContextOwnerCheckResult::OwnedByClient => Ok(true),
-            ContextOwnerCheckResult::ContextUnavailable => Ok(false),
-            ContextOwnerCheckResult::ConflictingOwner => Err(Misbehavior(
-                "WebContent tried to use a compositor context owned by another connection",
-            )),
-        }
-    }
-
     fn is_bound_to(&self, context_id: CompositorContextId, presentation_id: PresentationId) -> bool {
         self.context_if_present(context_id)
             .is_some_and(|context| context.borrow().bound_presentation() == Some(presentation_id))
@@ -229,11 +216,15 @@ pub struct MessagesFromWebContent<'a> {
 
 impl MessagesFromWebContent<'_> {
     fn context_is_owned_by_sender(&self, context_id: CompositorContextId) -> Result<bool, Misbehavior> {
-        self.core.context_is_owned_by(context_id, self.client_id)
+        match self.core.check_context_owner(context_id, self.client_id) {
+            ContextOwnerCheckResult::OwnedByClient => Ok(true),
+            ContextOwnerCheckResult::ContextUnavailable => Ok(false),
+            ContextOwnerCheckResult::ConflictingOwner => Err(Misbehavior(
+                "WebContent tried to use a compositor context owned by another connection",
+            )),
+        }
     }
-}
 
-impl MessagesFromWebContent<'_> {
     /// Rasterizes the display list `message` hands over into the bitmap staged for it, and answers whether it did.
     fn rasterize_staged_display_list(&mut self, message: RasterizeDisplayList) -> Result<bool, Misbehavior> {
         let raster = self.core.raster();
@@ -271,11 +262,40 @@ impl MessagesFromWebContent<'_> {
             }
         };
         let tree = message.visual_context_tree;
+        let scroll_offsets = message.scroll_offsets;
+        if !scroll_offsets
+            .iter()
+            .all(|offset| offset.x.is_finite() && offset.y.is_finite())
+        {
+            raster.discard_staged_rasterization(client, token);
+            return Err(Misbehavior(
+                "WebContent asked to rasterize a display list with scroll offsets that are not finite",
+            ));
+        }
         if properties.compatible_visual_context_tree_structural_epoch != tree.structural_epoch
             || !tree.display_list_references_only_live_nodes(storage.runs())
         {
             return not_rasterized("Display list does not match its visual context tree");
         }
+        if let Some(inside_context) = message.inside_context {
+            if !inside_context.is_valid_under(&tree) {
+                raster.discard_staged_rasterization(client, token);
+                return Err(Misbehavior(
+                    "WebContent asked to rasterize what a display list draws inside a context its tree does not hold",
+                ));
+            }
+            if inside_context.composited_effect().is_some_and(|effect| {
+                storage
+                    .effect_clip_plan(&tree)
+                    .output_clip_if_participating(effect)
+                    .is_none()
+            }) {
+                return not_rasterized("Display list draws nothing inside the context to rasterize");
+            }
+        }
+        let inside_context = message
+            .inside_context
+            .map(|inside_context| (inside_context, inside_context.clips_left_to_composite(&tree)));
         let summary = storage.summary();
         let mut image_frame_ids = summary.image_frame_ids.clone();
         tree.for_each_effects_filter_image_frame_id(&mut |id| image_frame_ids.push(id));
@@ -284,13 +304,26 @@ impl MessagesFromWebContent<'_> {
         }
         let time_ns = self.now.nanoseconds();
         let success = raster.rasterize_staged(client, token, |painter| {
-            let frame = ReplayFrame::unscrolled(time_ns);
+            let frame = ReplayFrame {
+                scroll_offsets: &scroll_offsets,
+                ..ReplayFrame::unscrolled(time_ns)
+            };
+            let mut start = painter.start;
+            let selection = match &inside_context {
+                Some((inside_context, clips_left_to_composite)) => {
+                    start.matrix = inside_context.canvas_matrix();
+                    painter.set_matrix(&start.matrix);
+                    inside_context.replay_selection(clips_left_to_composite)
+                }
+                None => ReplaySelection::default(),
+            };
             replay_display_list(
                 &tree,
                 &storage,
                 properties.root_group_color,
                 &frame,
-                ReplaySelection::default(),
+                selection,
+                start,
                 painter,
             );
         });
@@ -604,7 +637,8 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         if !self.context_is_owned_by_sender(message.context_id)? {
             return Ok(());
         }
-        self.core.forget_layer_plan(message.context_id);
+        self.core
+            .update_context(message.context_id, ContextState::forget_layer_plan);
         if properties.compatible_visual_context_tree_structural_epoch != tree.structural_epoch {
             let _ = writeln!(
                 std::io::stderr(),
@@ -669,7 +703,7 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         if !self.core.install_display_list_update(
             message.context_id,
             Rc::new(display_list),
-            AccumulatedVisualContextTree::from_arc(tree),
+            tree,
             scroll_state_snapshot,
             message.keyboard_scroll_state,
             self.now,
@@ -677,10 +711,9 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
             return Err(Misbehavior(DISPLAY_LIST_WITH_UNUSABLE_SCROLLING_STATE));
         }
         self.core
-            .take_layer_plan_of_installed_update(
-                message.context_id,
-                message.layer_plan.map(LayerPlanOnWire::into_received),
-            )
+            .update_context(message.context_id, |context| {
+                context.take_layer_plan_of_installed_update(message.layer_plan.map(LayerPlanOnWire::into_received))
+            })
             .map_err(misbehavior_of_layer_plan)?;
         self.core.keep_only_drawn_resources(message.context_id);
         if display_list_timing_enabled() {
@@ -707,7 +740,8 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         if !self.context_is_owned_by_sender(message.context_id)? {
             return Ok(());
         }
-        self.core.forget_layer_plan(message.context_id);
+        self.core
+            .update_context(message.context_id, ContextState::forget_layer_plan);
         let mut image_frame_ids = Vec::new();
         tree.for_each_effects_filter_image_frame_id(&mut |id| image_frame_ids.push(id));
         if !self
@@ -723,17 +757,16 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         }
         let tree_was_replaced = self.core.update_visual_context_tree(
             message.context_id,
-            AccumulatedVisualContextTree::from_arc(tree),
+            tree,
             scroll_state_snapshot,
             message.keyboard_scroll_state,
             self.now,
         );
         if tree_was_replaced {
             self.core
-                .take_layer_plan_of_installed_update(
-                    message.context_id,
-                    message.layer_plan.map(LayerPlanOnWire::into_received),
-                )
+                .update_context(message.context_id, |context| {
+                    context.take_layer_plan_of_installed_update(message.layer_plan.map(LayerPlanOnWire::into_received))
+                })
                 .map_err(misbehavior_of_layer_plan)?;
             self.core.keep_only_drawn_resources(message.context_id);
         }
@@ -754,9 +787,11 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         if !scroll_state_snapshot.has_only_finite_offsets() {
             return Err(Misbehavior("Invalid scroll state"));
         }
-        if self.context_is_owned_by_sender(message.context_id)? {
-            if !self.core.update_scroll_state(
-                message.context_id,
+        if !self.context_is_owned_by_sender(message.context_id)? {
+            return Ok(());
+        }
+        self.core.update_context(message.context_id, |context| {
+            if !context.update_scroll_state(
                 message.visual_context_tree_structural_epoch,
                 scroll_state_snapshot,
                 message.keyboard_scroll_state,
@@ -768,14 +803,10 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
                 );
                 return Ok(());
             }
-            self.core
-                .take_layer_plan_of_scroll_state(
-                    message.context_id,
-                    message.layer_plan.map(LayerPlanOnWire::into_received),
-                )
-                .map_err(misbehavior_of_layer_plan)?;
-        }
-        Ok(())
+            context
+                .take_layer_plan_of_scroll_state(message.layer_plan.map(LayerPlanOnWire::into_received))
+                .map_err(misbehavior_of_layer_plan)
+        })
     }
 
     fn invalidate_wheel_event_listener_state(
@@ -783,8 +814,9 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         message: InvalidateWheelEventListenerState,
     ) -> Result<(), Misbehavior> {
         if self.context_is_owned_by_sender(message.context_id)? {
-            self.core
-                .invalidate_wheel_event_listener_state(message.context_id, message.generation);
+            self.core.update_context(message.context_id, |context| {
+                context.invalidate_wheel_event_listener_state(message.generation);
+            });
         }
         Ok(())
     }
@@ -794,8 +826,9 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         message: InvalidateKeyboardScrollState,
     ) -> Result<InvalidateKeyboardScrollStateResponse, Misbehavior> {
         if self.context_is_owned_by_sender(message.context_id)? {
-            self.core
-                .invalidate_keyboard_scroll_state(message.context_id, message.generation);
+            self.core.update_context(message.context_id, |context| {
+                context.invalidate_keyboard_scroll_state(message.generation);
+            });
         }
         Ok(InvalidateKeyboardScrollStateResponse)
     }
@@ -862,8 +895,9 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         message: ScrollStateForTesting,
     ) -> Result<ScrollStateForTestingResponse, Misbehavior> {
         let scroll_state = if self.context_is_owned_by_sender(message.context_id)? {
-            self.core
-                .scroll_state_for_testing(message.context_id, message.stretched_scroller)
+            self.core.update_context(message.context_id, |context| {
+                context.scroll_state_for_testing(message.stretched_scroller)
+            })
         } else {
             String::new()
         };
@@ -904,7 +938,8 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         message: BeginInputTraceForTesting,
     ) -> Result<BeginInputTraceForTestingResponse, Misbehavior> {
         if self.context_is_owned_by_sender(message.context_id)? {
-            self.core.begin_input_trace_for_testing(message.context_id);
+            self.core
+                .update_context(message.context_id, |context| context.input_trace_mut().begin());
         }
         Ok(BeginInputTraceForTestingResponse)
     }
@@ -914,7 +949,8 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         message: ClearPerTestInputStateForTesting,
     ) -> Result<ClearPerTestInputStateForTestingResponse, Misbehavior> {
         if self.context_is_owned_by_sender(message.context_id)? {
-            self.core.clear_per_test_input_state_for_testing(message.context_id);
+            self.core
+                .update_context(message.context_id, ContextState::clear_per_test_input_state);
         }
         Ok(ClearPerTestInputStateForTestingResponse)
     }
@@ -924,7 +960,8 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         message: TakeInputTraceForTesting,
     ) -> Result<TakeInputTraceForTestingResponse, Misbehavior> {
         let records = if self.context_is_owned_by_sender(message.context_id)? {
-            self.core.take_input_trace_for_testing(message.context_id)
+            self.core
+                .update_context(message.context_id, |context| context.input_trace_mut().take())
         } else {
             Vec::new()
         };
@@ -936,7 +973,8 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         message: TakePendingAsyncScrollUpdates,
     ) -> Result<TakePendingAsyncScrollUpdatesResponse, Misbehavior> {
         let updates = if self.context_is_owned_by_sender(message.context_id)? {
-            self.core.take_pending_async_scroll_updates(message.context_id)
+            self.core
+                .update_context(message.context_id, ContextState::take_pending_async_scroll_updates)
         } else {
             PendingAsyncScrollUpdates::default()
         };
@@ -1109,7 +1147,13 @@ impl compositor_presentation_server::Stub for MessagesFromPresentation<'_> {
 
     fn set_scrollbar_track_press_jumps(&mut self, message: SetScrollbarTrackPressJumps) -> Result<(), Misbehavior> {
         self.core
-            .set_scrollbar_track_press_jumps(self.presentation_id, message.jumps);
+            .set_scrollbar_track_press_jumps(self.presentation_id, message.jumps, self.now);
+        Ok(())
+    }
+
+    fn set_scrollbars_always_shown(&mut self, message: SetScrollbarsAlwaysShown) -> Result<(), Misbehavior> {
+        self.core
+            .set_scrollbars_always_shown(self.presentation_id, message.always_shown, self.now);
         Ok(())
     }
 }
@@ -1211,7 +1255,7 @@ impl compositor_control_server::Stub for MessagesFromControl<'_> {
 
     fn set_ui_overlays(&mut self, message: SetUiOverlays) -> Result<(), Misbehavior> {
         self.core
-            .set_ui_overlays(message.context_id, message.overlays.into(), self.now);
+            .set_ui_overlays(message.context_id, message.overlays, self.now);
         Ok(())
     }
 
@@ -1219,8 +1263,19 @@ impl compositor_control_server::Stub for MessagesFromControl<'_> {
         if !message.refresh_rate.is_finite() || message.refresh_rate <= 0.0 {
             return Err(Misbehavior("Invalid display refresh rate"));
         }
-        self.core
-            .set_display_metadata(message.context_id, message.display_id, message.refresh_rate, self.now);
+        if message
+            .high_dynamic_range_headroom
+            .is_some_and(|headroom| !headroom.is_finite() || headroom < 1.0)
+        {
+            return Err(Misbehavior("Invalid display HDR headroom"));
+        }
+        self.core.set_display_metadata(
+            message.context_id,
+            message.display_id,
+            message.refresh_rate,
+            message.high_dynamic_range_headroom,
+            self.now,
+        );
         Ok(())
     }
 

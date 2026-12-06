@@ -70,21 +70,6 @@ class TestIPCGenerator(unittest.TestCase):
         self.assertIn("TestClientStub::handle_page_changed", implementation)
         self.assertNotIn("template<typename LocalEndpoint", header)
 
-    def test_max_bytes_on_message_parameters_bounds_cpp_decode_only(self) -> None:
-        generated = generate("""\
-struct Test::Record { [MaxBytes=8] String label; }
-endpoint TestClient {
-    send([MaxBytes=16] String payload) =|
-}
-""")
-
-        # Existing struct limits retain their behavior, and method input fields now use the same
-        # pre-allocation decoder limit. Encoding still follows the ordinary String wire format.
-        self.assertIn("decoder.decode_with_max_size<String>(8)", generated)
-        self.assertIn("decoder.decode_with_max_size<String>(16)", generated)
-        self.assertIn("TRY(stream.encode(payload));", generated)
-        self.assertNotIn("encode_with_max_size", generated)
-
     def test_exports_are_applied_to_the_generated_api(self) -> None:
         header = io.StringIO()
         implementation = io.StringIO()
@@ -482,6 +467,26 @@ pub struct Test_Record {
                 f"if self.text.{rust_size} > 4 {{",
                 generate_rust(f"struct Test::Text {{ [MaxBytes=4] {cpp_type} text; }}"),
             )
+
+    def test_equatable_structs_compare_field_by_field(self) -> None:
+        header, _ = generate_files("[Equatable] struct Test::Pair { u32 first; String second; }")
+        self.assertIn(
+            """\
+struct Pair {
+    u32 first {};
+    String second {};
+
+    bool operator==(Pair const&) const = default;
+};
+""",
+            header,
+        )
+        for declaration in [
+            "[ExistingCpp, Equatable] struct Test::Pair { u32 first; }",
+            "[Equatable] enum Test::Shape : u8 { Circle }",
+        ]:
+            with self.assertRaisesRegex(RuntimeError, "Only a struct defined here can be equatable"):
+                generate_files(declaration)
 
     def test_definitions_include_the_ak_types_their_fields_hold(self) -> None:
         header, _ = generate_files("struct Test::Map { HashMap<u32, Optional<String>> entries; IPC::File file; }")

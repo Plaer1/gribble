@@ -26,7 +26,6 @@
 #include <LibWeb/HTML/ImageRequest.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/NavigationHistoryEntry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Namespace.h>
@@ -49,8 +48,9 @@ void dump_tree(HTML::LocalNavigable& navigable)
 {
     StringBuilder builder;
     if (auto window = navigable.active_window()) {
-        for (auto const& entry : window->navigation()->entries())
-            dump_session_history_entry(builder, entry->session_history_entry());
+        window->navigation()->for_each_entry([&](auto& entry) {
+            dump_session_history_entry(builder, entry);
+        });
     }
     dbgln("{}", builder.string_view());
 }
@@ -113,7 +113,7 @@ void dump_tree(StringBuilder& builder, DOM::Node const& node)
         for (int i = 0; i < indent; ++i)
             builder.append("  "sv);
         builder.append("(template content)\n"sv);
-        dump_tree(builder, template_element->content());
+        dump_tree(builder, HTML::template_contents(*template_element));
         builder.append("(template normal subtree)\n"sv);
     }
     if (auto const* parent_node = as_if<DOM::ParentNode>(node)) {

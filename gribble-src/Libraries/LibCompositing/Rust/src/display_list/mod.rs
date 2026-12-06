@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-pub mod animated_content;
 pub mod animated_transform_spaces;
 pub mod builder;
 pub mod canvas_2d;
@@ -20,6 +19,7 @@ pub mod ids;
 pub mod layers;
 pub mod nested_records;
 pub mod placement;
+pub mod raster_inside_context;
 pub mod reach;
 pub mod record_fields;
 pub mod replay;

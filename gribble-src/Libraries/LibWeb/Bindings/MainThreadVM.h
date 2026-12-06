@@ -8,7 +8,6 @@
 #pragma once
 
 #include <LibJS/Forward.h>
-#include <LibJS/Runtime/JobCallback.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/MutationObserver.h>
@@ -19,33 +18,6 @@
 #include <LibWebCommon/HTML/WorkerTypes.h>
 
 namespace Web::Bindings {
-
-class WebEngineCustomJobCallbackData final : public JS::Cell {
-    GC_CELL(WebEngineCustomJobCallbackData, JS::Cell);
-    GC_DECLARE_ALLOCATOR(WebEngineCustomJobCallbackData);
-
-public:
-    virtual ~WebEngineCustomJobCallbackData() override = default;
-
-    GC::Ref<HTML::EnvironmentSettingsObject> incumbent_settings;
-
-    // The realm and script or module of [[ActiveScriptContext]], or a null realm if it is null. The execution context
-    // itself is only made when the callback is called, since most of these callbacks outlive it by far.
-    GC::Ptr<JS::Realm> active_script_realm;
-    JS::ScriptOrModule active_script_or_module;
-
-private:
-    WebEngineCustomJobCallbackData(HTML::EnvironmentSettingsObject& incumbent_settings, GC::Ptr<JS::Realm> active_script_realm, JS::ScriptOrModule active_script_or_module)
-        : incumbent_settings(incumbent_settings)
-        , active_script_realm(active_script_realm)
-        , active_script_or_module(active_script_or_module)
-    {
-    }
-
-    virtual void visit_edges(Cell::Visitor&) override;
-};
-
-HTML::Script* active_script();
 
 // Sets up the agent of the current thread, with its VM, heap and event loop. Any thread that has none can host one,
 // but a process has one window agent at most. What belongs to the process, such as the plugins, is not set up by this.
@@ -65,7 +37,11 @@ WEB_API void shut_down_agent();
 // How many agents other than the window agent are alive in this process, on any thread.
 WEB_API size_t worker_agent_count();
 
-WEB_API NonnullOwnPtr<JS::ExecutionContext> create_a_new_javascript_realm(JS::VM&, HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_object, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_this_value);
+// Creates a new realm in the agent of the current thread, whose global object is the wrapper of `global` in the realm.
+// Given a browsing context, the global this binding is the browsing context's WindowProxy object for the wrapper world,
+// or for the main world without one, which is created in the new realm if the browsing context has none yet. Without
+// a browsing context, it is the global object.
+WEB_API NonnullOwnPtr<JS::ExecutionContext> create_a_new_javascript_realm(HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, GC::Ref<Wrappable> global, GC::Ptr<HTML::BrowsingContext> = nullptr, GC::Ptr<WrapperWorld> = nullptr);
 
 // Creates a bare Window-backed realm for tests and tools that do not need a full Document.
 WEB_API GC::Ref<JS::Realm> create_a_simple_javascript_realm();

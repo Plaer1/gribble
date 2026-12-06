@@ -5,6 +5,7 @@
  */
 
 #include <AK/Math.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/DedicatedWorkerExposedInterfaces.h>
 #include <LibWeb/Bindings/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/Bindings/Intrinsics.h>
@@ -17,7 +18,6 @@
 #include <LibWeb/HTML/MessageEvent.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/Timer.h>
@@ -26,11 +26,15 @@
 
 namespace Web::HTML {
 
+// NB: Defined by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/window_or_worker_global_scope.rs.
+extern "C" void web_html_invoke_frame_request_callback(WebIDL::CallbackType&, double now);
+
 GC_DEFINE_ALLOCATOR(DedicatedWorkerGlobalScope);
 
 DedicatedWorkerGlobalScope::DedicatedWorkerGlobalScope(GC::Ref<Web::Page> page)
     : WorkerGlobalScope(page)
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE);
 }
 
 DedicatedWorkerGlobalScope::~DedicatedWorkerGlobalScope() = default;
@@ -77,11 +81,10 @@ WebIDL::ExceptionOr<WebIDL::UnsignedLong> DedicatedWorkerGlobalScope::request_an
     // 3. Increment target's animation frame callback identifier by one, and let handle be the result.
     // 4. Let callbacks be target's map of animation frame callbacks.
     // 5. Set callbacks[handle] to callback.
-    auto handle = animation_frame_callback_driver().add(GC::create_function(heap(), GC::captures(*this, callback), [](auto& self, auto& callback, double now) {
+    // NB: The callback function is of this realm, to whose console the Rust bindings report what it throws.
+    auto handle = animation_frame_callback_driver().add(GC::create_function(heap(), GC::captures(callback), [](auto& callback, double now) {
         // Invoke callback with « now » and "report".
-        auto result = WebIDL::invoke_callback(*callback, {}, { { JS::Value(now) } });
-        if (result.is_error())
-            report_exception(result, self.realm());
+        web_html_invoke_frame_request_callback(*callback, now);
     }));
     schedule_rendering_update();
 
@@ -180,34 +183,7 @@ void DedicatedWorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_rendering_update_timer);
 }
 
-// https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-postmessage-options
-WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& realm, JS::Value message, StructuredSerializeOptions const& options)
-{
-    // The postMessage(message, transfer) and postMessage(message, options) methods on DedicatedWorkerGlobalScope objects act as if,
-    // when invoked, it immediately invoked the respective postMessage(message, transfer) and postMessage(message, options)
-    // on the port, with the same arguments, and returned the same return value.
-    return m_internal_port->post_message(realm, message, options.transfer);
-}
-
-WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& realm, JS::Value message, Bindings::StructuredSerializeOptions const& options)
-{
-    return post_message(realm, message, StructuredSerializeOptions { .transfer = options.transfer });
-}
-
 // https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-postmessage
-WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& realm, JS::Value message, GC::RootVector<GC::Ref<JS::Object>> const& transfer)
-{
-    // The postMessage(message, transfer) and postMessage(message, options) methods on DedicatedWorkerGlobalScope objects act as if,
-    // when invoked, it immediately invoked the respective postMessage(message, transfer) and postMessage(message, options)
-    // on the port, with the same arguments, and returned the same return value.
-    return m_internal_port->post_message(realm, message, transfer);
-}
-
-WebIDL::CallbackType* DedicatedWorkerGlobalScope::onmessage()
-{
-    return event_handler_attribute(EventNames::message);
-}
-
 void DedicatedWorkerGlobalScope::set_onmessage(WebIDL::CallbackType* callback)
 {
     set_event_handler_attribute(EventNames::message, callback);
@@ -220,24 +196,15 @@ void DedicatedWorkerGlobalScope::set_onmessage(WebIDL::CallbackType* callback)
     m_internal_port->enable();
 }
 
-void DedicatedWorkerGlobalScope::set_onmessageerror(WebIDL::CallbackType* callback)
-{
-    set_event_handler_attribute(EventNames::messageerror, callback);
-}
+// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/exception_reporting.rs.
+extern "C" void web_html_dedicated_worker_report_exception_to_page(JSObject* global_object, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno);
 
-WebIDL::CallbackType* DedicatedWorkerGlobalScope::onmessageerror()
+// Reports the exception of the DedicatedWorkerGlobalScope to its page, which tells the Worker object of the worker.
+void web_html_dedicated_worker_report_exception_to_page(JSObject* global_object, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno)
 {
-    return event_handler_attribute(EventNames::messageerror);
-}
-
-WebIDL::CallbackType* DedicatedWorkerGlobalScope::onrtctransform()
-{
-    return event_handler_attribute(EventNames::rtctransform);
-}
-
-void DedicatedWorkerGlobalScope::set_onrtctransform(WebIDL::CallbackType* callback)
-{
-    set_event_handler_attribute(EventNames::rtctransform, callback);
+    auto& dedicated_worker_global_scope = Bindings::impl_from<DedicatedWorkerGlobalScope>(*JS::HostABI::object_from_abi(global_object));
+    if (auto* page = dedicated_worker_global_scope.page())
+        page->client().page_did_report_worker_exception(Utf16String::from_raw(message), Utf16String::from_raw(filename), lineno, colno);
 }
 
 }

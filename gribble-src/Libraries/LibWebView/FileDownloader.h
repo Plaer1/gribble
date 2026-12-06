@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Badge.h>
-#include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
@@ -27,7 +26,6 @@
 #include <LibRequests/NetworkError.h>
 #include <LibURL/URL.h>
 #include <LibWebView/BrowsingSession.h>
-#include <LibWebView/DownloadStore.h>
 #include <LibWebView/Forward.h>
 
 namespace Core {
@@ -91,14 +89,15 @@ public:
         Yes,
     };
 
-    using RedirectPolicy = Function<bool(URL::URL const&)>;
-    using DownloadAllocatedCallback = Function<void(u64)>;
-    using ResponseMetadataCallback = Function<ErrorOr<Optional<LexicalPath>>(URL::URL const&, HTTP::HeaderList const&)>;
-    u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<DownloadRequestContext> = {}, ResponseMetadataCallback = {});
+    u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No);
     using ResponseFinished = Function<void(u64 decoded_body_size, Requests::RequestTimingInfo const*,
         Optional<StringView> error)>;
-    u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, ReadonlyBytes initial_data = {}, ResponseFinished = {}, Optional<DownloadRequestContext> = {});
-    ErrorOr<u64> adopt_browser_owned_download(RequestServerInstance&, u64 original_request_id, LexicalPath, DownloadRequestContext, HTTP::Cookie::SameSiteContext, ReadonlyBytes native_body_prefix = {}, ResponseFinished = {});
+    // Whether an adopted download may make requests of its own.
+    enum class MayIssueOwnRequests : u8 {
+        No,
+        Yes,
+    };
+    u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, ResponseFinished = {});
     u64 start_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No);
     bool has_active_downloads() const;
     bool has_unresumable_downloads() const;
@@ -112,8 +111,6 @@ public:
     void resume_download(u64 id);
     void pause_active_downloads();
     void fail_download(u64 id, String);
-    // Removes one inactive history row without touching its downloaded file.
-    bool remove_inactive_download(u64 id, IsPrivate);
     Vector<u64> prune_inactive_downloads(IsPrivate);
     Vector<u64> remove_inactive_downloads_created_since(UnixDateTime, Optional<IsPrivate> = {});
 
@@ -135,9 +132,7 @@ private:
 
     Download* mutable_download_or_null(u64 id);
     ActiveDownload* active_download(u64 id);
-    u64 start_download_with_callback(IsPrivate, URL::URL const&, LexicalPath, Optional<u64>, MayReplaceDestination, DownloadAllocatedCallback);
     void start_download_request(u64 id, URL::URL const&);
-    void retry_initial_download_request(u64 id);
     void follow_download_redirect(u64 id, HTTP::HeaderList const&);
     void attach_request_to_download(u64 id, size_t segment_index, NonnullRefPtr<Requests::Request>,
         ResponseFinished = {});

@@ -20,11 +20,17 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
-#include <LibWebView/Export.h>
 #include <LibWebView/NavigationLoader.h>
+#include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace WebView {
+
+inline Web::HTML::HistoryHandlingBehavior to_history_handling_behavior(Web::Bindings::NavigationHistoryBehavior history_handling)
+{
+    VERIFY(history_handling != Web::Bindings::NavigationHistoryBehavior::Auto);
+    return history_handling == Web::Bindings::NavigationHistoryBehavior::Push ? Web::HTML::HistoryHandlingBehavior::Push : Web::HTML::HistoryHandlingBehavior::Replace;
+}
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 // One navigation, from its admission until its document is activated or it ends without one.
@@ -32,7 +38,8 @@ class CanonicalNavigation final : public RefCounted<CanonicalNavigation> {
     AK_ALLOC_WITH_KMALLOC;
 
 public:
-    // The worker is the page with the source document; the host is the page to host the new one.
+    // The worker is the page hosting the navigable's active document, or standing in for it; the host is the page to
+    // host the new one.
     enum class RunsIn : u8 {
         Worker,
         Host,
@@ -46,20 +53,10 @@ public:
     struct CheckingIfUnloadingIsCanceled {
         static constexpr auto runs_in = RunsIn::Worker;
         Web::HTML::NavigationStartRequest start_request;
+        // The source document that the start request's fetch client names, if it names one.
+        Optional<WebContentPage::SourceOfNavigation> source;
     };
-    // Attempt to populate the history entry's document, steps 1 to 4.
-    struct CreatingNavigationParams {
-        static constexpr auto runs_in = RunsIn::Worker;
-        NonnullRefPtr<NavigationLoader> loader;
-    };
-    // NB: The worker hands the response body over to the host.
-    struct AcquiringResponseBody {
-        static constexpr auto runs_in = RunsIn::Worker;
-        NonnullRefPtr<NavigationLoader> loader;
-    };
-    // Attempt to populate the history entry's document, step 5 on.
     struct Populating {
-        static constexpr auto runs_in = RunsIn::Host;
         NonnullRefPtr<NavigationLoader> loader;
     };
     // The completion steps appended finalizing the navigation to the traversal queue.
@@ -67,7 +64,7 @@ public:
         static constexpr auto runs_in = RunsIn::Host;
         RefPtr<NavigationLoader> loader;
     };
-    using State = Variant<EvaluatingJavaScriptURL, CheckingIfUnloadingIsCanceled, CreatingNavigationParams, AcquiringResponseBody, Populating, Finalizing>;
+    using State = Variant<EvaluatingJavaScriptURL, CheckingIfUnloadingIsCanceled, Populating, Finalizing>;
 
     struct Start {
         URL::URL url;
@@ -77,8 +74,6 @@ public:
         State state;
         RefPtr<WebContentPage> page {};
         RefPtr<CanonicalSessionHistoryEntry> history_entry {};
-        bool is_native_url_navigation { false };
-        RefPtr<WebContentPage> source_page {};
     };
     static NonnullRefPtr<CanonicalNavigation> create(Start start)
     {
@@ -96,17 +91,23 @@ public:
     RefPtr<WebContentPage> page {};
     // Navigate's historyEntry, whose document state holds the document populated for it.
     RefPtr<CanonicalSessionHistoryEntry> history_entry {};
-    bool is_native_url_navigation { false };
+    // How the populated document's entry is added to session history. A javascript: URL navigation has none: it
+    // replaces the entry, with the user involvement its agent reports.
+    struct HistoryChange {
+        Web::HTML::HistoryHandlingBehavior history_handling;
+        Web::HTML::UserNavigationInvolvement user_involvement;
+    };
+    Optional<HistoryChange> history_change {};
     // Held so that revoking the blob URL the navigation is to cannot take the entry away from it.
     BlobURLHandle blob_url;
-    // The page hosting the source document, as checked when another page requested the navigation.
-    RefPtr<WebContentPage> source_page {};
 
     RefPtr<WebContentPage> worker() const;
     RefPtr<WebContentPage> host() const;
-    WEBVIEW_API RefPtr<NavigationLoader> loader() const;
+    RefPtr<NavigationLoader> loader() const;
+    URL::URL const& current_url() const;
     bool is_finalizing() const { return state.has<Finalizing>(); }
-    // AD-HOC: A later navigation doesn't end a javascript: URL's evaluation, only stopping does (whatwg/html#12120).
+    // AD-HOC: A later navigation doesn't end a javascript: URL's evaluation, only stopping or a form submission does
+    //         (whatwg/html#12120).
     bool ends_when_superseded() const { return !is_finalizing() && !state.has<EvaluatingJavaScriptURL>(); }
 
 private:
@@ -118,8 +119,6 @@ private:
         , state(move(start.state))
         , page(move(start.page))
         , history_entry(move(start.history_entry))
-        , is_native_url_navigation(start.is_native_url_navigation)
-        , source_page(move(start.source_page))
     {
     }
 };

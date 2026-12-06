@@ -88,9 +88,12 @@ impl Drop for CppFontFaceState {
 
 // SAFETY: The state visits every cell it can reach.
 unsafe impl Trace for CppFontFaceState {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        let Some(raw) = visitor.as_raw() else {
+            return;
+        };
         // SAFETY: This holds a reference, and the visitor is live.
-        unsafe { web_css_font_face_visit_edges(self.as_ptr(), visitor.as_raw().cast()) };
+        unsafe { web_css_font_face_visit_edges(self.as_ptr(), raw.as_ptr().cast()) };
     }
 }
 
@@ -179,7 +182,6 @@ fn take_font_faces<'vm>(vm: &'vm Vm, list: &GcRefCell<Vec<CppFontFaceState>>) ->
 
 // https://drafts.csswg.org/css-font-loading/#fontfaceset
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct FontFaceSet {
     event_target: CppEventTarget,
     realm: Gc<Realm>,
@@ -628,7 +630,7 @@ impl FontFaceSet {
                 wrappers.push(font_face.wrapper(&cx));
                 promises.push(font_face.load());
             }
-            let font_face_list = Array::create_from(vm, realm, &wrappers.to_vec());
+            let font_face_list = Array::create_from_list(vm, realm, &wrappers);
 
             // 2. Resolve promise with the result of waiting for all of the [[FontStatusPromise]]s of each font face in
             //    the font face list, in order.

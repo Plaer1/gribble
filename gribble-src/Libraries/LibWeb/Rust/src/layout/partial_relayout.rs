@@ -688,7 +688,7 @@ impl LayoutNodeArena {
         while !node.is_invalid() {
             if self
                 .node_style_if_live(node)
-                .is_some_and(|style| font_lists.contains(&(style.font().font_cascade_list.as_raw() as u64)))
+                .is_some_and(|style| font_lists.contains(&(style.font().frozen_font_list.as_raw() as u64)))
             {
                 users.push(node);
             }
@@ -715,6 +715,7 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn set_needs_layout_update(&mut self, node: NodeSlotId, propagate_through_ancestors: bool) {
+        self.note_row_marked_for_layout_itself(node);
         self.set_needs_layout_update_with(node, propagate_through_ancestors, AnonymousChildren::Mark);
     }
 

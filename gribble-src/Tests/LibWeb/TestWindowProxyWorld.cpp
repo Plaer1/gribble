@@ -12,7 +12,6 @@
 #include <LibJS/Script.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -115,18 +114,9 @@ TEST_CASE(per_world_windowproxy_and_window_wrapper)
     EXPECT_EQ(entries_before_extension_init.as_double(), 1);
 
     auto extension_world = vm.heap().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
-    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(
-        vm,
-        Web::HTML::CrossOriginIsolationMode::None,
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            return Web::Bindings::create_global_object_wrapper(realm, GC::Ref { *window });
-        },
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            return browsing_context->window_proxy_for(*extension_world, realm)->object();
-        });
+    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(Web::HTML::CrossOriginIsolationMode::None, *window, browsing_context, extension_world);
     auto& extension_realm = *extension_execution_context->realm();
-    auto intrinsics = extension_realm.create<Web::Bindings::Intrinsics>(extension_realm);
-    extension_realm.set_host_defined(extension_realm.heap().allocate<Web::Bindings::HostDefined>(intrinsics, *extension_world, window->principal_realm()));
+    extension_realm.set_host_defined(extension_realm.heap().allocate<Web::Bindings::HostDefined>(*extension_world, window->principal_realm()));
     Web::Bindings::cache_global_object_wrapper(extension_realm);
     MUST(Web::Bindings::initialize_window_web_interfaces(*window, extension_realm));
 
@@ -192,9 +182,9 @@ TEST_CASE(per_world_windowproxy_and_window_wrapper)
         1);
     auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(window->principal_realm());
     auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, principal_settings);
-    window->add_event_listener_without_options("windowproxy-test"_utf16_fly_string, *Web::DOM::IDLEventListener::create(*callback));
+    window->add_event_listener("windowproxy-test"_utf16_fly_string, Web::DOM::IDLEventListener::create(*callback), {});
 
-    auto event = Web::DOM::Event::create(extension_realm.global_object(), "windowproxy-test"_fly_string);
+    auto event = Web::DOM::Event::create(extension_realm.global_object(), "windowproxy-test"_utf16_fly_string);
     EXPECT(window->dispatch_event(*event));
     EXPECT(listener_was_called->value);
 
@@ -214,14 +204,14 @@ TEST_CASE(per_world_windowproxy_and_window_wrapper)
         }),
         1);
     auto source_callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*source_callback_function, principal_settings);
-    window->add_event_listener_without_options("windowproxy-source-test"_utf16_fly_string, *Web::DOM::IDLEventListener::create(*source_callback));
+    window->add_event_listener("windowproxy-source-test"_utf16_fly_string, Web::DOM::IDLEventListener::create(*source_callback), {});
 
     auto message_event_value = run_script(window->principal_realm(), "new MessageEvent('windowproxy-source-test', { source: window });"_utf16);
     auto main_world_source = MUST(message_event_value.as_object().internal_get(JS::PropertyKey { "source"_utf16_fly_string }, message_event_value));
     EXPECT(main_world_source.is_object());
     EXPECT(&main_world_source.as_object() == &main_proxy->object());
 
-    auto* message_event = Web::Bindings::event_from_value(message_event_value);
+    auto* message_event = Web::Bindings::impl_from<Web::DOM::Event>(&message_event_value.as_object());
     EXPECT(message_event);
     EXPECT(window->dispatch_event(*message_event));
     EXPECT(source_listener_was_called->value);

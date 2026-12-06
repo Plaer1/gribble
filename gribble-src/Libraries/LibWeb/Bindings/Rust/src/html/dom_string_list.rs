@@ -16,7 +16,6 @@ use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::{CallContext, WebIdlResult};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DOMStringList {
     strings: Vec<Utf16String>,
 }
@@ -53,7 +52,8 @@ impl DOMStringList {
 ///
 /// The caller passes the live VM and transfers ownership of each string in the span.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_dom_string_list_create(vm: &Vm, strings: Span<'_, usize>) -> *mut c_void {
+pub unsafe extern "C" fn web_dom_string_list_create(strings: Span<'_, usize>) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let strings = strings
         .as_slice()
         .iter()

@@ -50,6 +50,9 @@ struct WEBCOMMON_API KeyEvent {
     u64 id { 0 };
     Vector<TextEditingCommand> editing_commands {};
     bool native_editing_binding_resolved { false };
+
+    // The key at the same position on a US keyboard, or Key_Invalid where the UI can't tell.
+    Web::UIEvents::KeyCode physical_key { Web::UIEvents::KeyCode::Key_Invalid };
 };
 
 inline bool is_keyboard_scroll_key(Web::UIEvents::KeyCode key, u32 modifiers)
@@ -94,6 +97,13 @@ constexpr double wheel_tick_120ths_from_pixel_delta(double pixel_delta, WheelDel
     if (precision == WheelDeltaPrecision::Precise)
         return pixel_delta * (tick_120ths_per_tick / pixels_per_precise_tick);
     return pixel_delta * (tick_120ths_per_tick / pixels_per_notch);
+}
+
+// A step of a mouse wheel with the platform's control key held zooms the browser instead of scrolling, once the page
+// has not canceled its wheel event. A touchpad's precise scrolling scrolls, with that key held or not.
+constexpr bool wheel_step_zooms_the_browser(u32 modifiers, WheelDeltaPrecision precision)
+{
+    return (modifiers & Web::UIEvents::Mod_PlatformCtrl) != 0 && precision == WheelDeltaPrecision::Discrete;
 }
 
 // Input that scrolls with a gesture, such as a touchpad, reports whether the user is still making that gesture,
@@ -153,6 +163,8 @@ struct WheelGestureMark {
     // of, rather than until its events pause.
     bool lasts_until_fingers_lift { false };
     u64 step_number { 0 };
+    // No scroller can take this first step of the gesture, so the UI may use the gesture unless the page cancels it.
+    bool left_to_ui { false };
 };
 
 struct WEBCOMMON_API MouseEvent {

@@ -30,11 +30,10 @@ namespace WebView {
 static constexpr auto file_url_prefix = "file://"sv;
 static constexpr auto about_url_prefix = "about:"sv;
 
-Autocomplete::Autocomplete(AutocompleteHost& host, IsPrivate is_private, bool is_search_field)
+Autocomplete::Autocomplete(AutocompleteHost& host, IsPrivate is_private)
     : SettingsObserver(host.autocomplete_settings())
     , m_host(host)
     , m_is_private(is_private)
-    , m_is_search_field(is_search_field)
 {
     m_service_client_id = m_host.autocomplete_service().register_client([this](auto query_id, auto entries) {
         local_query_complete(query_id, move(entries));
@@ -60,9 +59,6 @@ void Autocomplete::cancel_pending_query()
     m_query_id = {};
     m_query = {};
     m_trimmed_query = {};
-    m_search_query = {};
-    m_search_engine_for_query.clear();
-    m_search_query_used_nickname = false;
     m_classified_query = {};
     m_local_suggestions.clear();
     m_remote_suggestions.clear();
@@ -76,8 +72,7 @@ void Autocomplete::record_engagement(OmniboxEngagement engagement)
 {
     if (m_is_private == IsPrivate::Yes)
         return;
-    if (engagement.destination_kind == OmniboxDestinationKind::Search
-        && (!m_host.autocomplete_settings().search_engine_settings().address_search_enabled || !m_host.autocomplete_settings().search_engine_for(m_is_private).has_value()))
+    if (engagement.destination_kind == OmniboxDestinationKind::Search && !m_host.autocomplete_settings().search_engine_settings().engine.has_value())
         return;
     m_host.autocomplete_service().record_engagement(move(engagement));
 }
@@ -407,14 +402,6 @@ void Autocomplete::query_autocomplete_engine(AutocompleteQueryID query_id, Strin
     if (m_remote_suggestions.is_empty())
         m_visited_host_families.clear();
     m_trimmed_query = MUST(String::from_utf8(query.bytes_as_string_view().trim_whitespace()));
-    m_search_query = m_trimmed_query;
-    m_search_engine_for_query.clear();
-    m_search_query_used_nickname = false;
-    if (auto resolved = m_host.autocomplete_settings().resolve_search_query(m_is_private, m_trimmed_query); resolved.has_value()) {
-        m_search_query = resolved->query;
-        m_search_engine_for_query = resolved->engine;
-        m_search_query_used_nickname = resolved->used_nickname;
-    }
     m_query = move(query);
     m_local_query_complete = false;
     m_remote_query_complete = false;
@@ -463,30 +450,15 @@ void Autocomplete::query_autocomplete_engine(AutocompleteQueryID query_id, Strin
     }
 
     auto const& settings = m_host.autocomplete_settings();
-    auto engine = m_search_engine_for_query;
-    bool suggestions_enabled = m_is_search_field ? settings.search_engine_settings().search_field_suggestions_enabled : settings.search_engine_settings().address_suggestions_enabled;
-    if (!suggestions_enabled || !engine.has_value() || (!engine->suggestions_url.has_value() && !engine->suggestions.has_value())) {
+    auto engine = settings.search_engine_settings().engine;
+    if (!settings.search_engine_settings().suggestions || !engine.has_value() || !engine->suggestions_url.has_value()) {
         m_remote_suggestions.clear();
         m_remote_query_complete = true;
         dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Skipping remote autocomplete because search suggestions are disabled or unavailable");
         return;
     }
 
-    auto remote_query = m_search_query;
-    if (settings.search_engine_settings().search_suggestions_require_nickname) {
-        if (!m_search_query_used_nickname) {
-            m_remote_suggestions.clear();
-            m_remote_query_complete = true;
-            return;
-        }
-        if (remote_query.is_empty()) {
-            m_remote_suggestions.clear();
-            m_remote_query_complete = true;
-            return;
-        }
-    }
-
-    dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Scheduling remote autocomplete suggestions from {}", engine->name);
+    dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Scheduling remote autocomplete suggestions from {} for '{}'", engine->name, m_query);
 
     // The search engine is asked right away, unless it was asked less than this long ago. The first key press after a
     // pause is thus answered as soon as can be, and fast typing asks no more often than this.
@@ -495,7 +467,7 @@ void Autocomplete::query_autocomplete_engine(AutocompleteQueryID query_id, Strin
     auto remote_query_delay = AK::Duration::zero();
     if (m_last_remote_query_time.has_value())
         remote_query_delay = max(AK::Duration::zero(), minimum_time_between_remote_queries - (MonotonicTime::now() - *m_last_remote_query_time));
-    m_remote_query_timer = Core::Timer::create_single_shot(remote_query_delay, [this, query_id, engine = engine.release_value(), query = m_search_query] {
+    m_remote_query_timer = Core::Timer::create_single_shot(remote_query_delay, [this, query_id, engine = engine.release_value(), query = m_query] {
         if (m_query_id != query_id)
             return;
         start_remote_query(query_id, engine, move(query));
@@ -622,38 +594,24 @@ void Autocomplete::deliver_current_result()
         return;
 
     auto additional_suggestions = web_ui_autocomplete_suggestions(m_trimmed_query);
-    auto address_search_enabled = m_is_search_field || m_host.autocomplete_settings().search_engine_settings().address_search_enabled;
     Optional<AutocompleteSuggestion> verbatim_suggestion;
     if (additional_suggestions.is_empty() && m_external_url_handler_query_complete) {
         if (m_external_url_has_handler) {
             verbatim_suggestion = make_literal_url_suggestion(m_query);
             // NB: The app that handles the address is where Return goes, so a search for text with a space, such as
             //     "tel:+1 555 1234", must not outrank it.
-            if (address_search_enabled) {
-                auto const& search_query = m_search_query_used_nickname ? m_search_query : m_query;
-                if (auto search_suggestion = search_below_address_for_query_suggestion(m_search_engine_for_query, search_query); search_suggestion.has_value())
-                    additional_suggestions.append(search_suggestion.release_value());
-            }
-        } else if (m_classified_query.classification == UserInputClassification::InternalURL) {
-            verbatim_suggestion = make_literal_url_suggestion(m_query);
-            if (address_search_enabled) {
-                auto const& search_query = m_search_query_used_nickname ? m_search_query : m_query;
-                if (auto search_suggestion = make_search_suggestion_for_address_like_text(search_query, m_classified_query, m_search_engine_for_query); search_suggestion.has_value())
-                    additional_suggestions.append(search_suggestion.release_value());
-            }
-        } else if (address_search_enabled) {
-            auto const& search_query = m_search_query_used_nickname ? m_search_query : m_query;
-            verbatim_suggestion = make_verbatim_autocomplete_suggestion(search_query, m_classified_query, m_search_engine_for_query);
+            if (auto search_suggestion = search_below_address_for_query_suggestion(m_host.autocomplete_settings().search_engine_settings().engine, m_query); search_suggestion.has_value())
+                additional_suggestions.append(search_suggestion.release_value());
+        } else {
+            auto const& search_engine = m_host.autocomplete_settings().search_engine_settings().engine;
+            verbatim_suggestion = make_verbatim_autocomplete_suggestion(m_query, m_classified_query, search_engine);
+            if (auto search_suggestion = make_search_suggestion_for_address_like_text(m_query, m_classified_query, search_engine); search_suggestion.has_value())
+                additional_suggestions.append(search_suggestion.release_value());
         }
     }
     additional_suggestions.extend(m_local_suggestions);
     auto remote_suggestions = make_remote_autocomplete_suggestions(m_remote_suggestions.span(), m_visited_host_families,
         m_local_query_complete ? LocalSuggestionsAreComplete::Yes : LocalSuggestionsAreComplete::No);
-    if (!address_search_enabled) {
-        remote_suggestions.remove_all_matching([](auto const& suggestion) {
-            return suggestion.source == AutocompleteSuggestionSource::Search;
-        });
-    }
     auto waits_for_remote_query = !m_remote_query_complete && !m_stopped_waiting_for_remote_query;
     auto merged_suggestions = mux_autocomplete_suggestions(
         m_trimmed_query,
@@ -661,12 +619,8 @@ void Autocomplete::deliver_current_result()
         move(additional_suggestions),
         move(remote_suggestions),
         m_max_suggestions);
-    for (auto& suggestion : merged_suggestions) {
+    for (auto& suggestion : merged_suggestions)
         suggestion.highlight_input = m_trimmed_query;
-        if (suggestion.source == AutocompleteSuggestionSource::Search && m_search_engine_for_query.has_value()) {
-            suggestion.search_target = AutocompleteSearchTarget { .engine = *m_search_engine_for_query, .used_nickname = m_search_query_used_nickname };
-        }
-    }
     auto result_kind = m_local_query_complete && !waits_for_remote_query && m_external_url_handler_query_complete
         ? AutocompleteResultKind::Final
         : AutocompleteResultKind::Intermediate;

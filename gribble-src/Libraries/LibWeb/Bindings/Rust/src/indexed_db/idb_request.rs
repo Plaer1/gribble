@@ -49,7 +49,6 @@ pub(crate) enum IDBObjectStoreOrIDBIndexOrIDBCursor {
 
 /// The source of a request: an object store handle, an index handle, or a cursor, or none for an open request.
 #[derive(Clone, Copy, PartialEq, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum IDBRequestSource {
     Empty,
     ObjectStore(Ref<IDBObjectStore>),
@@ -59,7 +58,6 @@ pub(crate) enum IDBRequestSource {
 
 // https://w3c.github.io/IndexedDB/#request-api
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct IDBRequest {
     event_target: CppEventTarget,
 
@@ -82,6 +80,9 @@ pub(crate) struct IDBRequest {
 
     // AD-HOC: Set to true to prevent queued operations and result events from executing.
     aborted: Cell<bool>,
+
+    // NB: The cursor whose iteration this request reports, which takes on what it found when the success event fires.
+    iterated_cursor: Cell<Option<AnyIDBCursor>>,
 }
 
 impl Wrappable for IDBRequest {
@@ -112,6 +113,7 @@ impl IDBRequest {
             realm,
             transaction: Cell::new(None),
             aborted: Cell::new(false),
+            iterated_cursor: Cell::new(None),
         }
     }
 
@@ -143,6 +145,14 @@ impl IDBRequest {
 
     pub(crate) fn set_done(&self, done: bool) {
         self.done.set(done);
+    }
+
+    pub(crate) fn set_iterated_cursor(&self, cursor: Option<AnyIDBCursor>) {
+        self.iterated_cursor.set(cursor);
+    }
+
+    pub(crate) fn take_iterated_cursor(&self) -> Option<AnyIDBCursor> {
+        self.iterated_cursor.take()
     }
 
     pub(crate) fn set_result(&self, result: Value) {
@@ -236,7 +246,6 @@ impl IDBRequest {
 }
 
 #[derive(Clone, Copy, PartialEq, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum AnyIDBRequest {
     IDBRequest(Ref<IDBRequest>),
     IDBOpenDBRequest(Ref<IDBOpenDBRequest>),

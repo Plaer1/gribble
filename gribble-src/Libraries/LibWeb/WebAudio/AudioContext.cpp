@@ -11,8 +11,6 @@
 #include <LibAudio/PlaybackStream.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
@@ -34,9 +32,7 @@ bool web_audio_context_is_allowed_to_start(DOM::EventTarget* global)
 
 RustFFI::FfiSharedCppObject web_audio_output_factory_create(DOM::EventTarget* global)
 {
-    auto& window = as<HTML::Window>(*global);
-    HTML::WindowEnvironmentSettingsObject::note_sensitive_activity(window.relevant_settings_object(), HTML::WindowEnvironmentSettingsObject::SensitiveActivity::AudioContext);
-    auto factory = window.page().client().create_audio_output_factory();
+    auto factory = as<HTML::Window>(*global).page().client().create_audio_output_factory();
     return { &factory.leak_ref(), [](void* factory) { static_cast<Media::AudioOutputFactory*>(factory)->ref(); }, [](void* factory) { static_cast<Media::AudioOutputFactory*>(factory)->unref(); } };
 }
 
@@ -64,7 +60,7 @@ void RustFFI::web_audio_output_open(void* factory, void const* renderer)
         return buffer.trim(RustFFI::web_audio_realtime_renderer_fill(reference->renderer(), buffer, buffer_starts_playing_at.nanoseconds()));
     });
     promise->when_resolved([reference](NonnullRefPtr<Audio::PlaybackStream>& stream) {
-        stream->on_output_lost = [reference] { RustFFI::web_audio_realtime_renderer_output_lost(reference->renderer()); };
+        stream->set_on_output_lost([reference] { RustFFI::web_audio_realtime_renderer_output_lost(reference->renderer()); });
         auto specification = stream->sample_specification();
         RustFFI::FfiSharedCppObject shared_stream { stream.ptr(), [](void* stream) { static_cast<Audio::PlaybackStream*>(stream)->ref(); }, [](void* stream) { static_cast<Audio::PlaybackStream*>(stream)->unref(); } };
         RustFFI::web_audio_realtime_renderer_output_opened(reference->renderer(), shared_stream, specification.channel_count(), specification.sample_rate());

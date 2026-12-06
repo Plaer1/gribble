@@ -39,6 +39,8 @@ set(SOURCES
     DemuxerRegistry.cpp
     DemuxerScanState.cpp
     IncrementallyPopulatedStream.cpp
+    I420Picture.cpp
+    LiveDemuxer.cpp
     MediaSourceExtensions/ISOBMFFByteStreamParser.cpp
     MediaSourceExtensions/SourceBufferDemuxer.cpp
     MediaSourceExtensions/SourceBufferProcessor.cpp
@@ -47,6 +49,7 @@ set(SOURCES
     MediaSupport.cpp
     MediaTime.cpp
     MonotonicMediaClock.cpp
+    PlaybackDebugInfo.cpp
     PlaybackManager.cpp
     PlaybackStates/BufferingStateHandler.cpp
     PlaybackStates/EndedStateHandler.cpp
@@ -64,6 +67,7 @@ set(SOURCES
     RemoteVideoDecoder.cpp
     Sinks/AudioPlaybackSink.cpp
     Sinks/DisplayingVideoSink.cpp
+    Sinks/LiveAudioSink.cpp
     Sinks/RemoteVideoSink.cpp
     TimeRanges.cpp
     Track.cpp
@@ -108,6 +112,7 @@ target_sources(LibMedia PRIVATE
         FFmpeg/FFmpegAudioDecoder.cpp
         FFmpeg/FFmpegAudioEncoder.cpp
         FFmpeg/FFmpegChannelLayout.cpp
+        FFmpeg/FFmpegVideoEncoder.cpp
 )
 
 if (LINUX AND NOT ANDROID)

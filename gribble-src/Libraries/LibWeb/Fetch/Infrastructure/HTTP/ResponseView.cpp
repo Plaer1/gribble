@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 
 namespace Web::Fetch::Infrastructure {
@@ -23,6 +23,7 @@ bool web_fetch_response_get_header(ResponseView*, ReadonlyBytes name, void* byte
 void web_fetch_response_sort_and_combine(ResponseView*, void* headers, void (*on_header)(void*, ReadonlyBytes name, ReadonlyBytes value));
 bool web_fetch_response_extract_length(ResponseView*, u64* out_length);
 bool web_fetch_response_has_content_coding(ResponseView*);
+bool web_fetch_response_is_cors_same_origin(ResponseView*);
 FlatPtr web_fetch_response_extract_mime_type(ResponseView*);
 FlatPtr web_fetch_response_url(ResponseView*, bool exclude_fragment);
 bool web_fetch_response_has_body(ResponseView*);
@@ -94,9 +95,9 @@ GC::Ref<ResponseView> ResponseView::unsafe_response()
 }
 
 // https://fetch.spec.whatwg.org/#concept-response-clone
-GC::Ref<ResponseView> ResponseView::clone(JS::Realm& realm) const
+GC::Ref<ResponseView> ResponseView::clone(HTML::EnvironmentSettingsObject& settings_object) const
 {
-    auto body_view = m_body_view ? m_body_view->clone(realm) : GC::Ptr<Body> {};
+    auto body_view = m_body_view ? m_body_view->clone(settings_object) : GC::Ptr<Body> {};
     return create(m_record->clone(), body_view);
 }
 
@@ -156,6 +157,11 @@ bool web_fetch_response_has_content_coding(ResponseView* response)
             return true;
     }
     return false;
+}
+
+bool web_fetch_response_is_cors_same_origin(ResponseView* response)
+{
+    return response->is_cors_same_origin();
 }
 
 FlatPtr web_fetch_response_extract_mime_type(ResponseView* response)

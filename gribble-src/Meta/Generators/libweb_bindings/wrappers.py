@@ -55,22 +55,6 @@ def create_wrapper_function_name(interface: Interface) -> str:
     return f"create_{wrapper_name(interface)}"
 
 
-def interface_has_cross_origin_properties(interface: Interface) -> bool:
-    return interface.name in ("Location", "Window")
-
-
-# The functions that create the functions of the cross-origin properties of a Location or a Window, which
-# LibWeb/HTML/Location.cpp and LibWeb/HTML/Window.cpp define.
-def cross_origin_property_function_declarations(interface: Interface) -> list[str]:
-    assert interface_has_cross_origin_properties(interface)
-    snake_case_name = title_case_to_snake_case(interface.name)
-    kinds = ["method", "setter"] if interface.name == "Location" else ["method", "getter", "setter"]
-    return [
-        f"GC::Ref<JS::NativeFunction> create_{snake_case_name}_cross_origin_{kind}(JS::Realm&, Utf16FlyString const& property)"
-        for kind in kinds
-    ]
-
-
 def parent_interface(context: GenerationContext, interface: Interface) -> Optional[Interface]:
     if not interface.parent_name:
         return None
@@ -181,8 +165,9 @@ def wrapper_host_class_flags(context: GenerationContext, interface: Interface) -
     return flags
 
 
-# Location's internal methods are hooks defined in LibWeb/HTML/Location.cpp.
-LOCATION_WRAPPER_HOOKS = "location_wrapper_hooks"
+# Location's internal methods are hooks that the Rust bindings define, in
+# Libraries/LibWeb/Bindings/Rust/src/html/location_internal_methods.rs.
+LOCATION_WRAPPER_HOOKS = "web_html_location_wrapper_hooks"
 
 
 def wrapper_host_class_hooks(context: GenerationContext, interface: Interface) -> str:
@@ -190,12 +175,12 @@ def wrapper_host_class_hooks(context: GenerationContext, interface: Interface) -
         return LOCATION_WRAPPER_HOOKS
     interfaces = interface_and_inherited_interfaces(context, interface)
     if any(interface_in_chain.name == "DOMException" for interface_in_chain in interfaces):
-        return "dom_exception_wrapper_hooks"
+        return "web_bindings_dom_exception_wrapper_hooks"
     legacy_platform_object_info_fields_of_wrapper = legacy_platform_object_info_fields(context, interface)
     if legacy_platform_object_info_fields_of_wrapper is None:
-        return "platform_object_hooks"
+        return "web_bindings_platform_object_hooks"
     if "has_global_interface_extended_attribute" in legacy_platform_object_info_fields_of_wrapper:
-        return "global_platform_object_hooks"
+        return "web_bindings_global_platform_object_hooks"
     if "supports_indexed_properties" in legacy_platform_object_info_fields_of_wrapper:
-        return "indexed_legacy_platform_object_hooks"
-    return "legacy_platform_object_hooks"
+        return "web_bindings_indexed_legacy_platform_object_hooks"
+    return "web_bindings_legacy_platform_object_hooks"

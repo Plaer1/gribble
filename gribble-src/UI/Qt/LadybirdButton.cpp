@@ -15,7 +15,6 @@
 #include <UI/Qt/Theme.h>
 
 #include <QFocusEvent>
-#include <QImage>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -33,9 +32,8 @@ static constexpr int TILE_VERTICAL_MARGIN = 4;
 static constexpr qreal TILE_LEADING_PADDING = 7;
 static constexpr qreal TILE_TRAILING_PADDING = 6;
 static constexpr qreal MARK_CHEVRON_GAP = 3;
-static constexpr qreal LOGOMARK_WIDTH = 26;
-static constexpr qreal LOGOMARK_HEIGHT = LOGOMARK_WIDTH * 473.0 / 1158.0;
-static constexpr QSizeF LOGOMARK_SIZE { LOGOMARK_WIDTH, LOGOMARK_HEIGHT };
+static constexpr QSizeF LOGOMARK_SIZE { 20, 16.7 };
+static constexpr qreal LOGOMARK_STROKE_WIDTH = 1.55;
 static constexpr qreal PRIVATE_GLYPH_SIZE = 20;
 static constexpr qreal CHEVRON_SIZE = 10;
 // How deep the tile's fill is under the pointer, and while pressed or while the menu is open. At rest it has none, only
@@ -46,23 +44,6 @@ static constexpr qreal PRESSED_FILL = 1;
 static qreal mark_width(WebView::IsPrivate is_private)
 {
     return is_private == WebView::IsPrivate::Yes ? PRIVATE_GLYPH_SIZE : LOGOMARK_SIZE.width();
-}
-
-// Keep the original silver shading, including the front/back crossings, and let
-// QIcon's SVG engine render the aviator artwork crisply at any scale.
-static void paint_gribble_glasses(QPainter& painter, QRectF const& rect)
-{
-    static QIcon const aviators = [] {
-        QIcon icon { ":/Icons/gribble-aviators.svg" };
-        if (!icon.isNull())
-            return icon;
-        // Some standalone Qt distributions omit the SVG engine plugin.
-        return QIcon { ":/Icons/gribble-aviators.png" };
-    }();
-    painter.save();
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    aviators.paint(&painter, rect.toRect(), Qt::AlignCenter);
-    painter.restore();
 }
 
 static QSize tile_size(WebView::IsPrivate is_private)
@@ -126,8 +107,8 @@ LadybirdButton::LadybirdButton(WebView::IsPrivate is_private, QWidget* parent)
     , m_is_private(is_private)
 {
     setObjectName("LadybirdButton");
-    setAccessibleName(is_private == WebView::IsPrivate::Yes ? "Gribble menu, private window" : "Gribble menu");
-    setToolTip(is_private == WebView::IsPrivate::Yes ? "Gribble menu, private window" : "Gribble menu");
+    setAccessibleName(is_private == WebView::IsPrivate::Yes ? "Ladybird menu, private window" : "Ladybird menu");
+    setToolTip(is_private == WebView::IsPrivate::Yes ? "Ladybird menu, private window" : "Ladybird menu");
     setFocusPolicy(Qt::TabFocus);
     setPopupMode(QToolButton::InstantPopup);
     setFixedSize(sizeHint());
@@ -182,8 +163,9 @@ void LadybirdButton::paintEvent(QPaintEvent*)
     // The button fades back in an inactive window.
     painter.setOpacity(ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Inactive ? 0.55 : 1.0);
 
-    // The tile is a hairline outline, with a neutral fill only under the pointer or while pressed. The public window
-    // keeps the supplied silver glasses artwork; the chevron and private glyph follow the theme's mark color.
+    // The tile is a hairline outline, with a neutral fill only under the pointer or while pressed. The mark is in the
+    // color theme's logomark color, and doesn't change with the tile's state. A private window shows its glyph in place
+    // of the logomark.
     auto is_private = m_is_private == WebView::IsPrivate::Yes;
     auto dark = is_private || Theme::is_dark(*this);
     auto fill_color = dark ? QColor(255, 255, 255) : QColor(0, 0, 0);
@@ -206,7 +188,7 @@ void LadybirdButton::paintEvent(QPaintEvent*)
     } else {
         QRectF logomark_rect { QPointF(), LOGOMARK_SIZE };
         logomark_rect.moveCenter(mark_center);
-        paint_gribble_glasses(painter, logomark_rect);
+        paint_logomark(painter, logomark_rect, mark_color, LOGOMARK_STROKE_WIDTH);
     }
     auto chevron_center = QPointF(tile_rect.right() - TILE_TRAILING_PADDING - (CHEVRON_SIZE / 2), tile_rect.center().y());
     paint_chevron(painter, chevron_center, mark_color);

@@ -43,7 +43,6 @@ impl NavigationTimingType {
 
 /// https://w3c.github.io/navigation-timing/#dom-performancenavigationtiming
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct PerformanceNavigationTiming {
     resource_timing: PerformanceResourceTiming,
     document: CppDocument,
@@ -237,12 +236,11 @@ fn create_the_navigation_timing_entry(
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, `realm` the live realm of the document's relevant global object, `document` a live
+/// `realm` must be the live realm of the document's relevant global object, `document` a live
 /// Document, `timing_info` a fetch timing info that LibWeb hands over a reference to, and `document_url` and the content
 /// type of `body_info` raw AK::Utf16Strings that LibWeb hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_navigation_timing_create_the_navigation_timing_entry(
-    vm: &Vm,
     realm: Gc<Realm>,
     document: &LentCppCell<cpp_class::Document>,
     document_url: Utf16String,
@@ -253,6 +251,8 @@ pub unsafe extern "C" fn web_rust_navigation_timing_create_the_navigation_timing
     body_info: ResponseBodyInfoAbi,
     response_status: u16,
 ) {
+    // SAFETY: The caller passes a live realm.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
     // SAFETY: The caller passes a live Document, hands over the timing info and the strings.
     unsafe {
         create_the_navigation_timing_entry(

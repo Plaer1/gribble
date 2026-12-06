@@ -55,7 +55,7 @@ impl ContextState {
         );
         ContextUpdateResult {
             accepted: true,
-            frame_to_present: Some(PendingFrame::repainting_everything(self.async_scrolling_viewport_rect)),
+            frame_to_present: Some(PendingFrame::within(self.async_scrolling_viewport_rect)),
             should_request_rendering_update: false,
             ..Default::default()
         }
@@ -340,9 +340,8 @@ impl ContextState {
             };
         }
         if wheel_delta_precision == WheelDeltaPrecision::Discrete {
-            let result = self.smooth_wheel_scroll_by(wheel_scroll_target.as_ref(), now);
-            outcome.operation_id = result.enqueue_result.operation_id;
-            if result.frame_to_present.is_some() {
+            outcome.operation_id = Some(self.smooth_wheel_scroll_by(wheel_scroll_target.as_ref(), now));
+            if wheel_scroll_target.is_some() {
                 outcome.viewport_rect_to_present = Some(self.async_scrolling_viewport_rect);
             }
             return NodeScrollByWheelDelta {
@@ -680,7 +679,7 @@ impl ContextState {
             return None;
         }
         self.request_rendering_update();
-        Some(PendingFrame::repainting_changes(self.async_scrolling_viewport_rect))
+        Some(PendingFrame::within(self.async_scrolling_viewport_rect))
     }
 
     // https://drafts.csswg.org/cssom-view/#viewport-perform-a-scroll
@@ -777,18 +776,11 @@ impl ContextState {
         &mut self,
         scroll_target: Option<&WheelScrollTarget>,
         now: MonotonicTime,
-    ) -> AsyncScrollResult {
+    ) -> AsyncScrollOperationID {
         let Some(scroll_target) = scroll_target else {
             let operation_id = self.async_scroll_update_outbox.allocate_operation_id();
             self.async_scroll_update_outbox.complete_operation(operation_id);
-            return AsyncScrollResult {
-                enqueue_result: AsyncScrollEnqueueResult {
-                    accepted: true,
-                    operation_id: Some(operation_id),
-                    ..Default::default()
-                },
-                frame_to_present: None,
-            };
+            return operation_id;
         };
         for index in 0..self.smooth_scroll_animations.len() {
             let active_animation = &self.smooth_scroll_animations[index];
@@ -807,14 +799,7 @@ impl ContextState {
                     kind,
                     false,
                 );
-                return AsyncScrollResult {
-                    enqueue_result: AsyncScrollEnqueueResult {
-                        accepted: true,
-                        operation_id: Some(operation_id),
-                        ..Default::default()
-                    },
-                    frame_to_present: Some(PendingFrame::repainting_changes(self.async_scrolling_viewport_rect)),
-                };
+                return operation_id;
             }
             self.async_scroll_update_outbox
                 .note_operation_taken_over_by_user_input(active_animation.operation_id);
@@ -843,14 +828,7 @@ impl ContextState {
             ScrollAnimationKind::Wheel,
             false,
         );
-        AsyncScrollResult {
-            enqueue_result: AsyncScrollEnqueueResult {
-                accepted: true,
-                operation_id: Some(operation_id),
-                ..Default::default()
-            },
-            frame_to_present: Some(PendingFrame::repainting_changes(self.async_scrolling_viewport_rect)),
-        }
+        operation_id
     }
 
     pub(super) fn retarget_user_scroll(&mut self, index: usize, destination_offset: FloatPoint, now: MonotonicTime) {
@@ -1066,12 +1044,12 @@ mod tests {
                 }),
                 VISUAL_VIEWPORT_NODE_INDEX,
             );
-            let tree = AccumulatedVisualContextTree::from_arc(Arc::new(tree));
-            context.scroll_state_snapshot.set_node_count(tree.spatial_node_count());
+            let tree = Arc::new(tree);
+            context.scroll_state_snapshot.set_node_count(tree.spatial_nodes.len());
             let display_list = DisplayList::new(
                 DisplayListStorage::empty(),
                 1,
-                tree.structural_epoch(),
+                tree.structural_epoch,
                 None,
                 None,
                 Default::default(),
@@ -1084,11 +1062,7 @@ mod tests {
                 document_id: Some(UniqueNodeId(1)),
                 scroll_nodes: vec![AsyncScrollNode {
                     scroll_node_index: node_index,
-                    stable_node_id: AsyncScrollNodeStableID {
-                        node_id: UniqueNodeId(1),
-                        kind,
-                        pseudo_element_type: 0,
-                    },
+                    stable_node_id: scroller_of_kind(kind),
                     parent_scroll_node_index: None,
                     scrollport_rect: IntRect::new(0, 0, 100, 100),
                     min_scroll_offset: FloatPoint::default(),
@@ -1126,11 +1100,27 @@ mod tests {
                 .unwrap()
         }
 
+        fn assert_only_operation_completed_is(&self, operation: AsyncScrollOperationID) {
+            assert_eq!(
+                self.recorded_updates.borrow().completed_operation_ids.as_slice(),
+                &[operation]
+            );
+            assert!(self.context.smooth_scroll_animations.is_empty());
+        }
+
         fn offset(&self) -> FloatPoint {
             self.context
                 .async_scroll_tree
                 .scroll_offset_for_node(self.node_index, &self.context.scroll_state_snapshot)
                 .unwrap()
+        }
+    }
+
+    fn scroller_of_kind(kind: AsyncScrollNodeKind) -> AsyncScrollNodeStableID {
+        AsyncScrollNodeStableID {
+            node_id: UniqueNodeId(1),
+            kind,
+            pseudo_element_type: 0,
         }
     }
 
@@ -1149,11 +1139,7 @@ mod tests {
     fn keyboard_scroll_state_targeting_element() -> KeyboardScrollState {
         KeyboardScrollState {
             generation: 1,
-            target: Some(AsyncScrollNodeStableID {
-                node_id: UniqueNodeId(1),
-                kind: AsyncScrollNodeKind::Element,
-                pseudo_element_type: 0,
-            }),
+            target: Some(scroller_of_kind(AsyncScrollNodeKind::Element)),
             page_scroll_distance: 100.0,
             arrow_scroll_distance: 40.0,
         }
@@ -1162,7 +1148,7 @@ mod tests {
     #[test]
     fn a_scroll_state_built_for_another_visual_context_tree_is_dropped() {
         let mut test = WheelTest::new(AsyncScrollNodeKind::Element);
-        let installed_epoch = test.context.scene.current_visual_context_tree().structural_epoch();
+        let installed_epoch = test.context.scene.current_visual_context_tree().structural_epoch;
         let offset = FloatPoint { x: 0.0, y: 50.0 };
 
         assert!(!test.context.update_scroll_state(
@@ -1197,17 +1183,11 @@ mod tests {
     #[test]
     fn the_scroll_state_of_a_refused_visual_context_tree_is_dropped_with_it() {
         let mut test = WheelTest::new(AsyncScrollNodeKind::Element);
-        let mut tree_of_another_structure = test
-            .context
-            .scene
-            .current_visual_context_tree()
-            .as_arc()
-            .as_ref()
-            .clone();
+        let mut tree_of_another_structure = test.context.scene.current_visual_context_tree().as_ref().clone();
         tree_of_another_structure.structural_epoch += 1;
 
         assert!(!test.context.update_visual_context_tree(
-            AccumulatedVisualContextTree::from_arc(Arc::new(tree_of_another_structure)),
+            Arc::new(tree_of_another_structure),
             scroll_state_with_offset(test.node_index, FloatPoint { x: 0.0, y: 50.0 }),
             keyboard_scroll_state_targeting_element(),
             MonotonicTime::default(),
@@ -1220,11 +1200,8 @@ mod tests {
         let mut test = WheelTest::new(AsyncScrollNodeKind::Element);
         assert!(!test.context.has_pending_async_scroll_updates());
 
-        test.context.note_user_input_scrolled(AsyncScrollNodeStableID {
-            node_id: UniqueNodeId(1),
-            kind: AsyncScrollNodeKind::Element,
-            pseudo_element_type: 0,
-        });
+        test.context
+            .note_user_input_scrolled(scroller_of_kind(AsyncScrollNodeKind::Element));
         assert!(test.context.has_pending_async_scroll_updates());
         let updates = test.context.take_pending_async_scroll_updates();
         assert!(updates.scroll_offsets.is_empty());
@@ -1234,11 +1211,7 @@ mod tests {
 
     fn scroll_request_jumping_to(request_id: u64, jump_offset: FloatPoint) -> ScrollRequest {
         ScrollRequest {
-            stable_node_id: AsyncScrollNodeStableID {
-                node_id: UniqueNodeId(1),
-                kind: AsyncScrollNodeKind::Element,
-                pseudo_element_type: 0,
-            },
+            stable_node_id: scroller_of_kind(AsyncScrollNodeKind::Element),
             request_id,
             jump_offset: Some(jump_offset),
             visual_viewport_scale: None,
@@ -1336,11 +1309,7 @@ mod tests {
             test.context
                 .advance_smooth_scroll_animations(start + Duration::from_milliseconds(200));
             assert_eq!(test.offset(), FloatPoint { x: 0.0, y: 120.0 });
-            assert_eq!(
-                test.recorded_updates.borrow().completed_operation_ids.as_slice(),
-                &[operation]
-            );
-            assert!(test.context.smooth_scroll_animations.is_empty());
+            test.assert_only_operation_completed_is(operation);
         }
     }
 
@@ -1355,11 +1324,7 @@ mod tests {
             test.context
                 .advance_smooth_scroll_animations(start + Duration::from_milliseconds(250));
             assert_eq!(test.offset(), FloatPoint { x: 0.0, y: 120.0 });
-            assert_eq!(
-                test.recorded_updates.borrow().completed_operation_ids.as_slice(),
-                &[operation]
-            );
-            assert!(test.context.smooth_scroll_animations.is_empty());
+            test.assert_only_operation_completed_is(operation);
         }
     }
 
@@ -1378,12 +1343,72 @@ mod tests {
             test.context
                 .advance_smooth_scroll_animations(second_step_time + Duration::from_milliseconds(200));
             assert_eq!(test.offset(), FloatPoint { x: 0.0, y: 240.0 });
-            assert_eq!(
-                test.recorded_updates.borrow().completed_operation_ids.as_slice(),
-                &[operation]
-            );
-            assert!(test.context.smooth_scroll_animations.is_empty());
+            test.assert_only_operation_completed_is(operation);
         }
+    }
+
+    #[test]
+    fn moving_the_pointer_onto_a_hidden_overlay_scrollbar_shows_it() {
+        let mut test = WheelTest::new(AsyncScrollNodeKind::Viewport);
+        test.context.scrollbar_controller = ScrollbarController::new(false);
+        test.context.scrollbar_controller.set_scrollbars(&[AsyncScrollbar {
+            scroller_stable_node_id: Some(scroller_of_kind(AsyncScrollNodeKind::Viewport)),
+            scroll_node_index: test.node_index,
+            context: ContextRef {
+                spatial: VISUAL_VIEWPORT_NODE_INDEX,
+                clip: ClipNodeIndex::NONE,
+                effect: EffectNodeIndex::NONE,
+            },
+            thumb_rect: IntRect::new(90, 0, 10, 25),
+            track_rect: IntRect::new(90, 0, 10, 100),
+            expanded_gutter_rect: IntRect::new(86, 0, 14, 100),
+            expanded_thumb_rect: IntRect::new(88, 0, 12, 25),
+            scroll_size: 0.075,
+            expanded_scroll_size: 0.075,
+            max_scroll_offset: 1000.0,
+            vertical: true,
+            scrolls_viewport: true,
+            ..Default::default()
+        }]);
+        test.context.rebuild_wheel_hit_test_targets();
+        let now = MonotonicTime::from_nanoseconds(1_000_000_000);
+        test.context
+            .scrollbar_controller
+            .update_visibility(&test.context.scroll_state_snapshot, now);
+        assert!(!test.context.scrollbar_controller.is_shown(0));
+
+        let moved = test.context.handle_mouse_event_from_containing_context(
+            &MouseEvent {
+                r#type: MouseEventType::MouseMove,
+                position: DevicePixelPoint { x: 95, y: 10 },
+                screen_position: DevicePixelPoint { x: 95, y: 10 },
+                button: MouseButton::None,
+                buttons: MouseButton::None,
+                modifiers: KeyModifier::Mod_None,
+                wheel_delta_x: 0.0,
+                wheel_delta_y: 0.0,
+                wheel_tick_120ths_x: 0.0,
+                wheel_tick_120ths_y: 0.0,
+                wheel_delta_precision: WheelDeltaPrecision::Discrete,
+                scroll_gesture_phase: ScrollGesturePhase::None,
+                click_count: 1,
+                async_scroll_performed_default_action: false,
+                id: 1,
+                scrollbar_dragged_by_compositor: None,
+                pointer_data: PointerInputData { properties: None },
+                wheel_gesture_mark: None,
+            },
+            FloatPoint { x: 95.0, y: 10.0 },
+            now,
+        );
+        assert_eq!(
+            moved.routing_decision,
+            Some(InputRoutingDecision::HoveringViewportScrollbar)
+        );
+        test.context
+            .scrollbar_controller
+            .update_visibility(&test.context.scroll_state_snapshot, now);
+        assert!(test.context.scrollbar_controller.is_shown(0));
     }
 
     // The compositor drags a scrollbar of the viewport by itself, and the page sees neither the pointer moving over it
@@ -1395,11 +1420,7 @@ mod tests {
             let scrolls_viewport = kind == AsyncScrollNodeKind::Viewport;
             test.context.scrollbar_controller = ScrollbarController::new(true);
             test.context.scrollbar_controller.set_scrollbars(&[AsyncScrollbar {
-                scroller_stable_node_id: Some(AsyncScrollNodeStableID {
-                    node_id: UniqueNodeId(1),
-                    kind,
-                    pseudo_element_type: 0,
-                }),
+                scroller_stable_node_id: Some(scroller_of_kind(kind)),
                 scroll_node_index: test.node_index,
                 context: ContextRef {
                     spatial: VISUAL_VIEWPORT_NODE_INDEX,
@@ -1462,6 +1483,68 @@ mod tests {
             );
             assert_eq!(pressed.routing_decision, Some(InputRoutingDecision::BeganScrollbarDrag));
             assert_eq!(pressed.scrollbar_dragged_by_compositor.is_some(), !scrolls_viewport);
+        }
+    }
+
+    // A scrollbar the main thread wouldn't hit test (an inert scroller's, e.g.) is given to the compositor only to fade.
+    #[test]
+    fn a_scrollbar_that_takes_no_pointer_input_is_not_hovered() {
+        for kind in [AsyncScrollNodeKind::Viewport, AsyncScrollNodeKind::Element] {
+            let mut test = WheelTest::new(kind);
+            let scrolls_viewport = kind == AsyncScrollNodeKind::Viewport;
+            test.context.scrollbar_controller = ScrollbarController::new(true);
+            test.context.scrollbar_controller.set_scrollbars(&[AsyncScrollbar {
+                scroller_stable_node_id: Some(scroller_of_kind(kind)),
+                scroll_node_index: test.node_index,
+                context: ContextRef {
+                    spatial: VISUAL_VIEWPORT_NODE_INDEX,
+                    clip: ClipNodeIndex::NONE,
+                    effect: EffectNodeIndex::NONE,
+                },
+                thumb_rect: IntRect::new(90, 0, 10, 25),
+                track_rect: IntRect::new(90, 0, 10, 100),
+                expanded_gutter_rect: IntRect::new(86, 0, 14, 100),
+                expanded_thumb_rect: IntRect::new(88, 0, 12, 25),
+                scroll_size: 0.075,
+                expanded_scroll_size: 0.075,
+                max_scroll_offset: 1000.0,
+                vertical: true,
+                scrolls_viewport,
+                ignores_pointer_input: true,
+                ..Default::default()
+            }]);
+            test.context.rebuild_wheel_hit_test_targets();
+            let position = FloatPoint { x: 95.0, y: 10.0 };
+            let mouse_event = |r#type, button| MouseEvent {
+                r#type,
+                position: DevicePixelPoint { x: 95, y: 10 },
+                screen_position: DevicePixelPoint { x: 95, y: 10 },
+                button,
+                buttons: button,
+                modifiers: KeyModifier::Mod_None,
+                wheel_delta_x: 0.0,
+                wheel_delta_y: 0.0,
+                wheel_tick_120ths_x: 0.0,
+                wheel_tick_120ths_y: 0.0,
+                wheel_delta_precision: WheelDeltaPrecision::Discrete,
+                scroll_gesture_phase: ScrollGesturePhase::None,
+                click_count: 1,
+                async_scroll_performed_default_action: false,
+                id: 1,
+                scrollbar_dragged_by_compositor: None,
+                pointer_data: PointerInputData { properties: None },
+                wheel_gesture_mark: None,
+            };
+            let now = MonotonicTime::from_nanoseconds(1_000_000_000);
+            let hovered = test.context.handle_mouse_event_from_containing_context(
+                &mouse_event(MouseEventType::MouseMove, MouseButton::None),
+                position,
+                now,
+            );
+            assert!(!matches!(
+                hovered.routing_decision,
+                Some(InputRoutingDecision::HoveringViewportScrollbar | InputRoutingDecision::HoveringElementScrollbar)
+            ));
         }
     }
 }

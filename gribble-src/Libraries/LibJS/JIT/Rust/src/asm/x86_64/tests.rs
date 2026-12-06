@@ -462,6 +462,7 @@ mod macro_assembler {
     fn compares_move_with_the_branches_they_fuse_with() {
         let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
         let mut masm = MacroAssembler::new(&mut code, &work);
+        masm.assembler.pad_branches = true;
         let label = masm.new_label();
         masm.assembler.nops(26);
         masm.branch32_imm(Condition::Equal, RAX, 1000, label);
@@ -473,6 +474,27 @@ mod macro_assembler {
             .map(|(offset, text)| (*offset, text.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(tail, [(32, "cmp eax, 0x3e8"), (38, "je 0x2c")], "{layout:?}");
+    }
+
+    #[test]
+    fn cell_places_of_a_group_that_runs_again_are_those_of_its_last_run() {
+        // NB: The outer group starts close enough to the end of a window to run again after padding, with the cell
+        //     compare in it, which notes where the code holds the cell as it emits it.
+        let compressed = crate::asm::relocation::CellId::from_address(0x2_0000_1000).compressed();
+        let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
+        let mut masm = MacroAssembler::new(&mut code, &work);
+        masm.assembler.pad_branches = true;
+        let label = masm.new_label();
+        masm.assembler.nops(26);
+        masm.branch_group(|m| m.branch32_cell(Condition::Equal, RAX, compressed, label));
+        masm.bind(label);
+        let mut places = Vec::new();
+        PortableMacroAssembler::finish(masm, &mut places).unwrap();
+        assert_eq!(
+            places,
+            [(34, crate::asm::relocation::RelocationKind::X86CompressedImmediate)]
+        );
+        assert_eq!(code[34..38], 0x4000_0200u32.to_le_bytes());
     }
 
     #[test]

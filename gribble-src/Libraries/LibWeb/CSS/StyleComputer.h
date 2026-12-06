@@ -23,6 +23,7 @@
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/InstalledStyle.h>
+#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/CSS/Selector.h>
@@ -44,7 +45,7 @@ class WEB_API StyleComputer final : public GC::Cell {
 public:
     static Optional<Utf16String> user_agent_style_sheet_source(Utf16View name);
 
-    static Vector<StyleProperty> collect_presentational_hint_properties(DOM::AbstractElement);
+    static Vector<PresentationalHint> collect_presentational_hint_properties(DOM::AbstractElement);
 
     explicit StyleComputer(DOM::Document&);
     virtual ~StyleComputer() override = default;
@@ -92,8 +93,15 @@ public:
 
     void begin_style_update() const;
     void end_style_update() const;
-    void begin_inheritance_chain_read() const { ++m_inheritance_chain_read_depth; }
+    void begin_inheritance_chain_read() const
+    {
+        ++m_inheritance_chain_read_depth;
+        m_style_change_generation = next_style_change_generation();
+    }
     void end_inheritance_chain_read() const { --m_inheritance_chain_read_depth; }
+    // NB: Generations come from one counter for all documents, so equal generations imply the same document.
+    [[nodiscard]] u64 style_change_generation() const { return m_style_change_generation; }
+    [[nodiscard]] static u64 next_style_change_generation();
 
     // Has the engine compose each element's sampled overlay over the record the element installed, which it was sampled
     // on, compare it with that record and publish it, in one call of the engine, answering each at the same index of
@@ -175,8 +183,9 @@ public:
     // Keeps `before_change_style` as the style a later pass of the stabilization epoch decides the element's
     // transitions against, unless a pass already kept one.
     void record_transition_stabilization_baseline(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
-    // Keeps `before_change_style` that way where the element's style scope can run a later pass at all.
+    // Keeps `before_change_style` that way for a later pass of the stabilization epoch, should one run.
     void record_transition_baseline_for_later_passes(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    void record_first_pass_transition_baselines() const;
     // Runs the whole transition step for an installed record, against the record the element moved away from.
     // Returns what publishing a started transition's values invalidates, which the caller reacts to like to the rest
     // of the style change.
@@ -211,6 +220,7 @@ private:
     void invalidate_animated_custom_property_readers(DOM::AbstractElement, bool recompute_style) const;
     RefPtr<ComputedStyleWorkingSet> start_needed_transitions(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
     [[nodiscard]] bool has_provisional_transition_states(DOM::AbstractElement) const;
+    [[nodiscard]] InstalledStyle starting_style(Layout::BegunRead const&, DOM::AbstractElement) const;
     void finalize_animated_box_type(Layout::BegunRead const& read, ComputedStyleWorkingSet&, DOM::AbstractElement) const;
 
 public:
@@ -290,6 +300,10 @@ public:
 private:
     GC::Ref<DOM::Document> m_document;
 
+    // The time of the style change event of a style update outside a rendering update, which all its transitions share.
+    mutable Optional<double> m_style_change_event_time_outside_rendering;
+    mutable size_t m_style_change_event_time_generation { 0 };
+
     mutable Length::FontMetrics m_root_element_font_metrics;
     mutable bool m_root_element_font_metrics_depend_on_viewport_metrics { false };
     mutable double m_root_element_effective_zoom { 1 };
@@ -310,6 +324,7 @@ private:
 
     // Whether the engine keeps a before-change style the current stabilization epoch recorded.
     mutable bool m_transition_baselines_recorded { false };
+    mutable HashMap<u64, InstalledStyle> m_first_pass_transition_baselines;
 
     // What a sampled element's lengths resolve against, by when in the cascade they compute.
     enum class LengthResolutionPhase : u8 {
@@ -321,6 +336,7 @@ private:
     CSSPixelRect m_viewport_rect;
 
     mutable StyleEngine m_style_engine;
+    mutable u64 m_style_change_generation { 0 };
     mutable u32 m_style_record_view_epoch_depth { 0 };
     u32 m_style_installation_depth { 0 };
     u64 m_subtree_style_generation { 0 };

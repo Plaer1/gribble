@@ -12,9 +12,8 @@ use crate::painting::display_list::commands::DisplayListCommandRun;
 use crate::painting::display_list::dump_format::{
     DumpNames, path_description, push_clip_radii, push_corner_radii, push_filter_bytes, push_matrix,
 };
-use crate::painting::dump::{
-    format_float_like_ak, push_float_point, push_float_rect, push_float_size, push_int_rect_components,
-};
+use crate::painting::dump::{push_float_point, push_float_rect, push_float_size, push_int_rect_components};
+use ak::float_format::format_f32;
 use libgfx_rust::{
     CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntRect, MaskKind,
 };
@@ -59,12 +58,12 @@ fn push_transform_matrix(text: &mut String, keyword: &str, matrix: &FloatMatrix4
         let _ = write!(
             text,
             "{keyword}=[{},{},{},{},{},{}]",
-            format_float_like_ak(elements[0][0]),
-            format_float_like_ak(elements[0][1]),
-            format_float_like_ak(elements[1][0]),
-            format_float_like_ak(elements[1][1]),
-            format_float_like_ak(elements[0][3]),
-            format_float_like_ak(elements[1][3]),
+            format_f32(elements[0][0]),
+            format_f32(elements[0][1]),
+            format_f32(elements[1][0]),
+            format_f32(elements[1][1]),
+            format_f32(elements[0][3]),
+            format_f32(elements[1][3]),
         );
     } else {
         let _ = write!(text, "{keyword}3d=");
@@ -136,14 +135,20 @@ impl VisualContextTreeDump for VisualContextTree {
                 }
                 let _ = write!(
                     text,
-                    " position_relative_to_scroller={} border_box_origin={} border_box_size={} scrollport_size={} containing_block_region={} needs_parent_offset_adjustment={}",
+                    " position_relative_to_scroller={} border_box_origin={} border_box_size={} scrollport_size={} containing_block_region={}",
                     format_point(sticky.position_relative_to_scroller),
                     format_point(sticky.border_box_origin),
                     format_size(sticky.border_box_size),
                     format_size(sticky.scrollport_size),
-                    format_rect(sticky.containing_block_region),
-                    sticky.needs_parent_offset_adjustment
+                    format_rect(sticky.containing_block_region)
                 );
+                if let Some(containing_block_sticky) = sticky.containing_block_sticky {
+                    let _ = write!(
+                        text,
+                        " containing_block_sticky={}",
+                        names.spatial(containing_block_sticky)
+                    );
+                }
                 if !sticky.non_scrolling_scroll_container.is_invalid() {
                     text.push_str(" non_scrolling_scroll_container");
                 }
@@ -156,7 +161,7 @@ impl VisualContextTreeDump for VisualContextTree {
                     if !is_first_inset {
                         text.push_str(", ");
                     }
-                    let _ = write!(text, "{side}={}", format_float_like_ak(inset));
+                    let _ = write!(text, "{side}={}", format_f32(inset));
                     is_first_inset = false;
                 };
                 append_inset("top", sticky.inset_top);
@@ -174,8 +179,8 @@ impl VisualContextTreeDump for VisualContextTree {
                 let _ = write!(
                     text,
                     " origin=({},{})",
-                    format_float_like_ak(transform.origin.x),
-                    format_float_like_ak(transform.origin.y)
+                    format_f32(transform.origin.x),
+                    format_f32(transform.origin.y)
                 );
                 if let Some(sorting_context_root) = transform.sorting_context_root_index {
                     let _ = write!(text, " sorting_context_root={}", names.spatial(sorting_context_root));
@@ -250,7 +255,7 @@ impl VisualContextTreeDump for VisualContextTree {
                     separator = " ";
                 }
                 if effects.opacity < 1.0 {
-                    let _ = write!(text, "{separator}opacity={}", format_float_like_ak(effects.opacity));
+                    let _ = write!(text, "{separator}opacity={}", format_f32(effects.opacity));
                     separator = " ";
                 }
                 if effects.blend_mode != CompositingAndBlendingOperator::Normal {
@@ -581,7 +586,7 @@ mod node_dump_tests {
                     height: 600.0,
                 },
                 containing_block_region: FloatRect::new(0.0, 0.0, 800.0, 16.0),
-                needs_parent_offset_adjustment: true,
+                containing_block_sticky: Some(outer_sticky),
                 non_scrolling_scroll_container: NodeSlotId::INVALID,
                 inset_top: Some(20.0),
                 inset_right: None,
@@ -657,11 +662,11 @@ mod node_dump_tests {
         assert_eq!(tree.dump_spatial_node(scroll_node), "scroll");
         assert_eq!(
             tree.dump_spatial_node(outer_sticky),
-            "sticky scroller=s3 position_relative_to_scroller=[0,0] border_box_origin=[0,0] border_box_size=[0x0] scrollport_size=[0x0] containing_block_region=[0,0 0x0] needs_parent_offset_adjustment=false insets=[]"
+            "sticky scroller=s3 position_relative_to_scroller=[0,0] border_box_origin=[0,0] border_box_size=[0x0] scrollport_size=[0x0] containing_block_region=[0,0 0x0] insets=[]"
         );
         assert_eq!(
             tree.dump_spatial_node(inner_sticky),
-            "sticky scroller=s3 parent_sticky=s4 position_relative_to_scroller=[0,0] border_box_origin=[0,0] border_box_size=[800x16] scrollport_size=[800x600] containing_block_region=[0,0 800x16] needs_parent_offset_adjustment=true insets=[top=20, bottom=1.5]"
+            "sticky scroller=s3 parent_sticky=s4 position_relative_to_scroller=[0,0] border_box_origin=[0,0] border_box_size=[800x16] scrollport_size=[800x600] containing_block_region=[0,0 800x16] containing_block_sticky=s4 insets=[top=20, bottom=1.5]"
         );
         assert_eq!(
             tree.dump_spatial_node(perspective),

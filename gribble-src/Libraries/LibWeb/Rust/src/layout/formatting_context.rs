@@ -481,6 +481,12 @@ impl PlacedChild {
         self
     }
 
+    /// The child with what the formatting context that places it holds of its sizes and its place.
+    pub(crate) fn with_size_held(mut self, size_held: fragment_tree::SizeHeld) -> Self {
+        self.facts_decided_by_parent.fragment_facts.show.size_held = size_held;
+        self
+    }
+
     /// The child, a block-level box, with the offset the relative positioning of the inline boxes it interrupts gives
     /// it.
     pub(crate) fn with_offset_from_relatively_positioned_inline_ancestors(mut self, offset: FfiCssPixelPoint) -> Self {
@@ -518,7 +524,7 @@ pub(crate) fn place_child(
         return None;
     };
     let PlacedChild {
-        mut geometry,
+        geometry,
         facts_decided_by_parent,
         offset_from_relatively_positioned_inline_ancestors,
         contents_shift,
@@ -539,6 +545,83 @@ pub(crate) fn place_child(
         "a box is placed with fragments handed to it for another box, or after it was left unplaced"
     );
     let physical_contents_shift = pass.frame.offset_to_physical(contents_shift);
+    let node_facts = NodeFacts::new(pass, node);
+    let has_url_clip_path = node_facts.is_box()
+        && !crate::painting::style_queries::kind_is_svg_element_box(node_facts.data().kind.get())
+        && node_facts
+            .computed_values_view_if_styled()
+            .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
+    let is_anchor_candidate = node_facts.is_box() && node_facts.is_anchor_candidate();
+    if physical_contents_shift == FfiCssPixelPoint::default()
+        && abspos_layout_inputs.is_none()
+        && !has_url_clip_path
+        && !is_anchor_candidate
+        && fragment_arrival
+            .as_ref()
+            .is_some_and(|root| fragments.can_fast_place_child_root(node, root, placement.containing_block))
+    {
+        let root = fragment_arrival.expect("checked above");
+        let committed_offset = point_add(
+            offset,
+            committed_offset_delta_at_placement(
+                pass,
+                node,
+                facts_decided_by_parent.used_insets,
+                offset_from_relatively_positioned_inline_ancestors,
+            ),
+        );
+        let cells_for_abspos = cells_kept_for_contained_abspos(run, node, || geometry.cells);
+        let line_box_index = resolve_containing_line_box_index(pass, node, containing_line_box_fragment);
+        return Some(fragments.fast_place_child_root(
+            pass,
+            node,
+            root,
+            placement,
+            geometry,
+            facts_decided_by_parent,
+            line_box_index,
+            committed_offset,
+            cells_for_abspos,
+        ));
+    }
+    Some(place_child_slow(
+        run,
+        fragments,
+        node,
+        containing_block,
+        placement,
+        geometry,
+        facts_decided_by_parent,
+        abspos_layout_inputs,
+        offset_from_relatively_positioned_inline_ancestors,
+        offset,
+        containing_line_box_fragment,
+        fragment_arrival,
+        physical_contents_shift,
+        has_url_clip_path,
+        is_anchor_candidate,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_child_slow(
+    run: &FormattingContextRun,
+    fragments: &fragment_tree::RunFragmentBuilder,
+    node: Node,
+    containing_block: Node,
+    placement: run_state::BoxPlacement,
+    mut geometry: fragment_tree::FragmentGeometry,
+    facts_decided_by_parent: run_state::FactsDecidedByParent,
+    abspos_layout_inputs: Option<std::sync::Arc<abspos_inputs::AbsposLayoutInputs>>,
+    offset_from_relatively_positioned_inline_ancestors: FfiCssPixelPoint,
+    offset: FfiCssPixelPoint,
+    containing_line_box_fragment: Option<used_values::LineBoxFragmentCoordinate>,
+    fragment_arrival: Option<fragment_tree::RunRootFragment>,
+    physical_contents_shift: FfiCssPixelPoint,
+    has_url_clip_path: bool,
+    is_anchor_candidate: bool,
+) -> fragment_tree::PlacedFragment {
+    let pass = &run.pass;
     let fragment_arrival = if physical_contents_shift == FfiCssPixelPoint::default() {
         fragment_arrival
     } else {
@@ -568,7 +651,18 @@ pub(crate) fn place_child(
         }
         abspos_boxes_placed_with_it.extend(lay_out_pending_abspos_children(run, batch));
     }
-    let node_facts = NodeFacts::new(pass, node);
+    if has_url_clip_path {
+        let metrics = &geometry.cells;
+        let collapsed = metrics.uses_collapsing_borders_model();
+        svg_formatting_context::lay_out_clip_path_of_css_box(
+            run,
+            node,
+            pass.frame.size_to_physical(
+                metrics.border_box_inline_size(collapsed),
+                metrics.border_box_block_size(collapsed),
+            ),
+        );
+    }
     let committed_offset = point_add(
         offset,
         committed_offset_delta_at_placement(
@@ -578,7 +672,7 @@ pub(crate) fn place_child(
             offset_from_relatively_positioned_inline_ancestors,
         ),
     );
-    let own_anchor_candidate_border_box_rect = (node_facts.is_box() && node_facts.is_anchor_candidate()).then(|| {
+    let own_anchor_candidate_border_box_rect = is_anchor_candidate.then(|| {
         let metrics = &geometry.cells;
         let collapsed = metrics.uses_collapsing_borders_model();
         CssPixelRect {
@@ -600,10 +694,10 @@ pub(crate) fn place_child(
         own_anchor_candidate_border_box_rect,
         physical_contents_shift,
     );
-    Some(fragment_tree::PlacedFragment {
+    fragment_tree::PlacedFragment {
         abspos_boxes_placed_with_it,
         ..placed
-    })
+    }
 }
 
 /// The sizes and box sides `cells_in_run_frame` of `node`, which `run` is placing, where the box may be the containing
@@ -640,7 +734,7 @@ fn resolve_containing_line_box_index(
         .then(|| u32::try_from(coordinate.line_box_index).expect("a line box index fits in 32 bits"))
 }
 
-fn committed_offset_delta_at_placement(
+pub(super) fn committed_offset_delta_at_placement(
     pass: &LayoutPass<'_>,
     node: Node,
     used_insets: run_state::UsedInsets,
@@ -881,6 +975,15 @@ fn box_baseline_for_purpose(
             // Specifies last-baseline alignment.
             baseline_source::LAST => baseline_set = BaselineSet::Last,
             _ if flex_or_grid_baseline || inline_table_baseline => baseline_set = BaselineSet::First,
+            _ if facts.is_block_container()
+                && (display.is_flow_inside() || display.is_flow_root_inside())
+                && !facts.uses_button_layout() =>
+            {
+                // A block container with no contributing line has no inline-alignment baseline, even when its
+                // contents provide table baselines for other alignment contexts.
+                // https://www.w3.org/TR/CSS22/visudet.html#leading
+                content_baselines.last = content_baselines.inline_alignment;
+            }
             _ => content_baselines.last = content_baselines.inline_alignment.or(content_baselines.last),
         }
     }
@@ -967,6 +1070,15 @@ impl DerivedBaselines {
         self.last = child.last.or(self.last);
         self.inline_alignment = child.inline_alignment.or(self.inline_alignment);
     }
+
+    /// These baselines, `offset` further along the block axis.
+    pub(crate) fn moved_down_by(self, offset: CssPixels) -> Self {
+        Self {
+            first: self.first.map(|baseline| offset + baseline),
+            last: self.last.map(|baseline| offset + baseline),
+            inline_alignment: self.inline_alignment.map(|baseline| offset + baseline),
+        }
+    }
 }
 
 /// Whether `container`, a block container with block-level children, derives its baselines from those of `child`.
@@ -990,6 +1102,24 @@ pub(crate) fn baselines_laid_out_child_gives_container(
     child: LaidOutChild<'_, impl BoxMetricCells>,
 ) -> DerivedBaselines {
     let baseline = |baseline_set, purpose| {
+        if purpose == BaselinePurpose::InlineAlignment {
+            let facts = NodeFacts::new(pass, child.node);
+            let display = facts.display();
+            // Block-level tables don't contribute line baselines to their containing block. Ordinary blocks
+            // preserve that absence through nesting; scroll containers can synthesize a margin-edge baseline.
+            // https://www.w3.org/TR/CSS22/visudet.html#leading
+            if facts.is_table_wrapper()
+                || (facts.is_block_container()
+                    && (display.is_flow_inside() || display.is_flow_root_inside())
+                    && !facts.uses_button_layout()
+                    && !facts.is_scroll_container()
+                    && StyleValues::for_node(pass, child.node).baseline_source()
+                        == crate::css::css_enums::baseline_source::AUTO
+                    && child.content_baselines.inline_alignment.is_none())
+            {
+                return None;
+            }
+        }
         baseline_of_laid_out_child_for_purpose(pass, child, baseline_set, ChildBaselineSource::Own, purpose)
     };
     DerivedBaselines {
@@ -1745,7 +1875,18 @@ pub(crate) fn flex_self_block_size_resolution_space(
 ) -> Option<AvailableSpace> {
     let node = sized.node;
     let style = sizing.style(node);
-    if !style.display().is_flex_inside() || !crate::layout::sizing_context::is_plain_auto(style.min_height()) {
+    if !style.display().is_flex_inside() {
+        return None;
+    }
+    // NB: A multi-line column container resolves its block size, floored by its min-height, before it collects its
+    //     items into lines, so they wrap at that size. Other containers with a min-height keep the eager resolution,
+    //     whose block size their lines stretch into.
+    let is_multi_line_column = matches!(
+        style.effective_flex_direction(),
+        flex_direction::COLUMN | flex_direction::COLUMN_REVERSE
+    ) && style.flex_wrap() != flex_wrap::NOWRAP
+        && style.display().inside != display_inside::_WEBKIT_BOX;
+    if !is_multi_line_column && !crate::layout::sizing_context::is_plain_auto(style.min_height()) {
         return None;
     }
     if sizing.facts(node).document_in_quirks_mode() {
@@ -1932,6 +2073,11 @@ fn size_block_level_root_ahead_of_its_contents(
     sized_root: sizing_context::SizedCells<'_>,
     input: &LayoutInput,
 ) -> Option<AvailableSpace> {
+    // A root whose block size its parent forces (the anonymous content box of a fieldset, e.g.) takes that size, which
+    // dimension_block_level_root() installs, rather than one resolved from its own auto block size.
+    if input.sizing.forced_content_block_size.get().is_some() {
+        return None;
+    }
     let node = run.box_;
     let root = sized_root.cells;
     let constraints = input.containing_block_constraints;
@@ -2569,6 +2715,15 @@ fn lay_out_run_root_and_contents<'pass>(
             },
         )
     };
+    // https://drafts.csswg.org/css-contain-2/#containment-layout
+    // "For the purpose of the vertical-align property, or any other property whose effects need to relate the position
+    //  of the layout-contained element's baseline to something other than its descendants, the containment box is
+    //  treated as having no baseline."
+    // NB: A fragmentainer run lays out one fragment of the box, whose baselines the run of the whole box still uses for
+    //     things inside it, such as an outside list marker.
+    if fragmentainer.is_none() && NodeFacts::new(&pass, box_).node_has_layout_containment() {
+        result.baselines = DerivedBaselines::default();
+    }
     let baselines_in_own_frame = result.baselines;
     // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
     // If an element has an explicit intrinsic inner size in an axis, then after laying out the element as normal for

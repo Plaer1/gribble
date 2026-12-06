@@ -10,12 +10,9 @@
 #include <AK/GenericShorthands.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/Application.h>
-#include <LibWebView/SearchEngine.h>
-#include <LibURL/Parser.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
@@ -32,29 +29,24 @@
 #include <UI/Qt/Motion.h>
 #include <UI/Qt/PerformanceMonitorWidget.h>
 #include <UI/Qt/Popover.h>
-#include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/RemoteDownloads.h>
-#include <UI/Qt/SiteCustomizationsButton.h>
-#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
+#if defined(USE_DIRECTX)
+#    include <UI/Qt/FloatingSurfaceLayer.h>
+#endif
 #include <UI/Qt/WindowControlButton.h>
-#include <UI/Qt/OpenClankAccents.h>
 #include <UI/Qt/WindowToolbar.h>
 
-#include <QAction>
 #include <QApplication>
-#include <QCompleter>
 #include <QDynamicPropertyChangeEvent>
 #include <QFont>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
-#include <QBoxLayout>
 #include <QHBoxLayout>
-#include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -62,9 +54,6 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QStringList>
-#include <QStringListModel>
-#include <QStatusBar>
 #include <QStyleOptionToolButton>
 #include <QStylePainter>
 #include <QTimer>
@@ -166,8 +155,7 @@ protected:
                 painter.setRenderHint(QPainter::Antialiasing, true);
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(Theme::chrome(palette()).hover);
-                auto radius = Theme::chrome_corner_radius(ChromeStyle::CONTROL_FRAME_RADIUS);
-                painter.drawRoundedRect(QRectF(rect()), radius, radius);
+                painter.drawRoundedRect(QRectF(rect()), ChromeStyle::CONTROL_FRAME_RADIUS, ChromeStyle::CONTROL_FRAME_RADIUS);
                 painter.setRenderHint(QPainter::Antialiasing, false);
             }
             auto mode = isEnabled() ? icon_mode() : (m_icon_motion_is_hovered && underMouse() ? QIcon::Active : QIcon::Normal);
@@ -720,10 +708,6 @@ static ButtonType* create_toolbar_button(QWidget& parent, QAction& action)
 
 // The buttons in the toolbar sit close together, while the address field keeps a wider gap on either side.
 static constexpr int TOOLBAR_SPACING = 2;
-// Shrinkable padding between the address field and the trailing buttons: 48px
-// when there is room (~2-3x the site-customizations button), shrinking to 0
-// under pressure instead of squeezing the buttons.
-static constexpr int FIELD_TRAILING_GAP_WIDTH = 48;
 // The separator after the collapsed sidebar's buttons keeps a little more room on either side.
 static constexpr int SIDEBAR_SLOT_SEPARATOR_MARGIN = 6;
 // NB: With the toolbar's spacing, the address field starts 8 px after the reload button.
@@ -740,32 +724,6 @@ static constexpr int SIDEBAR_FIELD_BOTTOM_MARGIN = 8;
 static constexpr int SIDEBAR_FOOTER_HEIGHT = 40;
 // NB: The container draws the line under the toolbar along its bottom edge, below the toolbar's full height.
 static constexpr int TOOLBAR_BOTTOM_LINE_HEIGHT = 1;
-static constexpr int OPEN_CLANK_BRAND_BAND_HEIGHT = 4;
-
-class OpenClankBrandBand final : public QWidget {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    explicit OpenClankBrandBand(QWidget* parent)
-        : QWidget(parent)
-    {
-    }
-
-protected:
-    virtual void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        auto boundary_1 = width() * 82 / 100;
-        auto boundary_2 = width() * 88 / 100;
-        auto boundary_3 = width() * 92 / 100;
-        auto boundary_4 = width() * 96 / 100;
-        painter.fillRect(QRect(0, 0, boundary_1, height()), QColor::fromRgb(open_clank_accents[0]));
-        painter.fillRect(QRect(boundary_1, 0, boundary_2 - boundary_1, height()), QColor::fromRgb(open_clank_accents[1]));
-        painter.fillRect(QRect(boundary_2, 0, boundary_3 - boundary_2, height()), QColor::fromRgb(open_clank_accents[2]));
-        painter.fillRect(QRect(boundary_3, 0, boundary_4 - boundary_3, height()), QColor::fromRgb(open_clank_accents[3]));
-        painter.fillRect(QRect(boundary_4, 0, width() - boundary_4, height()), QColor::fromRgb(open_clank_accents[4]));
-    }
-};
 static constexpr int PERFORMANCE_MONITOR_ROW_MARGIN = 2;
 // The address field and its suggestions are one surface. While it lists suggestions, the field grows downward into it,
 // as wide as the field in a toolbar row, but no narrower than the minimum, and this wide over the page in the sidebar. It
@@ -779,10 +737,10 @@ static constexpr int FIELD_PANEL_DIVIDER_INSET = 8;
 static constexpr int FIELD_PANEL_LIST_VERTICAL_PADDING = 6;
 static constexpr int FIELD_PANEL_LIST_HORIZONTAL_PADDING = 3;
 
-// The address field floats over its place in the toolbar, in a panel that is a native child of the window wherever the
-// page stays native under it. So the panel stacks above the native views of the sidebar and the page, and can grow over
-// the page, while the field keeps the keyboard focus. Elsewhere, the page steps aside while the panel is grown, and Qt
-// paints them both.
+// The address field floats over its place in the toolbar, in a panel that stacks above the page and the sidebar, so that
+// it can grow over the page while the field keeps the keyboard focus. On macOS, the panel is a native child of the
+// window. On Windows, it is shown in a layer of the window's composition tree. Elsewhere, the page steps aside while the
+// panel is grown, and Qt paints them both.
 class FieldPanel final : public QWidget {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -791,9 +749,11 @@ public:
         : QWidget(&window)
     {
         setObjectName("LadybirdFieldPanel");
-#if defined(AK_OS_MACOS) || defined(LADYBIRD_QT_USE_RHI_WIDGET)
+#if defined(AK_OS_MACOS)
         setAttribute(Qt::WA_DontCreateNativeAncestors);
         setAttribute(Qt::WA_NativeWindow);
+#elif defined(USE_DIRECTX)
+        m_layer = new FloatingSurfaceLayer(*this, nullptr, 0);
 #endif
     }
 
@@ -805,9 +765,12 @@ public:
         m_expanded = expanded;
         // The surface casts the shadow of a popover, and the field's focus ring goes around all of it.
         if (expanded)
-            m_shadow = &cast_floating_shadow(*this, Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS), FloatingShadowTone::FollowTheme, FloatingShadowKind::FocusedField);
+            m_shadow = &cast_floating_shadow(*this, ChromeStyle::LOCATION_EDIT_CORNER_RADIUS, FloatingShadowTone::FollowTheme, FloatingShadowKind::FocusedField);
         else
             delete m_shadow.data();
+#if defined(USE_DIRECTX)
+        m_layer->set_shadow(m_shadow);
+#endif
         round_corners();
         update();
     }
@@ -829,9 +792,11 @@ public:
         if (!internalWinId())
             return;
         if (m_expanded)
-            round_appkit_view_corners(*this, Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS), Qt::transparent);
+            round_appkit_view_corners(*this, ChromeStyle::LOCATION_EDIT_CORNER_RADIUS, Qt::transparent);
         else
             round_appkit_view_corners(*this, 0, Qt::transparent);
+#elif defined(USE_DIRECTX)
+        m_layer->set_corner_radius(m_expanded ? ChromeStyle::LOCATION_EDIT_CORNER_RADIUS : 0);
 #endif
     }
 
@@ -860,7 +825,7 @@ private:
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(Qt::NoPen);
         painter.setBrush(chrome.field_focused);
-        auto radius = Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
+        auto radius = static_cast<qreal>(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS);
         painter.drawRoundedRect(QRectF(rect()), radius, radius);
 #endif
         if (m_suggestions_area)
@@ -871,6 +836,9 @@ private:
     bool m_in_sidebar { false };
     QPointer<QWidget> m_shadow;
     QPointer<QWidget> m_suggestions_area;
+#if defined(USE_DIRECTX)
+    FloatingSurfaceLayer* m_layer { nullptr };
+#endif
 };
 
 // NB: Window controls run to the window's edge. Without them, the address field ends the toolbar, and the room for its
@@ -885,9 +853,7 @@ static constexpr int toolbar_right_margin(bool has_custom_window_controls)
     return has_custom_window_controls ? 0 : TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
 }
 static constexpr int DOWNLOADS_POPOVER_WIDTH = 380;
-// Drag-resize bounds for the downloads popover; the Hub's toolbarPopoverHeight preference shares them.
-static constexpr int DOWNLOADS_POPOVER_MIN_HEIGHT = 150;
-static constexpr int DOWNLOADS_POPOVER_MAX_HEIGHT = 1200;
+static constexpr int DOWNLOADS_POPOVER_MAX_HEIGHT = 360;
 
 // A small page with the file's extension on it.
 class DownloadFileIcon final : public QWidget {
@@ -914,8 +880,7 @@ private:
         auto const& panel = Theme::panel();
         painter.setBrush(panel.page);
         painter.setPen(QPen(panel.separator, 1));
-        auto radius = Theme::chrome_corner_radius(4);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4);
 
         auto font = this->font();
         font.setPixelSize(8);
@@ -1078,76 +1043,6 @@ private:
     QToolButton* m_show_in_folder_button { nullptr };
 };
 
-// Drag the bottom grip to resize the downloads popover; the released height is remembered.
-class DownloadPopoverResizeHandle final : public QFrame {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    explicit DownloadPopoverResizeHandle(QWidget* parent)
-        : QFrame(parent)
-    {
-        setCursor(Qt::SizeVerCursor);
-        setFixedHeight(10);
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        setAttribute(Qt::WA_OpaquePaintEvent, false);
-    }
-
-    Function<void()> on_drag_started;
-    Function<void(int)> on_dragged;
-    Function<void()> on_drag_finished;
-
-protected:
-    virtual void mousePressEvent(QMouseEvent* event) override
-    {
-        if (event->button() != Qt::LeftButton)
-            return;
-        m_dragging = true;
-        m_drag_start_y = event->globalPosition().toPoint().y();
-        m_drag_dy = 0;
-        if (on_drag_started)
-            on_drag_started();
-        event->accept();
-    }
-
-    virtual void mouseMoveEvent(QMouseEvent* event) override
-    {
-        if (!m_dragging)
-            return;
-        auto dy = event->globalPosition().toPoint().y() - m_drag_start_y;
-        if (dy == m_drag_dy)
-            return;
-        m_drag_dy = dy;
-        if (on_dragged)
-            on_dragged(dy);
-        event->accept();
-    }
-
-    virtual void mouseReleaseEvent(QMouseEvent* event) override
-    {
-        if (!m_dragging)
-            return;
-        m_dragging = false;
-        if (on_drag_finished)
-            on_drag_finished();
-        event->accept();
-    }
-
-    virtual void paintEvent(QPaintEvent* event) override
-    {
-        QFrame::paintEvent(event);
-        QPainter painter(this);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(palette().color(QPalette::Mid));
-        auto grip_width = 32;
-        painter.drawRoundedRect(QRect((width() - grip_width) / 2, (height() - 2) / 2, grip_width, 2), 1, 1);
-    }
-
-private:
-    bool m_dragging { false };
-    int m_drag_start_y { 0 };
-    int m_drag_dy { 0 };
-};
-
 class DownloadsPopover final : public Popover {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -1214,43 +1109,12 @@ public:
                 on_open_all_downloads();
         });
         layout->addWidget(show_all_button);
-
-        m_resize_handle = new DownloadPopoverResizeHandle(this);
-        layout->addWidget(m_resize_handle);
-        m_resize_handle->on_drag_started = [this] {
-            m_drag_base_height = preferred_height();
-        };
-        m_resize_handle->on_dragged = [this](int dy) {
-            auto base = m_drag_base_height.value_or(preferred_height());
-            m_drag_height = clamp(base + dy, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
-            if (on_height_changed)
-                on_height_changed();
-        };
-        m_resize_handle->on_drag_finished = [this] {
-            if (m_drag_height.has_value()) {
-                m_user_height = m_drag_height.release_value();
-                m_drag_base_height = {};
-                if (on_height_committed)
-                    on_height_committed(*m_user_height);
-            }
-        };
     }
 
     void update_chrome_style(QPalette const& palette)
     {
         setPalette(palette);
         setStyleSheet(ChromeStyle::downloads_popover_style_sheet(palette));
-    }
-
-    void set_user_height(int height) { m_user_height = height; }
-
-    int preferred_height()
-    {
-        if (m_drag_height.has_value())
-            return clamp(*m_drag_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
-        if (m_user_height.has_value())
-            return clamp(*m_user_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
-        return fit_default_height();
     }
 
     bool set_downloads(ReadonlySpan<WebView::FileDownloader::Download> downloads)
@@ -1289,23 +1153,8 @@ public:
     Function<void(u64)> on_show_in_folder;
     Function<void()> on_clear_finished;
     Function<void()> on_open_all_downloads;
-    Function<void()> on_height_changed;
-    Function<void(int)> on_height_committed;
 
 private:
-    // Default height fits up to four download rows and shrinks to fit when there are fewer.
-    int fit_default_height()
-    {
-        auto content_height = card().sizeHint().height();
-        if (m_download_rows.is_empty())
-            return clamp(content_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
-        auto rows_height = m_rows_widget->sizeHint().height();
-        auto chrome_height = content_height - rows_height;
-        auto per_row_height = rows_height / static_cast<int>(m_download_rows.size());
-        auto rows_to_show = static_cast<int>(min(m_download_rows.size(), 4uz));
-        return clamp(chrome_height + per_row_height * rows_to_show, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
-    }
-
     bool rows_match(Vector<WebView::FileDownloader::Download const*> const& downloads) const
     {
         if (m_download_rows.size() != downloads.size())
@@ -1362,19 +1211,15 @@ private:
     QWidget* m_rows_widget { nullptr };
     QVBoxLayout* m_rows_layout { nullptr };
     Vector<DownloadRow*> m_download_rows;
-    DownloadPopoverResizeHandle* m_resize_handle { nullptr };
-    Optional<int> m_user_height;
-    Optional<int> m_drag_base_height;
-    Optional<int> m_drag_height;
 };
 
 WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     : QWidget(parent)
     , WebView::SettingsObserver(Application::settings())
     , m_is_private(is_private)
-    , m_search_field_suggestion_provider(make<SuggestionProvider>(is_private, true))
+    , m_window_controls_on_left(window_controls_on_left())
 {
-    auto& application = ApplicationActions::the();
+    auto& application = Application::the();
 
     setObjectName("LadybirdToolbarContainer");
     // NB: The style sheet paints the toolbar's background, which a QWidget subclass only draws when asked to.
@@ -1383,18 +1228,10 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
 
     m_toolbar = new QWidget(this);
     m_toolbar->setObjectName("LadybirdNavigationToolbar");
-    m_toolbar->setFixedHeight(toolbar_height(false));
+    m_toolbar->setFixedHeight(browser_chrome_layout_policy().toolbar_height);
     m_toolbar->setSizePolicy(QSizePolicy::MinimumExpanding, QSizePolicy::Fixed);
 
-    m_brand_band = new OpenClankBrandBand(this);
-    m_brand_band->setObjectName("LadybirdOpenClankBrandBand");
-    m_brand_band->setAttribute(Qt::WA_TransparentForMouseEvents);
-    m_brand_band->setFixedHeight(0);
-    m_brand_band->hide();
-
     auto* toolbar_container_layout = new QVBoxLayout(this);
-    m_toolbar_container_layout = toolbar_container_layout;
-    m_brand_band_layout = toolbar_container_layout;
     toolbar_container_layout->setSpacing(0);
     toolbar_container_layout->setContentsMargins(0, 0, 0, TOOLBAR_BOTTOM_LINE_HEIGHT);
 
@@ -1414,21 +1251,18 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
         });
     }
 
-    m_navigate_back_action.action().setEnabled(false);
-    m_navigate_forward_action.action().setEnabled(false);
     // NB: The application's reload actions own the shortcuts, so the window and its View menu share one action for each.
     //     The window also stays shown while a page is full screen, which the toolbar doesn't.
-    m_reload_action = create_application_action(*this, application.reload_action());
-    m_reload_action->setShortcuts({});
-    m_reload_bypassing_cache_action = create_application_action(*this, application.reload_bypassing_cache_action());
-    m_reload_bypassing_cache_action->setShortcuts({});
+    m_reload_action = new QAction(application.reload_action()->text(), this);
+    QObject::connect(m_reload_action, &QAction::triggered, application.reload_action(), &QAction::trigger);
+    m_reload_bypassing_cache_action = new QAction(application.reload_bypassing_cache_action()->text(), this);
+    QObject::connect(m_reload_bypassing_cache_action, &QAction::triggered, application.reload_bypassing_cache_action(), &QAction::trigger);
     m_stop_action = new QAction("Stop", this);
     m_stop_action->setToolTip("Stop loading this page");
     QObject::connect(m_stop_action, &QAction::triggered, this, [this] {
         if (m_tab && m_tab->is_loaded())
             m_tab->view().stop_loading();
     });
-    m_open_downloads_page_action = create_application_action(*this, application.open_downloads_page_action());
 
     m_window_controls_separator = new QWidget(m_toolbar);
     m_window_controls_separator->setObjectName("LadybirdToolbarWindowControlsSeparator");
@@ -1482,121 +1316,6 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_location_edit_layout = new QHBoxLayout(m_location_edit_container);
     m_location_edit_layout->setSpacing(0);
 
-    // LocationEdit supports one embedded leading control; keep the site activity split-button and
-    // optional feedback button inside a single width-reserving host so neither overlaps the field.
-    m_location_leading_controls = new QWidget(m_location_edit_container);
-    m_location_leading_controls->setObjectName("LadybirdLocationLeadingControls");
-    m_location_leading_controls->setAttribute(Qt::WA_TranslucentBackground);
-    m_location_leading_controls->setFixedSize(68, 24);
-    auto* leading_controls_layout = new QHBoxLayout(m_location_leading_controls);
-    leading_controls_layout->setContentsMargins(0, 0, 0, 0);
-    leading_controls_layout->setSpacing(2);
-    m_site_customizations_button = new SiteCustomizationsButton(m_location_leading_controls);
-    m_site_customizations_button->on_section_clicked = [this](SiteCustomizationsButton::Section section) {
-        if (m_tab && m_tab->is_loaded())
-            m_tab->show_site_customizations_popover(m_site_customizations_button, section == SiteCustomizationsButton::Section::Styles);
-    };
-    leading_controls_layout->addWidget(m_site_customizations_button);
-    if (m_feedback_button) {
-        m_feedback_button->setParent(m_location_leading_controls);
-        m_feedback_button->set_size({ 28, 22 });
-        m_feedback_button->setIconSize({ 16, 16 });
-        m_feedback_button->hide();
-        leading_controls_layout->addWidget(m_feedback_button);
-    }
-    m_location_leading_controls->hide();
-
-    m_search_field_container = new QWidget(m_toolbar);
-    m_search_field_container->setObjectName("LadybirdSearchFieldContainer");
-    auto* search_field_layout = new QHBoxLayout(m_search_field_container);
-    search_field_layout->setContentsMargins(0, 0, 0, 0);
-    search_field_layout->setSpacing(TOOLBAR_SPACING);
-    m_search_field = new QLineEdit(m_search_field_container);
-    m_search_field->setObjectName("LadybirdSearchField");
-    m_search_field->setPlaceholderText(QStringLiteral("Search the web"));
-    m_search_field->setMinimumWidth(120);
-    m_search_field_button = new QToolButton(m_search_field_container);
-    m_search_field_button->setObjectName("LadybirdSearchFieldButton");
-    m_search_field_button->setText("Search");
-    m_search_field_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_search_field_button->setIconSize({ 16, 16 });
-    m_search_field_button->setAutoRaise(true);
-    m_search_field_suggestion_model = new QStringListModel(this);
-    m_search_field_completer = new QCompleter(m_search_field_suggestion_model, this);
-    m_search_field_completer->setCaseSensitivity(Qt::CaseInsensitive);
-    m_search_field_completer->setCompletionMode(QCompleter::UnfilteredPopupCompletion);
-    m_search_field_completer->setMaxVisibleItems(8);
-    m_search_field->setCompleter(m_search_field_completer);
-    m_search_field_suggestion_provider->on_suggestions = [this](WebView::AutocompleteQueryID query_id, Vector<WebView::AutocompleteSuggestion> suggestions, WebView::AutocompleteResultKind) {
-        if (query_id != m_search_field_suggestion_query_id)
-            return;
-        auto query = ak_string_from_qstring(m_search_field->text());
-        bool local_scope_query = Application::settings().resolve_local_search_query(query).has_value();
-        auto resolved_search = Application::settings().resolve_search_query(m_is_private, query.bytes_as_string_view());
-        auto const& search_settings = Application::settings().search_engine_settings();
-        if (!local_scope_query && !search_settings.search_field_suggestions_enabled)
-            return;
-        QStringList completions;
-        m_search_field_suggestions.clear();
-        for (auto& suggestion : suggestions) {
-            if (suggestion.source != WebView::AutocompleteSuggestionSource::Search && !local_scope_query)
-                continue;
-            if (suggestion.source == WebView::AutocompleteSuggestionSource::Tab && suggestion.local_tab_target.has_value()) {
-                auto title = suggestion.title.value_or(String {});
-                completions.append(qstring_from_ak_string(title) + QStringLiteral(" — ") + qstring_from_ak_string(suggestion.text));
-            } else if (suggestion.source == WebView::AutocompleteSuggestionSource::Search
-                && resolved_search.has_value() && !resolved_search->engine.nickname.is_empty()
-                && (resolved_search->used_nickname || search_settings.show_engine_nickname)) {
-                completions.append(QStringLiteral("@") + qstring_from_ak_string(resolved_search->engine.nickname) + QStringLiteral(" ") + qstring_from_ak_string(suggestion.text));
-            } else {
-                completions.append(qstring_from_ak_string(suggestion.text));
-            }
-            m_search_field_suggestions.append(AK::move(suggestion));
-        }
-        m_search_field_suggestion_model->setStringList(completions);
-        if (!completions.isEmpty() && m_search_field->hasFocus())
-            m_search_field_completer->complete();
-    };
-    search_field_layout->addWidget(m_search_field);
-    search_field_layout->addWidget(m_search_field_button);
-    QObject::connect(m_search_field, &QLineEdit::textEdited, this, [this](QString const& text) { query_search_field_suggestions(text); });
-    QObject::connect(m_search_field_completer, qOverload<QModelIndex const&>(&QCompleter::activated), this, [this](QModelIndex const& index) {
-        auto row = index.row();
-        if (row < 0 || static_cast<size_t>(row) >= m_search_field_suggestions.size())
-            return;
-
-        auto text = m_search_field_suggestion_model->data(index, Qt::DisplayRole).toString();
-        VERIFY(++m_search_field_suggestion_query_id != 0);
-        m_search_field_suggestion_provider->cancel();
-        m_search_field_suggestion_model->setStringList({});
-        auto const& suggestion = m_search_field_suggestions[static_cast<size_t>(row)];
-        if (suggestion.local_tab_target.has_value()) {
-            (void)browser_window().activate_local_tab_suggestion(*suggestion.local_tab_target);
-            return;
-        }
-        if (suggestion.source == WebView::AutocompleteSuggestionSource::Bookmark || suggestion.source == WebView::AutocompleteSuggestionSource::History) {
-            auto url = URL::Parser::basic_parse(suggestion.text);
-            if (url.has_value() && m_tab) {
-                m_tab->view().load(url.release_value());
-            }
-            return;
-        }
-        m_search_field->setText(text);
-        submit_search_field();
-    });
-    QObject::connect(m_search_field, &QLineEdit::returnPressed, this, [this] { submit_search_field(); });
-    QObject::connect(m_search_field_button, &QToolButton::clicked, this, [this] {
-        if (Application::settings().search_engine_settings().search_field_is_button) {
-            m_search_field_is_expanded = true;
-            update_search_field();
-            m_search_field->setFocus(Qt::ShortcutFocusReason);
-        } else {
-            submit_search_field();
-        }
-    });
-    m_search_field->hide();
-    m_search_field_button->hide();
-
     m_performance_monitor_row = new QWidget(this);
     m_performance_monitor_row->setAutoFillBackground(true);
     // NB: The monitor is wider than a narrow window, which it shouldn't hold open.
@@ -1611,6 +1330,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_sidebar_slot = new QWidget(m_toolbar);
     m_sidebar_slot->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
     auto* sidebar_slot_layout = new QHBoxLayout(m_sidebar_slot);
+    sidebar_slot_layout->setAlignment(Qt::AlignLeft);
     // The Ladybird button keeps as clear of the traffic lights as on the tab strip.
     auto sidebar_slot_leading_margin = 0;
     if constexpr (use_native_macos_window_controls())
@@ -1647,13 +1367,11 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
 
     lay_out_as_row();
     toolbar_container_layout->addWidget(m_toolbar);
-    toolbar_container_layout->addWidget(m_brand_band);
 
     recreate_icons();
     update_chrome_style();
     set_window_controls_visible(false);
     update_feedback_button();
-    update_search_field();
     config_variable_changed(WebView::ConfigVariableID::ShowFeedbackButton);
 }
 
@@ -1728,18 +1446,7 @@ void WindowToolbar::lay_out_as_row()
     toolbar_layout->addWidget(m_navigation_buttons, 0, Qt::AlignVCenter);
     m_navigation_buttons->show();
     toolbar_layout->addWidget(&field_slot(), 1);
-    // Empty space between the address bar and the trailing buttons; shrinks to
-    // zero when the row is tight rather than squeezing the buttons.
-    toolbar_layout->addItem(new QSpacerItem(FIELD_TRAILING_GAP_WIDTH, 0, QSizePolicy::Maximum, QSizePolicy::Fixed));
-    toolbar_layout->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
-    if (!m_menu_drag_region) {
-        m_menu_drag_region = new QWidget(m_toolbar);
-        m_menu_drag_region->setObjectName("LadybirdMenuDragRegion");
-        m_menu_drag_region->setFixedWidth(18);
-        m_menu_drag_region->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
-    }
-    toolbar_layout->addWidget(m_menu_drag_region, 0);
     if (m_feedback_button)
         toolbar_layout->addWidget(m_feedback_button, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_trailing_sidebar_slot, 0, Qt::AlignVCenter);
@@ -1748,7 +1455,6 @@ void WindowToolbar::lay_out_as_row()
         toolbar_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
     }
 
-    place_menu_button();
     host_field_in_panel();
     layout()->setContentsMargins(0, 0, 0, TOOLBAR_BOTTOM_LINE_HEIGHT);
 }
@@ -1764,22 +1470,11 @@ void WindowToolbar::lay_out_in_sidebar()
     toolbar_layout->setContentsMargins(0, 0, 0, 0);
 
     auto* field_row = new QHBoxLayout;
-    m_field_row_layout = field_row;
     // NB: The field's container leaves room for its focus ring all around, which the row's margins make up for.
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
     field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
     field_row->addWidget(&field_slot(), 1);
-    field_row->addItem(new QSpacerItem(FIELD_TRAILING_GAP_WIDTH, 0, QSizePolicy::Maximum, QSizePolicy::Fixed));
-    field_row->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
-    if (!m_menu_drag_region) {
-        m_menu_drag_region = new QWidget(m_toolbar);
-        m_menu_drag_region->setObjectName("LadybirdMenuDragRegion");
-        m_menu_drag_region->setFixedWidth(18);
-        m_menu_drag_region->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
-    }
-    field_row->addWidget(m_menu_drag_region, 0);
     toolbar_layout->addLayout(field_row);
-    place_menu_button();
     host_field_in_panel();
 
     // NB: What the sidebar has no room for stays hidden, as widgets left out of a layout would show where they last were.
@@ -1790,6 +1485,8 @@ void WindowToolbar::lay_out_in_sidebar()
 
     auto* footer_layout = static_cast<QBoxLayout*>(m_sidebar_footer->layout());
     footer_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
+    if (m_feedback_button)
+        footer_layout->addWidget(m_feedback_button, 0, Qt::AlignVCenter);
     footer_layout->setContentsMargins(m_sidebar_footer_leading_room, 0, m_sidebar_inset, 0);
 
     layout()->setContentsMargins(0, 0, 0, 0);
@@ -1974,7 +1671,6 @@ void WindowToolbar::set_arrangement(ToolbarArrangement arrangement, bool window_
         set_window_control_button_order(*m_window_controls, window_controls_on_left);
 
     // NB: Deleting the layout leaves the widgets it held in place, ready for the next one.
-    m_field_row_layout = nullptr;
     delete m_toolbar->layout();
     if (arrangement == ToolbarArrangement::Row) {
         lay_out_as_row();
@@ -2003,7 +1699,7 @@ void WindowToolbar::set_arrangement(ToolbarArrangement arrangement, bool window_
 
 int WindowToolbar::height_in_row() const
 {
-    return toolbar_height(m_window_controls_visible) + TOOLBAR_BOTTOM_LINE_HEIGHT + (m_brand_band_in_toolbar ? m_brand_band->height() : 0);
+    return toolbar_height(m_window_controls_visible) + TOOLBAR_BOTTOM_LINE_HEIGHT;
 }
 
 // NB: This is known before the toolbar is laid out in the sidebar, so the sidebar can make room for it as it opens.
@@ -2011,7 +1707,7 @@ int WindowToolbar::height_in_sidebar() const
 {
     auto field_margins = m_location_edit_layout->contentsMargins();
     auto field_height = m_location_edit_container->sizeHint().height() - field_margins.top() - field_margins.bottom();
-    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN + (m_brand_band_in_toolbar ? m_brand_band->height() : 0);
+    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN;
 }
 
 void WindowToolbar::set_contents_opacity(qreal opacity)
@@ -2057,13 +1753,7 @@ void WindowToolbar::set_field_clip(Optional<QRect> clip)
 
 int WindowToolbar::toolbar_height(bool)
 {
-    auto base_height = browser_chrome_layout_policy().toolbar_height;
-    if (!Application::is_initialized())
-        return base_height;
-    auto const& appearance = Application::settings().appearance();
-    if (!appearance.browser_font_family.has_value() && !appearance.browser_font_size.has_value())
-        return base_height;
-    return max(base_height, QFontMetrics(QApplication::font()).height() + 18);
+    return browser_chrome_layout_policy().toolbar_height;
 }
 
 BrowserWindow& WindowToolbar::browser_window() const
@@ -2073,20 +1763,15 @@ BrowserWindow& WindowToolbar::browser_window() const
 
 void WindowToolbar::bind(Tab* tab)
 {
-    VERIFY(++m_search_field_suggestion_query_id != 0);
     if (m_tab)
         QObject::disconnect(m_tab, nullptr, this, nullptr);
     m_tab = tab;
-    if (auto* provider = static_cast<SuggestionProvider*>(m_search_field_suggestion_provider.ptr()))
-        provider->set_local_tab_context(browser_window().session_window_id(), tab ? tab->session_tab_id() : Optional<WebView::SessionTabId> {});
-    m_search_field_suggestion_provider->cancel();
-    m_search_field_suggestions.clear();
-    if (m_search_field_suggestion_model)
-        m_search_field_suggestion_model->setStringList({});
-    if (m_search_field && m_search_field->hasFocus())
-        query_search_field_suggestions(m_search_field->text());
+
     // A tab that hasn't loaded has no page yet, so it is shown once it has one.
     if (!tab || !tab->is_loaded()) {
+        m_navigate_back_action.bind(nullptr);
+        m_navigate_forward_action.bind(nullptr);
+        m_zoom_level_action.bind(nullptr);
         show_location_edit(nullptr);
         m_reload_button->show_loading_at_once(false);
         if (tab)
@@ -2102,16 +1787,13 @@ void WindowToolbar::show_tab(Tab& tab)
     if (m_location_edit_layout->indexOf(&location_edit) == -1)
         m_location_edit_layout->addWidget(&location_edit);
     show_location_edit(&location_edit);
-    tab.update_site_customizations_activity_button();
 
-    m_navigate_back_action.bind(tab.view().navigate_back_action());
-    m_navigate_forward_action.bind(tab.view().navigate_forward_action());
-    // NB: The History menu's Back and Forward actions own the shortcuts.
-    m_navigate_back_action.action().setShortcuts({});
-    m_navigate_forward_action.action().setShortcuts({});
-    m_zoom_level_action.bind(tab.view().reset_zoom_action());
+    m_navigate_back_action.bind(&tab.view().navigate_back_action());
+    m_navigate_forward_action.bind(&tab.view().navigate_forward_action());
+    m_zoom_level_action.bind(&tab.view().reset_zoom_action());
     m_reload_button->show_loading_at_once(tab.is_loading());
     m_performance_monitor->set_stats(tab.performance_stats());
+
     QObject::connect(&tab, &Tab::loading_changed, this, [this] {
         m_reload_button->set_loading(m_tab->is_loading());
     });
@@ -2120,112 +1802,9 @@ void WindowToolbar::show_tab(Tab& tab)
     });
 }
 
-void WindowToolbar::set_menu_button(QWidget* button)
-{
-    if (m_menu_button == button)
-        return;
-    m_menu_button = button;
-    if (!button)
-        return;
-    place_menu_button();
-}
-
-void WindowToolbar::set_all_tabs_button(QWidget* button, bool visible)
-{
-    if constexpr (use_native_macos_window_controls()) {
-        m_all_tabs_button = button;
-        if (!button)
-            return;
-        if (!visible) {
-            if (button->parentWidget() && button->parentWidget()->layout())
-                button->parentWidget()->layout()->removeWidget(button);
-            button->hide();
-            return;
-        }
-        button->setParent(m_toolbar);
-        if (m_arrangement == ToolbarArrangement::Row) {
-            auto* layout = qobject_cast<QBoxLayout*>(m_toolbar->layout());
-            VERIFY(layout);
-            auto index = m_menu_button ? layout->indexOf(m_menu_button) : layout->indexOf(m_downloads_button) + 1;
-            layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
-        } else if (m_field_row_layout) {
-            auto index = m_menu_button ? m_field_row_layout->indexOf(m_menu_button) : m_field_row_layout->indexOf(m_search_field_container) + 1;
-            m_field_row_layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
-        }
-        button->show();
-        return;
-    }
-
-    if (m_all_tabs_button && m_all_tabs_button != button) {
-        if (m_all_tabs_button->parentWidget() && m_all_tabs_button->parentWidget()->layout())
-            m_all_tabs_button->parentWidget()->layout()->removeWidget(m_all_tabs_button);
-        m_all_tabs_button->hide();
-    }
-    m_all_tabs_button = button;
-    if (!button)
-        return;
-    if (!visible) {
-        if (button->parentWidget() == m_window_controls) {
-            if (auto* controls_layout = m_window_controls->layout())
-                controls_layout->removeWidget(button);
-            button->setParent(m_toolbar);
-        }
-        button->hide();
-        return;
-    }
-
-    if (button->parentWidget() == m_window_controls) {
-        button->show();
-        return;
-    }
-    button->setParent(m_window_controls);
-    auto* controls_layout = qobject_cast<QBoxLayout*>(m_window_controls->layout());
-    VERIFY(controls_layout);
-    auto index = m_minimize_window_button ? controls_layout->indexOf(m_minimize_window_button) : 0;
-    controls_layout->insertWidget(max(0, index), button);
-    button->show();
-}
-
-void WindowToolbar::place_menu_button()
-{
-    if (!m_menu_button)
-        return;
-    m_menu_button->setParent(m_toolbar);
-    if (m_arrangement == ToolbarArrangement::Row) {
-        auto* toolbar_layout = qobject_cast<QBoxLayout*>(m_toolbar->layout());
-        VERIFY(toolbar_layout);
-        auto after_drag_region = toolbar_layout->indexOf(m_menu_drag_region) + 1;
-        toolbar_layout->insertWidget(after_drag_region, m_menu_button, 0, Qt::AlignVCenter);
-    } else if (m_field_row_layout) {
-        auto after_drag_region = m_field_row_layout->indexOf(m_menu_drag_region) + 1;
-        m_field_row_layout->insertWidget(after_drag_region, m_menu_button, 0, Qt::AlignVCenter);
-    }
-    m_menu_button->show();
-}
-
-void WindowToolbar::update_location_leading_controls()
-{
-    if (!m_location_leading_controls)
-        return;
-    // The compact site-customizations button plus the feedback button when it
-    // is shown.
-    auto width = 20 + (m_feedback_button && m_feedback_button_enabled ? 30 : 0);
-    m_location_leading_controls->setFixedSize(width, 30);
-    if (m_feedback_button)
-        m_feedback_button->setVisible(m_feedback_button_enabled && m_location_edit);
-    m_location_leading_controls->updateGeometry();
-}
-
-void WindowToolbar::set_site_customizations_activity(u32 executed_scripts, u32 active_styles, bool site_supported, bool activity_complete)
-{
-    if (m_site_customizations_button)
-        m_site_customizations_button->set_activity(executed_scripts, active_styles, site_supported, activity_complete);
-}
-
 void WindowToolbar::show_location_edit(LocationEdit* location_edit)
 {
     if (m_location_edit && m_location_edit != location_edit) {
-        m_location_edit->set_embedded_leading_control(nullptr, false);
         m_location_edit->hide();
         m_location_edit->set_suggestions_host(nullptr);
         m_location_edit->removeEventFilter(this);
@@ -2233,8 +1812,6 @@ void WindowToolbar::show_location_edit(LocationEdit* location_edit)
     }
     m_location_edit = location_edit;
     if (location_edit) {
-        update_location_leading_controls();
-        location_edit->set_embedded_leading_control(m_location_leading_controls, true);
         location_edit->set_shows_host_only(m_arrangement == ToolbarArrangement::Sidebar);
         location_edit->set_suggestions_host(m_suggestions_area);
         QObject::connect(location_edit, &LocationEdit::editing_location_changed, this, &WindowToolbar::update_field_panel, Qt::UniqueConnection);
@@ -2254,7 +1831,6 @@ void WindowToolbar::release_location_edit(Tab& tab)
     if (m_location_edit_layout->indexOf(&location_edit) == -1)
         return;
     if (m_location_edit == &location_edit) {
-        m_location_edit->set_embedded_leading_control(nullptr, false);
         QObject::disconnect(m_location_edit, &LocationEdit::editing_location_changed, this, nullptr);
         m_location_edit->removeEventFilter(this);
         m_location_edit = nullptr;
@@ -2306,38 +1882,6 @@ QToolButton* WindowToolbar::create_navigation_history_toolbar_button(QWidget& pa
     return button;
 }
 
-void WindowToolbar::refresh_chrome_controls()
-{
-    if (auto* layout = m_toolbar->layout()) {
-        layout->invalidate();
-        layout->activate();
-    }
-    if (m_toolbar_container_layout) {
-        m_toolbar_container_layout->invalidate();
-        m_toolbar_container_layout->activate();
-    }
-    if (auto* layout = m_window_controls->layout()) {
-        layout->invalidate();
-        layout->activate();
-    }
-
-    m_toolbar->updateGeometry();
-    m_toolbar->update();
-    m_window_controls->update();
-    if (m_window_controls_separator)
-        m_window_controls_separator->update();
-    if (m_minimize_window_button)
-        m_minimize_window_button->update();
-    if (m_maximize_window_button)
-        m_maximize_window_button->update();
-    if (m_close_window_button)
-        m_close_window_button->update();
-    if (m_menu_button)
-        m_menu_button->update();
-    if (m_all_tabs_button)
-        m_all_tabs_button->update();
-}
-
 void WindowToolbar::set_window_controls_visible(bool visible)
 {
     m_window_controls_visible = visible;
@@ -2357,7 +1901,7 @@ void WindowToolbar::set_window_controls_visible(bool visible)
 
 // How far the navigation buttons sit past the toolbar's leading margin beside the collapsed sidebar, where the Ladybird
 // button and the sidebar's toggle come before them.
-int WindowToolbar::lead_beside_collapsed_sidebar(QSize sidebar_toggle_size) const
+int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size) const
 {
     auto toolbar_spacing = m_toolbar->layout()->spacing();
     auto lead = 0;
@@ -2369,7 +1913,9 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QSize sidebar_toggle_size) cons
 
     auto slot_width = m_sidebar_slot->layout()->sizeHint().width();
     auto slot_spacing = m_sidebar_slot->layout()->spacing();
-    if (!sidebar_toggle_size.isEmpty())
+    if (ladybird_buttons.parentWidget() != m_sidebar_slot)
+        slot_width += ladybird_buttons.sizeHint().width() + slot_spacing;
+    if (!sidebar_toggle_size.isEmpty() && ladybird_buttons.parentWidget() != m_sidebar_slot)
         slot_width += sidebar_toggle_size.width() + slot_spacing;
     return lead + slot_width + toolbar_spacing;
 }
@@ -2425,40 +1971,6 @@ void WindowToolbar::set_bookmarks_bar_below(bool below)
     update();
 }
 
-void WindowToolbar::set_brand_band_host(QBoxLayout* host, int index)
-{
-    auto* target_layout = host ? host : m_toolbar_container_layout;
-    if (m_brand_band_layout == target_layout) {
-        if (host) {
-            auto current_index = target_layout->indexOf(m_brand_band);
-            auto target_index = index < 0 ? target_layout->count() : index;
-            if (current_index >= 0 && current_index < target_index)
-                --target_index;
-            if (current_index != target_index) {
-                target_layout->removeWidget(m_brand_band);
-                target_layout->insertWidget(target_index, m_brand_band);
-                target_layout->invalidate();
-            }
-        }
-        return;
-    }
-
-    if (m_brand_band_layout)
-        m_brand_band_layout->removeWidget(m_brand_band);
-    m_brand_band->setParent(target_layout->parentWidget());
-    if (index >= 0)
-        target_layout->insertWidget(index, m_brand_band);
-    else
-        target_layout->addWidget(m_brand_band);
-    m_brand_band_layout = target_layout;
-    m_brand_band_in_toolbar = target_layout == m_toolbar_container_layout;
-    m_brand_band->setVisible(m_brand_band_visible);
-    target_layout->invalidate();
-    updateGeometry();
-    if (parentWidget())
-        parentWidget()->updateGeometry();
-}
-
 bool WindowToolbar::event(QEvent* event)
 {
     // An inactive window's toolbar icons drop to the muted color.
@@ -2477,136 +1989,9 @@ bool WindowToolbar::event(QEvent* event)
     return QWidget::event(event);
 }
 
-void WindowToolbar::appearance_changed()
-{
-    Theme::set_chrome_roundness(Application::settings().appearance().chrome_roundness);
-    auto application_font = QApplication::font();
-    setFont(application_font);
-    m_toolbar->setFont(application_font);
-    m_toolbar->setFixedHeight(toolbar_height(m_window_controls_visible));
-    update_chrome_style();
-    updateGeometry();
-}
-
 void WindowToolbar::tab_settings_changed()
 {
     recreate_icons();
-}
-
-void WindowToolbar::search_engine_settings_changed()
-{
-    update_search_field();
-    if (m_search_field && m_search_field->hasFocus())
-        query_search_field_suggestions(m_search_field->text());
-}
-
-void WindowToolbar::update_search_field()
-{
-    VERIFY(++m_search_field_suggestion_query_id != 0);
-    m_search_field_suggestion_provider->cancel();
-    m_search_field_suggestions.clear();
-    m_search_field_suggestion_model->setStringList({});
-    auto const& settings = Application::settings().search_engine_settings();
-    bool enabled = settings.search_field_enabled;
-    bool button_mode = settings.search_field_is_button;
-    m_search_field_container->setVisible(enabled);
-    if (!enabled) {
-        m_search_field_is_expanded = false;
-        return;
-    }
-    bool show_button = button_mode;
-    bool show_text_field = !button_mode || m_search_field_is_expanded;
-    m_search_field->setVisible(show_text_field);
-    m_search_field_button->setVisible(show_button);
-    if (auto engine = Application::settings().search_engine_for(m_is_private); engine.has_value()) {
-        if (settings.show_engine_nickname && !engine->nickname.is_empty())
-            m_search_field->setPlaceholderText(QStringLiteral("Search with @") + qstring_from_ak_string(engine->nickname));
-        else
-            m_search_field->setPlaceholderText(QStringLiteral("Search with ") + qstring_from_ak_string(engine->name));
-        auto accessible_search_name = QStringLiteral("Search with ") + qstring_from_ak_string(engine->name);
-        m_search_field->setAccessibleName(accessible_search_name);
-        m_search_field_button->setAccessibleName(accessible_search_name);
-        auto search_icon = settings.show_engine_icon ? create_chrome_icon(ChromeIcon::Search, Theme::chrome(*m_search_field_button).text) : QIcon {};
-        m_search_field_button->setIcon(search_icon);
-        if (m_search_field_engine_icon_action) {
-            m_search_field->removeAction(m_search_field_engine_icon_action);
-            delete m_search_field_engine_icon_action;
-            m_search_field_engine_icon_action = nullptr;
-        }
-        if (settings.show_engine_icon)
-            m_search_field_engine_icon_action = m_search_field->addAction(search_icon, QLineEdit::LeadingPosition);
-        m_search_field_button->setToolTip(accessible_search_name);
-    } else {
-        m_search_field->setPlaceholderText(QStringLiteral("Choose a search engine in Settings"));
-        m_search_field->setAccessibleName(QStringLiteral("Search the web"));
-        m_search_field_button->setAccessibleName(QStringLiteral("Choose a search engine in Settings"));
-        m_search_field_button->setIcon(settings.show_engine_icon ? create_chrome_icon(ChromeIcon::Search, Theme::chrome(*m_search_field_button).text) : QIcon {});
-        m_search_field_button->setToolTip(QStringLiteral("Choose a search engine in Settings"));
-        if (m_search_field_engine_icon_action) {
-            m_search_field->removeAction(m_search_field_engine_icon_action);
-            delete m_search_field_engine_icon_action;
-            m_search_field_engine_icon_action = nullptr;
-        }
-    }
-}
-
-void WindowToolbar::query_search_field_suggestions(QString const& text)
-{
-    m_search_field_suggestion_provider->cancel();
-    VERIFY(++m_search_field_suggestion_query_id != 0);
-    m_search_field_suggestion_model->setStringList({});
-    if (text.trimmed().isEmpty())
-        return;
-    auto query = ak_string_from_qstring(text);
-    bool local_scope_query = Application::settings().resolve_local_search_query(query).has_value();
-    if (!local_scope_query && !Application::settings().search_engine_settings().search_field_suggestions_enabled)
-        return;
-    m_search_field_suggestion_provider->query(m_search_field_suggestion_query_id, AK::move(query), WebView::default_autocomplete_suggestion_limit);
-}
-
-void WindowToolbar::submit_search_field()
-{
-    auto show_error = [this](StringView message) {
-        auto owned_message = MUST(String::from_utf8(message));
-        browser_window().statusBar()->showMessage(qstring_from_ak_string(owned_message), 8000);
-    };
-    VERIFY(++m_search_field_suggestion_query_id != 0);
-    m_search_field_suggestion_provider->cancel();
-    m_search_field_suggestion_model->setStringList({});
-    auto query = m_search_field->text().trimmed();
-    if (query.isEmpty())
-        return;
-    auto query_string = ak_string_from_qstring(query);
-    if (Application::settings().resolve_local_search_query(query_string).has_value()) {
-        show_error("Choose a local result to open; this query is not sent to a search service"sv);
-        return;
-    }
-    auto resolved = Application::settings().resolve_search_query(m_is_private, query_string.bytes_as_string_view());
-    if (!resolved.has_value()) {
-        show_error("Choose a search engine in Settings before searching"sv);
-        return;
-    }
-    if (resolved->used_nickname)
-        Application::settings().remember_search_engine_use(resolved->engine);
-    auto prepared = WebView::prepare_search_navigation(resolved->engine, resolved->query);
-    if (prepared.is_error()) {
-        show_error(prepared.error().string_literal());
-        return;
-    }
-    if (!m_tab) {
-        show_error("Select a tab before searching"sv);
-        return;
-    }
-    if (Application::settings().search_engine_settings().always_search_in_new_tab)
-        m_tab->view().open_navigation_in_new_tab(prepared.release_value(), Web::HTML::ActivateTab::Yes);
-    else
-        m_tab->view().load(prepared.release_value());
-    if (!Application::settings().search_engine_settings().retain_typed_search_text)
-        m_search_field->clear();
-    if (Application::settings().search_engine_settings().search_field_is_button) {
-        m_search_field_is_expanded = false;
-        update_search_field();
-    }
 }
 
 void WindowToolbar::config_variable_changed(WebView::ConfigVariableID variable)
@@ -2615,13 +2000,7 @@ void WindowToolbar::config_variable_changed(WebView::ConfigVariableID variable)
         auto show_button = Application::settings().config_variable_as_bool(variable);
         if (!show_button && m_feedback_popover)
             m_feedback_popover->close();
-        m_feedback_button_enabled = show_button;
-        if (m_location_edit) {
-            update_location_leading_controls();
-            m_location_edit->set_embedded_leading_control(m_location_leading_controls, true);
-        } else {
-            m_feedback_button->hide();
-        }
+        m_feedback_button->setVisible(show_button);
     }
     if (variable == WebView::ConfigVariableID::ShowTabPerformanceMonitor)
         update_performance_monitor_row();
@@ -2638,26 +2017,7 @@ void WindowToolbar::update_chrome_style()
     if (m_is_updating_chrome_style)
         return;
     m_is_updating_chrome_style = true;
-    auto chrome_palette = Theme::chrome_palette(*this);
-    auto const& brand_colors = Theme::chrome(chrome_palette);
-    auto show_brand_band = brand_colors.brand_edge.isValid();
-    auto brand_band_height = show_brand_band ? OPEN_CLANK_BRAND_BAND_HEIGHT : 0;
-    m_brand_band_visible = show_brand_band;
-    if (m_brand_band->height() != brand_band_height) {
-        m_brand_band->setFixedHeight(brand_band_height);
-        if (m_brand_band_layout)
-            m_brand_band_layout->invalidate();
-        updateGeometry();
-        if (parentWidget())
-            parentWidget()->updateGeometry();
-    }
-    m_brand_band->setVisible(show_brand_band);
-    if (m_site_customizations_button) {
-        m_site_customizations_button->setPalette(chrome_palette);
-        m_site_customizations_button->update();
-    }
-
-    auto style_sheet = ChromeStyle::toolbar_container_style_sheet(chrome_palette);
+    auto style_sheet = ChromeStyle::toolbar_container_style_sheet(Theme::chrome_palette(*this));
     setStyleSheet(style_sheet);
     // NB: The sidebar's footer and top row lie outside the toolbar while the sidebar holds it, so what it shows there
     //     takes the style sheet itself.
@@ -2791,7 +2151,7 @@ void WindowToolbar::show_downloads_popover()
 {
     auto downloads = RemoteDownloads::the().downloads_of_session(m_is_private);
     if (!downloads_button_state(downloads).has_downloads) {
-        m_open_downloads_page_action->trigger();
+        Application::the().open_downloads_action()->trigger();
         return;
     }
     browser_window().acknowledge_failed_downloads();
@@ -2826,36 +2186,8 @@ void WindowToolbar::show_downloads_popover()
         m_downloads_popover->on_open_all_downloads = [this] {
             if (m_downloads_popover)
                 m_downloads_popover->close();
-            m_open_downloads_page_action->trigger();
+            Application::the().open_downloads_action()->trigger();
         };
-        m_downloads_popover->on_height_changed = [this] {
-            position_downloads_popover();
-        };
-        m_downloads_popover->on_height_committed = [this](int height) {
-            // The height lives in the Download Center's own state, not the global settings schema.
-            auto view_ids = browser_window().loaded_download_view_ids();
-            if (view_ids.is_empty())
-                return;
-            JsonObject request;
-            request.set("operation"sv, "preferences"sv);
-            request.set("viewId"sv, view_ids.first());
-            JsonObject preferences;
-            preferences.set("toolbarPopoverHeight"sv, static_cast<u32>(height));
-            request.set("preferences"sv, AK::move(preferences));
-            (void)RemoteDownloadCenter::the().request(request);
-        };
-        if (auto view_ids = browser_window().loaded_download_view_ids(); !view_ids.is_empty()) {
-            JsonObject request;
-            request.set("operation"sv, "getPreferences"sv);
-            request.set("viewId"sv, view_ids.first());
-            auto result = RemoteDownloadCenter::the().request(request);
-            if (result.is_object()) {
-                if (auto preferences = result.as_object().get_object("preferences"sv); preferences.has_value()) {
-                    if (auto height = preferences->get_integer<u32>("toolbarPopoverHeight"sv); height.has_value() && *height > 0)
-                        m_downloads_popover->set_user_height(static_cast<int>(*height));
-                }
-            }
-        }
     }
 
     m_downloads_popover->update_chrome_style(palette());
@@ -2875,7 +2207,8 @@ void WindowToolbar::position_downloads_popover()
     auto& card = m_downloads_popover->card();
     auto size = card.sizeHint();
     size.setWidth(DOWNLOADS_POPOVER_WIDTH);
-    size.setHeight(m_downloads_popover->preferred_height());
+    if (size.height() > DOWNLOADS_POPOVER_MAX_HEIGHT)
+        size.setHeight(DOWNLOADS_POPOVER_MAX_HEIGHT);
     card.setFixedSize(size);
     m_downloads_popover->adjustSize();
 

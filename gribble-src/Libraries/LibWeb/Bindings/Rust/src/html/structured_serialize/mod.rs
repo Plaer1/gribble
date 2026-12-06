@@ -33,7 +33,10 @@ use libjs_rust::api::{
 };
 use libwebcommon_rust::html::serialization_records::SerializationType;
 
-use crate::bindings::interface::{Interface, Ref, implementation_if_wrapper, with_temporary_execution_context, wrap};
+use crate::bindings::interface::{
+    Interface, Ref, implementation_if_wrapper, implementation_of, is_exact_wrapper, with_temporary_execution_context,
+    wrap,
+};
 use crate::bindings::structured_data::{
     SerializationReader, SerializationWriter, TransferDataReader, TransferDataWriter, Transferable,
 };
@@ -178,8 +181,9 @@ impl TransferablePlatformObject {
         if let Some(stream) = implementation_if_wrapper(object) {
             return Some(Self::ReadableStream(stream));
         }
-        if let Some(stream) = implementation_if_wrapper(object) {
-            return Some(Self::WritableStream(stream));
+        // NB: An object of an interface that inherits from WritableStream is not a transferable object.
+        if is_exact_wrapper::<WritableStream>(object) {
+            return Some(Self::WritableStream(implementation_of(object)));
         }
         if let Some(stream) = implementation_if_wrapper(object) {
             return Some(Self::TransformStream(stream));
@@ -1042,13 +1046,6 @@ impl<'memory> Serializer<'_, '_, 'memory> {
                     SerializableSteps::QuotaExceededError => {
                         quota_exceeded_error::serialization_steps(&QuotaExceededErrorFields::of(object), serialized);
                     }
-                    SerializableSteps::RTCEncodedAudioFrame => {
-                        crate::webrtc::rtc_encoded_audio_frame::serialization_steps(
-                            object,
-                            &mut SerializationWriter::new(self),
-                            self.for_storage,
-                        )?;
-                    }
                     SerializableSteps::Rust => {
                         let realm = self.realm.expect("an object is serialized in a realm");
                         serializable::serialization_steps(
@@ -1656,12 +1653,6 @@ impl Deserializer<'_, '_, '_> {
                     SerializableSteps::QuotaExceededError => {
                         let fields = quota_exceeded_error::deserialization_steps(self.serialized)?;
                         Value::from_object(quota_exceeded_error::create(realm, &fields))
-                    }
-                    SerializableSteps::RTCEncodedAudioFrame => {
-                        Value::from_object(crate::webrtc::rtc_encoded_audio_frame::deserialization_steps(
-                            realm,
-                            &mut SerializationReader::new(self),
-                        )?)
                     }
                     SerializableSteps::Rust => serializable::deserialization_steps(
                         interface_name,

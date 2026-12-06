@@ -11,10 +11,10 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
+use libjs_rust::api::{GcRefCell, Trace, Vm};
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::event_target::CppEvent;
+use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::event::EventInit;
@@ -31,7 +31,6 @@ pub(crate) struct StorageEventInit {
 }
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct StorageEventState {
     key: Option<Utf16String>,
     old_value: Option<Utf16String>,
@@ -43,7 +42,6 @@ struct StorageEventState {
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#storageevent
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct StorageEvent {
     event: CppEvent,
     state: GcRefCell<StorageEventState>,
@@ -58,12 +56,12 @@ impl Wrappable for StorageEvent {
 impl StorageEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
+        time_stamp: f64,
         event_name: &Utf16String,
         event_init: StorageEventInit,
     ) -> Ref<StorageEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
+        let event = CppEvent::create_for_owner_at(
+            time_stamp,
             event_name,
             event_init.parent.bubbles,
             event_init.parent.cancelable,
@@ -88,7 +86,12 @@ impl StorageEvent {
         r#type: Utf16String,
         event_init_dict: StorageEventInit,
     ) -> WebIdlResult<Ref<StorageEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
+        Ok(Self::create(
+            cx.vm(),
+            current_high_resolution_time(cx.realm()),
+            &r#type,
+            event_init_dict,
+        ))
     }
 
     pub(crate) fn event(&self) -> &CppEvent {

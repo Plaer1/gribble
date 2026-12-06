@@ -8,7 +8,6 @@
 #include <AK/HashMap.h>
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
 #    include <Hub/Application.h>
-#    include <Hub/HibernationCoordinator.h>
 #    include <LibWebView/PageTranslation.h>
 #endif
 #include <LibCore/EventLoop.h>
@@ -24,299 +23,158 @@
 #include <LibWebView/URL.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
-#include <UI/Qt/ContextMenus.h>
+#include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/Icon.h>
+#include <UI/Qt/Menu.h>
 #include <UI/Qt/RemoteView.h>
+#include <UI/Qt/StringUtils.h>
+#include <UI/Qt/Theme.h>
+
+#include <QMenu>
 
 namespace Ladybird {
 
 static HashMap<u64, RemoteView*> s_views;
 
-RemoteView::RemoteView(Optional<u64> view_id, Hub::View::InitialState initial_state)
+RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::InitialState initial_state)
     : BookmarkStoreObserver(Application::bookmark_store())
+    , m_widget(widget)
     , m_is_private(initial_state.is_private)
     , m_device_pixel_ratio(initial_state.device_pixel_ratio)
     , m_display_id(initial_state.display_id)
 {
-    bool identity_binding_failed = false;
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     if (view_id.has_value()) {
         m_view_id = *view_id;
-        if (initial_state.is_tab) {
-            auto bound = initial_state.logical_tab_identity.has_value() && initial_state.logical_window_id.has_value()
-                && HubConnection::the().view_bind_logical_tab_identity(m_view_id, *initial_state.logical_tab_identity, *initial_state.logical_window_id);
-            identity_binding_failed = !bound;
-        }
         m_state = HubConnection::the().view_description(*view_id);
-    } else {
-        auto view = HubConnection::the().create_view({
-            .is_private = initial_state.is_private,
-            .device_pixel_ratio = initial_state.device_pixel_ratio,
-            .maximum_frames_per_second = initial_state.maximum_frames_per_second,
-            .display_id = initial_state.display_id,
-            .screen_shows_high_dynamic_range = initial_state.screen_shows_high_dynamic_range,
-            .system_theme = move(initial_state.system_theme),
-            .screen_rects = move(initial_state.screen_rects),
-            .owner_view_id = initial_state.owner_view_id,
-            .websites_prefer_dark = initial_state.websites_prefer_dark,
-            .is_tab = initial_state.is_tab,
-            .logical_tab_identity = initial_state.logical_tab_identity,
-            .logical_window_id = initial_state.logical_window_id,
-            .requires_logical_tab_identity_binding = initial_state.requires_logical_tab_identity_binding,
-        });
-        m_view_id = view.view_id();
-        m_state = view.take_state();
+    } else if (!open_view(initial_state)) {
+        m_initial_state_to_open_view_with = move(initial_state);
     }
 #else
     if (view_id.has_value()) {
         auto view = WebView::ViewImplementation::find_view_by_id(*view_id);
         VERIFY(view.has_value());
         m_view = static_cast<Hub::View*>(&view.value());
-        if (initial_state.is_tab) {
-            auto bound = initial_state.logical_tab_identity.has_value() && initial_state.logical_window_id.has_value()
-                && Hub::Application::the().bind_view_logical_tab_identity(*view_id, *initial_state.logical_tab_identity, *initial_state.logical_window_id);
-            identity_binding_failed = !bound;
-        }
-    } else {
-        m_view = &Hub::Application::the().create_view(move(initial_state));
+        m_view_id = m_view->view_id();
+        m_state = m_view->current_state();
+    } else if (!open_view(initial_state)) {
+        m_initial_state_to_open_view_with = move(initial_state);
     }
-    m_view_id = m_view->view_id();
-    m_state = m_view->current_state();
 #endif
 
-    if (identity_binding_failed)
-        fail_closed_identity_binding("This tab could not be attached to its native session identity."_string);
-
-    m_navigate_back_action = Action::create("Back"sv, ActionID::NavigateBack, [this] {
+    m_navigate_back_action = create_action(m_action_owner, "Back"sv, [this] {
         traverse_the_history_by_delta(-1);
     });
-    m_navigate_forward_action = Action::create("Forward"sv, ActionID::NavigateForward, [this] {
+    m_navigate_forward_action = create_action(m_action_owner, "Forward"sv, [this] {
         traverse_the_history_by_delta(+1);
     });
-    m_toggle_bookmark_action = Action::create("Toggle Bookmark"sv, ActionID::ToggleBookmarkViaToolbar, [] {
-        Application::the().show_bookmark_popover();
-    });
-    m_reset_zoom_action = Action::create("100%"sv, ActionID::ResetZoomViaToolbar, [this] {
+    set_shortcut_hint(*m_navigate_back_action, *Application::the().navigate_back_action());
+    set_shortcut_hint(*m_navigate_forward_action, *Application::the().navigate_forward_action());
+    m_toggle_bookmark_action = create_action(m_action_owner, "Toggle Bookmark"sv);
+    m_reset_zoom_action = create_action(m_action_owner, "100%"sv, [this] {
         reset_zoom();
     });
-    m_reset_zoom_action->set_tooltip("Reset zoom level"sv);
-    m_copy_link_to_highlight_action = Action::create("Copy Link to Highlight"sv, ActionID::CopyLinkToHighlight, [this] {
+    m_reset_zoom_action->setToolTip(QStringLiteral("Reset zoom level"));
+    m_copy_link_to_highlight_action = create_action(m_action_owner, "Copy Link to Highlight"sv, [this] {
         if (m_link_to_highlight.has_value())
             Application::the().set_clipboard_text(MUST(String::from_byte_string(WebView::url_text_to_copy(*m_link_to_highlight))));
     });
     create_translation_actions();
+    update_translation_icon();
 
     update_view_actions();
     update_bookmark_action();
 
-    s_views.set(m_view_id, this);
+    if (m_view_id != 0)
+        s_views.set(m_view_id, this);
 }
 
-bool RemoteView::update_logical_tab_window(WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id)
-{
-    if (!identity.is_valid() || expected_window_id <= 0 || new_window_id <= 0
-        || !m_state.logical_tab_identity.has_value() || *m_state.logical_tab_identity != identity
-        || !m_state.logical_window_id.has_value() || *m_state.logical_window_id != expected_window_id) {
-        fail_closed_identity_binding("This tab's saved window ownership could not be verified."_string);
-        return false;
-    }
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    auto updated = HubConnection::the().view_update_logical_tab_window(m_view_id, identity, expected_window_id, new_window_id);
-#else
-    auto updated = Hub::Application::the().update_view_logical_tab_window(m_view_id, identity, expected_window_id, new_window_id);
-#endif
-    if (!updated) {
-        fail_closed_identity_binding("This tab's saved window ownership could not be updated safely."_string);
-        return false;
-    }
-    m_state.logical_window_id = new_window_id;
-    return true;
-}
-
-bool RemoteView::retire_hub_view_preserving_identity()
-{
-    if (!m_state.logical_tab_identity.has_value() || !m_state.logical_tab_identity->is_valid()
-        || m_hub_view_destroy_requested || m_hibernation_operation_nonce != 0 || m_hibernation_begin_in_flight)
-        return false;
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    HubConnection::the().async_destroy_view(m_view_id);
-#else
-    Hub::Application::the().destroy_view(m_view_id);
-    m_view = nullptr;
-#endif
-    // This retires only the failed Hub view. The native tab identity and the exact Hibernated journal
-    // candidate remain owned by their stores; explicit tab close uses the separate forget operation.
-    m_hub_view_destroy_requested = true;
-    return true;
-}
-
-bool RemoteView::retire_candidate_wake_for_retry()
-{
-    if (!candidate_wake_retry_ready())
-        return false;
-    return retire_hub_view_preserving_identity();
-}
-
-ErrorOr<RemoteView::UserScriptMenuCommands> RemoteView::user_script_menu_commands() const
+bool RemoteView::open_view(Hub::View::InitialState initial_state)
 {
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    auto response = HubConnection::the().view_menu_commands(m_view_id);
-    return UserScriptMenuCommands { move(response.rows()), response.omitted_count() };
-#else
-    auto commands = Hub::Application::the().menu_commands(m_view_id);
-    return UserScriptMenuCommands { move(commands.rows), commands.omitted_count };
-#endif
-}
-
-ErrorOr<void, String> RemoteView::invoke_user_script_menu_command(String const& token, String const& command_id) const
-{
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    auto response = HubConnection::the().view_invoke_menu_command(m_view_id, token, command_id);
-    if (!response.invoked())
-        return response.error_message();
-    return {};
-#else
-    auto result = Hub::Application::the().invoke_menu_command(m_view_id, token, command_id);
-    if (!result.invoked)
-        return result.error_message;
-    return {};
-#endif
-}
-
-void RemoteView::fast_forward_to_next_page()
-{
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    HubConnection::the().async_view_fast_forward(m_view_id);
-#else
-    Hub::Application::the().fast_forward_view(m_view_id);
-#endif
-}
-
-void RemoteView::start_content_blocker_element_picker(bool zapper)
-{
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    HubConnection::the().async_view_start_content_blocker_element_picker(m_view_id, zapper);
-#else
-    Hub::Application::the().start_element_picker(m_view_id, zapper);
-#endif
-}
-
-ErrorOr<u64, String> RemoteView::begin_hibernation(Function<void(u64, Hub::HibernationOutcome, String)> on_complete)
-{
-    if (m_hibernation_operation_nonce != 0 || m_hibernation_begin_in_flight)
-        return "A hibernation operation is already active for this page"_string;
-
-    m_hibernation_begin_in_flight = true;
-    m_early_hibernation_completion.clear();
-
-    u64 operation_nonce = 0;
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    auto response = HubConnection::the().view_begin_hibernation(m_view_id);
-    if (!response.accepted()) {
-        m_hibernation_begin_in_flight = false;
-        m_early_hibernation_completion.clear();
-        return response.error_message();
-    }
-    operation_nonce = response.operation_nonce();
-#else
-    auto view_id = m_view_id;
-    auto response = Hub::Application::the().begin_hibernation(m_view_id, [view_id](Hub::HibernationCoordinator::Result result) {
-        Hub::HibernationOutcome outcome;
-        switch (result.outcome) {
-        case Hub::HibernationCoordinator::Outcome::Refused:
-            outcome = Hub::HibernationOutcome::Refused;
-            break;
-        case Hub::HibernationCoordinator::Outcome::Aborted:
-            outcome = Hub::HibernationOutcome::Aborted;
-            break;
-        case Hub::HibernationCoordinator::Outcome::Hibernated:
-            outcome = Hub::HibernationOutcome::Hibernated;
-            break;
-        case Hub::HibernationCoordinator::Outcome::CommittedPendingRecovery:
-            outcome = Hub::HibernationOutcome::CommittedPendingRecovery;
-            break;
-        case Hub::HibernationCoordinator::Outcome::RecoveryRequired:
-            outcome = Hub::HibernationOutcome::RecoveryRequired;
-            break;
-        }
-        if (auto* view = RemoteView::find(view_id))
-            view->did_finish_hibernation(result.operation_nonce, outcome, move(result.message));
+    auto view = HubConnection::the().create_view({
+        .is_private = initial_state.is_private,
+        .device_pixel_ratio = initial_state.device_pixel_ratio,
+        .maximum_frames_per_second = initial_state.maximum_frames_per_second,
+        .display_id = initial_state.display_id,
+        .high_dynamic_range_headroom = initial_state.high_dynamic_range_headroom,
+        .system_theme = move(initial_state.system_theme),
+        .screen_rects = move(initial_state.screen_rects),
+        .owner_view_id = initial_state.owner_view_id,
+        .websites_prefer_dark = initial_state.websites_prefer_dark,
+        .is_tab = initial_state.is_tab,
     });
-    if (response.is_error()) {
-        m_hibernation_begin_in_flight = false;
-        m_early_hibernation_completion.clear();
-        return MUST(String::from_utf8(response.error().string_literal()));
-    }
-    operation_nonce = response.release_value();
-#endif
-
-    if (operation_nonce == 0) {
-        m_hibernation_begin_in_flight = false;
-        m_early_hibernation_completion.clear();
-        return "The Hub returned an invalid hibernation operation identifier"_string;
-    }
-    m_hibernation_operation_nonce = operation_nonce;
-    m_on_hibernation_complete = move(on_complete);
-    m_hibernation_begin_in_flight = false;
-
-    if (m_early_hibernation_completion.has_value()) {
-        auto completion = m_early_hibernation_completion.release_value();
-        if (completion.operation_nonce == operation_nonce)
-            did_finish_hibernation(completion.operation_nonce, completion.outcome, move(completion.message));
-    }
-    return operation_nonce;
-}
-
-bool RemoteView::cancel_hibernation(u64 operation_nonce)
-{
-    if (operation_nonce == 0 || m_hibernation_operation_nonce != operation_nonce)
-        return false;
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    return HubConnection::the().view_cancel_hibernation(m_view_id, operation_nonce);
+    m_view_id = view.view_id();
+    m_state = view.take_state();
 #else
-    return !Hub::Application::the().hibernation_coordinator().cancel(m_view_id, operation_nonce).is_error();
+    m_view = Hub::Application::the().create_view_for_new_tab(move(initial_state));
+    if (m_view) {
+        m_view_id = m_view->view_id();
+        m_state = m_view->current_state();
+    } else {
+        m_view_id = 0;
+        m_state = {};
+        m_state.crash_overlay_active = true;
+    }
 #endif
+    return m_view_id != 0;
 }
 
-void RemoteView::did_finish_hibernation(u64 operation_nonce, Hub::HibernationOutcome outcome, String message)
+void RemoteView::retry_opening_view()
 {
-    if (m_hibernation_begin_in_flight) {
-        m_early_hibernation_completion = HibernationCompletion { operation_nonce, outcome, move(message) };
+    VERIFY(m_initial_state_to_open_view_with.has_value());
+    if (!open_view(*m_initial_state_to_open_view_with))
         return;
+    m_initial_state_to_open_view_with.clear();
+    s_views.set(m_view_id, this);
+    did_open_view();
+    if (m_pinned)
+        HubConnection::the().async_view_set_pinned(view_id(), true);
+    if (m_session_tab_id.has_value())
+        HubConnection::the().async_view_set_reports_session_history(view_id(), true);
+    if (auto discarded_tab_state_id = exchange(m_discarded_tab_state_id_once_opened, {}); discarded_tab_state_id.has_value())
+        restore_state_of_discarded_tab(*discarded_tab_state_id);
+    if (auto snapshot = exchange(m_session_history_snapshot_once_opened, {}); snapshot.has_value()) {
+        if (auto result = restore_session_history_from_snapshot(snapshot.release_value()); result.is_error())
+            dbgln("Unable to restore the session history of a tab: {}", result.error());
     }
-    if (operation_nonce == 0 || operation_nonce != m_hibernation_operation_nonce)
-        return;
-
-    if (outcome == Hub::HibernationOutcome::CommittedPendingRecovery || outcome == Hub::HibernationOutcome::RecoveryRequired) {
-        // The Hub continues to retain the operation until terminal proof/recovery. Keep the local
-        // nonce so activation, navigation, and close remain fenced until an authoritative result.
-        return;
-    }
-
-    auto completion = move(m_on_hibernation_complete);
-    m_hibernation_operation_nonce = 0;
-    if (completion)
-        completion(operation_nonce, outcome, move(message));
+    if (auto navigation = exchange(m_navigation_once_opened, {}); navigation.has_value())
+        navigation->visit(
+            [this](DeferredLoad& load) { this->load(load.url, load.navigation_history_behavior); },
+            [this](Web::HTML::PreparedNavigationDescriptor& navigation) { load(move(navigation)); });
 }
 
-void RemoteView::fail_closed_identity_binding(String message)
+void RemoteView::load(URL::URL const& url, Web::Bindings::NavigationHistoryBehavior navigation_history_behavior)
 {
-    m_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
-    m_state.restore_failure_message = move(message);
-    update_view_actions();
+    if (m_view_id == 0) {
+        m_navigation_once_opened = DeferredLoad { url, navigation_history_behavior };
+        return;
+    }
+    HubConnection::the().async_view_load(view_id(), url, navigation_history_behavior);
+}
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    HubConnection::the().async_destroy_view(m_view_id);
-#else
-    Hub::Application::the().destroy_view(m_view_id);
-    m_view = nullptr;
-#endif
-    m_hub_view_destroy_requested = true;
+void RemoteView::load(Web::HTML::PreparedNavigationDescriptor navigation)
+{
+    if (m_view_id == 0) {
+        m_navigation_once_opened = move(navigation);
+        return;
+    }
+    HubConnection::the().async_view_load_navigation(view_id(), move(navigation));
+}
+
+void RemoteView::reload(WebView::BypassCache bypass_cache)
+{
+    if (m_view_id == 0) {
+        retry_opening_view();
+        return;
+    }
+    HubConnection::the().async_view_reload(view_id(), move(bypass_cache));
 }
 
 RemoteView::~RemoteView()
 {
-    s_views.remove(m_view_id);
-    if (!m_hub_view_destroy_requested) {
+    if (m_view_id != 0) {
+        s_views.remove(m_view_id);
         if (auto* hub = HubConnection::the_if_connected())
             hub->async_destroy_view(m_view_id);
     }
@@ -338,8 +196,11 @@ RemoteView::~RemoteView()
 void RemoteView::update_bookmark_action()
 {
     auto is_bookmarked = Application::bookmark_store().is_bookmarked(url());
-    m_toggle_bookmark_action->set_tooltip(is_bookmarked ? "Remove bookmark"sv : "Bookmark this page"sv);
-    m_toggle_bookmark_action->set_engaged(is_bookmarked);
+    auto tooltip = is_bookmarked ? QStringLiteral("Remove bookmark") : QStringLiteral("Bookmark this page");
+    if (tooltip != m_toggle_bookmark_action->toolTip()) {
+        m_toggle_bookmark_action->setToolTip(tooltip);
+        update_bookmark_icon(is_bookmarked);
+    }
     Application::bookmarks().update_toggle_bookmark_action();
 }
 
@@ -465,8 +326,39 @@ void RemoteView::release_backing_store_to_page(u64 page_id, i32 bitmap_id)
         hub->async_release_backing_store(page_id, bitmap_id);
 }
 
+void RemoteView::set_pinned(bool pinned)
+{
+    m_pinned = pinned;
+    if (m_view_id != 0)
+        HubConnection::the().async_view_set_pinned(view_id(), pinned);
+}
+
 void RemoteView::enqueue_input_event(Web::InputEvent event)
 {
+    // A tab with no view hands its input straight back, so the browser still handles its shortcuts.
+    if (m_view_id == 0) {
+        Core::deferred_invoke([weak_this = make_weak_ptr<RemoteView>(), event = move(event)]() mutable {
+            auto* view = weak_this.ptr();
+            if (!view)
+                return;
+            event.visit(
+                [&](Web::KeyEvent& event) {
+                    if (view->on_finish_handling_key_event)
+                        view->on_finish_handling_key_event(event);
+                },
+                [&](Web::MouseEvent& event) {
+                    if (view->on_finish_handling_mouse_event)
+                        view->on_finish_handling_mouse_event(event, Web::EventResult::Accepted);
+                },
+                [&](Web::DragEvent& event) {
+                    if (view->on_finish_handling_drag_event)
+                        view->on_finish_handling_drag_event(event);
+                },
+                [](Web::PinchEvent&) { });
+        });
+        return;
+    }
+
     auto input_id = m_next_input_id++;
     event.visit(
         [&](Web::KeyEvent& event) {
@@ -518,10 +410,22 @@ void RemoteView::did_finish_handling_drag_event(u64 input_id, Web::DragEvent eve
 NonnullRefPtr<Core::Promise<ByteString>> RemoteView::selected_text()
 {
     auto promise = Core::Promise<ByteString>::construct();
+    if (m_view_id == 0) {
+        promise->reject(Error::from_errno(ECANCELED));
+        return promise;
+    }
     auto request_id = m_next_request_id++;
     m_pending_selected_text.set(request_id, promise);
     HubConnection::the().async_view_request_selected_text(view_id(), request_id);
     return promise;
+}
+
+void RemoteView::copy_selection()
+{
+    selected_text()->when_resolved([](ByteString const& text) {
+        if (!text.is_empty())
+            Application::the().set_clipboard_text(MUST(String::from_byte_string(text)));
+    });
 }
 
 void RemoteView::did_get_selected_text(u64 request_id, Optional<ByteString> text)
@@ -537,6 +441,10 @@ void RemoteView::did_get_selected_text(u64 request_id, Optional<ByteString> text
 
 void RemoteView::request_close_preflight(Function<void(bool)> on_complete)
 {
+    if (m_view_id == 0) {
+        on_complete(true);
+        return;
+    }
     auto request_id = m_next_request_id++;
     m_pending_close_preflights.set(request_id, move(on_complete));
     HubConnection::the().async_view_request_close_preflight(view_id(), request_id);
@@ -551,6 +459,10 @@ void RemoteView::did_finish_close_preflight(u64 request_id, bool may_close)
 NonnullRefPtr<Core::Promise<String>> RemoteView::request_page_dumps()
 {
     auto promise = Core::Promise<String>::construct();
+    if (m_view_id == 0) {
+        promise->reject(Error::from_errno(ECANCELED));
+        return promise;
+    }
     auto request_id = m_next_request_id++;
     m_pending_page_dumps.set(request_id, promise);
     HubConnection::the().async_view_request_page_dumps(view_id(), request_id);
@@ -619,11 +531,18 @@ Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> RemoteView::ses
 
 WebView::SessionHistorySnapshot RemoteView::session_history_snapshot() const
 {
+    if (m_view_id == 0)
+        return m_session_history_snapshot_once_opened.value_or({});
     return HubConnection::the().view_session_history_snapshot(view_id()).value_or({});
 }
 
 ErrorOr<void> RemoteView::restore_session_history_from_snapshot(WebView::SessionHistorySnapshot snapshot)
 {
+    // Kept for the view to restore once opened, and reported meanwhile, so saving the session doesn't lose it.
+    if (m_view_id == 0) {
+        m_session_history_snapshot_once_opened = move(snapshot);
+        return {};
+    }
     if (!HubConnection::the().view_restore_session_history_from_snapshot(view_id(), move(snapshot)))
         return Error::from_string_literal("Unable to restore the session history");
     return {};
@@ -634,13 +553,24 @@ Optional<u64> RemoteView::keep_state_for_discarding()
     return HubConnection::the().view_keep_state_for_discarding(view_id());
 }
 
+Optional<Vector<u64>> RemoteView::other_tabs_to_unload_with()
+{
+    return HubConnection::the().view_unload_by_user_check(view_id());
+}
+
 void RemoteView::restore_state_of_discarded_tab(u64 discarded_tab_state_id)
 {
+    if (m_view_id == 0) {
+        m_discarded_tab_state_id_once_opened = discarded_tab_state_id;
+        return;
+    }
     HubConnection::the().async_view_restore_state_of_discarded_tab(view_id(), discarded_tab_state_id);
 }
 #else
 Optional<i32> RemoteView::history_step_at_delta(int delta) const
 {
+    if (!m_view)
+        return {};
     auto const& traversable = m_view->traversable();
     auto used_steps = traversable.session_history().used_steps();
     auto step_index = traversable.effective_current_session_history_step_index() + delta;
@@ -651,42 +581,65 @@ Optional<i32> RemoteView::history_step_at_delta(int delta) const
 
 WebView::WebCompatReport::Page RemoteView::describe_page() const
 {
+    if (!m_view)
+        return {};
     return WebView::WebCompatReport::describe_page(*m_view);
 }
 
 bool RemoteView::look_up_selected_text_at(Gfx::IntPoint widget_position)
 {
-    return m_view->look_up_selected_text_at(widget_position);
+    return m_view && m_view->look_up_selected_text_at(widget_position);
 }
 
 bool RemoteView::needs_beforeunload_check() const
 {
-    return m_view->needs_beforeunload_check();
+    return m_view && m_view->needs_beforeunload_check();
 }
 
 Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> RemoteView::session_history_traversal_items(int direction) const
 {
+    if (!m_view)
+        return {};
     return m_view->session_history_traversal_items(direction);
 }
 
 WebView::SessionHistorySnapshot RemoteView::session_history_snapshot() const
 {
+    if (!m_view)
+        return m_session_history_snapshot_once_opened.value_or({});
     return m_view->session_history_snapshot();
 }
 
 ErrorOr<void> RemoteView::restore_session_history_from_snapshot(WebView::SessionHistorySnapshot snapshot)
 {
+    if (!m_view) {
+        m_session_history_snapshot_once_opened = move(snapshot);
+        return {};
+    }
     return m_view->restore_session_history_from_snapshot(move(snapshot));
 }
 
 Optional<u64> RemoteView::keep_state_for_discarding()
 {
+    if (!m_view)
+        return {};
     return m_view->keep_state_for_discarding();
+}
+
+Optional<Vector<u64>> RemoteView::other_tabs_to_unload_with()
+{
+    if (!m_view)
+        return {};
+    return m_view->other_tabs_to_unload_by_user(MonotonicTime::now());
 }
 
 // NB: The tab's pages must find their sessionStorage as they load, so this can't wait for the Hub's turn.
 void RemoteView::restore_state_of_discarded_tab(u64 discarded_tab_state_id)
 {
+    if (!m_view) {
+        m_discarded_tab_state_id_once_opened = discarded_tab_state_id;
+        return;
+    }
     m_view->restore_state_of_discarded_tab(discarded_tab_state_id);
     m_view->push_state_to_ui();
 }
@@ -783,45 +736,71 @@ static String language_display_name(StringView language)
 
 void RemoteView::create_translation_actions()
 {
-    m_translate_action = Action::create("Translate"sv, ActionID::TranslatePage, [] { });
+    m_translate_action = create_action(m_action_owner, "Translate"sv);
 
-    m_translation_menu = Menu::create("Translation"sv);
     for (size_t index = 0; index < WebView::PageTranslation::MAXIMUM_OFFERED_LANGUAGES; ++index) {
-        auto translate_to_action = Action::create_checkable("Translate"sv, ActionID::TranslateTo, [this, index] {
+        auto translate_to_action = create_action(m_action_owner, "Translate"sv, [this, index] {
             if (index < m_state.translation_targets.size() && !m_state.translation_targets[index].needs_download)
                 HubConnection::the().async_view_translate_to(view_id(), m_state.translation_targets[index].language);
             // NB: The check mark shows the language the page is in, which activating an action doesn't change by itself.
             update_view_actions();
         });
-        translate_to_action->set_visible(false);
-        m_translation_menu->add_action(translate_to_action);
-        m_translate_to_actions.append(move(translate_to_action));
+        translate_to_action->setCheckable(true);
+        translate_to_action->setVisible(false);
+        m_translate_to_actions.append(translate_to_action);
 
-        auto download_languages_action = Action::create("Download"sv, ActionID::DownloadTranslationLanguages, [this, index] {
+        auto download_languages_action = create_action(m_action_owner, "Download"sv, [this, index] {
             if (index < m_state.translation_targets.size())
                 HubConnection::the().async_view_download_translation_languages(view_id(), m_state.translation_targets[index].language);
         });
-        download_languages_action->set_visible(false);
-        m_translation_menu->add_action(download_languages_action);
-        m_download_languages_actions.append(move(download_languages_action));
+        download_languages_action->setVisible(false);
+        m_download_languages_actions.append(download_languages_action);
     }
-    m_show_original_action = Action::create("Show Original"sv, ActionID::ShowOriginal, [this] {
+    m_show_original_action = create_action(m_action_owner, "Show Original"sv, [this] {
         HubConnection::the().async_view_show_original(view_id());
     });
-    m_translation_menu->add_action(*m_show_original_action);
-    m_translation_menu->add_separator();
-    m_prefer_higher_quality_action = Action::create_checkable("Use Higher-Quality Models"sv, ActionID::PreferHigherQualityTranslation, [this] {
+    m_prefer_higher_quality_action = create_action(m_action_owner, "Use Higher-Quality Models"sv, [this] {
         HubConnection::the().async_view_prefer_higher_quality_translation(view_id(), !m_state.translation_prefers_higher_quality);
         // NB: The check mark shows the saved choice, which the Hub sends back with the view's state.
         update_view_actions();
     });
-    m_prefer_higher_quality_action->set_visible(false);
-    m_translation_menu->add_action(*m_prefer_higher_quality_action);
-    m_translation_menu->add_action(Action::create("Preferred Languages…"sv, ActionID::EditPreferredLanguages, [] {
+    m_prefer_higher_quality_action->setCheckable(true);
+    m_prefer_higher_quality_action->setVisible(false);
+    m_edit_preferred_languages_action = create_action(m_action_owner, "Preferred Languages…"sv, [] {
         auto url = URL::about_settings();
         url.set_fragment("editLanguages"sv);
         Application::the().activate_or_open_tab_with_url(url);
-    }));
+    });
+}
+
+void RemoteView::populate_translation_menu(QMenu& menu) const
+{
+    menu.clear();
+    for (size_t index = 0; index < m_translate_to_actions.size(); ++index) {
+        menu.addAction(m_translate_to_actions[index]);
+        menu.addAction(m_download_languages_actions[index]);
+    }
+    menu.addAction(m_show_original_action);
+    menu.addSeparator();
+    menu.addAction(m_prefer_higher_quality_action);
+    menu.addAction(m_edit_preferred_languages_action);
+}
+
+void RemoteView::update_action_icons()
+{
+    update_bookmark_icon(Application::bookmark_store().is_bookmarked(url()));
+    update_translation_icon();
+}
+
+void RemoteView::update_bookmark_icon(bool is_bookmarked)
+{
+    auto star = is_bookmarked ? ChromeIcon::StarFilled : ChromeIcon::Star;
+    m_toggle_bookmark_action->setIcon(create_chrome_icon(star, Theme::chrome_palette(m_widget), ChromeStyle::window_activity(m_widget)));
+}
+
+void RemoteView::update_translation_icon()
+{
+    m_translate_action->setIcon(create_translate_icon(Theme::chrome_palette(m_widget), m_state.is_translated));
 }
 
 void RemoteView::update_translation_actions()
@@ -829,23 +808,25 @@ void RemoteView::update_translation_actions()
     auto const& targets = m_state.translation_targets;
     // The platform's settings run a download and don't say how far along it is — so the button pulses until it ends.
     auto downloading = any_of(targets, [](auto const& target) { return target.downloading; });
-    m_translate_action->set_visible(m_state.translation_offered);
-    m_translate_action->set_engaged(m_state.is_translated);
-    m_translate_action->set_busy(downloading);
+    m_translate_action->setVisible(m_state.translation_offered);
+    if (m_translate_action->property(BUSY_ACTION_PROPERTY).toBool() != downloading) {
+        m_translate_action->setProperty(BUSY_ACTION_PROPERTY, downloading);
+        Q_EMIT m_translate_action->changed();
+    }
     if (m_state.is_translated)
-        m_translate_action->set_tooltip("Showing translation"sv);
+        m_translate_action->setToolTip(QStringLiteral("Showing translation"));
     else if (downloading)
-        m_translate_action->set_tooltip("Downloading a language to translate this page"sv);
+        m_translate_action->setToolTip(QStringLiteral("Downloading a language to translate this page"));
     else
-        m_translate_action->set_tooltip("Translate this page"sv);
+        m_translate_action->setToolTip(QStringLiteral("Translate this page"));
 
     auto const& target_language = m_state.translation_target_language;
     for (size_t index = 0; index < m_translate_to_actions.size(); ++index) {
         auto& translate_to_action = m_translate_to_actions[index];
         auto& download_languages_action = m_download_languages_actions[index];
         if (index >= targets.size()) {
-            translate_to_action->set_visible(false);
-            download_languages_action->set_visible(false);
+            translate_to_action->setVisible(false);
+            download_languages_action->setVisible(false);
             continue;
         }
 
@@ -867,30 +848,30 @@ void RemoteView::update_translation_actions()
                 download_target = MUST(String::formatted(" to {}", name));
         }
 
-        translate_to_action->set_text(MUST(String::formatted("Translate to {}", name)));
-        translate_to_action->set_checked(target_language.has_value() && WebView::is_same_language(*target_language, target.language));
-        translate_to_action->set_visible(!target.needs_download);
+        translate_to_action->setText(qformatted("Translate to {}", name));
+        translate_to_action->setChecked(target_language.has_value() && WebView::is_same_language(*target_language, target.language));
+        translate_to_action->setVisible(!target.needs_download);
 
         if (target.needs_download && target.downloading)
-            download_languages_action->set_text(MUST(String::formatted("Downloading {} to Translate{}…", download_names, download_target)));
+            download_languages_action->setText(qformatted("Downloading {} to Translate{}…", download_names, download_target));
         else if (target.needs_download)
-            download_languages_action->set_text(MUST(String::formatted("Download {} to Translate{}…", download_names, download_target)));
+            download_languages_action->setText(qformatted("Download {} to Translate{}…", download_names, download_target));
         else if (target.downloading)
-            download_languages_action->set_text(MUST(String::formatted("Downloading {} for Faster Translation{}…", download_names, download_target)));
+            download_languages_action->setText(qformatted("Downloading {} for Faster Translation{}…", download_names, download_target));
         else
-            download_languages_action->set_text(MUST(String::formatted("Download {} for Faster Translation{}…", download_names, download_target)));
-        download_languages_action->set_enabled(!target.downloading);
-        download_languages_action->set_visible(target.needs_download || target.faster_after_download);
+            download_languages_action->setText(qformatted("Download {} for Faster Translation{}…", download_names, download_target));
+        download_languages_action->setEnabled(!target.downloading);
+        download_languages_action->setVisible(target.needs_download || target.faster_after_download);
     }
 
-    m_show_original_action->set_enabled(m_state.is_translated);
+    m_show_original_action->setEnabled(m_state.is_translated);
 
     auto* translator = Application::the().translator();
     auto higher_quality_models_name = translator ? translator->higher_quality_models_name() : Optional<StringView> {};
     if (higher_quality_models_name.has_value())
-        m_prefer_higher_quality_action->set_text(MUST(String::formatted("Use {} (Slower)", *higher_quality_models_name)));
-    m_prefer_higher_quality_action->set_checked(m_state.translation_prefers_higher_quality);
-    m_prefer_higher_quality_action->set_visible(higher_quality_models_name.has_value() && any_of(targets, [](auto const& target) { return target.higher_quality_available; }));
+        m_prefer_higher_quality_action->setText(qformatted("Use {} (Slower)", *higher_quality_models_name));
+    m_prefer_higher_quality_action->setChecked(m_state.translation_prefers_higher_quality);
+    m_prefer_higher_quality_action->setVisible(higher_quality_models_name.has_value() && any_of(targets, [](auto const& target) { return target.higher_quality_available; }));
 }
 
 void RemoteView::update_view_actions()
@@ -899,37 +880,35 @@ void RemoteView::update_view_actions()
     if (!m_navigate_back_action)
         return;
 
-    auto const may_navigate = m_state.tab_restore_disposition != WebView::TabRestoreDisposition::FailedClosed;
-    m_navigate_back_action->set_enabled(may_navigate && m_state.can_navigate_back);
-    m_navigate_forward_action->set_enabled(may_navigate && m_state.can_navigate_forward);
+    m_navigate_back_action->setEnabled(m_state.can_navigate_back);
+    m_navigate_forward_action->setEnabled(m_state.can_navigate_forward);
     if (m_state.zoom_level != 1.0) {
-        m_reset_zoom_action->set_text(MUST(String::formatted("{}%", round_to<int>(m_state.zoom_level * 100))));
-        m_reset_zoom_action->set_visible(true);
+        m_reset_zoom_action->setText(qformatted("{}%", round_to<int>(m_state.zoom_level * 100)));
+        m_reset_zoom_action->setVisible(true);
     } else {
-        m_reset_zoom_action->set_visible(false);
+        m_reset_zoom_action->setVisible(false);
     }
     update_translation_actions();
 }
 
-void RemoteView::did_request_context_menu(WebView::ContextMenuRequest const& request)
+void RemoteView::set_state(Hub::ViewState state)
 {
-    // NB: The menu has to outlive this call, since the view may show it later.
-    m_context_menu = create_context_menu(*this, request);
-    if (try_show_radial_context_menu(*m_context_menu, request))
-        return;
-    show_context_menu(*m_context_menu, request.widget_position);
+    auto previous_state = exchange(m_state, move(state));
+    if (m_translate_action && m_state.is_translated != previous_state.is_translated)
+        update_translation_icon();
+    update_view_actions();
+    if (on_state_change)
+        on_state_change(previous_state);
 }
 
 void RemoteView::did_make_link_to_highlight(Optional<URL::URL> url)
 {
     m_link_to_highlight = move(url);
-    m_copy_link_to_highlight_action->set_enabled(m_link_to_highlight.has_value());
+    m_copy_link_to_highlight_action->setEnabled(m_link_to_highlight.has_value());
 }
 
 void RemoteView::load_from_user_input(URL::URL const& url)
 {
-    if (m_state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed)
-        return;
     if (on_load_from_user_input)
         on_load_from_user_input();
 
@@ -947,8 +926,6 @@ void RemoteView::load_from_user_input(StringView input)
 
 void RemoteView::load_from_user_input(StringView input, Optional<URL::URL> fallback_url)
 {
-    if (m_state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed)
-        return;
     if (on_load_from_user_input)
         on_load_from_user_input();
 
@@ -970,8 +947,8 @@ void RemoteView::load_from_user_input(StringView input, Optional<URL::URL> fallb
         return;
     }
 
-    open_external_url_from_user_input(external_url, [view_id = view_id(), input = MUST(String::from_utf8(input)), fallback_url = move(fallback_url)] {
-        auto* view = RemoteView::find(view_id);
+    open_external_url_from_user_input(external_url, [weak_this = make_weak_ptr<RemoteView>(), input = MUST(String::from_utf8(input)), fallback_url = move(fallback_url)] {
+        auto* view = weak_this.ptr();
         if (!view)
             return;
         if (fallback_url.has_value())
@@ -1025,8 +1002,8 @@ void RemoteView::open_next_external_url()
 
         m_external_url_pending = true;
         auto url = request.url;
-        Application::the().resolve_external_url_handler(url, [view_id = view_id(), request = move(request)](RefPtr<WebView::ExternalURLHandler> handler) mutable {
-            if (auto* view = RemoteView::find(view_id))
+        Application::the().resolve_external_url_handler(url, [weak_this = make_weak_ptr<RemoteView>(), request = move(request)](RefPtr<WebView::ExternalURLHandler> handler) mutable {
+            if (auto* view = weak_this.ptr())
                 view->open_external_url_with_handler(move(request), move(handler));
         });
     }
@@ -1034,9 +1011,9 @@ void RemoteView::open_next_external_url()
 
 void RemoteView::open_external_url_with_handler(PendingExternalURL request, RefPtr<WebView::ExternalURLHandler> handler)
 {
-    auto launch = [view_id = view_id()](WebView::ExternalURLHandler const& handler, URL::URL const& url) {
-        handler.launch(url, [view_id](bool success) {
-            if (!success && RemoteView::find(view_id))
+    auto launch = [weak_this = make_weak_ptr<RemoteView>()](WebView::ExternalURLHandler const& handler, URL::URL const& url) {
+        handler.launch(url, [weak_this](bool success) {
+            if (!success && weak_this)
                 Application::the().display_error_dialog("Unable to open external URL"sv);
         });
     };
@@ -1062,10 +1039,10 @@ void RemoteView::open_external_url_with_handler(PendingExternalURL request, RefP
         return;
     }
 
-    on_request_external_url_confirmation(request.url, request.initiator_origin, handler->application_name(), [view_id = view_id(), url = request.url, handler, launch](bool accepted) {
+    on_request_external_url_confirmation(request.url, request.initiator_origin, handler->application_name(), [weak_this = make_weak_ptr<RemoteView>(), url = request.url, handler, launch](bool accepted) {
         if (accepted)
             launch(*handler, url);
-        if (auto* view = RemoteView::find(view_id))
+        if (auto* view = weak_this.ptr())
             view->finish_external_url();
     });
 }
@@ -1076,8 +1053,8 @@ void RemoteView::finish_external_url()
     m_external_url_pending = false;
     if (m_pending_external_urls.is_empty())
         return;
-    Core::deferred_invoke([view_id = view_id()] {
-        if (auto* view = RemoteView::find(view_id))
+    Core::deferred_invoke([weak_this = make_weak_ptr<RemoteView>()] {
+        if (auto* view = weak_this.ptr())
             view->open_next_external_url();
     });
 }

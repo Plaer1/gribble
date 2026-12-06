@@ -17,7 +17,6 @@ use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::{CallContext, WebIdlResult};
 
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct MediaError {
     code: u16,
     message: Utf16String,
@@ -38,7 +37,8 @@ impl MediaError {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_media_error_create(vm: &Vm, code: u16, message: LentUtf16String<'_>) -> *mut c_void {
+pub extern "C" fn web_rust_media_error_create(code: u16, message: LentUtf16String<'_>) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let message = message.to_utf16_string();
     cell_into_abi(allocate(vm, |_| MediaError { code, message }))
 }

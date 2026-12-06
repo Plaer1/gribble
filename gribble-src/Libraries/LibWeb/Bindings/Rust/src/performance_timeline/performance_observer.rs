@@ -42,7 +42,6 @@ enum ObserverType {
 
 // https://w3c.github.io/performance-timeline/#dom-performanceobserver
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct PerformanceObserver {
     realm: Gc<Realm>,
 
@@ -347,6 +346,7 @@ impl PerformanceObserver {
         }
         let observer = Value::from_object(wrap(cx, this));
         this.callback.invoke(
+            vm,
             Some(observer),
             &[
                 Value::from_object(wrap(cx, observer_entry_list)),

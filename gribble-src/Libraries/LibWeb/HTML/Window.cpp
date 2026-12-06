@@ -16,13 +16,10 @@
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/Completion.h>
 #include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/FunctionObject.h>
 #include <LibJS/Runtime/GlobalEnvironment.h>
-#include <LibJS/Runtime/NativeFunction.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
 #include <LibURL/RustIntegration.h>
-#include <LibWeb/Bindings/IdleRequest.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -35,22 +32,18 @@
 #include <LibWeb/CSS/MediaQueryList.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Screen.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/RatioStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ResolutionStyleValue.h>
 #include <LibWeb/CookieStore/CookieStore.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/HTMLCollection.h>
+#include <LibWeb/DOM/ParentNode.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CloseWatcherManager.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/DocumentState.h>
@@ -73,7 +66,6 @@
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/RemoteWindow.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/ScrollOptions.h>
@@ -101,48 +93,6 @@
 
 namespace Web::Bindings {
 
-GC::Ref<JS::NativeFunction> create_window_cross_origin_method(JS::Realm& realm, Utf16FlyString const& property)
-{
-    if (property == u"close"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::close, 0, property);
-    if (property == u"focus"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::focus, 0, property);
-    if (property == u"blur"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::blur, 0, property);
-    if (property == u"postMessage"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::post_message, 1, property);
-    VERIFY_NOT_REACHED();
-}
-
-GC::Ref<JS::NativeFunction> create_window_cross_origin_getter(JS::Realm& realm, Utf16FlyString const& property)
-{
-    if (property == u"window"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::window_getter, 0, property, &realm, "get"sv);
-    if (property == u"self"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::self_getter, 0, property, &realm, "get"sv);
-    if (property == u"location"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::location_getter, 0, property, &realm, "get"sv);
-    if (property == u"closed"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::closed_getter, 0, property, &realm, "get"sv);
-    if (property == u"frames"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::frames_getter, 0, property, &realm, "get"sv);
-    if (property == u"length"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::length_getter, 0, property, &realm, "get"sv);
-    if (property == u"top"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::top_getter, 0, property, &realm, "get"sv);
-    if (property == u"opener"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::opener_getter, 0, property, &realm, "get"sv);
-    if (property == u"parent"sv)
-        return JS::NativeFunction::create(realm, WindowGlobalMixin::parent_getter, 0, property, &realm, "get"sv);
-    VERIFY_NOT_REACHED();
-}
-
-GC::Ref<JS::NativeFunction> create_window_cross_origin_setter(JS::Realm& realm, Utf16FlyString const& property)
-{
-    VERIFY(property == u"location"sv);
-    return JS::NativeFunction::create(realm, WindowGlobalMixin::location_setter, 1, property, &realm, "set"sv);
-}
-
 HTML::Window* window_from_global_object(JS::Object& object)
 {
     return Bindings::impl_from<HTML::Window>(&object);
@@ -153,18 +103,14 @@ HTML::Window const* window_from_global_object(JS::Object const& object)
     return Bindings::impl_from<HTML::Window>(&object);
 }
 
-JS::HostObject& platform_object_for_window(HTML::Window& window)
-{
-    auto* wrapper = as_platform_object(window.principal_realm().global_object());
-    VERIFY(wrapper);
-    VERIFY(window_from_global_object(*wrapper) == &window);
-    return *wrapper;
-}
-
 JS::HostObject& platform_object_for_window(HTML::Window& window, JS::Realm& realm)
 {
-    auto& wrapper_world = Bindings::host_defined_wrapper_world(realm);
-    return *Bindings::wrap(wrapper_world, realm, GC::Ref { window });
+    return as<JS::HostObject>(*Bindings::web_bindings_wrap(&realm, &window));
+}
+
+static void define_internals_property(JS::Realm& realm, HTML::Window& window, JS::Object& global_object)
+{
+    global_object.define_direct_property("internals"_utf16_fly_string, web_bindings_wrap(&realm, GC::Heap::the().allocate<Internals::Internals>(window).ptr()), JS::default_attributes);
 }
 
 WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window)
@@ -177,7 +123,10 @@ WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window,
 {
     auto& global_object = realm.global_object();
 
-    WEB_SET_PROTOTYPE_FOR_INTERFACE_ON(global_object, Window);
+    if (!global_object.shape().prototype()) {
+        static NeverDestroyed<Utf16FlyString> name { "Window"_utf16_fly_string };
+        global_object.set_prototype(&Bindings::ensure_web_prototype<Bindings::WindowPrototype>(realm, *name));
+    }
 
     // OPTIMIZATION: The Window wrapper becomes the internal prototype of its WindowProxy. Mark it
     // as a prototype before adding its many own properties so that attaching it does not copy them.
@@ -190,72 +139,18 @@ WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window& window,
     window_global_mixin.define_unforgeable_attributes(realm, global_object);
 
     if (window.is_internals_object_exposed())
-        Bindings::define_internals_property(realm, window, global_object);
+        define_internals_property(realm, window, global_object);
 
     return {};
 }
 
-static HTML::Window::PostMessageOptions window_post_message_options_from_bindings(WindowPostMessageOptions const& options)
-{
-    return {
-        .structured_serialize_options = { .transfer = options.transfer },
-        .target_origin = options.target_origin,
-    };
-}
-
-WebIDL::ExceptionOr<void> post_message(JS::Realm& realm, HTML::Window& window, JS::Value message, WindowPostMessageOptions const& options)
-{
-    return window.post_message(realm, message, window_post_message_options_from_bindings(options));
-}
-
-WebIDL::ExceptionOr<void> post_message(JS::Realm& realm, HTML::RemoteWindow& window, JS::Value message, WindowPostMessageOptions const& options)
-{
-    return window.post_message(realm, message, window_post_message_options_from_bindings(options));
-}
-
-WebIDL::UnsignedLong request_animation_frame(HTML::Window& window, WebIDL::CallbackType& callback)
-{
-    // NB: The handler captures the callback as a plain GC reference, not a GC::Root: the driver that stores the
-    //     handler belongs to the window, so the callback lives exactly as long as the window's document. A root here
-    //     would keep a callback that never runs (a hidden document gets no animation frames) alive for the life of
-    //     the process, and with it the window, its document, and everything the document holds.
-    auto handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { callback }), [](GC::Ref<WebIDL::CallbackType>& callback, double now) {
-        auto& callback_realm = callback->callback->shape().realm();
-        auto result = WebIDL::invoke_callback(*callback, {}, { { JS::Value(now) } });
-        if (result.is_error())
-            HTML::report_exception(result, callback_realm);
-    });
-    return window.request_animation_frame(handler);
-}
-
-WebIDL::ExceptionOr<WebIDL::UnsignedLong> request_animation_frame(HTML::DedicatedWorkerGlobalScope& scope, WebIDL::CallbackType& callback)
-{
-    return scope.request_animation_frame(GC::Ref { callback });
-}
-
-WebIDL::UnsignedLong request_idle_callback(HTML::Window& window, WebIDL::CallbackType& callback, IdleRequestOptions const& options)
-{
-    // NB: A plain GC reference rather than a GC::Root, for the same reason as in request_animation_frame() above: the
-    //     window's idle callback lists trace the handler, so the callback lives exactly as long as the window's document.
-    auto handler = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { callback }), [](GC::Ref<WebIDL::CallbackType>& callback, GC::Ref<RequestIdleCallback::IdleDeadline> deadline) -> JS::Completion {
-        auto& callback_realm = callback->callback->shape().realm();
-        return WebIDL::invoke_callback(*callback, {}, { { wrap(host_defined_wrapper_world(callback_realm), callback_realm, deadline) } });
-    });
-    return window.request_idle_callback(handler, options);
-}
-
-void define_internals_property(JS::Realm& realm, HTML::Window& window, JS::Object& global_object)
-{
-    global_object.define_direct_property("internals"_utf16_fly_string, wrap(host_defined_wrapper_world(realm), realm, GC::Heap::the().allocate<Internals::Internals>(window)), JS::default_attributes);
-}
-
-JS::Value window_named_item_value(WrapperWorld& wrapper_world, JS::Realm& realm, HTML::Window const& window, Utf16FlyString const& name)
+JS::Value window_named_item_value(JS::Realm& realm, HTML::Window const& window, Utf16FlyString const& name)
 {
     return window.named_item(name).visit(
         [](Empty) -> JS::Value { return JS::js_undefined(); },
         [](GC::Ref<HTML::WindowProxy> const& value) -> JS::Value { return &value->object(); },
-        [&wrapper_world, &realm](GC::Ref<DOM::Element> const& value) -> JS::Value { return wrap(wrapper_world, realm, value); },
-        [&wrapper_world, &realm](GC::Ref<DOM::HTMLCollection> const& value) -> JS::Value { return wrap(wrapper_world, realm, value); });
+        [&realm](GC::Ref<DOM::Element> const& value) -> JS::Value { return web_bindings_wrap(&realm, value.ptr()); },
+        [&realm](GC::Ref<DOM::HTMLCollection> const& value) -> JS::Value { return web_bindings_wrap(&realm, value.ptr()); });
 }
 
 }
@@ -298,12 +193,12 @@ void run_animation_frame_callbacks(DOM::Document& document, double now)
 
 // NB: A GC cell, so that the window's two idle callback lists trace the handler, and with it the WebIDL callback the
 //     handler captures, for exactly as long as the window holds the callback.
-class IdleCallback final : public JS::Cell {
-    GC_CELL(IdleCallback, JS::Cell);
+class IdleCallback final : public GC::Cell {
+    GC_CELL(IdleCallback, GC::Cell);
     GC_DECLARE_ALLOCATOR(IdleCallback);
 
 public:
-    using Handler = GC::Ref<GC::Function<JS::Completion(GC::Ref<RequestIdleCallback::IdleDeadline>)>>;
+    using Handler = IdleCallbackHandler;
 
     IdleCallback(Handler handler, u32 handle)
         : m_handler(handler)
@@ -311,7 +206,7 @@ public:
     {
     }
 
-    JS::Completion invoke(GC::Ref<RequestIdleCallback::IdleDeadline> deadline) { return m_handler->function()(deadline); }
+    void invoke(GC::Ref<RequestIdleCallback::IdleDeadline> deadline) { m_handler->function()(deadline); }
     u32 handle() const { return m_handle; }
     Optional<i32> timeout_timer_id() const { return m_timeout_timer_id; }
     void set_timeout_timer_id(i32 timeout_timer_id) { m_timeout_timer_id = timeout_timer_id; }
@@ -339,6 +234,7 @@ GC::Ref<Window> Window::create()
 Window::Window()
     : DOM::EventTarget()
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_WINDOW);
     all_windows().set(*this);
 }
 
@@ -347,9 +243,7 @@ JS::Realm& Window::principal_realm() const
     if (m_environment_settings_object)
         return m_environment_settings_object->realm();
 
-    auto wrapper = cached_main_world_wrapper();
-    VERIFY(wrapper);
-    return wrapper->shape().realm();
+    return *Bindings::web_bindings_main_world_wrapper_realm(this);
 }
 
 EnvironmentSettingsObject& Window::relevant_settings_object() const
@@ -360,7 +254,7 @@ EnvironmentSettingsObject& Window::relevant_settings_object() const
     return Bindings::principal_host_defined_environment_settings_object(principal_realm());
 }
 
-void Window::visit_edges(JS::Cell::Visitor& visitor)
+void Window::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     WindowOrWorkerGlobalScopeMixin::visit_edges(visitor);
@@ -375,7 +269,7 @@ void Window::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_animation_frame_callback_driver);
     visitor.visit(m_idle_request_callbacks);
     visitor.visit(m_runnable_idle_callbacks);
-    visitor.visit(m_close_watcher_manager);
+    DOM::RustFFI::rust_html_trace_close_watcher_manager(&m_close_watcher_manager, reinterpret_cast<GCVisitor*>(&visitor));
     visitor.visit(m_cookie_store);
     visitor.visit(m_speech_synthesis);
     visitor.visit(m_locationbar);
@@ -391,6 +285,7 @@ void Window::finalize()
 {
     Base::finalize();
     WindowOrWorkerGlobalScopeMixin::finalize();
+    DOM::RustFFI::rust_html_close_watcher_manager_destroy(&m_close_watcher_manager);
 }
 
 Window::~Window() = default;
@@ -402,11 +297,20 @@ WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> Window::window_open_steps(Utf16View ur
     if (target_navigable == nullptr)
         return nullptr;
 
-    // 17. If noopener is true or windowType is "new with no opener", then return null.
-    if (no_opener == TokenizedFeature::NoOpener::Yes || window_type == WindowType::NewWithNoOpener)
+    // 17. If windowType is "new with no opener", then return null.
+    if (window_type == WindowType::NewWithNoOpener)
         return nullptr;
 
-    // 18. Return targetNavigable's active WindowProxy.
+    // 18. If noopener is true and target is not an ASCII case-insensitive match for "_self", "_parent", or "_top", then
+    //     return null.
+    if (no_opener == TokenizedFeature::NoOpener::Yes
+        && !target.equals_ignoring_ascii_case(u"_self"sv)
+        && !target.equals_ignoring_ascii_case(u"_parent"sv)
+        && !target.equals_ignoring_ascii_case(u"_top"sv)) {
+        return nullptr;
+    }
+
+    // 19. Return targetNavigable's active WindowProxy.
     return target_navigable->active_window_proxy();
 }
 
@@ -507,7 +411,7 @@ WebIDL::ExceptionOr<Window::OpenedWindow> Window::window_open_steps_internal(Utf
         : UserNavigationInvolvement::None;
     // 13. Let targetNavigable and windowType be the result of applying the rules for choosing a navigable given target, sourceDocument's node navigable, and noopener.
     VERIFY(source_document.navigable());
-    auto [target_navigable, window_type] = source_document.navigable()->choose_a_navigable(target, no_opener, ActivateTab::Yes, tokenized_features, url_record, "GET"sv);
+    auto [target_navigable, window_type] = source_document.navigable()->choose_a_navigable(target, no_opener, ActivateTab::Yes, tokenized_features);
 
     // 14. If targetNavigable is null, then return null.
     if (target_navigable == nullptr)
@@ -581,171 +485,43 @@ Page const& Window::page() const
     return associated_document().page();
 }
 
-static CSS::Parser::ValueParserFFI::FfiMediaFeatureValue ident_media_feature_value(CSS::Keyword keyword)
+// https://www.w3.org/TR/mediaqueries-5/#media-descriptor-table
+// NB: libweb_rust answers each media feature, see Rust/src/css/media_features.rs.
+void Window::query_media_features(Span<CSS::Parser::ValueParserFFI::FfiMediaFeatureValue> values) const
 {
-    return { .kind = CSS::Parser::ValueParserFFI::FfiMediaFeatureValueKind::Ident, .keyword = to_underlying(keyword), .value = 0, .second_value = 0 };
-}
+    auto screen_area = page().client().screen_rect();
+    auto web_exposed_screen_area = page().web_exposed_screen_area();
 
-static CSS::Parser::ValueParserFFI::FfiMediaFeatureValue integer_media_feature_value(double value)
-{
-    return { .kind = CSS::Parser::ValueParserFFI::FfiMediaFeatureValueKind::Integer, .keyword = 0, .value = value, .second_value = 0 };
-}
+    // https://github.com/w3c/csswg-drafts/issues/7213
+    // An SVG used as an image answers with the used `color-scheme` of the element referencing
+    // it rather than with the page's preference, and the same image can be referenced twice on
+    // one page with different answers.
+    auto color_scheme = associated_document().svg_image_color_scheme().value_or(page().preferred_color_scheme());
+    VERIFY(color_scheme == CSS::PreferredColorScheme::Light || color_scheme == CSS::PreferredColorScheme::Dark);
 
-static CSS::Parser::ValueParserFFI::FfiMediaFeatureValue length_media_feature_value(CSSPixels px)
-{
-    return { .kind = CSS::Parser::ValueParserFFI::FfiMediaFeatureValueKind::Length, .keyword = 0, .value = px.to_double(), .second_value = 0 };
-}
+    // NB: The browser resolves Auto from the platform's settings before a page sees it, so Auto only remains where
+    //     nothing reads them, and answers as no preference.
+    u8 preferred_contrast = CSS::Parser::ValueParserFFI::PREFERRED_CONTRAST_NO_PREFERENCE;
+    if (page().preferred_contrast() == CSS::PreferredContrast::Less)
+        preferred_contrast = CSS::Parser::ValueParserFFI::PREFERRED_CONTRAST_LESS;
+    else if (page().preferred_contrast() == CSS::PreferredContrast::More)
+        preferred_contrast = CSS::Parser::ValueParserFFI::PREFERRED_CONTRAST_MORE;
 
-static CSS::Parser::ValueParserFFI::FfiMediaFeatureValue ratio_media_feature_value(double numerator, double denominator)
-{
-    return { .kind = CSS::Parser::ValueParserFFI::FfiMediaFeatureValueKind::Ratio, .keyword = 0, .value = numerator, .second_value = denominator };
-}
-
-static CSS::Parser::ValueParserFFI::FfiMediaFeatureValue resolution_media_feature_value(double dots_per_pixel)
-{
-    return { .kind = CSS::Parser::ValueParserFFI::FfiMediaFeatureValueKind::Resolution, .keyword = 0, .value = dots_per_pixel, .second_value = 0 };
-}
-
-CSS::Parser::ValueParserFFI::FfiMediaFeatureValue Window::query_media_feature(CSS::MediaFeatureID media_feature) const
-{
-    // FIXME: Many of these should be dependent on the hardware
-
-    // https://www.w3.org/TR/mediaqueries-5/#media-descriptor-table
-    switch (media_feature) {
-    case CSS::MediaFeatureID::AnyHover:
-        return ident_media_feature_value(CSS::Keyword::Hover);
-    case CSS::MediaFeatureID::AnyPointer:
-        return ident_media_feature_value(CSS::Keyword::Fine);
-    case CSS::MediaFeatureID::AspectRatio:
-        return ratio_media_feature_value(inner_width(), inner_height());
-    case CSS::MediaFeatureID::Color:
-        return integer_media_feature_value(8);
-    case CSS::MediaFeatureID::ColorGamut:
-        return ident_media_feature_value(CSS::Keyword::Srgb);
-    case CSS::MediaFeatureID::ColorIndex:
-        return integer_media_feature_value(0);
-    case CSS::MediaFeatureID::DeviceAspectRatio: {
-        auto screen_area = page().client().screen_rect();
-        return ratio_media_feature_value(screen_area.width().value(), screen_area.height().value());
-    }
-    case CSS::MediaFeatureID::DeviceHeight:
-        return length_media_feature_value(page().web_exposed_screen_area().height());
-    case CSS::MediaFeatureID::DeviceWidth:
-        return length_media_feature_value(page().web_exposed_screen_area().width());
-    case CSS::MediaFeatureID::DisplayMode:
-        // FIXME: Detect if window is fullscreen
-        return ident_media_feature_value(CSS::Keyword::Browser);
-    case CSS::MediaFeatureID::DynamicRange:
-        return ident_media_feature_value(page().client().screen_shows_high_dynamic_range() ? CSS::Keyword::High : CSS::Keyword::Standard);
-    case CSS::MediaFeatureID::EnvironmentBlending:
-        return ident_media_feature_value(CSS::Keyword::Opaque);
-    case CSS::MediaFeatureID::ForcedColors:
-        return ident_media_feature_value(CSS::Keyword::None);
-    case CSS::MediaFeatureID::Grid:
-        return integer_media_feature_value(0);
-    case CSS::MediaFeatureID::Height:
-        return length_media_feature_value(inner_height());
-    case CSS::MediaFeatureID::HorizontalViewportSegments:
-        return integer_media_feature_value(1);
-    case CSS::MediaFeatureID::Hover:
-        return ident_media_feature_value(CSS::Keyword::Hover);
-    case CSS::MediaFeatureID::InvertedColors:
-        return ident_media_feature_value(CSS::Keyword::None);
-    case CSS::MediaFeatureID::Monochrome:
-        return integer_media_feature_value(0);
-    case CSS::MediaFeatureID::NavControls:
-        return ident_media_feature_value(CSS::Keyword::Back);
-    case CSS::MediaFeatureID::Orientation:
-        return ident_media_feature_value(inner_height() >= inner_width() ? CSS::Keyword::Portrait : CSS::Keyword::Landscape);
-    case CSS::MediaFeatureID::OverflowBlock:
-        return ident_media_feature_value(CSS::Keyword::Scroll);
-    case CSS::MediaFeatureID::OverflowInline:
-        return ident_media_feature_value(CSS::Keyword::Scroll);
-    case CSS::MediaFeatureID::Pointer:
-        return ident_media_feature_value(CSS::Keyword::Fine);
-    case CSS::MediaFeatureID::PrefersColorScheme: {
-        // https://github.com/w3c/csswg-drafts/issues/7213
-        // An SVG used as an image answers with the used `color-scheme` of the element referencing
-        // it rather than with the page's preference, and the same image can be referenced twice on
-        // one page with different answers.
-        auto preference = associated_document().svg_image_color_scheme().value_or(page().preferred_color_scheme());
-        switch (preference) {
-        case CSS::PreferredColorScheme::Light:
-            return ident_media_feature_value(CSS::Keyword::Light);
-        case CSS::PreferredColorScheme::Dark:
-            return ident_media_feature_value(CSS::Keyword::Dark);
-        default:
-            VERIFY_NOT_REACHED();
-        }
-    }
-    case CSS::MediaFeatureID::PrefersContrast:
-        switch (page().preferred_contrast()) {
-        case CSS::PreferredContrast::Less:
-            return ident_media_feature_value(CSS::Keyword::Less);
-        case CSS::PreferredContrast::More:
-            return ident_media_feature_value(CSS::Keyword::More);
-        case CSS::PreferredContrast::NoPreference:
-            return ident_media_feature_value(CSS::Keyword::NoPreference);
-        case CSS::PreferredContrast::Auto:
-        default:
-            // The browser resolves Auto from the platform's settings before a page sees it, so Auto only remains where
-            // nothing reads them.
-            return ident_media_feature_value(CSS::Keyword::NoPreference);
-        }
-    case CSS::MediaFeatureID::PrefersReducedData:
-        // FIXME: Make this a preference
-        return ident_media_feature_value(CSS::Keyword::NoPreference);
-    case CSS::MediaFeatureID::PrefersReducedMotion:
-        switch (page().preferred_motion()) {
-        case CSS::PreferredMotion::NoPreference:
-            return ident_media_feature_value(CSS::Keyword::NoPreference);
-        case CSS::PreferredMotion::Reduce:
-            return ident_media_feature_value(CSS::Keyword::Reduce);
-        case CSS::PreferredMotion::Auto:
-        default:
-            // The browser resolves Auto from the platform's settings before a page sees it, so Auto only remains where
-            // nothing reads them.
-            return ident_media_feature_value(CSS::Keyword::NoPreference);
-        }
-    case CSS::MediaFeatureID::PrefersReducedTransparency:
-        // FIXME: Make this a preference
-        return ident_media_feature_value(CSS::Keyword::NoPreference);
-    case CSS::MediaFeatureID::Resolution:
-        return resolution_media_feature_value(device_pixel_ratio());
-    case CSS::MediaFeatureID::Scan:
-        // FIXME: Detect this from the display, if we can. Most displays aren't scanning and should return None.
-        return ident_media_feature_value(CSS::Keyword::None);
-    case CSS::MediaFeatureID::Scripting:
-        if (associated_document().is_scripting_enabled())
-            return ident_media_feature_value(CSS::Keyword::Enabled);
-        return ident_media_feature_value(CSS::Keyword::None);
-    case CSS::MediaFeatureID::Update:
-        return ident_media_feature_value(CSS::Keyword::Fast);
-    case CSS::MediaFeatureID::VerticalViewportSegments:
-        return integer_media_feature_value(1);
-    case CSS::MediaFeatureID::VideoColorGamut:
-        return ident_media_feature_value(CSS::Keyword::Srgb);
-    case CSS::MediaFeatureID::VideoDynamicRange:
-        return ident_media_feature_value(page().client().screen_shows_high_dynamic_range() ? CSS::Keyword::High : CSS::Keyword::Standard);
-    case CSS::MediaFeatureID::WebkitDevicePixelRatio:
-        return { .kind = CSS::Parser::ValueParserFFI::FfiMediaFeatureValueKind::Number, .keyword = 0, .value = device_pixel_ratio(), .second_value = 0 };
-    case CSS::MediaFeatureID::WebkitTransform3d:
-        // https://compat.spec.whatwg.org/#css-media-queries-webkit-transform-3d
-        // If the user agent supports 3D transforms, the value will be 1. Otherwise the value is 0.
-        return integer_media_feature_value(1);
-    case CSS::MediaFeatureID::Width:
-        return length_media_feature_value(inner_width());
-
-    default:
-        break;
-    }
-
-    return {
-        .kind = CSS::Parser::ValueParserFFI::FfiMediaFeatureValueKind::Absent,
-        .keyword = 0,
-        .value = 0,
-        .second_value = 0,
+    CSS::Parser::ValueParserFFI::MediaFeatureEnvironment environment {
+        .inner_width = inner_width(),
+        .inner_height = inner_height(),
+        .screen_width = screen_area.width().value(),
+        .screen_height = screen_area.height().value(),
+        .web_exposed_screen_width = web_exposed_screen_area.width().to_double(),
+        .web_exposed_screen_height = web_exposed_screen_area.height().to_double(),
+        .screen_shows_high_dynamic_range = page().client().screen_shows_high_dynamic_range(),
+        .prefers_dark_color_scheme = color_scheme == CSS::PreferredColorScheme::Dark,
+        .preferred_contrast = preferred_contrast,
+        .prefers_reduced_motion = page().preferred_motion() == CSS::PreferredMotion::Reduce,
+        .device_pixel_ratio = device_pixel_ratio(),
+        .scripting_is_enabled = associated_document().is_scripting_enabled(),
     };
+    CSS::Parser::ValueParserFFI::rust_css_query_media_features(&environment, values.data(), values.size());
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#fire-a-page-transition-event
@@ -756,7 +532,7 @@ void Window::fire_a_page_transition_event(Utf16FlyString const& event_name, bool
     // with the persisted attribute initialized to persisted,
     // the cancelable attribute initialized to true,
     // the bubbles attribute initialized to true,
-    auto event = create_page_transition_event(relevant_realm(*this), event_name, { .bubbles = true, .cancelable = true }, persisted);
+    auto event = create_page_transition_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*this)), event_name, { .bubbles = true, .cancelable = true }, persisted);
 
     // and legacy target override flag set.
     DOM::EventDispatcher::dispatch(*this, event, true);
@@ -902,7 +678,7 @@ void Window::notify_about_user_activation()
     m_has_sticky_activation = true;
 
     // 5.4. Notify the close watcher manager about user activation given window.
-    close_watcher_manager()->notify_about_user_activation();
+    DOM::RustFFI::rust_html_notify_the_close_watcher_manager_about_user_activation(&m_close_watcher_manager);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
@@ -1027,9 +803,8 @@ void Window::invoke_idle_callbacks()
         auto deadline_arg = RequestIdleCallback::IdleDeadline::create();
         // 3. Call callback with deadlineArg as its argument. If an uncaught runtime script error occurs, then report the exception.
         event_loop.did_run_idle_callback();
-        auto result = callback->invoke(deadline_arg);
-        if (result.is_error())
-            report_exception(result, principal_realm());
+        // NB: The handler reports the exception, see web_html_window_request_idle_callback().
+        callback->invoke(deadline_arg);
         // 4. If window's list of runnable idle callbacks is not empty, queue a task which performs the steps
         //    in the invoke idle callbacks algorithm with getDeadline and window as a parameters and return from this algorithm
         if (!m_runnable_idle_callbacks.is_empty()) {
@@ -1068,9 +843,8 @@ void Window::invoke_idle_callback_timeout(u32 handle)
     auto deadline_arg = RequestIdleCallback::IdleDeadline::create(true);
 
     // 2.4. Invoke callback with « deadlineArg » and "report".
-    auto result = callback->invoke(deadline_arg);
-    if (result.is_error())
-        report_exception(result, principal_realm());
+    // NB: The handler reports the exception, see web_html_window_request_idle_callback().
+    callback->invoke(deadline_arg);
 }
 
 void Window::set_associated_document(DOM::Document& document)
@@ -1079,8 +853,8 @@ void Window::set_associated_document(DOM::Document& document)
         // The main-world Window wrapper caches the document attribute's JS
         // value. Clear it before changing the native association so the next
         // access wraps the new Document.
-        if (auto wrapper = cached_main_world_wrapper())
-            wrapper->clear_cached_accessor_value("document"_utf16_fly_string);
+        auto name = "document"sv;
+        Bindings::web_bindings_clear_cached_accessor_value_of_main_world_wrapper(this, reinterpret_cast<u8 const*>(name.characters_without_null_termination()), name.length());
     }
     m_associated_document = &document;
 }
@@ -1417,41 +1191,18 @@ GC::Ptr<WindowProxy const> Window::top() const
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-opener
-JS::Value Window::opener() const
+GC::Ptr<WindowProxy> Window::opener() const
 {
     // 1. Let current be this's browsing context.
     auto current = browsing_context();
 
     // 2. If current is null, then return null.
     if (!current)
-        return JS::js_null();
+        return nullptr;
 
     // 3. If current's opener browsing context is null, then return null.
-    auto opener_window_proxy = current->opener_browsing_context_window_proxy();
-    if (!opener_window_proxy)
-        return JS::js_null();
-
     // 4. Return current's opener browsing context's WindowProxy object.
-    return &opener_window_proxy->object();
-}
-
-WebIDL::ExceptionOr<void> Window::set_opener(JS::Value value)
-{
-    // 1. If the given value is null and this's browsing context is non-null, then set this's browsing context's opener browsing context to null.
-    auto browsing_context = this->browsing_context();
-    if (value.is_null() && browsing_context) {
-        browsing_context->set_opener_browsing_context(nullptr);
-        if (auto navigable = this->navigable(); navigable && navigable->active_browsing_context() == browsing_context)
-            navigable->report_opener_browsing_context();
-    }
-
-    // 2. If the given value is non-null, then perform ? DefinePropertyOrThrow(this, "opener", { [[Value]]: the given value, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }).
-    if (!value.is_null()) {
-        JS::PropertyDescriptor descriptor { .value = value, .writable = true, .enumerable = true, .configurable = true };
-        TRY(relevant_global_object(*this).define_property_or_throw(vm().names.opener, descriptor));
-    }
-
-    return {};
+    return current->opener_browsing_context_window_proxy();
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-parent
@@ -1513,20 +1264,12 @@ GC::Ref<Navigator> Window::navigator()
     return GC::Ref { *m_navigator };
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
-GC::Ref<CloseWatcherManager> Window::close_watcher_manager()
-{
-    if (!m_close_watcher_manager)
-        m_close_watcher_manager = CloseWatcherManager::create();
-    return GC::Ref { *m_close_watcher_manager };
-}
-
 // https://cookiestore.spec.whatwg.org/#Window
 GC::Ref<CookieStore::CookieStore> Window::cookie_store()
 {
     // The cookieStore getter steps are to return this’s associated CookieStore.
     if (!m_cookie_store)
-        m_cookie_store = CookieStore::CookieStore::create(relevant_realm(*this));
+        m_cookie_store = CookieStore::CookieStore::create(relevant_settings_object());
     return *m_cookie_store;
 }
 
@@ -1622,8 +1365,7 @@ Optional<Utf16String> Window::prompt(Optional<Utf16String> const& message, Optio
 }
 
 extern "C" {
-JSCompletion web_window_post_message(JSVM*, void* realm, void* target, bool remote, JSValue, FlatPtr target_origin, JSObject* const* transfer, size_t count);
-void web_window_queue_posted_message(JSVM*, Window*, SerializedTransferRecord*, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source);
+void web_window_queue_posted_message(Window*, SerializedTransferRecord*, URL::FFI::FfiOrigin const* target_origin, URL::FFI::FfiOrigin const* source_origin, WindowProxy* source);
 EnvironmentSettingsObject* web_window_post_message_incumbent_settings();
 void web_window_post_message_settings_origin(EnvironmentSettingsObject*, void*, void (*)(void*, URL::FFI::FfiOrigin const*));
 WindowProxy* web_window_post_message_source(EnvironmentSettingsObject*);
@@ -1671,44 +1413,17 @@ void web_window_post_message_document_origin(Window* window, void* context, void
     URL::RustIntegration::lend_origin_to_ffi(window->document()->origin(), [&](auto const& origin) { receive(context, &origin); });
 }
 
-// https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
-WebIDL::ExceptionOr<void> Window::window_post_message_steps(JS::Realm& realm, Variant<GC::Ref<Window>, GC::Ref<RemoteNavigable>> target_window, JS::Value message, PostMessageOptions const& options)
-{
-    auto* target = target_window.visit([](auto target) -> void* { return target.ptr(); });
-    Vector<JSObject*> transfer;
-    for (auto const& object : options.structured_serialize_options.transfer)
-        transfer.append(JS::HostABI::object_to_abi(object.ptr()));
-    TRY(JS::HostABI::completion_from_abi<void>(web_window_post_message(JS::HostABI::vm_to_abi(realm.vm()), &realm, target, target_window.has<GC::Ref<RemoteNavigable>>(), JS::HostABI::value_to_abi(message), options.target_origin.to_raw_leaked(), transfer.data(), transfer.size())));
-    return {};
-}
-
 void Window::queue_posted_message(SerializedTransferRecord record, Variant<Utf16String, URL::Origin> const& target_origin, URL::Origin const& source_origin, GC::Ptr<WindowProxy> source)
 {
     URL::RustIntegration::lend_origin_to_ffi(source_origin, [&](auto const& source_origin) {
         auto queue = [&](URL::FFI::FfiOrigin const* target) {
-            web_window_queue_posted_message(JS::HostABI::vm_to_abi(vm()), this, &record, target, &source_origin, source.ptr());
+            web_window_queue_posted_message(this, &record, target, &source_origin, source.ptr());
         };
         if (target_origin.has<URL::Origin>())
             URL::RustIntegration::lend_origin_to_ffi(target_origin.get<URL::Origin>(), [&](auto const& target) { queue(&target); });
         else
             queue(nullptr);
     });
-}
-
-// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage-options
-WebIDL::ExceptionOr<void> Window::post_message(JS::Realm& realm, JS::Value message, PostMessageOptions const& options)
-{
-    // The Window interface's postMessage(message, options) method steps are to run the window post message steps given
-    // this, message, and options.
-    return window_post_message_steps(realm, GC::Ref { *this }, message, options);
-}
-
-// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage
-WebIDL::ExceptionOr<void> Window::post_message(JS::Realm& realm, JS::Value message, Utf16String const& target_origin, GC::RootVector<GC::Ref<JS::Object>> const& transfer)
-{
-    // The Window interface's postMessage(message, targetOrigin, transfer) method steps are to run the window post message
-    // steps given this, message, and «[ "targetOrigin" → targetOrigin, "transfer" → transfer ]».
-    return window_post_message_steps(realm, GC::Ref { *this }, message, PostMessageOptions { { .transfer = transfer }, target_origin });
 }
 
 // https://dom.spec.whatwg.org/#dom-window-event
@@ -2008,7 +1723,7 @@ void Window::scroll(ScrollToOptions const& options, GC::Ptr<WebIDL::Promise> pro
     //     Let scrollPromise be the Promise returned from this step.
     auto scroll_promise = navigable->perform_a_scroll_of_the_viewport({ x, y }, options.behavior, LocalNavigable::ScrollTrigger::Programmatic, relative_displacement);
     if (promise)
-        WebIDL::resolve_promise(*promise, scroll_promise->promise());
+        WebIDL::resolve_promise(*promise, *scroll_promise);
 }
 
 // https://drafts.csswg.org/cssom-view/#dom-window-scroll
@@ -2152,7 +1867,7 @@ bool Window::has_animation_frame_callbacks()
 }
 
 // https://w3c.github.io/requestidlecallback/#dom-window-requestidlecallback
-u32 Window::request_idle_callback(IdleCallbackHandler callback, IdleRequestOptions const& options)
+u32 Window::request_idle_callback(IdleCallbackHandler callback, Optional<u32> timeout)
 {
     // 1. Let window be this Window object.
 
@@ -2170,9 +1885,9 @@ u32 Window::request_idle_callback(IdleCallbackHandler callback, IdleRequestOptio
     // 5. Return handle and then continue running this algorithm asynchronously.
 
     // 6. If the timeout property is present in options and has a positive value:
-    if (options.timeout.has_value() && *options.timeout > 0) {
+    if (timeout.has_value() && *timeout > 0) {
         // 1. Wait for timeout milliseconds.
-        auto timeout_timer_id = run_steps_after_a_timeout(*options.timeout, GC::create_function(GC::Heap::the(), GC::captures(*this, handle), [](Window& self, u32 handle) {
+        auto timeout_timer_id = run_steps_after_a_timeout(*timeout, GC::create_function(GC::Heap::the(), GC::captures(*this, handle), [](Window& self, u32 handle) {
             // FIXME: 2. Wait until all invocations of this algorithm, whose timeout added to their posted time occurred before this one's, have completed.
             // FIXME: 3. Optionally, wait a further user-agent defined length of time.
 
@@ -2213,18 +1928,6 @@ GC::Ptr<Selection::Selection> Window::get_selection() const
 {
     // The method must invoke and return the result of getSelection() on this's Window.document attribute.
     return associated_document().get_selection();
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-window-captureevents
-void Window::capture_events()
-{
-    // Do nothing.
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-releaseevents
-void Window::release_events()
-{
-    // Do nothing.
 }
 
 // https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
@@ -2348,16 +2051,16 @@ Vector<Utf16FlyString> Window::supported_property_names() const
 
     // - the value of the name content attribute for all embed, form, img, and object elements
     //   that have a non-empty name content attribute and are in a document tree with window's associated Document as their root; and
-    // - the value of the id content attribute for all HTML elements that have a non-empty id content attribute
-    //   and are in a document tree with window's associated Document as their root.
+    // - the ID of all elements that have an ID and are in a document tree with window's associated Document as their root.
     for (auto element : associated_document().potentially_named_elements()) {
         if (!is_named_element_by_name(*element))
             continue;
         if (auto name = element->name(); name.has_value())
             property_names.set(*name, AK::HashSetExistingEntryBehavior::Keep);
     }
-    associated_document().element_by_id().for_each_id([&](auto id) {
-        property_names.set(id, AK::HashSetExistingEntryBehavior::Keep);
+    // NB: libweb_rust keeps the document's elements by ID, see Rust/src/dom/id_map.rs.
+    DOM::RustFFI::rust_dom_for_each_id(&associated_document(), &property_names, [](void* context, size_t id) {
+        static_cast<HashTable<Utf16FlyString>*>(context)->set(Utf16FlyString::from_raw(id), AK::HashSetExistingEntryBehavior::Keep);
     });
 
     Vector<Utf16FlyString> result;
@@ -2372,7 +2075,7 @@ bool Window::is_supported_property_name(Utf16FlyString const& name) const
     // OPTIMIZATION: Answer membership without constructing the full set of supported names.
     //               In particular, unrelated element IDs need not be visited for a property lookup.
     auto& document = associated_document();
-    if (document.element_by_id().contains(name))
+    if (DOM::RustFFI::rust_dom_has_element_with_id(&document, name.raw_identity()))
         return true;
     for (auto element : document.potentially_named_elements()) {
         if (is_named_element_by_name(*element) && element->name() == name)
@@ -2446,7 +2149,7 @@ Window::NamedObjects Window::named_objects(Utf16View name)
 
     // embed, form, img, or object elements that have a name content attribute whose value is name
     // and are in a document tree with window's associated Document as their root; and
-    // HTML elements that have an id content attribute whose value is name and are in a document tree with window's associated Document as their root.
+    // elements whose ID is name and that are in a document tree with window's associated Document as their root.
     for (auto element : associated_document().potentially_named_elements()) {
         if (element->id().has_value()) {
             // NOTE: The element will be added when we iterate over the element_by_id() map below.
@@ -2457,9 +2160,10 @@ Window::NamedObjects Window::named_objects(Utf16View name)
         if (auto element_name = element->name(); element_name.has_value() && element_name->view() == name)
             objects.elements.append(*element);
     }
-    associated_document().element_by_id().for_each_element_with_id(name, associated_document(), [&](auto& element) {
-        objects.elements.append(element);
-    });
+    DOM::RootedNodeList elements_with_id;
+    DOM::elements_with_id(associated_document(), name, DOM::InTreeOrder::Yes, elements_with_id);
+    for (auto const& element : elements_with_id.nodes())
+        objects.elements.append(static_cast<DOM::Element&>(*element));
 
     return objects;
 }
@@ -2474,19 +2178,15 @@ bool Window::find(Utf16View string)
     if (!selection)
         return false;
 
-    auto current_range = selection->range();
-    auto matches = document.find_matching_text(string, CaseSensitivity::CaseInsensitive);
-    auto match = matches.first_matching([&](auto const& match) {
-        if (!current_range)
-            return true;
-        auto position = DOM::position_of_boundary_point_relative_to_other_boundary_point_in_flat_tree(match->start(), current_range->end());
-        return !position.has_value() || *position != DOM::RelativeBoundaryPointPosition::Before;
-    });
-    if (!match.has_value())
+    Optional<DOM::BoundaryPoint> search_start;
+    if (auto current_range = selection->range())
+        search_start = current_range->end();
+    auto match = document.find_first_matching_text(string, CaseSensitivity::CaseInsensitive, search_start);
+    if (!match)
         return false;
 
-    auto start = (*match)->start();
-    auto end = (*match)->end();
+    auto start = match->start();
+    auto end = match->end();
     MUST(selection->set_base_and_extent(start.node, start.offset, end.node, end.offset));
     selection->scroll_focus_into_view();
     return true;

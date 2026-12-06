@@ -9,10 +9,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGFETurbulenceElement);
-
-SVGFETurbulenceElement::SVGFETurbulenceElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, move(qualified_name))
+SVGFETurbulenceElement::SVGFETurbulenceElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -30,7 +28,7 @@ void SVGFETurbulenceElement::visit_edges(Cell::Visitor& visitor)
 GC::Ref<SVGAnimatedNumber> SVGFETurbulenceElement::base_frequency_x()
 {
     if (!m_base_frequency_x) {
-        m_base_frequency_x = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::baseFrequency, OptionalNone {}, OptionalNone {} }, 0.f,
+        m_base_frequency_x = SVGAnimatedNumber::create(*this, AttributeNames::baseFrequency, 0.f,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::First);
     }
     return *m_base_frequency_x;
@@ -40,7 +38,7 @@ GC::Ref<SVGAnimatedNumber> SVGFETurbulenceElement::base_frequency_x()
 GC::Ref<SVGAnimatedNumber> SVGFETurbulenceElement::base_frequency_y()
 {
     if (!m_base_frequency_y) {
-        m_base_frequency_y = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::baseFrequency, OptionalNone {}, OptionalNone {} }, 0.f,
+        m_base_frequency_y = SVGAnimatedNumber::create(*this, AttributeNames::baseFrequency, 0.f,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::Second);
     }
     return *m_base_frequency_y;
@@ -50,7 +48,7 @@ GC::Ref<SVGAnimatedNumber> SVGFETurbulenceElement::base_frequency_y()
 GC::Ref<SVGAnimatedInteger> SVGFETurbulenceElement::num_octaves()
 {
     if (!m_num_octaves)
-        m_num_octaves = SVGAnimatedInteger::create(*this, DOM::QualifiedName { AttributeNames::numOctaves, OptionalNone {}, OptionalNone {} }, 1);
+        m_num_octaves = SVGAnimatedInteger::create(*this, AttributeNames::numOctaves, 1);
 
     return *m_num_octaves;
 }
@@ -59,7 +57,7 @@ GC::Ref<SVGAnimatedInteger> SVGFETurbulenceElement::num_octaves()
 GC::Ref<SVGAnimatedNumber> SVGFETurbulenceElement::seed()
 {
     if (!m_seed)
-        m_seed = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::seed, OptionalNone {}, OptionalNone {} }, 0);
+        m_seed = SVGAnimatedNumber::create(*this, AttributeNames::seed, 0);
 
     return *m_seed;
 }

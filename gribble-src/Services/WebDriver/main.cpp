@@ -38,7 +38,7 @@ static ErrorOr<Core::Process> launch_process(StringView application, ReadonlySpa
     return result;
 }
 
-static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, Optional<StringView> managed_identity_policy_path, bool headless, bool enable_content_blocker_validator_test_hook, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, Optional<ByteString> const& proxy_autoconfig_url)
+static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, bool headless, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, Optional<ByteString> const& proxy_autoconfig_url)
 {
     Vector<ByteString> arguments;
 #if defined(AK_OS_MACOS)
@@ -56,18 +56,12 @@ static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint,
 
     if (headless)
         arguments.append("--headless"sv);
-    if (enable_content_blocker_validator_test_hook)
-        arguments.append("--test-mode"sv);
 
     arguments.append("--allow-popups"sv);
-    if (!enable_content_blocker_validator_test_hook) {
-        if (profile_name.has_value())
-            arguments.append(ByteString::formatted("--profile={}", *profile_name));
-        else
-            arguments.append(ByteString::formatted("--profile-path={}", profile_path.value()));
-    }
-    if (managed_identity_policy_path.has_value())
-        arguments.append(ByteString::formatted("--managed-identity-policy={}", *managed_identity_policy_path));
+    if (profile_name.has_value())
+        arguments.append(ByteString::formatted("--profile={}", *profile_name));
+    else
+        arguments.append(ByteString::formatted("--profile-path={}", profile_path.value()));
     arguments.append("--enable-autoplay"sv);
     arguments.append("--disable-scrollbar-painting"sv);
     if (expose_experimental_interfaces)
@@ -106,6 +100,10 @@ static void handle_signal(int signal)
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
     int port = 8000;
@@ -119,7 +117,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Optional<StringView> listen_address;
     Optional<StringView> profile_name;
     Optional<StringView> profile_path;
-    Optional<StringView> managed_identity_policy_path;
     Optional<StringView> profiles_directory;
     Optional<StringView> resource_substitution_map_path;
 
@@ -133,17 +130,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(expose_internals_object, "Expose internals object", "expose-internals-object");
     args_parser.add_option(force_cpu_painting, "Launch browser with GPU painting disabled", "force-cpu-painting");
     args_parser.add_option(disable_sandbox, "Launch browser with helper process sandboxing disabled", "disable-sandbox");
-    args_parser.add_option(debug_process, "Wait for a debugger to attach to the given process name (WebContent, RequestServer, etc.)", "debug-process", 0, "process-name");
+    args_parser.add_option(debug_process, "Wait for a debugger to attach to the given process name (ladybird-render, ladybird-net, etc.)", "debug-process", 0, "process-name");
     args_parser.add_option(headless, "Launch browser without a graphical interface", "headless");
     args_parser.add_option(default_time_zone, "Default time zone", "default-time-zone", 0, "time-zone-id");
     args_parser.add_option(profile_name, "Select or create a named browser profile", "profile", 0, "name");
     args_parser.add_option(profile_path, "Use a self-contained browser profile at an absolute path", "profile-path", 0, "path");
-    args_parser.add_option(managed_identity_policy_path, "Read a bounded managed identity policy at browser startup", "managed-identity-policy", 0, "path");
     args_parser.add_option(profiles_directory, "Directory in which to create the browser profile", "profiles-directory", 0, "path");
     args_parser.add_option(resource_substitution_map_path, "Path to JSON file mapping URLs to local files", "resource-map", 0, "path");
     args_parser.parse(arguments);
 
-    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "WebDriver"sv));
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-driver"sv));
 
     auto profile_selector_count = static_cast<unsigned>(profile_name.has_value())
         + static_cast<unsigned>(profile_path.has_value())
@@ -165,8 +161,6 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     if (has_persistent_profile && (*ipv4_address)[0] != 127)
         return Error::from_string_literal("--profile and --profile-path require a loopback listen address");
-    if (managed_identity_policy_path.has_value() && (*ipv4_address)[0] != 127)
-        return Error::from_string_literal("--managed-identity-policy requires a loopback listen address");
 
     if ((u16)port != port) {
         warnln("Invalid port number: {}", port);
@@ -215,11 +209,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             return;
         }
 
-        auto launch_browser_callback = [&](ByteString const& webdriver_endpoint, bool headless, bool enable_content_blocker_validator_test_hook, Optional<ByteString> const& proxy_autoconfig_url) -> ErrorOr<Core::Process> {
-            if (enable_content_blocker_validator_test_hook && (profile_name.has_value() || !temporary_profile_path.has_value()))
-                return Error::from_string_literal("The validator test hook requires a WebDriver-managed temporary profile");
-            auto arguments = create_arguments(webdriver_endpoint, profile_name, profile_path, managed_identity_policy_path, headless, enable_content_blocker_validator_test_hook, expose_experimental_interfaces, expose_internals_object, force_cpu_painting, disable_sandbox, debug_process, default_time_zone, resource_substitution_map_path, proxy_autoconfig_url);
-            return launch_process("Ladybird"sv, arguments.span());
+        auto launch_browser_callback = [&](ByteString const& webdriver_endpoint, bool headless, Optional<ByteString> const& proxy_autoconfig_url) {
+            auto arguments = create_arguments(webdriver_endpoint, profile_name, profile_path, headless, expose_experimental_interfaces, expose_internals_object, force_cpu_painting, disable_sandbox, debug_process, default_time_zone, resource_substitution_map_path, proxy_autoconfig_url);
+            return launch_process("ladybird"sv, arguments.span());
         };
 
         auto maybe_client = WebDriver::Client::try_create(maybe_buffered_socket.release_value(), move(launch_browser_callback));

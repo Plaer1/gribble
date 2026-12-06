@@ -266,8 +266,7 @@ struct ScreenshotRequestForPaintThread {
     Web::CompositorContextId context_id;
     Compositing::ScreenshotRequestId request_id;
     Gfx::ShareableBitmap target;
-    bool has_capture_viewport_device_offset;
-    Gfx::FloatPoint capture_viewport_device_offset;
+    Gfx::IntPoint origin;
 };
 
 void CompositorConnection::hand_poster_to_paint_thread()
@@ -452,6 +451,15 @@ bool CompositorConnection::rasterize_last_recording(Layout::RustFFI::DocumentHos
     VERIFY(target->anonymous_buffer().is_valid());
     auto token = m_next_rasterization_token++;
     return did_rasterize(Layout::RustFFI::render_state_rasterize_last_recording(to_ffi_with_one_reference(), m_poster->to_ffi_with_one_reference(), token, &document_host, &read, target.ptr()));
+}
+
+bool CompositorConnection::rasterize_element(Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const& target, CSSPixelSize& size, CSSPixelPoint& point_in_raster)
+{
+    if (!can_send_message_to_compositor())
+        return false;
+
+    auto token = m_next_rasterization_token++;
+    return did_rasterize(Layout::RustFFI::render_state_rasterize_element(to_ffi_with_one_reference(), m_poster->to_ffi_with_one_reference(), token, &document_host, &read, viewport, inputs, element, publish, maximum_size.has_value() ? &*maximum_size : nullptr, point_in_viewport.has_value() ? &*point_in_viewport : nullptr, target, &size, &point_in_raster));
 }
 
 bool CompositorConnection::did_rasterize(Layout::RustFFI::RasterizationOutcome outcome)
@@ -720,11 +728,13 @@ void CompositorConnection::hurry_rendering_opportunity(Web::CompositorContextId 
     async_hurry_rendering_opportunity(context_id);
 }
 
-void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback, Optional<Gfx::FloatPoint> capture_viewport_device_offset)
+void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
 {
     if (!can_send_message_to_compositor()) {
+        // A transport that has closed may not have told the page yet.
+        did_lose_compositor();
         if (callback)
-            callback(ScreenshotResult::Failed);
+            callback(ScreenshotResult::CompositorLost);
         return;
     }
 
@@ -734,7 +744,7 @@ void CompositorConnection::request_screenshot(Web::CompositorContextId context_i
     auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
     m_screenshots.set(request_id, PendingScreenshot { move(target_bitmap), move(callback) });
     // The screenshot is of what the compositor composes, so it goes after the frames handed to the Paint thread before.
-    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, move(shareable_bitmap), capture_viewport_device_offset.has_value(), capture_viewport_device_offset.value_or(Gfx::FloatPoint {}) });
+    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, move(shareable_bitmap), origin });
 }
 
 void CompositorConnection::key_event(u64 page_id, Web::KeyEvent event)
@@ -876,18 +886,19 @@ void CompositorConnection::did_lose_compositor()
     stop_registering_resources_with_compositor(*m_poster);
     m_poster->detach_from_transport();
 
+    // The page hears of the loss first, since the callbacks below check for it.
+    if (on_compositor_lost)
+        on_compositor_lost();
+
     for (auto& entry : m_screenshots) {
         if (entry.value.callback)
-            entry.value.callback(ScreenshotResult::Failed);
+            entry.value.callback(ScreenshotResult::CompositorLost);
     }
     m_screenshots.clear();
 
     // Nothing will answer the preparations now, and a screenshot that waits for one goes on without a compositor.
     for (auto& entry : exchange(m_remote_descendant_preparations, {}))
         entry.value();
-
-    if (on_compositor_lost)
-        on_compositor_lost();
 }
 
 bool CompositorConnection::can_send_message_to_compositor() const
@@ -905,7 +916,7 @@ Optional<CompositorConnection::PendingScreenshot> CompositorConnection::take_scr
 extern "C" WEB_API bool web_compositor_post_fonts_and_image_frames(void* poster, u64 context_id, void const* const* fonts, size_t font_count, void const* const* image_frames, size_t image_frame_count);
 extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Compositor::FfiSharedBuffer* out);
 extern "C" WEB_API void web_compositor_shared_buffer_release(void* owner);
-extern "C" WEB_API int web_compositor_shared_buffer_clone_descriptor(void* owner);
+extern "C" WEB_API Core::Handle::NativeType web_compositor_shared_buffer_clone_descriptor(void* owner);
 extern "C" WEB_API Gfx::DecodedImageFrame* web_compositor_shared_buffer_image_frame(void* owner, i32 width, i32 height, u8 alpha_type, u8 color_space);
 extern "C" WEB_API u64 web_compositor_connection_serial(Web::Compositor::CompositorConnection const*);
 extern "C" WEB_API bool web_compositor_connection_for_sync_requests(Web::Compositor::CompositorConnection*, IPC::FfiConnection* out_connection);
@@ -929,14 +940,14 @@ extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Co
     auto buffer = Core::AnonymousBuffer::create_with_size(size);
     if (buffer.is_error())
         return false;
-    auto descriptor = IPC::File::clone_fd(buffer.value().fd());
+    auto descriptor = buffer.value().handle().duplicate();
     if (descriptor.is_error())
         return false;
     auto owner = make<Web::Compositor::SharedBufferForRust>(buffer.release_value());
     *out = {
         .data = owner->buffer.data<u8>(),
         .size = owner->buffer.size(),
-        .descriptor = descriptor.value().take_fd(),
+        .descriptor = descriptor.value().release(),
         .owner = owner.leak_ptr(),
     };
     return true;
@@ -947,12 +958,12 @@ extern "C" WEB_API void web_compositor_shared_buffer_release(void* owner)
     delete static_cast<Web::Compositor::SharedBufferForRust*>(owner);
 }
 
-extern "C" WEB_API int web_compositor_shared_buffer_clone_descriptor(void* owner)
+extern "C" WEB_API Core::Handle::NativeType web_compositor_shared_buffer_clone_descriptor(void* owner)
 {
-    auto descriptor = IPC::File::clone_fd(static_cast<Web::Compositor::SharedBufferForRust*>(owner)->buffer.fd());
+    auto descriptor = static_cast<Web::Compositor::SharedBufferForRust*>(owner)->buffer.handle().duplicate();
     if (descriptor.is_error())
-        return -1;
-    return descriptor.value().take_fd();
+        return Core::Handle {}.native();
+    return descriptor.value().release();
 }
 
 // NB: A color space is the underlying value of a Bindings::PredefinedColorSpace.
@@ -989,7 +1000,7 @@ extern "C" WEB_API bool web_compositor_connection_register_image_frames(Web::Com
 extern "C" WEB_API bool web_compositor_post_screenshot_request(void* poster, void* request_pointer)
 {
     auto request = adopt_own(*static_cast<Web::Compositor::ScreenshotRequestForPaintThread*>(request_pointer));
-    auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(request->context_id, request->request_id, request->target, request->has_capture_viewport_device_offset, request->capture_viewport_device_offset.x(), request->capture_viewport_device_offset.y()));
+    auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(request->context_id, request->request_id, request->target, request->origin));
     return static_cast<IPC::ThreadSafeMessagePoster*>(poster)->try_post(encoded_message);
 }
 

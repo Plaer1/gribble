@@ -67,6 +67,8 @@ public:
         void add_build_information(StringView platform, StringView architecture, StringView git_commit, StringView build_configuration);
         // From the lines that Application::describe_platform_features_for_report() wrote into a report's text.
         void add_platform_features(StringView report_text);
+        // From the lines that append_system_for_report() wrote into a report's text.
+        void add_system_details(StringView report_text);
 
         StringView kind;
         ByteString client_version;
@@ -82,7 +84,16 @@ public:
     static ByteString build_manifest(Contents const&, ReadonlySpan<Attachment>);
     static NonnullRefPtr<ReportSubmission> create(Payload);
 
-    // Always false in this fork; reports are never sent to a report service.
+    struct PostResponse {
+        bool had_network_error { false };
+        Optional<u32> response_code;
+        Vector<HTTP::Header> headers;
+        ByteString body;
+    };
+    using PostFunction = Function<Function<void()>(URL::URL const&, Vector<HTTP::Header>, ByteString body, Function<void(PostResponse)>)>;
+    // A process with no RequestServer of its own posts its reports through this.
+    static void set_post_function(PostFunction);
+    // Whether the URL is one that reports are posted to.
     static bool is_report_server_url(URL::URL const&);
 
     virtual ~ReportSubmission();

@@ -32,7 +32,6 @@ public:
     virtual void query(AutocompleteQueryID, String, size_t max_suggestions) = 0;
     virtual void cancel() = 0;
     virtual void record_engagement(OmniboxEngagement) { }
-    virtual void set_local_tab_context(Optional<SessionWindowId>, Optional<SessionTabId>) { }
 };
 
 // The state machine behind a browser location bar editing session.
@@ -100,14 +99,12 @@ public:
     // The index is that of a row in the popup.
     void suggestion_clicked(size_t popup_row_index);
     void navigate_directly_to_query(String text);
-    void set_local_tab_context(Optional<SessionWindowId>, Optional<SessionTabId>);
 
     static String text_for_paste_and_go_action(String const& clipboard_text, bool has_search_engine_enabled);
 
     // State for the chrome:
     String const& query() const { return m_query; }
     OmniboxDestinationKind destination_kind_for_last_commit() const { return m_destination_kind_for_last_commit; }
-    Optional<AutocompleteSearchTarget> const& search_target_for_last_commit() const { return m_search_target_for_last_commit; }
     bool is_editing() const { return m_is_editing; }
     bool is_popup_visible() const { return m_popup_visible; }
     Vector<AutocompleteSuggestion> const& suggestions() const { return m_suggestions; }
@@ -157,7 +154,6 @@ public:
     // Another row is selected, in the suggestions and, while the popup shows them, in the popup.
     Function<void()> on_selection_change;
     Function<void(String)> on_commit;
-    Function<void(LocalTabSuggestionTarget const&)> on_local_tab_suggestion_activated;
 
 private:
     enum class TextProvenance {
@@ -278,7 +274,6 @@ private:
     u64 m_next_query_id { 0 };
     Optional<AutocompleteQueryID> m_active_query_id;
     OmniboxDestinationKind m_destination_kind_for_last_commit { OmniboxDestinationKind::URL };
-    Optional<AutocompleteSearchTarget> m_search_target_for_last_commit;
 };
 
 // Where the text the omnibox committed goes. A search goes to the search engine, even for text that also reads as an

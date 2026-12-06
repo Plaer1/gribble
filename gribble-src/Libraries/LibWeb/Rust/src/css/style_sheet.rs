@@ -217,6 +217,7 @@ impl NativeStyleSheet {
                     NativeRuleType::Style
                     | NativeRuleType::Container
                     | NativeRuleType::Scope
+                    | NativeRuleType::StartingStyle
                     | NativeRuleType::Function
                     | NativeRuleType::LayerBlock => true,
                     _ => false,
@@ -405,7 +406,7 @@ impl NativeStyleSheet {
     pub(crate) fn new(rules: Rc<NativeRuleList>, media: MediaList) -> Rc<Self> {
         Rc::new(Self {
             identity: NEXT_SHEET_IDENTITY
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
                 .expect("stylesheet identity overflow"),
             rules,
             media,
@@ -785,6 +786,7 @@ mod tests {
             ("@media all { .target { color: red; } }", false),
             ("@media all { @keyframes motion { from { opacity: 0; } } }", true),
             ("@container (width > 1px) { .target { color: red; } }", true),
+            ("@media all { @starting-style { .target { color: red; } } }", true),
         ] {
             let sheet = sheet(&parse(text));
             let owners = crate::css::rule::RULE_OWNER_ALLOCATIONS.get();
@@ -893,7 +895,6 @@ mod tests {
 
     #[test]
     fn effective_rules_preserve_order_conditions_and_layer_context() {
-        use crate::css::container_conditions::rust_container_conditions_contains_size_feature;
         use crate::css::rule::NativeRuleType as Type;
 
         let sheet = sheet(&parse(
@@ -913,9 +914,7 @@ mod tests {
                 visited.types.push(rule.rule_type() as u16);
                 visited.layers.push(prefix.to_vec());
                 if rule.rule_type() == Type::Container {
-                    assert!(rust_container_conditions_contains_size_feature(
-                        rule.container().unwrap()
-                    ));
+                    assert!(rule.container().unwrap().contains_size_feature());
                 }
             });
             assert_eq!(crate::css::rule::RULE_OWNER_ALLOCATIONS.get(), owners);

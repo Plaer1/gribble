@@ -25,6 +25,7 @@ class DeviceActor;
 class DevToolsDelegate;
 class DevToolsServer;
 class EnvironmentActor;
+class FirefoxClient;
 class FrameActor;
 class HighlighterActor;
 class IndexedDBActor;

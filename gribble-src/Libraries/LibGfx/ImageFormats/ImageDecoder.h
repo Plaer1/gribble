@@ -14,6 +14,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/CMYKBitmap.h>
 #include <LibGfx/ColorSpace.h>
+#include <LibGfx/GainMap.h>
 #include <LibGfx/Size.h>
 #include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
 
@@ -30,22 +31,6 @@ public:
 
     Metadata() = default;
     virtual ~Metadata() = default;
-
-    HashMap<StringView, String> const& main_tags() const
-    {
-        if (m_main_tags.is_empty())
-            fill_main_tags();
-
-        // This is designed to be used in a general GUI, don't include too much information here.
-        VERIFY(m_main_tags.size() < 8);
-
-        return m_main_tags;
-    }
-
-protected:
-    virtual void fill_main_tags() const { }
-
-    mutable HashMap<StringView, String> m_main_tags;
 };
 
 enum class NaturalFrameFormat {
@@ -90,6 +75,8 @@ public:
         return 0;
     }
 
+    virtual ErrorOr<Optional<GainMap>> gain_map() { return OptionalNone {}; }
+
     virtual Optional<Metadata const&> metadata() { return OptionalNone {}; }
 
     virtual ErrorOr<Optional<Media::CodingIndependentCodePoints>> cicp() { return OptionalNone {}; }
@@ -116,6 +103,7 @@ public:
     size_t first_animated_frame_index() const { return m_plugin->first_animated_frame_index(); }
 
     ErrorOr<ImageFrameDescriptor> frame(size_t index, Optional<IntSize> ideal_size = {}) const { return m_plugin->frame(index, ideal_size); }
+    ErrorOr<Optional<GainMap>> gain_map() const { return m_plugin->gain_map(); }
     int frame_duration(size_t index) const { return m_plugin->frame_duration(index); }
 
     Optional<Metadata const&> metadata() const { return m_plugin->metadata(); }

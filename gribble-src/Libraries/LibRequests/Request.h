@@ -17,6 +17,7 @@
 #include <LibCore/ImmutableBytes.h>
 #include <LibCore/Notifier.h>
 #include <LibHTTP/HeaderList.h>
+#include <LibIPC/File.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
@@ -62,7 +63,9 @@ class ReadStream {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static ErrorOr<NonnullOwnPtr<ReadStream>> create(int reader_fd);
+    static ErrorOr<NonnullOwnPtr<ReadStream>> create(IPC::File reader);
+
+    ~ReadStream();
 
     NonnullRefPtr<Core::Notifier> const& notifier() const { return m_notifier; }
 
@@ -92,12 +95,7 @@ public:
     ~Request();
 
     u64 id() const { return m_request_id; }
-    // The transport epoch of the client that created the request, kept once the client is gone.
-    u64 transport_epoch() const { return m_transport_epoch; }
     int request_server_client_id() const;
-    Optional<URL::URL> const& server_response_request_url() const { return m_server_response_request_url; }
-    Optional<u32> const& server_response_status_code() const { return m_server_response_status_code; }
-    int fd() const { return m_fd; }
     ByteString const& http_version() const { return m_http_version; }
     // The URL that RequestServer requested, which is the response's URL, as RequestServer follows no redirects. It is
     // known once the response's headers have been received.
@@ -126,7 +124,6 @@ public:
     using CachedBodyAvailable = Function<void(Core::ImmutableBytes data)>;
     using RequestFinished = Function<void(u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> network_error)>;
     using RequestStopped = Function<void()>;
-    enum class TeardownReason : u8 { Stopped, Transferred };
 
     // Configure the request such that the response data is provided unbuffered as it is received. Using this method is
     // mutually exclusive with `set_buffered_request_finished_callback`.
@@ -136,16 +133,21 @@ public:
     Function<void()> on_requires_network;
     Function<void(u64 bytes_sent)> on_upload_progress;
 
+    enum class TeardownReason : u8 {
+        Stopped,
+        Transferred,
+    };
+
     // Invoked at most once, when the request drops its delivery callbacks without a finish: a stop() or a transfer.
     Function<void(TeardownReason)> on_teardown;
 
     void did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo const& timing_info, Optional<NetworkError> const& network_error);
-    void did_receive_headers(Badge<RequestClient>, URL::URL server_request_url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version);
+    void did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version);
     void did_transfer(Badge<RequestClient>);
 
-    void set_request_fd(Badge<RequestClient>, int fd);
-    void set_request_body_file(Badge<RequestClient>, int fd, u64 offset, u64 size);
-    void set_request_cached_body_file(Badge<RequestClient>, int fd, u64 offset, u64 size);
+    void set_response_pipe(Badge<RequestClient>, IPC::File);
+    void set_request_body_file(Badge<RequestClient>, Core::Handle, u64 offset, u64 size);
+    void set_request_cached_body_file(Badge<RequestClient>, Core::Handle, u64 offset, u64 size);
 
 private:
     Request(RequestClient&, u64 request_id, Optional<RequestTransferLeaseKey>);
@@ -160,13 +162,9 @@ private:
 
     WeakPtr<RequestClient> m_client;
     u64 m_request_id { 0 };
-    u64 m_transport_epoch { 0 };
     Optional<RequestTransferLeaseKey> m_transfer_lease;
-    // Filled by the RequestClient headers event for this request ID; this is not navigation authorization.
-    Optional<URL::URL> m_server_response_request_url;
-    Optional<u32> m_server_response_status_code;
-    int m_fd { -1 };
-    bool m_fd_is_owned_by_read_stream { false };
+    Optional<IPC::File> m_response_pipe;
+    bool m_response_pipe_is_owned_by_read_stream { false };
 
     enum class Mode {
         Buffered,

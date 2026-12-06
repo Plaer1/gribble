@@ -168,8 +168,6 @@ bool WaylandPageSurface::ensure_subsurface(QWindow& parent)
         return false;
 
     m_subsurface = wl_subcompositor_get_subsurface(m_globals.subcompositor, m_surface, parent_surface);
-    if (!m_subsurface)
-        return false;
     // NB: A desynchronized subsurface shows each frame as soon as it is committed, without waiting for the browser
     //     window to commit too.
     if (m_is_synchronized)
@@ -422,8 +420,6 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
 
     if (!ensure_subsurface(parent))
         return PresentResult::Pending;
-    if (!m_subsurface)
-        return PresentResult::Pending;
 
     // NB: The browser window's layout places the view several times for one resize, mostly at the same place.
     if (!frame.has_new_content && m_is_attached && m_presented_buffer == buffer && !would_change_placement(frame)) {
@@ -486,8 +482,6 @@ void WaylandPageSurface::set_synchronized(bool synchronized)
 bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoint position)
 {
     if (image.isNull() || !ensure_subsurface(parent))
-        return false;
-    if (!m_overlay_subsurface)
         return false;
 
     // NB: Wayland's ARGB8888 is Qt's premultiplied ARGB32 on a little-endian machine.

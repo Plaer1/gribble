@@ -12,34 +12,38 @@
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <LibCore/ImmutableBytes.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/FetchBody.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
 #include <LibWeb/Export.h>
-#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/FetchBody.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::Fetch::Infrastructure {
 
+// https://mimesniff.spec.whatwg.org/#reading-the-resource-header
+static constexpr size_t MAX_SNIFF_BYTES = 1445;
+
 // https://fetch.spec.whatwg.org/#concept-body
-class WEB_API Body final : public JS::Cell {
-    GC_CELL(Body, JS::Cell);
+class WEB_API Body final : public GC::Cell {
+    GC_CELL(Body, GC::Cell);
     GC_DECLARE_ALLOCATOR(Body);
 
 public:
     // processBody must be an algorithm accepting a byte sequence.
     using ProcessBodyCallback = GC::Ref<GC::Function<void(ByteBuffer)>>;
     // processBodyError must be an algorithm optionally accepting an exception.
-    using ProcessBodyErrorCallback = GC::Ref<GC::Function<void(JS::Value)>>;
+    // NB: The algorithm gets what LibWeb's C++ code learns of the exception.
+    using ProcessBodyErrorCallback = GC::Ref<GC::Function<void(Streams::StreamError)>>;
     // processBodyChunk must be an algorithm accepting a byte sequence.
     using ProcessBodyChunkCallback = GC::Ref<GC::Function<void(ByteBuffer)>>;
     // processEndOfBody must be an algorithm accepting no arguments
     using ProcessEndOfBodyCallback = GC::Ref<GC::Function<void()>>;
 
     // https://mimesniff.spec.whatwg.org/#reading-the-resource-header
-    // The resource header is the first 1445 bytes, or all of a shorter body; a body that errored first is Failed.
+    // The resource header is the first 1445 bytes, or all of a shorter body; a body that errored first is Failed,
+    // with the bytes that arrived.
     enum class SniffOutcome : u8 {
         Complete,
         Failed,
@@ -68,14 +72,14 @@ public:
     // A waiter runs at once if the resource header is available, and otherwise once, from a networking task.
     void wait_for_sniff_bytes(SniffBytesCallback on_ready);
 
-    [[nodiscard]] GC::Ref<Body> clone(JS::Realm&);
+    [[nodiscard]] GC::Ref<Body> clone(HTML::EnvironmentSettingsObject&);
 
     void fully_read(JS::Realm&, ProcessBodyCallback process_body, ProcessBodyErrorCallback process_body_error, TaskDestination) const;
     GC::Ref<Streams::ReadableStreamDefaultReader> incrementally_read(JS::Realm&, ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination);
     GC::Ref<Streams::ReadableStreamDefaultReader> incrementally_read(ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination);
     void incrementally_read_loop(Streams::ReadableStreamDefaultReader& reader, TaskDestination, ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error);
 
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
 
 private:
     struct NeverSniffed { };

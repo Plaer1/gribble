@@ -83,7 +83,7 @@ ErrorOr<void> TerminalWebView::take_over_terminal()
     *s_log_path = ByteString::formatted("/tmp/ladybird-terminal-{}.log", getpid());
     auto log_fd = TRY(Core::System::open(*s_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
 
-    auto message = ByteString::formatted("Gribble logs to {}\r\n", *s_log_path);
+    auto message = ByteString::formatted("Ladybird logs to {}\r\n", *s_log_path);
     (void)Core::System::write(s_terminal_fd, message.bytes());
 
     // Helper processes inherit these, so what any of them prints goes to the log rather than over the page.
@@ -114,7 +114,7 @@ ErrorOr<NonnullOwnPtr<TerminalWebView>> TerminalWebView::create(Core::AnonymousB
     auto view = adopt_own(*new TerminalWebView(move(theme), page_pixel_size.to_type<Web::DevicePixels>(), device_pixel_ratio));
     view->m_pane_geometry = geometry;
     view->enter_terminal_modes();
-    view->initialize_tab(Web::HTML::VisibilityState::Visible);
+    TRY(view->initialize_tab(Web::HTML::VisibilityState::Visible));
     view->set_presents_from_cpu_memory(true);
     view->show_notice(ByteString::formatted("logging to {}", *s_log_path));
     return view;

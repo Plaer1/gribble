@@ -10,7 +10,7 @@
 use super::LayoutNodeArena;
 use super::math_formatting_context::FfiMathAttributeFacts;
 use super::node_data::{NodeFlag, NodeSlotId};
-use super::svg_formatting_context::{FfiFloatPoint, FfiSvgAttributeFacts};
+use super::svg_formatting_context::{FfiFloatPoint, FfiSvgAttributeFacts, FfiSvgTextPosition};
 use super::tree_mutation::{HostCalls, HostWorkDue, OwedHostWork};
 use super::used_values::FfiCssPixelPoint;
 use crate::css::css_pixels::CssPixelPoint;
@@ -34,6 +34,8 @@ pub(crate) enum LayoutChange {
     SetNeedsFullLayoutTreeUpdate,
     /// See [`LayoutNodeArena::forces_parallel_layout`].
     ForceParallelLayout,
+    /// See [`LayoutNodeArena::verifies_reused_layouts`].
+    VerifyReusedLayouts,
     /// Loads filled faces into the font cascades of these addresses in place, so the styles naming them stay as they
     /// are: the boxes whose text renders in one of them lay out again.
     RelayoutUsersOfFontLists {
@@ -95,6 +97,7 @@ pub(crate) enum LayoutChange {
         element: StyleNodeID,
         facts: Box<FfiSvgAttributeFacts>,
         points: Box<[FfiFloatPoint]>,
+        text_positions: Box<[FfiSvgTextPosition]>,
     },
     /// The parsed MathML attributes a MathML element published, which its layout reads.
     MathAttributeFacts {
@@ -105,6 +108,11 @@ pub(crate) enum LayoutChange {
     SvgStyleReferences {
         element: StyleNodeID,
         references: [u32; 4],
+    },
+    /// The clip paths the styles of an element's `::before` and `::after` name.
+    PseudoElementClipPathReferences {
+        element: StyleNodeID,
+        references: [u32; 2],
     },
     /// Whether the document is an SVG file decoded as an image, which the layout of its SVG roots reads.
     SetDocumentIsDecodedSvg(bool),
@@ -125,10 +133,9 @@ pub(crate) enum LayoutChange {
     },
     /// A layout committed: the text find in page searches is mapped again.
     InvalidateSearchableText,
-    /// The frameset the row was built for published another layout: the row takes it, and lays out again where it
-    /// changed.
+    /// The frameset published another layout: the row it is bound to takes it, and lays out again where it changed.
     RestampFrameSetLayout {
-        node: NodeSlotId,
+        element: StyleNodeID,
     },
     /// The element the row was built for published other table spans: the row takes them, and lays out again where
     /// they changed.
@@ -185,9 +192,10 @@ impl LayoutChange {
     pub(crate) fn row_write(&self) -> crate::render_state::RowWrite {
         use crate::render_state::RowWrite;
         match self {
-            Self::InvalidateSearchableText | Self::RecordLastSuccessfulPositionOptions | Self::ForceParallelLayout => {
-                RowWrite::None
-            }
+            Self::InvalidateSearchableText
+            | Self::RecordLastSuccessfulPositionOptions
+            | Self::ForceParallelLayout
+            | Self::VerifyReusedLayouts => RowWrite::None,
             Self::StyleNodeChanged { .. } => RowWrite::Identities,
             Self::SetNodeFlag { flag, .. } if *flag as u32 & NodeFlag::IDENTITY != 0 => RowWrite::Identities,
             Self::SetNodeStyle { .. } => RowWrite::NamedStyles,
@@ -207,6 +215,7 @@ impl LayoutChange {
             | Self::SvgAttributeFacts { .. }
             | Self::MathAttributeFacts { .. }
             | Self::SvgStyleReferences { .. }
+            | Self::PseudoElementClipPathReferences { .. }
             | Self::SetDocumentIsDecodedSvg(_)
             | Self::SetNodeFlag { .. }
             | Self::HandOverOwnedProvider { .. }
@@ -266,6 +275,7 @@ impl LayoutChange {
             } => arena.mark_element_for_relayout_after_style_change(element, rebuilds_layout_tree),
             Self::SetNeedsFullLayoutTreeUpdate => arena.set_needs_full_layout_tree_update(true),
             Self::ForceParallelLayout => arena.force_parallel_layout(),
+            Self::VerifyReusedLayouts => arena.verify_reused_layouts(),
             Self::RelayoutUsersOfFontLists { font_lists } => arena.relayout_users_of_font_lists(&font_lists),
             Self::MarkBox { target, marks } => marks.apply(arena, target),
             Self::ApplyLayoutTreeUpdateMark { node, mark } => arena.apply_layout_tree_update_mark(node, mark),
@@ -302,12 +312,20 @@ impl LayoutChange {
             Self::SetIdentityInFocusedTextControl { node, value } => {
                 arena.set_identity_in_focused_text_control(node, value);
             }
-            Self::SvgAttributeFacts { element, facts, points } => {
-                arena.set_style_node_svg_attribute_facts(element, *facts, &points);
+            Self::SvgAttributeFacts {
+                element,
+                facts,
+                points,
+                text_positions,
+            } => {
+                arena.set_style_node_svg_attribute_facts(element, *facts, &points, &text_positions);
             }
             Self::MathAttributeFacts { element, facts } => arena.set_style_node_math_attribute_facts(element, *facts),
             Self::SvgStyleReferences { element, references } => {
                 arena.set_style_node_svg_style_references(element, references);
+            }
+            Self::PseudoElementClipPathReferences { element, references } => {
+                arena.set_style_node_pseudo_element_clip_path_references(element, references);
             }
             Self::SetDocumentIsDecodedSvg(is_decoded_svg) => arena.set_document_is_decoded_svg(is_decoded_svg),
             Self::SetNodeFlag { node, flag, value } => {
@@ -322,7 +340,8 @@ impl LayoutChange {
                 }
             }
             Self::InvalidateSearchableText => arena.invalidate_searchable_text(),
-            Self::RestampFrameSetLayout { node } => {
+            Self::RestampFrameSetLayout { element } => {
+                let node = arena.bound_row(element);
                 if arena.slot_is_live(node) && arena.restamp_frameset_layout(node) {
                     arena.set_needs_layout_update(node, true);
                 }
@@ -388,6 +407,8 @@ pub(crate) enum LayoutWrite<'a> {
     PropagateRootStylesToViewport,
     /// Prepares every row of the subtree the row heads for leaving the layout tree.
     PrepareSubtreeForDetach { root: NodeSlotId },
+    /// Prepares the rows of the subtree `root` heads for leaving the layout tree, detaches it and frees it.
+    RetireSubtree { root: NodeSlotId },
 }
 
 /// What a write answers: whether the subtree it dropped was attached, and what it owes the host.
@@ -452,6 +473,14 @@ impl LayoutWrite<'_> {
             }
             Self::PrepareSubtreeForDetach { root } => {
                 super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
+                false
+            }
+            Self::RetireSubtree { root } => {
+                if arena.slot_is_live(root) {
+                    super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
+                    arena.detach_from_parent(root);
+                    host_calls.free_subtree(arena, root);
+                }
                 false
             }
         };
@@ -529,6 +558,12 @@ pub extern "C" fn render_state_set_needs_full_layout_tree_update(host: &Document
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_force_parallel_layout(host: &DocumentHost) {
     queue(host, LayoutChange::ForceParallelLayout);
+}
+
+/// See [`LayoutNodeArena::verifies_reused_layouts`].
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_verify_reused_layouts(host: &DocumentHost) {
+    queue(host, LayoutChange::VerifyReusedLayouts);
 }
 
 #[unsafe(no_mangle)]
@@ -655,13 +690,14 @@ pub extern "C" fn render_state_set_identity_in_focused_text_control(host: &Docum
 }
 
 /// Publishes what the SVG element `element` names parses to. A `<polyline>` or `<polygon>` passes its `points` list
-/// beside the facts, since it is the one geometry attribute that is not a fixed number of values.
+/// beside the facts, and a text positioning element passes its length lists.
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_set_svg_attribute_facts(
     host: &DocumentHost,
     element: u32,
     facts: FfiSvgAttributeFacts,
     points: ak::Span<'_, FfiFloatPoint>,
+    text_positions: ak::Span<'_, FfiSvgTextPosition>,
 ) {
     let Some(element) = StyleNodeID::from_raw(element) else {
         return;
@@ -670,6 +706,7 @@ pub extern "C" fn render_state_set_svg_attribute_facts(
         element,
         facts: Box::new(facts),
         points: points.as_slice().into(),
+        text_positions: text_positions.as_slice().into(),
     };
     queue(host, change);
 }
@@ -692,6 +729,24 @@ pub extern "C" fn render_state_set_svg_style_references(
     let change = LayoutChange::SvgStyleReferences {
         element,
         references: [mask, clip_path, fill, stroke],
+    };
+    queue(host, change);
+}
+
+/// Publishes the clip paths the styles of an element's `::before` and `::after` name.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_set_pseudo_element_clip_path_references(
+    host: &DocumentHost,
+    element: u32,
+    before: u32,
+    after: u32,
+) {
+    let Some(element) = StyleNodeID::from_raw(element) else {
+        return;
+    };
+    let change = LayoutChange::PseudoElementClipPathReferences {
+        element,
+        references: [before, after],
     };
     queue(host, change);
 }
@@ -741,11 +796,6 @@ pub extern "C" fn render_state_set_owned_image_natural_size(
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_invalidate_searchable_text(host: &DocumentHost) {
     queue(host, LayoutChange::InvalidateSearchableText);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_restamp_frameset_layout(host: &DocumentHost, node: NodeSlotId) {
-    queue(host, LayoutChange::RestampFrameSetLayout { node });
 }
 
 #[unsafe(no_mangle)]

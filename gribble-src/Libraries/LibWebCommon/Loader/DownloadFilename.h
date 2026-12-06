@@ -8,30 +8,23 @@
 
 #include <AK/ByteString.h>
 #include <AK/Optional.h>
+#include <AK/String.h>
+#include <LibHTTP/Forward.h>
+#include <LibURL/Forward.h>
 #include <LibWebCommon/Export.h>
-#include <LibHTTP/HeaderList.h>
-#include <LibURL/Origin.h>
-#include <LibURL/URL.h>
 
 namespace Web {
 
 inline constexpr size_t maximum_filename_byte_length = 255;
 
 WEBCOMMON_API ByteString truncate_filename_to_byte_length(ByteString, size_t maximum_byte_length);
-WEBCOMMON_API ByteString sanitize_suggested_download_filename(ByteString);
+WEBCOMMON_API String sanitize_suggested_download_filename(StringView);
 // The filename with " (index)" before its extension, shortened to fit the maximum filename length.
 WEBCOMMON_API ByteString numbered_download_filename(ByteString const& filename, u64 index);
 
-}
+// https://html.spec.whatwg.org/multipage/links.html#getting-the-suggested-filename
+WEBCOMMON_API ByteString suggested_download_filename(URL::URL const&, HTTP::HeaderList const&, Optional<ByteString> const& proposed_filename, Optional<URL::Origin> const& interface_origin);
 
-namespace Web::HTML {
-
-struct ContentDispositionInfo {
-    bool is_attachment { false };
-    Optional<ByteString> filename;
-};
-
-WEBCOMMON_API ContentDispositionInfo parse_content_disposition(HTTP::HeaderList const&);
-WEBCOMMON_API ByteString suggested_download_filename(URL::URL const&, HTTP::HeaderList const&, Optional<ByteString> const&, Optional<URL::Origin> const&);
+WEBCOMMON_API Optional<u64> response_content_length(HTTP::HeaderList const&);
 
 }

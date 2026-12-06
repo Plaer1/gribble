@@ -13,8 +13,10 @@ pub mod border;
 pub mod border_image;
 pub mod column_rule;
 pub mod fieldset;
+pub mod find_in_page_overlay;
 pub mod form_controls;
 pub mod frameset;
+pub mod gap_decorations;
 pub mod gradient_resolution;
 pub mod inline_box;
 pub mod inspector_overlay;
@@ -71,6 +73,7 @@ pub(crate) fn paint_phase_mask<O: Observer>(
             || style_queries::has_css_borders(style)
             || crate::painting::border_shape::has_border_shape(style)
             || facts.paints_column_rules
+            || facts.paints_gap_decorations
         {
             phases |= PaintPhase::Border.bit();
         }
@@ -94,23 +97,10 @@ pub(crate) fn paint_phase_mask<O: Observer>(
 }
 
 pub(crate) fn paint<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId, phase: PaintPhase) {
-    let style = recorder.source.node_style_if_live(paintable);
     recorder
         .recorder
         .begin_record_origin(paintable, crate::painting::record::trace::paint_phase_name(phase));
-    if style.is_some_and(|style| style.color_scheme_only()) {
-        // `color-scheme: only` is inherited. Suspend the central resolver for this node and its descendants; move and
-        // restore it around every phase so recording cannot leak the exception to siblings.
-        let force_dark = recorder.recorder.suspend_force_dark();
-        paint_box_phase(recorder, paintable, phase);
-        recorder.recorder.restore_force_dark(force_dark);
-    } else if style.is_some_and(|style| style.native_appearance_ignore_image_analysis()) {
-        let previous = recorder.recorder.set_suppress_image_analysis(true);
-        paint_box_phase(recorder, paintable, phase);
-        recorder.recorder.set_suppress_image_analysis(previous);
-    } else {
-        paint_box_phase(recorder, paintable, phase);
-    }
+    paint_box_phase(recorder, paintable, phase);
     recorder.recorder.end_record_origin();
 }
 
@@ -293,6 +283,12 @@ pub(crate) fn paint_base_with<O: Observer>(
         if facts.paints_column_rules {
             let context = recorder.for_descendants_context(paintable);
             recorder.with_context(context, |recorder| column_rule::paint_column_rules(recorder, paintable));
+        }
+        if facts.paints_gap_decorations {
+            let context = recorder.for_descendants_context(paintable);
+            recorder.with_context(context, |recorder| {
+                gap_decorations::paint_gap_decorations(recorder, paintable);
+            });
         }
         recorder.recorder.set_contrast_backdrop(previous);
     }

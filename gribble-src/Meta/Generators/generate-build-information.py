@@ -14,11 +14,11 @@ from pathlib import Path
 
 HELPERS = (
     "AudioServer",
+    "CameraServer",
     "Compositor",
     "ImageDecoder",
     "MediaServer",
     "RequestServer",
-    "UserCSSCompiler",
     "VideoDecoderServer",
     "WebContent",
     "WebRTCClient",

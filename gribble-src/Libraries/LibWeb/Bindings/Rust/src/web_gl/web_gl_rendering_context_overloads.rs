@@ -8,16 +8,17 @@
 //!
 //! The operations of a WebGL 1 context that a WebGL 2 context has more overloads of.
 
-use libjs_rust::api::{Gc, TypedArrayBase};
+use libjs_rust::api::{Gc, TypedArrayBase, TypedArrayKind};
 
-use super::buffer_source::{destination_bytes, list_bytes, source_bytes, write_checked};
+use super::buffer_source::{destination_bytes, source_bytes, write_checked};
 use super::byte_ranges::size_of_zero_filled_texture;
 use super::constants::{
-    GL_ALPHA, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LUMINANCE, GL_LUMINANCE_ALPHA,
+    GL_ALPHA, GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LUMINANCE, GL_LUMINANCE_ALPHA,
     GL_OUT_OF_MEMORY, GL_RGB, GL_RGBA, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT_4_4_4_4, GL_UNSIGNED_SHORT_5_5_5_1,
     GL_UNSIGNED_SHORT_5_6_5,
 };
-use super::state::{RenderingContext, WebGL1};
+use super::proxy::recorder::Proxy;
+use super::state::{RenderingContext, TextureTargets, WebGL1};
 use super::types::Float32List;
 use super::web_gl_uniform_location::WebGLUniformLocation;
 use crate::bindings::conversions::{ArrayBufferView, CppInterface};
@@ -118,6 +119,9 @@ impl RenderingContext<WebGL1> {
         border: i32,
         data: ArrayBufferView,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Image2D) {
+            return Ok(());
+        }
         if !self
             .enabled_compressed_texture_formats
             .borrow()
@@ -162,6 +166,9 @@ impl RenderingContext<WebGL1> {
         format: u32,
         data: ArrayBufferView,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Image2D) {
+            return Ok(());
+        }
         if !self.enabled_compressed_texture_formats.borrow().contains(&format) {
             self.set_error(GL_INVALID_ENUM);
             return Ok(());
@@ -227,6 +234,12 @@ impl RenderingContext<WebGL1> {
         r#type: u32,
         pixels: Option<ArrayBufferView>,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Image2D) {
+            return Ok(());
+        }
+        if !self.validate_texture_upload_type(r#type, pixels) {
+            return Ok(());
+        }
         if let Some(pixels) = pixels {
             let Ok(texture_data) = self.texture_data_for_2d_upload(pixels, 0, width, height, format, r#type) else {
                 self.set_error(GL_INVALID_OPERATION);
@@ -250,6 +263,24 @@ impl RenderingContext<WebGL1> {
                     );
                 });
             }
+            return Ok(());
+        }
+
+        // https://registry.khronos.org/webgl/specs/latest/1.0/#TEXIMAGE2D
+        // If pixels is null, a buffer of sufficient size initialized to 0 is passed.
+        if r#type == GL_FLOAT {
+            self.proxy.tex_image2d_robust_angle(
+                target,
+                level,
+                internalformat,
+                width,
+                height,
+                border,
+                format,
+                r#type,
+                0,
+                None,
+            );
             return Ok(());
         }
 
@@ -302,6 +333,9 @@ impl RenderingContext<WebGL1> {
         r#type: u32,
         source: TexImageSource,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to_upload(target, TextureTargets::Image2D, &source)? {
+            return Ok(());
+        }
         let Some((frame, upload)) = self.read_texture_image_source(&source, format, r#type)? else {
             return Ok(());
         };
@@ -323,10 +357,16 @@ impl RenderingContext<WebGL1> {
         r#type: u32,
         pixels: Option<ArrayBufferView>,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Image2D) {
+            return Ok(());
+        }
         let Some(pixels) = pixels else {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
         };
+        if !self.validate_texture_upload_type(r#type, Some(pixels)) {
+            return Ok(());
+        }
         let Ok(texture_data) = self.texture_data_for_2d_upload(pixels, 0, width, height, format, r#type) else {
             self.set_error(GL_INVALID_OPERATION);
             return Ok(());
@@ -352,6 +392,32 @@ impl RenderingContext<WebGL1> {
         Ok(())
     }
 
+    fn validate_texture_upload_type(&self, r#type: u32, pixels: Option<ArrayBufferView>) -> bool {
+        if r#type != GL_FLOAT {
+            return true;
+        }
+
+        // https://registry.khronos.org/webgl/extensions/OES_texture_float/
+        // When this extension is enabled:
+        // The texImage2D and texSubImage2D entry points taking ArrayBufferView are extended to accept Float32Array
+        // with the pixel type FLOAT.
+        if !self.extension_enabled("OES_texture_float") {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+
+        // https://registry.khronos.org/webgl/specs/latest/1.0/#TEXIMAGE2D
+        // If pixels is non-null, the type of pixels must match the type of the data to be read.
+        // If the types do not match, an INVALID_OPERATION error is generated.
+        if pixels.is_some_and(|pixels| {
+            !matches!(pixels, ArrayBufferView::TypedArray(array) if array.kind() == TypedArrayKind::Float32Array)
+        }) {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn tex_sub_image2d_with_source(
         &self,
         _: &mut CallContext,
@@ -363,6 +429,9 @@ impl RenderingContext<WebGL1> {
         r#type: u32,
         source: TexImageSource,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to_upload(target, TextureTargets::Image2D, &source)? {
+            return Ok(());
+        }
         let Some((frame, upload)) = self.read_texture_image_source(&source, format, r#type)? else {
             return Ok(());
         };
@@ -377,18 +446,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Float32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform1fv(location_handle, values.gl_count(), values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 1, Proxy::uniform1fv);
         Ok(())
     }
 
@@ -398,21 +456,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Float32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(2) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform2fv(location_handle, count, values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 2, Proxy::uniform2fv);
         Ok(())
     }
 
@@ -422,21 +466,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Float32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(3) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform3fv(location_handle, count, values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 3, Proxy::uniform3fv);
         Ok(())
     }
 
@@ -446,21 +476,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Float32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(4) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform4fv(location_handle, count, values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 4, Proxy::uniform4fv);
         Ok(())
     }
 
@@ -470,18 +486,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Int32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform1iv(location_handle, values.gl_count(), values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 1, Proxy::uniform1iv);
         Ok(())
     }
 
@@ -491,21 +496,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Int32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(2) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform2iv(location_handle, count, values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 2, Proxy::uniform2iv);
         Ok(())
     }
 
@@ -515,21 +506,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Int32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(3) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform3iv(location_handle, count, values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 3, Proxy::uniform3iv);
         Ok(())
     }
 
@@ -539,21 +516,7 @@ impl RenderingContext<WebGL1> {
         location: Option<Ref<WebGLUniformLocation>>,
         v: Int32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(4) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform4iv(location_handle, count, values.as_bytes());
+        self.set_uniform_values(location, &v, 0, 0, 4, Proxy::uniform4iv);
         Ok(())
     }
 
@@ -564,23 +527,9 @@ impl RenderingContext<WebGL1> {
         transpose: bool,
         value: Float32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        const MATRIX_SIZE: usize = 2 * 2;
-        let Ok(values) = list_bytes(&value, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(MATRIX_SIZE) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform_matrix2fv(location_handle, count, transpose, values.as_bytes());
+        self.set_uniform_values(location, &value, 0, 0, 2 * 2, |proxy, location, count, values| {
+            proxy.uniform_matrix2fv(location, count, transpose, values);
+        });
         Ok(())
     }
 
@@ -591,23 +540,9 @@ impl RenderingContext<WebGL1> {
         transpose: bool,
         value: Float32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        const MATRIX_SIZE: usize = 3 * 3;
-        let Ok(values) = list_bytes(&value, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(MATRIX_SIZE) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform_matrix3fv(location_handle, count, transpose, values.as_bytes());
+        self.set_uniform_values(location, &value, 0, 0, 3 * 3, |proxy, location, count, values| {
+            proxy.uniform_matrix3fv(location, count, transpose, values);
+        });
         Ok(())
     }
 
@@ -618,23 +553,9 @@ impl RenderingContext<WebGL1> {
         transpose: bool,
         value: Float32List,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        const MATRIX_SIZE: usize = 4 * 4;
-        let Ok(values) = list_bytes(&value, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(MATRIX_SIZE) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform_matrix4fv(location_handle, count, transpose, values.as_bytes());
+        self.set_uniform_values(location, &value, 0, 0, 4 * 4, |proxy, location, count, values| {
+            proxy.uniform_matrix4fv(location, count, transpose, values);
+        });
         Ok(())
     }
 }

@@ -22,7 +22,6 @@ use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
 /// The JS collection of an object in each wrapper world that asked for it, as the entries of a collection hold the
 /// wrappers of one world. Nothing keeps a collection alive here, so the next use creates it again if it is collected.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct WorldEntries<T: 'static> {
     #[gc(untraced)]
     entries: RefCell<Vec<(WrapperWorld, GcWeak<T>)>>,
@@ -85,8 +84,8 @@ pub(crate) trait Setlike: Interface {
     /// The size of the set entries, without creating them and the wrappers they hold.
     fn set_entries_size(&self) -> usize;
 
-    /// Whether the set entries contain the value, which the bindings checked against the value type, without creating
-    /// them and the wrappers they hold.
+    /// Whether the set entries contain the value, which the bindings converted to the value type, without creating them
+    /// and the wrappers they hold.
     fn set_entries_contain(&self, value: Value) -> bool;
 }
 
@@ -100,8 +99,9 @@ pub(crate) trait WritableSetlike: Setlike {
 
 /// What the generated bindings of an interface with a setlike declaration define.
 pub(crate) trait SetlikeDeclaration: Setlike {
-    /// Throws unless the JS value converts to the value type of the declaration.
-    fn check_value(vm: &Vm, value: Value) -> ThrowCompletionOr<()>;
+    /// The JS value of the JS value converted to the value type of the declaration: the string that it converts to, for
+    /// a string type, or else the value itself.
+    fn convert_value(vm: &Vm, value: Value) -> ThrowCompletionOr<Value>;
 }
 
 /// Defines the properties that every setlike declaration has, https://webidl.spec.whatwg.org/#es-setlike
@@ -212,8 +212,7 @@ pub(crate) fn set_has<T: SetlikeDeclaration>(vm: &Vm) -> ThrowCompletionOr<Value
     // 3. Let valueType be the value type specified in the setlike declaration.
     // 4. Let valueArg be the first argument passed to this function, or undefined if not supplied.
     // 5. Let value be valueArg converted to an IDL value of type valueType.
-    let value = vm.argument(0);
-    T::check_value(vm, value)?;
+    let value = T::convert_value(vm, vm.argument(0))?;
 
     // 7. If set contains value, then return true, otherwise return false.
     // OPTIMIZATION: The implementation looks for the value without creating the set entries.
@@ -228,8 +227,7 @@ pub(crate) fn set_add<T: SetlikeDeclaration + WritableSetlike>(vm: &Vm) -> Throw
     // 3. Let valueType be the value type specified in the setlike declaration.
     // 4. Let valueArg be the first argument passed to this function, or undefined if not supplied.
     // 5. Let value be valueArg converted to an IDL value of type valueType.
-    let value = vm.argument(0);
-    T::check_value(vm, value)?;
+    let value = T::convert_value(vm, vm.argument(0))?;
 
     // 7. If set does not contain value, then append value to set.
     implementation.set_add(&cx, value);
@@ -246,8 +244,7 @@ pub(crate) fn set_delete<T: SetlikeDeclaration + WritableSetlike>(vm: &Vm) -> Th
     // 3. Let valueType be the value type specified in the setlike declaration.
     // 4. Let valueArg be the first argument passed to this function, or undefined if not supplied.
     // 5. Let value be valueArg converted to an IDL value of type valueType.
-    let value = vm.argument(0);
-    T::check_value(vm, value)?;
+    let value = T::convert_value(vm, vm.argument(0))?;
 
     // 7. Let retVal be true if set contains value, or else false.
     // 8. Remove value from set.

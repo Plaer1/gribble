@@ -17,7 +17,9 @@ class QFont;
 class QPainter;
 class QPointF;
 class QPalette;
+class QRect;
 class QRectF;
+class QStyleOptionMenuItem;
 class QWidget;
 
 namespace Ladybird::ChromeStyle {
@@ -41,10 +43,6 @@ enum class LoadingPhase : u8 {
 };
 
 bool is_dark(QPalette const&);
-int density_metric(int regular, int compact);
-int font_size_metric(int default_pixel_size);
-bool compact_density();
-bool compact_tab_titles_enabled();
 
 // A QGraphicsDropShadowEffect spreads its blur far less than a CSS shadow with the same blur radius does. Measured against
 // the design, a blur radius 2.5 times the CSS one matches its shadows.
@@ -81,7 +79,7 @@ QColor chrome_accent();
 QColor chrome_muted_text(QPalette const&);
 // The amber dot that tells of waiting crash reports.
 QColor crash_reports_dot_color(QPalette const&);
-QFont chrome_title_font(QFont);
+QFont chrome_title_font();
 
 QString style_sheet_color(QColor const&);
 
@@ -96,6 +94,8 @@ QColor opaque_panel_edge();
 bool shows_opaque_pixels_only(QWidget const&);
 
 QString menu_zoom_row_style_sheet();
+// Where the application style draws a menu item's text: its label from the left, and its shortcut at the right.
+QRect menu_item_text_rect(QStyleOptionMenuItem const&);
 QString toolbar_container_style_sheet(QPalette const&);
 QString menu_bar_style_sheet(QPalette const&);
 QString location_edit_style_sheet(QPalette const&);
@@ -114,9 +114,9 @@ QString autocomplete_popup_style_sheet(QPalette const&);
 QString downloads_popover_style_sheet(QPalette const&);
 QString message_popover_style_sheet(QPalette const&);
 QString site_settings_popover_style_sheet(QPalette const&);
-QString open_clank_scrollbar_style_sheet();
 QString feedback_popover_style_sheet(QPalette const&);
 QString permission_prompt_style_sheet(QPalette const&);
+QString passkey_prompt_style_sheet(QPalette const&);
 QString all_tabs_popover_style_sheet(QPalette const&);
 QString bookmark_popover_style_sheet(QPalette const&);
 QString zoom_popover_style_sheet(QPalette const&);
@@ -150,6 +150,8 @@ void paint_tab_badge_frame(QPainter&, QWidget const&);
 void paint_focus_ring(QPainter&, QRectF const&, qreal radius);
 
 void paint_loading_ring(QPainter&, QPalette const&, QPointF center, LoadingRingSize, LoadingPhase = LoadingPhase::Receiving);
+// A dashed ring where a favicon's loading ring would be, for a tab that isn't loaded, such as one that was unloaded.
+void paint_unloaded_ring(QPainter&, QPalette const&, QPointF center);
 // The loading ring's track, with an arc for the progress made, from 0 to 1, clockwise from twelve o'clock.
 void paint_progress_ring(QPainter&, QPalette const&, QPointF center, double progress);
 

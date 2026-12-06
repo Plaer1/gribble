@@ -10,7 +10,7 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/HTMLHeadElement.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
@@ -64,7 +64,7 @@ TEST_CASE(each_favicon_is_decoded_once)
     size_t expected_decode_count = 0;
 
     for (auto const& source : { "data:image/png,first"_utf16, "data:image/png,second"_utf16 }) {
-        auto element = MUST(document->create_element("link"_utf16, Web::Bindings::ElementCreationOptions {}));
+        auto element = MUST(document->create_element("link"_utf16, Web::DOM::Document::ElementCreationOptions {}));
         auto& link = static_cast<Web::HTML::HTMLLinkElement&>(*element);
         link.set_rel("icon"_utf16);
         link.set_href(source);

@@ -1,96 +1,14 @@
 <!doctype html>
-<!--
-Copyright (c) 2026-present, the Ladybird developers.
-SPDX-License-Identifier: BSD-2-Clause
--->
 <html lang="en">
     <head>
         <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta name="color-scheme" content="light dark" />
         <title>New Tab</title>
         <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
-        <link rel="stylesheet" href="resource://ladybird/about-pages/newtab/newtab.css" />
-        <script type="module" src="resource://ladybird/about-pages/newtab/newtab.js"></script>
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
+        <style>
+            html {
+                color-scheme: light dark;
+            }
+        </style>
     </head>
-    <body>
-        <main>
-            <header class="page-heading">
-                <div>
-                    <p class="eyebrow">Gribble</p>
-                    <h1>New tab</h1>
-                </div>
-                <button id="reset-dashboard" type="button">Restore defaults</button>
-            </header>
-
-            <form id="dashboard-search" class="dashboard-search" hidden>
-                <label for="dashboard-search-query">Search the web</label>
-                <div class="dashboard-search-row">
-                    <input id="dashboard-search-query" type="search" autocomplete="off" maxlength="4096" />
-                    <button type="submit">Search</button>
-                </div>
-                <p id="dashboard-search-status" class="status" role="status" aria-live="polite"></p>
-                <div id="dashboard-local-search-results" class="dashboard-local-search-results" role="list" aria-label="Local search results" hidden></div>
-            </form>
-
-            <section class="favorites-section" aria-labelledby="favorites-title">
-                <div class="favorites-band">
-                    <h2 id="favorites-title" class="visually-hidden">Favorites</h2>
-                    <p id="favorites-summary" class="visually-hidden" aria-live="polite"></p>
-                    <nav id="favorites-strip" class="favorites-strip favorites-strip-compact" aria-label="Favorite sites"></nav>
-                    <button id="favorite-quick-add" class="favorite-quick-add" type="button" aria-label="Add favorite" title="Add favorite">+</button>
-                    <details id="favorites-customize" class="favorites-customize">
-                        <summary aria-label="More favorites options" title="More favorites options">More</summary>
-                        <div class="favorites-customize-panel">
-                    <label for="favorites-source">Show</label>
-                    <select id="favorites-source">
-                        <option value="favorites">My favorites</option>
-                        <option value="bookmarks">Bookmarks</option>
-                    </select>
-                    <div id="independent-favorites-editor">
-                        <form id="favorite-editor-form">
-                            <label for="favorite-title">Name</label><input id="favorite-title" maxlength="256" required />
-                            <label for="favorite-url">Address</label><input id="favorite-url" type="url" maxlength="4096" placeholder="https://example.com" required />
-                            <div class="favorite-editor-actions">
-                                <button id="favorite-save" type="submit">Add favorite</button>
-                                <button id="favorite-cancel" type="button" hidden>Cancel edit</button>
-                            </div>
-                        </form>
-                        <ol id="favorite-manage-list" aria-label="Manage favorites"></ol>
-                        <p class="muted">These favorites are stored with this dashboard and do not change your bookmarks.</p>
-                    </div>
-                    <div id="bookmark-favorites-controls" hidden>
-                        <label class="folder-picker">
-                            <span>Folder</span>
-                            <select id="favorites-folder" aria-label="Bookmarks folder"></select>
-                        </label>
-                        <div id="favorite-folder-actions" class="favorite-folder-actions">
-                            <button id="open-favorites-folder-stack" type="button">Open folder as stack</button>
-                            <button id="open-favorites-folder-background" type="button">Open in background</button>
-                            <p id="favorite-folder-action-status" class="status" role="status" aria-live="polite"></p>
-                        </div>
-                    </div>
-                        </div>
-                    </details>
-                </div>
-            </section>
-
-            <section class="layout-tools" aria-label="Dashboard customization">
-                <details id="dashboard-customize" class="dashboard-customize">
-                    <summary><span>Customize dashboard</span><small>Widgets and appearance</small></summary>
-                    <div class="dashboard-customize-content">
-                        <p class="muted">Use each widget’s grip to drag it. Its More menu includes keyboard ordering, width, and visibility controls.</p>
-                        <details class="widget-visibility-settings">
-                            <summary>Choose visible widgets</summary>
-                            <div id="widget-visibility" class="widget-visibility"></div>
-                        </details>
-                        <p class="dashboard-background-link">Set the New Tab background color and pattern in <a href="about:settings#appearance">Appearance settings</a>.</p>
-                    </div>
-                </details>
-                <p id="dashboard-status" class="status" role="status" aria-live="polite"></p>
-            </section>
-
-            <section id="widget-grid" class="widget-grid" aria-label="Dashboard widgets"></section>
-        </main>
-    </body>
 </html>

@@ -70,7 +70,7 @@ JS_DEFINE_NATIVE_FUNCTION(ConsoleGlobalEnvironmentExtensions::$0_getter)
     if (!inspected_node)
         return JS::js_undefined();
 
-    return Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { const_cast<Web::DOM::Node&>(*inspected_node) });
+    return &Web::Bindings::wrap(realm, const_cast<Web::DOM::Node&>(*inspected_node));
 }
 
 JS_DEFINE_NATIVE_FUNCTION(ConsoleGlobalEnvironmentExtensions::$__getter)
@@ -92,20 +92,20 @@ JS_DEFINE_NATIVE_FUNCTION(ConsoleGlobalEnvironmentExtensions::$_function)
         if (!node)
             return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "Node");
 
-        auto element = TRY(Web::WebIDL::throw_dom_exception_if_needed(vm, realm, [&]() {
+        auto element = TRY(Web::WebIDL::throw_dom_exception_if_needed(realm, [&]() {
             return node->query_selector(selector);
         }));
         if (!element)
             return JS::js_null();
-        return Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, element);
+        return &Web::Bindings::wrap(realm, *element);
     }
 
-    auto element = TRY(Web::WebIDL::throw_dom_exception_if_needed(vm, realm, [&]() {
+    auto element = TRY(Web::WebIDL::throw_dom_exception_if_needed(realm, [&]() {
         return window.associated_document().query_selector(selector);
     }));
     if (!element)
         return JS::js_null();
-    return Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, element);
+    return &Web::Bindings::wrap(realm, *element);
 }
 
 JS_DEFINE_NATIVE_FUNCTION(ConsoleGlobalEnvironmentExtensions::$$_function)
@@ -125,7 +125,7 @@ JS_DEFINE_NATIVE_FUNCTION(ConsoleGlobalEnvironmentExtensions::$$_function)
         element = node;
     }
 
-    auto node_list = TRY(Web::WebIDL::throw_dom_exception_if_needed(vm, realm, [&]() {
+    auto node_list = TRY(Web::WebIDL::throw_dom_exception_if_needed(realm, [&]() {
         return element->query_selector_all(selector);
     }));
 
@@ -133,7 +133,7 @@ JS_DEFINE_NATIVE_FUNCTION(ConsoleGlobalEnvironmentExtensions::$$_function)
     for (auto i = 0u; i < node_list->length(); ++i) {
         auto* node = node_list->item(i);
         VERIFY(node);
-        auto wrapped_node = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { const_cast<Web::DOM::Node&>(*node) });
+        auto wrapped_node = &Web::Bindings::wrap(realm, const_cast<Web::DOM::Node&>(*node));
         TRY(array->create_data_property_or_throw(i, wrapped_node));
     }
 

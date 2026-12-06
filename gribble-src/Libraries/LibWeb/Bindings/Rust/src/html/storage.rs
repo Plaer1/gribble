@@ -17,6 +17,7 @@ use liburl_rust::url::ExcludeFragment;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
+use crate::bindings::event_target::current_high_resolution_time;
 use crate::bindings::global_object::{CppWindow, active_windows, relevant_global_object, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
@@ -58,7 +59,6 @@ unsafe impl Trace for StorageType {
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Storage {
     realm: Gc<Realm>,
     storage_type: StorageType,
@@ -73,7 +73,6 @@ impl Wrappable for Storage {
 
 /// The key, values and URL of a change to a storage area, which the storage events for it carry.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct StorageChange {
     key: Option<Utf16String>,
     old_value: Option<Utf16String>,
@@ -194,8 +193,12 @@ pub(crate) fn dispatch_storage_events(
                     url: change.url.clone(),
                     storage_area: Some(remote_storage),
                 };
-                let event =
-                    StorageEvent::create(vm, remote_storage.realm, &Utf16String::from_utf8("storage"), event_init);
+                let event = StorageEvent::create(
+                    vm,
+                    current_high_resolution_time(remote_storage.realm),
+                    &Utf16String::from_utf8("storage"),
+                    event_init,
+                );
                 remote_storage.window().as_event_target().dispatch_event(event.event());
             },
         );

@@ -23,7 +23,6 @@
 #include <LibGfx/Rect.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Forward.h>
-#include <LibWebCommon/Interaction/MouseConfiguration.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/AccessibilityTreeManager.h>
 #include <LibWebView/BrowsingSession.h>
@@ -45,17 +44,12 @@
 #ifdef AK_OS_MACOS
 #    define LADYBIRD_QT_USE_IOSURFACE_LAYER 1
 #elif defined(USE_DIRECTX)
-#    define LADYBIRD_QT_USE_D3D_RHI_WIDGET 1
-#    define LADYBIRD_QT_USE_RHI_WIDGET 1
+#    define LADYBIRD_QT_USE_WIN32_PAGE_WINDOW 1
 #elif defined(USE_VULKAN_DMABUF_IMAGES)
 #    define LADYBIRD_QT_USE_VULKAN_WINDOW 1
 #endif
 
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-#    include <QRhiWidget>
-#else
-#    include <QWidget>
-#endif
+#include <QWidget>
 
 #if !defined(Q_OS_WIN)
 #    include <QAccessible>
@@ -74,36 +68,22 @@ class QShortcut;
 class QSinglePointEvent;
 class QCursor;
 
-#ifdef LADYBIRD_QT_USE_D3D_RHI_WIDGET
-struct ID3D11Texture2D;
-
-namespace Gfx {
-
-struct WindowsD3DHandle;
-
-}
-#endif
-
 namespace Ladybird {
 
 class WaylandPageSurface;
+enum class LayerUpdateStage : u8;
 
 }
 
 namespace Ladybird {
 
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-using WebContentViewBase = QRhiWidget;
-#else
 using WebContentViewBase = QWidget;
-#endif
 
 class CrashOverlayUrlLabel;
 class CrashReportReviewWidget;
 class PageOverlay;
 class ScreenshotViewer;
 class SelectDropdown;
-class RadialMenuController;
 
 struct WebCompatReportCapture {
     WebView::WebCompatReport::Page page;
@@ -115,14 +95,9 @@ struct WebContentViewInitialState {
     WebView::IsPrivate is_private { WebView::IsPrivate::No };
     double maximum_frames_per_second { 60.0 };
     Optional<u64> display_id;
-    bool screen_shows_high_dynamic_range { false };
+    Optional<float> high_dynamic_range_headroom;
     Optional<u64> owner_view_id;
     bool is_tab { true };
-    Optional<WebView::LogicalTabIdentity> logical_tab_identity;
-    Optional<WebView::SessionWindowId> logical_window_id;
-    bool requires_logical_tab_identity_binding { false };
-    WebView::TabRestoreDisposition tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
-    String restore_failure_message;
 };
 
 class WebContentView final
@@ -150,9 +125,7 @@ public:
     bool show_image_over_page(QImage const&, QPoint position);
     void hide_image_over_page();
 
-#if !defined(LADYBIRD_QT_USE_RHI_WIDGET)
     virtual void paintEvent(QPaintEvent*) override;
-#endif
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void leaveEvent(QEvent* event) override;
     virtual void mouseMoveEvent(QMouseEvent*) override;
@@ -173,14 +146,6 @@ public:
     virtual void focusInEvent(QFocusEvent*) override;
     virtual void focusOutEvent(QFocusEvent*) override;
     void update_page_focus();
-
-    // A Tab binds these to its exact active view/window. The link URL is from the original context-menu request.
-    Function<bool()> on_can_open_radial_menu;
-    Function<void()> on_radial_hold_claim;
-    Function<bool(Web::Interaction::RadialMenuEntry const&, Optional<URL::URL>)> on_radial_shortcut;
-    void reconfigure_mouse_interactions();
-    void cancel_radial_menu();
-    void show_conventional_context_menu(Menu&, Gfx::IntPoint);
     virtual bool event(QEvent*) override;
 
     void set_viewport_rect(Gfx::IntRect);
@@ -207,11 +172,10 @@ public:
     void select_web_compat_report_screenshot(Function<void(QImage)> on_selected, Function<void()> on_close = {});
     void start_compositor_layer_picker(CompositorLayerPicker);
     void stop_compositor_layer_picker();
-    // A preview of a page that the Compositor shows itself comes from it, so it can lag a frame behind the page.
-    Optional<QPixmap> tab_preview_pixmap(QSize const& maximum_size);
 
     Function<void(WebCompatReportCapture)> on_request_web_compat_report_review;
     Function<void(Function<void(QImage)> on_selected)> on_request_web_compat_report_screenshot;
+    Function<void()> on_close_web_compat_report_tab;
 
     enum class PaletteMode {
         Default,
@@ -233,28 +197,19 @@ public:
     void set_follows_mouse_while_inactive(bool follows) { m_follows_mouse_while_inactive = follows; }
 
 signals:
-    void ready_to_paint();
     void crash_overlay_changed();
     void image_overlay_unavailable();
-    void tab_preview_changed();
     void urls_dropped(QList<QUrl> const&);
 
 private:
     // ^RemoteView
-    virtual bool try_show_radial_context_menu(Menu&, WebView::ContextMenuRequest const&) override;
-    virtual void show_context_menu(Menu&, Gfx::IntPoint widget_position) override;
+    virtual void did_request_context_menu(WebView::ContextMenuRequest const&) override;
     virtual Optional<ScreenRects> screen_rects() const override;
     virtual void update_zoom() override;
+    virtual void did_open_view() override;
     virtual void did_accept_presented_backing_store(i32, Gfx::IntRect) override;
 
     Web::DevicePixelSize viewport_size() const;
-
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-    // ^QRhiWidget
-    virtual void initialize(QRhiCommandBuffer*) override;
-    virtual void render(QRhiCommandBuffer*) override;
-    virtual void releaseResources() override;
-#endif
 
     struct Paintable {
         Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
@@ -274,14 +229,10 @@ private:
     // What the view shows, which the Compositor takes where the view does not hold the frame itself.
     void take_visible_snapshot(Function<void(QImage)>);
     bool holds_displayed_frame() const;
-    void refresh_tab_preview(QSize const& maximum_size);
 
     void update_viewport_size();
     void update_cursor(Gfx::Cursor cursor);
     void schedule_repaint();
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-    void schedule_frame_damage_repaint();
-#endif
     Web::DevicePixelPoint node_picker_position_for(QSinglePointEvent const&) const;
 
     // The platform may report a phase of a wheel event's gesture that Qt does not pass on.
@@ -302,8 +253,6 @@ private:
     void start_web_compat_report();
     ScreenshotSelectionOverlay& select_screenshot(QImage const& frame, ScreenshotSelectionOverlay::Purpose, Function<void()> on_close = {});
     void start_screenshot();
-    void start_element_screenshot_capture();
-    void cancel_element_screenshot_capture();
     QPointer<QWidget> show_transient_overlay(QWidget&);
     void close_transient_overlay(QWidget&, QPointer<QWidget> const& focus_to_restore);
 
@@ -327,6 +276,8 @@ private:
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     void deregister_accessibility_interfaces();
     QHash<i64, AccessibilityInterface*> m_accessibility_elements;
+    i64 m_caret_node_id { -1 };
+    int m_caret_offset { -1 };
     friend class WebContentViewAccessible;
 #endif
 
@@ -345,10 +296,6 @@ private:
 #endif
 
     bool m_follows_mouse_while_inactive { false };
-    QPixmap m_tab_preview;
-    QSize m_tab_preview_maximum_size;
-    bool m_tab_preview_is_stale { true };
-    bool m_tab_preview_request_in_flight { false };
 
     Optional<ByteString> m_tooltip_text;
     QTimer m_tooltip_hover_timer;
@@ -361,8 +308,8 @@ private:
     int m_click_count { 0 };
 
     QPointer<SelectDropdown> m_select_dropdown;
+    u64 m_select_dropdown_crash_count { 0 };
     QPointer<QMenu> m_context_menu;
-    OwnPtr<RadialMenuController> m_radial_menu_controller;
 
     PageOverlay* m_crash_overlay { nullptr };
     CrashOverlayUrlLabel* m_crash_overlay_url { nullptr };
@@ -384,9 +331,6 @@ private:
     };
     Vector<FloatingSurface> m_floating_surfaces;
     bool m_suggestions_over_page { false };
-    u64 m_element_screenshot_capture_generation { 0 };
-    u64 m_next_element_screenshot_capture_generation { 0 };
-    bool m_element_screenshot_capture_active { false };
     PageOverlay* m_web_compat_report_overlay { nullptr };
 
     bool handle_native_gesture_event(QNativeGestureEvent const&);
@@ -400,6 +344,11 @@ private:
     NativeGestureState m_native_gesture_state { NativeGestureState::None };
 
 #ifdef AK_OS_MACOS
+    void track_scroll_gesture_as_swipe(Web::MouseEvent const&, u64 appkit_gesture);
+    void show_swipe_indicator(bool swipes_back, qreal progress);
+    void confirm_swipe_indicator();
+    void hide_swipe_indicator(bool swipes_back);
+
     NativeTextEditingBindings m_native_text_editing_bindings;
 
     // The end of a flick's fingers, held back while the momentum AppKit said would follow it has yet to begin.
@@ -429,6 +378,13 @@ private:
 
     void* m_iosurface_layer { nullptr };
     void* m_page_dim_layer { nullptr };
+    void* m_swipe_indicator_layer { nullptr };
+    enum class SwipeIndicatorState : u8 {
+        Hidden,
+        Shown,
+        Activated,
+    };
+    SwipeIndicatorState m_swipe_indicator_state { SwipeIndicatorState::Hidden };
 
     // The Compositor commits the page's frames into a remote layer, which this layer shows by the ID of its context.
     static bool can_host_remote_layers();
@@ -445,37 +401,25 @@ private:
     bool m_asked_for_remote_layer { false };
 #endif
 
-#ifdef LADYBIRD_QT_USE_RHI_WIDGET
-    bool m_force_full_repaint { true };
-    bool m_has_pending_frame_damage { false };
-    Gfx::IntRect m_pending_frame_damage;
-#endif
-
-#ifdef LADYBIRD_QT_USE_D3D_RHI_WIDGET
-    // The front and back backing stores alternate every frame, so imported textures are cached
-    // per shared image buffer to avoid re-opening the shared handle on every present. Entries
-    // with a null qrhi_texture record failed imports so they are not retried every frame.
-    struct ImportedD3DTexture {
-        Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
-        int handle_value { -1 };
-        ID3D11Texture2D* d3d11_texture { nullptr };
-        QRhiTexture* qrhi_texture { nullptr };
-    };
-
-    QRhiTexture* imported_d3d_texture_for(Gfx::SharedImageBuffer const&, Gfx::WindowsD3DHandle const&);
-    void release_imported_d3d_textures();
-
-    Vector<ImportedD3DTexture> m_imported_d3d_textures;
-
+#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
     virtual void remote_layer_changed(Compositing::RemoteLayerHostHandle) override;
     virtual void childEvent(QChildEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
     bool has_visible_child_over_page() const;
     void update_whether_view_hosts_remote_layer();
-    void native_window_changed();
+    void update_remote_layer_window_position();
+    void place_remote_layer_window(LayerUpdateStage);
     bool m_hosts_remote_layer { false };
-    bool m_vertical_tabs_overlay_page { false };
-    bool m_bookmarks_bar_overlays_page { false };
+    void* m_remote_layer_window { nullptr };
+    WId m_remote_layer_window_parent { 0 };
+    Optional<QPoint> m_remote_layer_window_position;
+
+    // The pixels of the frame on screen, read back from GPU memory once for each frame that Qt paints itself.
+    struct FrameReadFromGpu {
+        Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
+        RefPtr<Gfx::Bitmap const> bitmap;
+    };
+    mutable FrameReadFromGpu m_frame_read_from_gpu;
 #endif
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW

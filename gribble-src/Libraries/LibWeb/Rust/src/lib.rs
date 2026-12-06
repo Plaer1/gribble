@@ -16,9 +16,11 @@ mod rust_panic;
 
 pub(crate) mod cow_column;
 pub(crate) mod cow_map;
-mod encoding_detection;
+pub mod encoding_detection;
 pub(crate) mod fork;
 pub(crate) mod fork_vec;
+#[cfg(test)]
+mod gc_test_stubs;
 #[cfg(test)]
 mod gfx_test_stubs;
 pub(crate) mod heap_size;
@@ -28,7 +30,10 @@ pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
 pub(crate) mod css;
+pub mod dom;
+pub(crate) mod html;
 pub(crate) mod layout;
+pub(crate) mod mathml;
 pub(crate) mod paint_stage;
 pub(crate) mod painting;
 pub(crate) mod render_state;
@@ -55,7 +60,13 @@ pub fn css_property_names() -> impl Iterator<Item = &'static str> {
 }
 pub use css::serialize::TextSink;
 pub use css::typed_om;
-pub use svg::gfx_path_from_path_data;
+pub use painting::svg_filter::build_canvas_filter;
+pub use svg::{
+    TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,
+    gfx_path_from_path_data, parse_svg_integer, parse_svg_number, parse_svg_number_optional_number,
+    parse_svg_number_percentage, parse_svg_points, parse_svg_preserve_aspect_ratio, parse_svg_table_values,
+    parse_svg_transform,
+};
 
 /// The red, green, blue and alpha of a CSS <color> in ASCII that needs nothing to be resolved against, or None for any
 /// other value, as the color cache of the 2D canvas contexts parses it.
@@ -88,7 +99,7 @@ unsafe fn bytes_from_raw<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
             return Some(&[]);
         }
         if bytes.is_null() {
-            eprintln!("bytes_from_raw: null pointer with non-zero length {len}");
+            ak::warnln!("bytes_from_raw: null pointer with non-zero length {len}");
             return None;
         }
         Some(ak::slice_from_raw_parts(bytes, len))

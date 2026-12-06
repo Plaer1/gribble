@@ -2,7 +2,6 @@ set(SOURCES
     CacheSizes.cpp
     NetworkError.h
     NetworkUsage.cpp
-    ResponseBodyFilterBuffer.cpp
     Request.cpp
     RequestClient.cpp
     RequestControlClient.cpp
@@ -10,6 +9,10 @@ set(SOURCES
     RequestTimingInfo.cpp
     WebSocket.cpp
 )
+
+if (WIN32)
+    list(APPEND SOURCES ReadStreamWindows.cpp)
+endif()
 
 set(GENERATED_SOURCES
     ../../Services/RequestServer/RequestClientEndpoint.h

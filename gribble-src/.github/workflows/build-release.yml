@@ -1,0 +1,414 @@
+name: Build Release
+
+run-name: Build Release ${{ inputs.version }} from ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build, such as 2026.46.0'
+        required: true
+        type: string
+      ref:
+        description: 'Branch, tag or full commit hash to build'
+        required: true
+        default: 'master'
+        type: string
+  workflow_call:
+
+jobs:
+  Source:
+    if: github.repository == 'LadybirdBrowser/ladybird'
+    name: Source
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Package
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          name="ladybird${RELEASE_VERSION:+-${RELEASE_VERSION}}"
+          git archive --prefix= --add-virtual-file="${name}/REVISION:$(git rev-parse HEAD)" --prefix="${name}/" \
+            --output="${name}-source.tar" HEAD
+          xz -9 -T0 "${name}-source.tar"
+
+      - name: Attest
+        if: ${{ inputs.version != '' }}
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: '*-source.tar.xz'
+
+      - name: Upload
+        id: upload
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: '*-source.tar.xz'
+          archive: false
+          if-no-files-found: error
+
+  Build:
+    if: github.repository == 'LadybirdBrowser/ladybird'
+    name: ${{ matrix.system }}, ${{ matrix.arch }}, Distribution, Clang
+    needs: Source
+    runs-on: ${{ fromJSON(matrix.runner_labels) }}
+    container: ${{ fromJSON(matrix.container) }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: 'macOS'
+            os_name: 'macOS'
+            arch: 'arm64'
+            runner_labels: '["blacksmith-12vcpu-macos-26"]'
+            container: 'null'
+            archives: true
+
+          - system: 'Ubuntu 24.04'
+            os_name: 'Linux'
+            arch: 'x86_64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404"]'
+            container: &noble_container '{"image":"docker.io/library/ubuntu:24.04","options":"--ulimit core=1"}'
+            packages: 'DEB'
+            appimage: true
+
+          - system: 'Ubuntu 24.04'
+            os_name: 'Linux'
+            arch: 'arm64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404-arm"]'
+            container: *noble_container
+            packages: 'DEB'
+            appimage: true
+
+          - system: 'Ubuntu 26.04'
+            os_name: 'Linux'
+            arch: 'x86_64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404"]'
+            container: &ci_container '{"image":"ghcr.io/ladybirdbrowser/ladybird-ci:2026.12.01","options":"--ulimit core=1"}'
+            packages: 'DEB'
+
+          - system: 'Ubuntu 26.04'
+            os_name: 'Linux'
+            arch: 'arm64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404-arm"]'
+            container: *ci_container
+            packages: 'DEB'
+
+          - system: 'Fedora 44'
+            os_name: 'Linux'
+            arch: 'x86_64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404"]'
+            container: '{"image":"docker.io/library/fedora:44","options":"--ulimit core=1"}'
+            packages: 'RPM'
+
+          - system: 'Fedora 44'
+            os_name: 'Linux'
+            arch: 'arm64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404-arm"]'
+            container: '{"image":"docker.io/library/fedora:44","options":"--ulimit core=1"}'
+            packages: 'RPM'
+
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+    steps:
+      - name: Download the source
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.Source.outputs.artifact-id }}
+
+      - name: Install xz to unpack the source
+        if: ${{ startsWith(matrix.system, 'Ubuntu') && !contains(matrix.container, 'ladybird-ci') }}
+        run: |
+          apt-get update -o APT::Update::Error-Mode=any
+          apt-get install -y --no-install-recommends xz-utils
+
+      - name: Unpack the source
+        run: |
+          tar -xf ./*-source.tar.xz --strip-components=1
+          rm ./*-source.tar.xz
+
+      - name: Install the build dependencies
+        if: ${{ matrix.os_name == 'Linux' && !contains(matrix.container, 'ladybird-ci') }}
+        run: ./Meta/Docker/ci/install-build-dependencies.sh
+
+      - name: Build
+        uses: $/.github/actions/build
+        with:
+          os: ${{ matrix.os_name }}
+          arch: ${{ matrix.arch }}
+          toolchain: 'Clang'
+          build_preset: 'Distribution'
+          version: ${{ inputs.version }}
+          use_caches: false
+
+      - name: Package
+        if: ${{ matrix.archives }}
+        working-directory: ${{ github.workspace }}/Build
+        run: |
+          cpack -G TXZ -B packages -D CPACK_COMPONENTS_ALL="ladybird_Runtime;ladybird_Symbols" \
+            -D CPACK_ARCHIVE_COMPRESSION_LEVEL=9 -D CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON
+
+      - name: Package for ${{ matrix.system }}
+        if: ${{ matrix.packages }}
+        working-directory: ${{ github.workspace }}/Build
+        run: |
+          cpack -G "${{ matrix.packages }}" -B packages \
+            -D CPACK_COMPONENTS_ALL="ladybird_Runtime;ladybird_SystemIntegration;ladybird_SystemSymbols"
+
+      # The AppImage is built on Ubuntu 24.04, the oldest system that Ladybird builds for, so that it runs on systems with
+      # the same glibc or newer.
+      - name: Package the AppImage
+        if: ${{ matrix.appimage && inputs.version != '' }}
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: ./Meta/package-appimage.sh Build "$RELEASE_VERSION" "$ARCH" Build/packages
+
+      # release-tools publishes the source archive of every LGPL port at the address that LICENSES.txt names.
+      - name: Package the source code of the LGPL libraries
+        if: ${{ inputs.version != '' }}
+        working-directory: ${{ github.workspace }}/Build
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          SYSTEM: ${{ matrix.system }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cmake --build . --target third_party_sources
+          mkdir -p packages
+          mv third-party-sources.tar "packages/ladybird-${RELEASE_VERSION}-${SYSTEM// /-}-${ARCH}-third-party-sources.tar"
+
+      - name: Attest
+        if: ${{ inputs.version != '' }}
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: |
+            Build/packages/*.tar.xz
+            Build/packages/*.deb
+            Build/packages/*.rpm
+            Build/packages/*.AppImage
+            Build/packages/*-third-party-sources.tar
+
+      - name: Upload
+        if: ${{ matrix.archives }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: |
+            Build/packages/ladybird-*.tar.xz
+            !Build/packages/ladybird-symbols-*.tar.xz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload debug symbols
+        if: ${{ matrix.archives }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: Build/packages/ladybird-symbols-*.tar.xz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the Debian package
+        if: ${{ matrix.packages == 'DEB' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: Build/packages/ladybird_*.deb
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the Debian debug symbols
+        if: ${{ matrix.packages == 'DEB' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: Build/packages/ladybird-dbgsym_*.deb
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the RPM package
+        if: ${{ matrix.packages == 'RPM' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: |
+            Build/packages/ladybird-*.rpm
+            !Build/packages/ladybird-debuginfo-*.rpm
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the RPM debug symbols
+        if: ${{ matrix.packages == 'RPM' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: Build/packages/ladybird-debuginfo-*.rpm
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the AppImage
+        if: ${{ matrix.appimage && inputs.version != '' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: Build/packages/ladybird-*.AppImage
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the source code of the LGPL libraries
+        if: ${{ inputs.version != '' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: Build/packages/ladybird-*-third-party-sources.tar
+          archive: false
+          if-no-files-found: error
+
+      - name: Start PulseAudio
+        if: ${{ matrix.os_name == 'Linux' }}
+        run: |
+          echo "PULSE_SERVER=unix:/tmp/pulse-native" >> "$GITHUB_ENV"
+          pulseaudio --system -D --exit-idle-time=1800 \
+            --load="module-native-protocol-unix auth-anonymous=1 socket=/tmp/pulse-native" \
+            --load="module-null-sink sink_name=virtual_sink"
+
+      - name: Test
+        working-directory: ${{ github.workspace }}
+        run: ctest --parallel --output-on-failure --test-dir Build --timeout 1800
+
+      - name: Upload LibWeb Test Artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: libweb-test-artifacts-${{ matrix.system }}-${{ matrix.arch }}-Distribution
+          path: Build/Tests/LibWeb/test-web/test-dumps/
+          retention-days: 0
+          if-no-files-found: ignore
+
+  Flatpak:
+    if: github.repository == 'LadybirdBrowser/ladybird'
+    name: Flatpak, ${{ matrix.arch }}
+    needs: Source
+    runs-on: ${{ fromJSON(matrix.runner_labels) }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: 'x86_64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404"]'
+          - arch: 'aarch64'
+            runner_labels: '["blacksmith-16vcpu-ubuntu-2404-arm"]'
+
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.10
+      options: --privileged
+
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+    env:
+      BUNDLE: ladybird-${{ inputs.version && format('{0}-', inputs.version) }}Linux-${{ matrix.arch }}.flatpak
+      DEBUG_BUNDLE: ladybird-${{ inputs.version && format('{0}-', inputs.version) }}Linux-${{ matrix.arch }}-debug.flatpak
+      THIRD_PARTY_SOURCES: ladybird-${{ inputs.version }}-Flatpak-${{ matrix.arch }}-third-party-sources.tar
+
+    steps:
+      - name: Download the source
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ needs.Source.outputs.artifact-id }}
+
+      - name: Unpack the source
+        run: |
+          tar -xf ./*-source.tar.xz --strip-components=1
+          rm ./*-source.tar.xz
+
+      # The image bakes the SDK into a read-only layer, and the action always has flatpak-builder update it from
+      # Flathub. An update renames the old deployment into /var/lib/flatpak/.removed, and overlayfs can't rename a
+      # directory that lives in a lower layer (EXDEV), so whenever Flathub carries a newer SDK than the image, the
+      # build dies before compiling anything. Copying the installation up into the writable layer first (about 5 GB,
+      # some 15 seconds) makes that rename an ordinary one, whatever Flathub has published since the image was built.
+      - name: Make the baked-in Flatpak installation writable
+        run: |
+          cp -a /var/lib/flatpak /var/lib/flatpak.rw
+          rm -rf /var/lib/flatpak
+          mv /var/lib/flatpak.rw /var/lib/flatpak
+
+      - name: Set the version in the manifest
+        if: ${{ inputs.version != '' }}
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'SCRIPT'
+          import json
+          import os
+
+          path = "Meta/CMake/flatpak/org.ladybird.Ladybird.json"
+          with open(path) as file:
+              manifest = json.load(file)
+          ladybird = next(module for module in manifest["modules"] if module["name"] == "Ladybird")
+          ladybird["config-opts"].append(f"-DLADYBIRD_VERSION={os.environ['RELEASE_VERSION']}")
+          with open(path, "w") as file:
+              json.dump(manifest, file, indent=4)
+          SCRIPT
+
+      - name: Build
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6.8
+        with:
+          bundle: ${{ env.BUNDLE }}
+          build-debug-bundle: true
+          manifest-path: Meta/CMake/flatpak/org.ladybird.Ladybird.json
+          arch: ${{ matrix.arch }}
+          cache: false
+          upload-artifact: false
+
+      # release-tools publishes the source archive of every LGPL module with the release.
+      - name: Package the source code of the LGPL libraries
+        if: ${{ inputs.version != '' }}
+        run: |
+          python3 Meta/generate-licenses.py --flatpak-manifest Meta/CMake/flatpak/org.ladybird.Ladybird.json \
+            --third-party-sources "$THIRD_PARTY_SOURCES"
+
+      - name: Attest
+        if: ${{ inputs.version != '' }}
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: |
+            ${{ env.BUNDLE }}
+            ${{ env.DEBUG_BUNDLE }}
+            ${{ env.THIRD_PARTY_SOURCES }}
+
+      - name: Upload
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ${{ env.BUNDLE }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ${{ env.DEBUG_BUNDLE }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload the source code of the LGPL libraries
+        if: ${{ inputs.version != '' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ${{ env.THIRD_PARTY_SOURCES }}
+          archive: false
+          if-no-files-found: error

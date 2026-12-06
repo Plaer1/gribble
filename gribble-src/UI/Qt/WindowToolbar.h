@@ -8,8 +8,6 @@
 
 #include <AK/Optional.h>
 #include <AK/kmalloc.h>
-#include <AK/NonnullOwnPtr.h>
-#include <LibWebView/Omnibox.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/Settings.h>
@@ -22,11 +20,7 @@
 
 class QAction;
 class QHBoxLayout;
-class QBoxLayout;
-class QLineEdit;
 class QToolButton;
-class QCompleter;
-class QStringListModel;
 
 namespace Ladybird {
 
@@ -35,7 +29,6 @@ class DownloadsButton;
 class DownloadsPopover;
 class FeedbackButton;
 class FeedbackPopover;
-class SiteCustomizationsButton;
 class LocationEdit;
 class PerformanceMonitorWidget;
 class Popover;
@@ -71,7 +64,7 @@ public:
     QAction& zoom_level_action() const { return m_zoom_level_action.action(); }
     void release_location_edit(Tab&);
 
-    // While the sidebar is collapsed, the toolbar holds its toggle here; All Tabs follows the window controls.
+    // While the sidebar is collapsed, the toolbar holds the Ladybird button and the left sidebar's toggle here.
     QWidget& sidebar_slot() { return *m_sidebar_slot; }
     // The right sidebar's all-tabs button and toggle sit before any right-side window controls.
     QWidget& trailing_sidebar_slot() { return *m_trailing_sidebar_slot; }
@@ -79,16 +72,11 @@ public:
     int trailing_sidebar_slot_right_inset(bool window_controls_visible) const;
     QWidget& window_controls() { return *m_window_controls; }
     void set_window_controls_visible(bool);
-    void set_menu_button(QWidget*);
-    void set_all_tabs_button(QWidget*, bool visible);
-    void refresh_chrome_controls();
-    int lead_beside_collapsed_sidebar(QSize sidebar_toggle_size) const;
+    int lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons, QSize sidebar_toggle_size) const;
     void set_leading_room(int);
     void update_window_control_icons();
     void set_vertical_tabs_enabled(bool);
     void set_bookmarks_bar_below(bool);
-    // Moves the single brand band into a horizontal strip layout, or restores it to the toolbar when host is null.
-    void set_brand_band_host(QBoxLayout* host, int index = -1);
 
     ToolbarArrangement arrangement() const { return m_arrangement; }
     // The sidebar's own margin plus the given inset keeps the toolbar's contents clear of the sidebar's edges.
@@ -113,15 +101,12 @@ public:
     void show_downloads_popover();
     void update_downloads_button();
     void update_feedback_button();
-    void set_site_customizations_activity(u32 executed_scripts, u32 active_styles, bool site_supported, bool activity_complete);
 
 private:
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
 
-    virtual void appearance_changed() override;
     virtual void tab_settings_changed() override;
-    virtual void search_engine_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
     virtual void download_added(WebView::FileDownloader::Download const&) override;
@@ -131,8 +116,6 @@ private:
     BrowserWindow& browser_window() const;
     void show_tab(Tab&);
     void show_location_edit(LocationEdit*);
-    void update_location_leading_controls();
-    void place_menu_button();
     QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction&, int direction);
     void recreate_icons();
     void update_chrome_style();
@@ -153,9 +136,6 @@ private:
     void raise_field_panel();
     void apply_contents_opacity();
     void update_performance_monitor_row();
-    void update_search_field();
-    void submit_search_field();
-    void query_search_field_suggestions(QString const&);
 
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     QPointer<Tab> m_tab;
@@ -164,27 +144,8 @@ private:
 
     ToolbarArrangement m_arrangement { ToolbarArrangement::Row };
     QWidget* m_toolbar { nullptr };
-    QWidget* m_brand_band { nullptr };
-    QBoxLayout* m_toolbar_container_layout { nullptr };
-    QBoxLayout* m_brand_band_layout { nullptr };
-    bool m_brand_band_visible { false };
-    bool m_brand_band_in_toolbar { true };
     QWidget* m_navigation_buttons { nullptr };
     QWidget* m_location_edit_container { nullptr };
-    QHBoxLayout* m_field_row_layout { nullptr };
-    QPointer<QWidget> m_menu_button;
-    QPointer<QWidget> m_all_tabs_button;
-    QWidget* m_search_field_container { nullptr };
-    QWidget* m_menu_drag_region { nullptr };
-    QLineEdit* m_search_field { nullptr };
-    QCompleter* m_search_field_completer { nullptr };
-    QAction* m_search_field_engine_icon_action { nullptr };
-    QStringListModel* m_search_field_suggestion_model { nullptr };
-    Vector<WebView::AutocompleteSuggestion> m_search_field_suggestions;
-    NonnullOwnPtr<WebView::OmniboxSuggestionProvider> m_search_field_suggestion_provider;
-    WebView::AutocompleteQueryID m_search_field_suggestion_query_id { 0 };
-    QToolButton* m_search_field_button { nullptr };
-    bool m_search_field_is_expanded { false };
     QWidget* m_sidebar_footer { nullptr };
     // The field's container floats in this panel over the field's slot, and grows while it lists suggestions.
     QPointer<FieldPanel> m_field_panel;
@@ -198,8 +159,6 @@ private:
     Optional<QRect> m_field_clip;
     // NB: The fields of the tabs shown so far share this layout, which leaves room around them for the focus ring.
     QHBoxLayout* m_location_edit_layout { nullptr };
-    QWidget* m_location_leading_controls { nullptr };
-    SiteCustomizationsButton* m_site_customizations_button { nullptr };
     QPointer<LocationEdit> m_location_edit;
     QWidget* m_performance_monitor_row { nullptr };
     PerformanceMonitorWidget* m_performance_monitor { nullptr };
@@ -211,13 +170,12 @@ private:
     QToolButton* m_maximize_window_button { nullptr };
     QToolButton* m_close_window_button { nullptr };
 
-    ActionBinding m_navigate_back_action { *this, IncludeActionIcon::No };
-    ActionBinding m_navigate_forward_action { *this, IncludeActionIcon::No };
-    ActionBinding m_zoom_level_action { *this, IncludeActionIcon::No };
+    ActionBinding m_navigate_back_action { *this };
+    ActionBinding m_navigate_forward_action { *this };
+    ActionBinding m_zoom_level_action { *this };
     QAction* m_reload_action { nullptr };
     QAction* m_reload_bypassing_cache_action { nullptr };
     QAction* m_stop_action { nullptr };
-    QAction* m_open_downloads_page_action { nullptr };
     ReloadButton* m_reload_button { nullptr };
 
     DownloadsButton* m_downloads_button { nullptr };
@@ -225,7 +183,6 @@ private:
     size_t m_completed_download_count { 0 };
 
     FeedbackButton* m_feedback_button { nullptr };
-    bool m_feedback_button_enabled { false };
     QPointer<FeedbackPopover> m_feedback_popover;
 
     bool m_is_updating_chrome_style { false };

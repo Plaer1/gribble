@@ -16,6 +16,8 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
@@ -47,6 +49,18 @@ RequestServerInstance::RequestServerInstance(NonnullRefPtr<BrowsingSession> sess
 }
 
 RequestServerInstance::~RequestServerInstance() = default;
+
+bool RequestServerInstance::navigation_client_may_use_cookies_under(int client_id, Utf16String const& top_level_site) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() && client->top_level_site == top_level_site;
+}
+
+Optional<u64> RequestServerInstance::navigation_client_performance_owner(int client_id) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() ? client->performance_owner : Optional<u64> {};
+}
 
 RequestServerManager& RequestServerManager::the()
 {
@@ -140,49 +154,40 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
     auto control_client = TRY(launch_request_server_process(instance.cache_path(), instance.site(), is_private, disk_cache_mode));
 
     auto weak_instance = instance.make_weak_ptr();
-    auto weak_control_client = control_client->make_weak_ptr<Requests::RequestControlClient>();
-    control_client->on_client_disconnected = [weak_instance, weak_control_client](int client_id) {
-        if (auto instance = weak_instance.strong_ref(); instance && weak_control_client.ptr() == instance->m_control_client.ptr())
+    control_client->on_client_disconnected = [weak_instance](int client_id) {
+        if (auto instance = weak_instance.strong_ref())
             the().client_disconnected(*instance, client_id);
     };
-    control_client->on_request_server_died = [weak_instance, weak_control_client] {
-        if (auto instance = weak_instance.strong_ref(); instance && weak_control_client.ptr() == instance->m_control_client.ptr())
+    control_client->on_request_server_died = [weak_instance] {
+        if (auto instance = weak_instance.strong_ref())
             the().did_lose_process(*instance);
     };
-    control_client->on_disk_cache_size_changed = [weak_instance, weak_control_client](u64 size) {
-        if (auto instance = weak_instance.strong_ref(); instance && weak_control_client.ptr() == instance->m_control_client.ptr())
+    control_client->on_disk_cache_size_changed = [weak_instance](u64 size) {
+        if (auto instance = weak_instance.strong_ref())
             the().disk_cache_size_changed(*instance, size);
     };
-    control_client->on_rejected_self_signed_certificate = [weak_instance](ByteString const& host, u16 port, ByteString const& fingerprint) {
+    control_client->on_look_up_known_hsts_host = [weak_instance](int client_id, String const& host) {
+        auto instance = weak_instance.strong_ref();
+        if (!instance || !instance->has_client(client_id))
+            return true;
+        return instance->session().hsts_store->is_known_hsts_host(host);
+    };
+    control_client->on_rejected_certificate = [weak_instance](ByteString const& host, u16 port, ByteString const& fingerprint, Requests::CertificateError errors, ByteString const& details) {
         if (auto instance = weak_instance.strong_ref())
-            the().did_reject_self_signed_certificate(instance->session(), { .host = host, .port = port, .fingerprint = fingerprint });
+            the().did_reject_certificate(instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
     };
     Application::the().configure_request_server_control_client(*control_client);
 
     for (auto const& exception : instance.session().trusted_certificates)
-        control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint);
+        control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
 
     instance.m_control_client = move(control_client);
     instance.m_ui_client = nullptr;
 
-    auto request_server_is_private = instance.session().is_private() == IsPrivate::Yes ? RequestServer::IsPrivate::Yes : RequestServer::IsPrivate::No;
-    bool connected = false;
-    for (size_t attempt = 0; attempt < 8; ++attempt) {
-        auto response = instance.control_client().send_sync_but_allow_failure<Messages::RequestServerControl::ConnectBrowserClient>(request_server_is_private);
-        if (!response || response->client_id() < 0)
-            return Error::from_string_literal("Failed to connect browser RequestClient to RequestServer");
-        auto client_id = response->client_id();
-        if (Application::the().session_for_request_server_client(client_id))
-            continue;
-
-        Application::the().did_connect_request_server_client(client_id, instance.session(), RequestServer::SiteBinding::Unrestricted);
-        auto transport = TRY(response->take_handle().create_transport());
-        instance.m_ui_client = make_ref_counted<Requests::RequestClient>(move(transport), client_id);
-        connected = true;
-        break;
-    }
-    if (!connected)
-        return Error::from_string_literal("RequestServer keeps handing out browser client IDs that are in use");
+    auto connection = TRY(connect_new_client(instance, instance.session(), RequestServer::SiteBinding::Unrestricted));
+    auto transport = TRY(connection.handle.create_transport());
+    auto ui_client = make_ref_counted<Requests::RequestClient>(move(transport));
+    instance.m_ui_client = move(ui_client);
 
     return {};
 }
@@ -202,13 +207,25 @@ ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(
             continue;
 
         Application::the().did_connect_request_server_client(client_id, session, site_binding);
-        if (site_binding == RequestServer::SiteBinding::Bound) {
+        if (site_binding != RequestServer::SiteBinding::Unrestricted) {
             instance.m_client_ids.set(client_id);
             instance.m_idle_timer = nullptr;
         }
         return RequestServerClientConnection { .handle = response->take_handle(), .client_id = client_id };
     }
     return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
+}
+
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner)
+{
+    auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
+    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound));
+    // NB: The UI process builds the network isolation keys and same-site contexts of its navigation requests itself, so
+    //     its navigation clients get every grant.
+    if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site, true, true))
+        return Error::from_string_literal("Failed to bind a navigation client to its sites");
+    instance->m_navigation_clients.set(connection.client_id, { sites.map([](auto const& sites) { return sites.top_level_site; }), performance_owner });
+    return connection;
 }
 
 void RequestServerManager::retire_without_delay_once_disconnected(int client_id)
@@ -223,14 +240,9 @@ void RequestServerManager::retire_without_delay_once_disconnected(int client_id)
 
 void RequestServerManager::client_disconnected(RequestServerInstance& instance, int client_id)
 {
-    // A server may report an ID that collided globally and was deliberately never registered to this instance.
-    // Ignore it rather than allowing a rejected connection to erase another instance's browser-side mapping.
-    bool is_current_ui_client = instance.m_ui_client && instance.m_ui_client->request_server_client_id() == client_id;
-    if (!instance.m_client_ids.contains(client_id) && !is_current_ui_client)
-        return;
-
     Application::the().did_disconnect_request_server_client(client_id);
     instance.m_client_ids.remove(client_id);
+    instance.m_navigation_clients.remove(client_id);
     auto retires_without_delay = instance.m_client_ids_retiring_without_delay.remove(client_id);
 
     if (!instance.site().has_value() || !instance.m_client_ids.is_empty())
@@ -260,7 +272,11 @@ void RequestServerManager::did_lose_process(RequestServerInstance& instance)
     if (instance.m_ui_client)
         Application::the().did_disconnect_request_server_client(instance.m_ui_client->request_server_client_id());
 
-    if (instance.site().has_value() && lost_client_ids.is_empty()) {
+    // A navigation's client is not replaced, so its navigation fails rather than repeat its requests.
+    auto lost_navigation_clients = move(instance.m_navigation_clients);
+    auto lost_a_process_client = any_of(lost_client_ids, [&](int client_id) { return !lost_navigation_clients.contains(client_id); });
+
+    if (instance.site().has_value() && !lost_a_process_client) {
         retire(instance);
         return;
     }
@@ -307,45 +323,51 @@ static void remove_stale_rejections(Vector<BrowsingSession::RejectedCertificate>
     rejections.remove_all_matching([&](auto const& rejection) { return now - rejection.rejected_at > rejected_certificate_lifetime; });
 }
 
-void RequestServerManager::did_reject_self_signed_certificate(BrowsingSession& session, BrowsingSession::CertificateException certificate)
+void RequestServerManager::did_reject_certificate(BrowsingSession& session, BrowsingSession::CertificateException certificate)
 {
-    auto& rejections = session.rejected_self_signed_certificates.ensure(certificate_exception_key(certificate.host, certificate.port));
+    auto& rejections = session.rejected_certificates.ensure(certificate_exception_key(certificate.host, certificate.port));
     remove_stale_rejections(rejections);
-    rejections.remove_all_matching([&](auto const& rejection) { return rejection.certificate == certificate; });
+    // The latest rejection of a certificate has the errors it fails for now.
+    rejections.remove_all_matching([&](auto const& rejection) { return rejection.certificate.fingerprint == certificate.fingerprint; });
     rejections.append({ .certificate = move(certificate), .rejected_at = MonotonicTime::now_coarse() });
 }
 
 // Warnings identify only the host and port. If recent rejections disagree, offering any certificate risks trusting
 // one other than the certificate that triggered the warning.
-Optional<BrowsingSession::CertificateException> RequestServerManager::rejected_self_signed_certificate(BrowsingSession& session, URL::URL const& url) const
+Optional<BrowsingSession::RejectedCertificate> RequestServerManager::rejected_certificate(BrowsingSession& session, URL::URL const& url) const
 {
     auto key = certificate_exception_key(url.serialized_host().to_byte_string(), url.port_or_default());
-    auto rejections = session.rejected_self_signed_certificates.get(key);
+    auto rejections = session.rejected_certificates.get(key);
     if (!rejections.has_value())
         return {};
 
     remove_stale_rejections(*rejections);
     if (rejections->is_empty()) {
-        session.rejected_self_signed_certificates.remove(key);
+        session.rejected_certificates.remove(key);
         return {};
     }
     if (rejections->size() != 1)
         return {};
-    return rejections->first().certificate;
+    return rejections->first();
 }
 
 void RequestServerManager::trust_certificate(BrowsingSession& session, BrowsingSession::CertificateException const& certificate)
 {
     // A trusted certificate is no longer a candidate for a later warning about the same host and port.
-    if (auto rejections = session.rejected_self_signed_certificates.get(certificate_exception_key(certificate.host, certificate.port)); rejections.has_value())
+    if (auto rejections = session.rejected_certificates.get(certificate_exception_key(certificate.host, certificate.port)); rejections.has_value())
         rejections->remove_all_matching([&](auto const& rejection) { return rejection.certificate == certificate; });
 
     if (session.trusted_certificates.contains_slow(certificate))
         return;
 
+    // Match RequestServer's latest trusted errors for this certificate.
+    session.trusted_certificates.remove_all_matching([&](auto const& trusted) {
+        return trusted.host == certificate.host && trusted.port == certificate.port && trusted.fingerprint == certificate.fingerprint;
+    });
+
     for (auto& instance : m_instances) {
         if (&instance->session() == &session)
-            (void)send_sync_to_helper<Messages::RequestServerControl::TrustCertificate>(instance->control_client(), certificate.host, certificate.port, certificate.fingerprint);
+            (void)send_sync_to_helper<Messages::RequestServerControl::TrustCertificate>(instance->control_client(), certificate.host, certificate.port, certificate.fingerprint, certificate.errors, certificate.error_details);
     }
 
     session.trusted_certificates.append(certificate);

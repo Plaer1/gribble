@@ -7,26 +7,20 @@
  */
 
 #include <AK/AnyOf.h>
-#include <AK/JsonObject.h>
-#include <AK/JsonArray.h>
 #include <AK/SourceLocation.h>
-#include <AK/ScopeGuard.h>
-#include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/RecordStream.h>
+#include <LibCamera/CaptureStream.h>
+#include <LibCore/Timer.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/Color.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/CSS.h>
-#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -35,12 +29,12 @@
 #include <LibWeb/Editing/SpellCheckController.h>
 #include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
-#include <LibWeb/Fetch/Engine/NetworkActivity.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Focus.h>
+#include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
@@ -58,12 +52,10 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/NotificationsAPI/Notification.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Page/ScreenshotCaptureLimits.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -73,8 +65,7 @@
 #include <LibWeb/Translation/DocumentTranslator.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
-#include <LibWebCommon/Appearance/PageAppearance.h>
-#include <LibWebCommon/WebView/Utilities.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
@@ -82,114 +73,11 @@
 extern "C" {
 
 // Defined in Bindings/Rust/src/web_gl/exports.rs.
-void web_webgl_lose_contexts_of_this_thread(JSVM*);
-void web_webgl_restore_contexts_of_this_thread(JSVM*);
+void web_webgl_lose_contexts_of_this_thread();
+void web_webgl_restore_contexts_of_this_thread();
 }
 
 namespace Web {
-
-namespace {
-
-Optional<bool> detect_native_dark_theme(DOM::Document& document, JsonArray const& hints, bool system_dark, bool is_top_frame)
-{
-    bool has_applicable_hint = false;
-    size_t processed_hints = 0;
-    for (auto const& value : hints.values()) {
-        if (processed_hints++ >= 128)
-            break;
-        if (!value.is_object())
-            continue;
-        auto const& hint = value.as_object();
-        bool iframe_hint = hint.has("iframe"sv);
-        if (!is_top_frame && !iframe_hint)
-            continue;
-        if (hint.get_bool("noDarkTheme"sv).value_or(false))
-            return false;
-        if (hint.get_bool("systemTheme"sv).value_or(false) && system_dark)
-            return true;
-        auto target_selector = hint.get_string("target"sv);
-        auto matches = hint.get_array("match"sv);
-        if (!target_selector.has_value() || !matches.has_value() || target_selector->is_empty() || target_selector->bytes().size() > 4096 || matches->is_empty())
-            continue;
-        has_applicable_hint = true;
-        auto target_result = document.query_selector(Utf16String::from_utf8(target_selector->bytes_as_string_view()));
-        if (target_result.is_error())
-            continue;
-        auto target = target_result.release_value();
-        if (!target)
-            continue;
-        size_t processed_matches = 0;
-        for (auto const& match_value : matches->values()) {
-            if (processed_matches++ >= 128)
-                break;
-            if (!match_value.is_string() || match_value.as_string().is_empty() || match_value.as_string().bytes().size() > 4096)
-                continue;
-            auto matched = target->matches(Utf16String::from_utf8(match_value.as_string().bytes_as_string_view()));
-            if (!matched.is_error() && matched.release_value())
-                return true;
-        }
-    }
-    // A target/match hint is intentionally left pending when its target or authored class has not
-    // appeared yet. Document::update_style retries it on later authored style/mutation updates.
-    if (has_applicable_hint)
-        return {};
-
-    auto root = document.document_element();
-    if (!root)
-        return {};
-    auto meta_result = document.query_selector(Utf16String::from_utf8("meta[name=\"color-scheme\"]"sv));
-    if (!meta_result.is_error()) {
-        auto meta = meta_result.release_value();
-        if (meta) {
-            if (auto content = meta->get_attribute(Utf16FlyString::from_utf8("content"sv)); content.has_value()) {
-                auto value = Utf16View(*content).trim_ascii_whitespace();
-                if (value.equals_ignoring_ascii_case("dark"sv) || value.equals_ignoring_ascii_case("only dark"sv))
-                    return true;
-                if (value.equals_ignoring_ascii_case("light"sv) || value.equals_ignoring_ascii_case("only light"sv))
-                    return false;
-            }
-        }
-    }
-
-    if (root->has_class(Utf16FlyString::from_utf8("dark"sv)))
-        return true;
-    if (auto body = document.body(); body && body->has_class(Utf16FlyString::from_utf8("dark"sv)))
-        return true;
-    if (auto theme = root->get_attribute(Utf16FlyString::from_utf8("data-theme"sv)); theme.has_value() && Utf16View(*theme).equals_ignoring_ascii_case("dark"sv))
-        return true;
-
-
-
-    auto root_style = root->computed_style();
-    if (!root_style)
-        return {};
-    auto root_background = root_style->background_color();
-    auto body = document.body();
-    Gfx::Color body_background { Gfx::Color::Transparent };
-    if (body) {
-        auto body_style = body->computed_style();
-        if (body_style)
-            body_background = body_style->background_color();
-    }
-    auto text_color = root_style->color();
-    auto srgb_lightness = [](Gfx::Color color) {
-        return (0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue()) / 255.0;
-    };
-    auto luminance = [&](Gfx::Color color) {
-        double alpha = color.alpha() / 255.0;
-        return (1.0 - alpha) + alpha * srgb_lightness(color);
-    };
-    if (root_background.alpha() == 0 && body_background.alpha() == 0)
-        return Optional<bool> { srgb_lightness(text_color) > 0.5 };
-    auto root_luminance = luminance(root_background);
-    auto body_luminance = (1.0 - body_background.alpha() / 255.0) * root_luminance
-        + body_background.alpha() / 255.0 * srgb_lightness(body_background);
-    if (body_background.alpha() == 0)
-        body_luminance = root_luminance;
-    return Optional<bool> { body_luminance < 0.5 };
-}
-
-}
 
 GC_DEFINE_ALLOCATOR(Page);
 
@@ -269,7 +157,7 @@ Compositor::CompositorHost const& Page::compositor_host() const
     return *compositor_host;
 }
 
-void Page::visit_edges(JS::Cell::Visitor& visitor)
+void Page::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     if (m_context_menu_request.has_value())
@@ -289,6 +177,8 @@ void Page::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_pending_writing_suggestion_requests);
     visitor.visit(m_writing_suggestions_settled_callbacks);
     visitor.visit(m_writing_suggestion_requested_callbacks);
+    visitor.visit(m_pending_text_replacement_requests);
+    visitor.visit(m_text_replacements_settled_callbacks);
     visitor.visit(m_on_spelling_menu_action_for_testing);
     visitor.visit(m_emulated_position_data);
     visitor.visit(m_emulated_position_data_observers);
@@ -296,6 +186,8 @@ void Page::visit_edges(JS::Cell::Visitor& visitor)
     for (auto const& request : m_pending_geolocation_requests)
         visitor.visit(request.value.callback);
     visitor.visit(m_pending_permission_requests);
+    visitor.visit(m_pending_make_credential_requests);
+    visitor.visit(m_pending_get_assertion_requests);
     visitor.visit(m_notifications_list);
     visitor.visit(m_unloading_canceled_checks);
     m_pending_fullscreen_operations.for_each([&](auto const& operation) {
@@ -453,56 +345,42 @@ void Page::process_screenshot_requests()
                 client.page_did_take_screenshot({});
                 continue;
             }
-            // Node bounds are in document coordinates. Shift the screenshot's viewport transform to the node's
-            // border-box origin so the allocated image is exactly the selected box, even when the page is scrolled.
-            auto rect = ScreenshotCaptureLimits::checked_capture_rect(Painting::border_box_rect_of_fragments(*layout_node), client.device_pixels_per_css_pixel());
-            if (!rect.has_value()) {
-                client.page_did_take_screenshot({});
-                continue;
-            }
-            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect->size());
+            auto rect = enclosing_device_rect(Painting::border_box_rect_of_fragments(*layout_node));
+            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
             auto bitmap = bitmap_or_error.release_value();
-            HTML::PaintConfig paint_config { .canvas_fill_rect = rect.value() };
+            HTML::PaintConfig paint_config { .canvas_fill_rect = rect.to_type<int>() };
             navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
+            });
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
             auto const* layout_node = navigable->active_document()->layout_node(read);
             VERIFY(layout_node && Painting::has_committed_box(*layout_node));
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
-            auto rect = ScreenshotCaptureLimits::checked_capture_rect(scrollable_overflow_rect.value(), client.device_pixels_per_css_pixel());
-            if (!rect.has_value()) {
-                client.page_did_take_screenshot({});
-                continue;
-            }
-            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect->size());
+            auto rect = enclosing_device_rect(scrollable_overflow_rect.value());
+            auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size().to_type<int>());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
             auto bitmap = bitmap_or_error.release_value();
-            HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.value() };
-            // Scroll snapshots store the inverse of the CSS scroll offset as the compositor translation. Translate
-            // the document's scrollable-overflow origin to (0, 0) for this screenshot without changing live scroll.
-            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
+            HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.to_type<int>() };
             navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
+            });
         }
     }
 }
@@ -559,14 +437,11 @@ CSS::PreferredColorScheme Page::preferred_color_scheme() const
     if (m_preferred_color_scheme_override_for_testing.has_value())
         return *m_preferred_color_scheme_override_for_testing;
 
-    if (m_native_appearance_policy_context.has_value()) {
-        if (m_native_appearance_preferred_color_scheme.has_value())
-            return *m_native_appearance_preferred_color_scheme;
-    } else if (has_local_traversable() ? local_traversable()->force_dark_enabled() : m_force_dark_for_local_roots) {
-        // Legacy force-dark presents a dark preference, the way Android WebView's force-dark does (Chrome itself leaves
-        // the preference alone and darkens per element).
+    // Force-dark presents a dark preference, the way Android WebView's force-dark does (Chrome itself leaves the
+    // preference alone and darkens per element): a page that can style itself dark does, the color-scheme opt-out keeps
+    // the filter away from it, and only pages with no dark support get filtered.
+    if (has_local_traversable() ? local_traversable()->force_dark_enabled() : m_force_dark_for_local_roots)
         return CSS::PreferredColorScheme::Dark;
-    }
 
     auto preferred_color_scheme = m_client->preferred_color_scheme();
 
@@ -747,7 +622,6 @@ EventResult Page::handle_mousecancel()
     return handle_mousecancel(local_traversable());
 }
 
-#if defined(AK_OS_MACOS)
 bool Page::select_word_for_dictionary_lookup(DevicePixelPoint position)
 {
     auto navigable = hosted_focused_navigable();
@@ -755,7 +629,6 @@ bool Page::select_word_for_dictionary_lookup(DevicePixelPoint position)
         return false;
     return navigable->local_root()->event_handler().select_word_for_dictionary_lookup(device_to_css_point(position));
 }
-#endif
 
 UniqueNodeID Page::node_id_at_position(DevicePixelPoint position)
 {
@@ -814,7 +687,7 @@ EventResult Page::handle_pinch_event(DevicePixelPoint position, unsigned modifie
     return handle_pinch_event(local_traversable(), event, nullptr);
 }
 
-EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)
+EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll, UIEvents::KeyCode physical_key)
 {
     // The compositor forwards these updates ahead of keyboard events. Both DOM listeners and a main-thread
     // fallback default action must observe the offsets that have already been presented.
@@ -828,16 +701,16 @@ EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 
     if (user_input_scroll_count_with_nothing_to_scroll.has_value()
         && navigable->local_root()->compositor_user_input_scroll_count() > *user_input_scroll_count_with_nothing_to_scroll)
         async_scroll_performed_default_action = true;
-    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved);
+    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved, physical_key);
 }
 
-EventResult Page::handle_keyup(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat)
+EventResult Page::handle_keyup(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key)
 {
     auto navigable = hosted_focused_navigable();
     if (!navigable)
         return EventResult::Dropped;
     navigable->local_root()->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::Pushed);
-    return navigable->event_handler().handle_keyup(key, modifiers, code_point, repeat);
+    return navigable->event_handler().handle_keyup(key, modifiers, code_point, repeat, physical_key);
 }
 
 void Page::handle_gamepad_connected(Gamepad::GamepadDescription const& description)
@@ -1046,418 +919,6 @@ Vector<GC::Root<HTML::LocalNavigable>> Page::hosted_navigables() const
     for (auto const& root : local_roots())
         navigables.extend(root->hosted_inclusive_descendant_navigables());
     return navigables;
-}
-
-void Page::set_native_appearance_policy(JsonObject context, String data_id)
-{
-    bool detector_inputs_changed = !m_native_appearance_policy_context.has_value() || m_native_appearance_data_id != data_id;
-    if (m_native_appearance_policy_context.has_value()) {
-        auto previous_system_dark = m_native_appearance_policy_context->get_bool("systemDark"sv);
-        auto next_system_dark = context.get_bool("systemDark"sv);
-        detector_inputs_changed |= previous_system_dark != next_system_dark;
-        auto previous_options = m_native_appearance_policy_context->get_object("options"sv);
-        auto next_options = context.get_object("options"sv);
-        auto serialized_local_fixes = [](Optional<JsonObject const&> const& options) {
-            if (!options.has_value())
-                return String {};
-            auto local_fixes = options->get("localFixes"sv);
-            return local_fixes.has_value() ? local_fixes->serialized() : String {};
-        };
-        detector_inputs_changed |= serialized_local_fixes(previous_options) != serialized_local_fixes(next_options);
-    }
-    m_native_appearance_policy_context = move(context);
-    m_native_appearance_data_id = move(data_id);
-    if (detector_inputs_changed) {
-        for (auto const& navigable : hosted_navigables()) {
-            if (auto document = navigable->active_document()) {
-                document->set_native_appearance_detected_dark_theme({});
-                document->set_native_appearance_detector_pending(false);
-                document->set_native_appearance_detector_attempt_count(0);
-            }
-        }
-    }
-    for (auto const& navigable : hosted_navigables()) {
-        // The new policy fully replaces the legacy automatic filter on this page. Dynamic mode installs its own theme;
-        // stylesheet/filter engines must not inherit the legacy paint resolver.
-        navigable->set_force_dark_enabled(false);
-        update_native_appearance_for(*navigable);
-    }
-}
-
-void Page::set_native_appearance_preferred_color_scheme(Optional<CSS::PreferredColorScheme> scheme)
-{
-    if (m_native_appearance_preferred_color_scheme == scheme)
-        return;
-    m_native_appearance_preferred_color_scheme = scheme;
-    invalidate_style_for_preference_change();
-}
-
-void Page::clear_native_appearance_policy()
-{
-    m_native_appearance_policy_context = {};
-    set_native_appearance_preferred_color_scheme({});
-    m_native_appearance_data_id = {};
-    for (auto const& navigable : hosted_navigables()) {
-        if (auto document = navigable->active_document()) {
-            document->set_native_appearance_detected_dark_theme({});
-            document->set_native_appearance_detector_pending(false);
-            document->set_native_appearance_detector_attempt_count(0);
-        }
-        update_native_appearance_for(*navigable);
-    }
-}
-
-void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
-{
-    auto document = navigable.active_document();
-    if (!document)
-        return;
-
-    bool is_preferred_scheme_owner = navigable.is_top_level_traversable();
-    if (!is_preferred_scheme_owner && !has_local_traversable()) {
-        auto roots = local_roots();
-        is_preferred_scheme_owner = !roots.is_empty() && roots[0].ptr() == &navigable;
-    }
-    auto clear_document_appearance = [&] {
-        if (is_preferred_scheme_owner)
-            set_native_appearance_preferred_color_scheme({});
-        document->set_native_appearance_svg_filters({});
-        if (!document->native_appearance_user_style_sheet_text().is_empty()) {
-            auto result = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
-            if (result.is_error())
-                dbgln("Failed to clear native appearance stylesheet: {}", result.error());
-            document->set_native_appearance_user_style_sheet_text({});
-        }
-        navigable.set_native_appearance_theme({});
-    };
-
-    if (!m_native_appearance_policy_context.has_value()) {
-        clear_document_appearance();
-        return;
-    }
-
-    JsonObject request = *m_native_appearance_policy_context;
-    if (navigable.is_top_level_traversable())
-        m_native_appearance_policy_context->set("topURL"sv, document->url().serialize());
-    auto top_url_string = m_native_appearance_policy_context->get_string("topURL"sv).value_or(document->url().serialize());
-    request.set("topURL"sv, top_url_string);
-    Optional<URL::URL> top_url;
-    if (navigable.is_top_level_traversable())
-        top_url = document->url();
-    else if (auto parsed_top_url = URL::create_with_url_or_path(top_url_string.to_byte_string()); parsed_top_url.has_value())
-        top_url = move(*parsed_top_url);
-    if (auto host_overrides = m_native_appearance_policy_context->get_object("hostOverrides"sv); host_overrides.has_value()) {
-        JsonValue host_override;
-        if (top_url.has_value()) {
-            auto host = WebView::host_for_settings(*top_url);
-            if (auto value = host_overrides->get_bool(host); value.has_value())
-                host_override = *value;
-        }
-        request.set("hostOverride"sv, move(host_override));
-    }
-    request.set("operation"sv, "evaluate"sv);
-    request.set("dataId"sv, m_native_appearance_data_id);
-    request.set("url"sv, document->url().serialize());
-    request.set("isTopFrame"sv, navigable.is_top_level_traversable());
-    request.set("isPDF"sv, document->is_pdf_viewer_document());
-    if (auto detected = document->native_appearance_detected_dark_theme(); detected.has_value())
-        request.set("detectedDarkTheme"sv, *detected);
-    auto second_evaluation_request = request;
-
-    auto evaluation = Web::Appearance::process(JsonValue { move(request) });
-    auto options = m_native_appearance_policy_context->get_object("options"sv);
-    bool detector_enabled = options.has_value() && options->get_bool("detectDarkTheme"sv).value_or(true);
-    bool explicit_host_override = second_evaluation_request.get_bool("hostOverride"sv).has_value();
-    bool evaluation_enabled = !evaluation.is_error() && evaluation.value().is_object() && evaluation.value().as_object().get_bool("enabled"sv).value_or(false);
-    if (!detector_enabled || explicit_host_override || !evaluation_enabled)
-        document->set_native_appearance_detector_pending(false);
-    if (detector_enabled && !explicit_host_override && !document->is_pdf_viewer_document() && document->readiness() == HTML::DocumentReadyState::Complete && !document->native_appearance_detected_dark_theme().has_value() && !document->native_appearance_detector_snapshot_in_progress() && document->native_appearance_detector_attempt_count() < 32 && !evaluation.is_error() && evaluation.value().is_object()) {
-        auto const& initial_result = evaluation.value().as_object();
-        if (initial_result.get_bool("ok"sv).value_or(false) && initial_result.get_bool("enabled"sv).value_or(false)) {
-            auto saved_sheet = document->native_appearance_user_style_sheet_text();
-            auto saved_preferred_scheme = m_native_appearance_preferred_color_scheme;
-            document->set_native_appearance_detector_snapshot_in_progress(true);
-            ScopeGuard finish_snapshot = [&] { document->set_native_appearance_detector_snapshot_in_progress(false); };
-            document->set_native_appearance_detector_attempt_count(document->native_appearance_detector_attempt_count() + 1);
-            ErrorOr<void> detached;
-            if (!saved_sheet.is_empty())
-                detached = document->style_scope().set_native_appearance_user_style_sheet(Utf16View {});
-            if (detached.is_error()) {
-                dbgln("Could not suspend native appearance stylesheet for dark-theme detection: {}", detached.error());
-                document->set_native_appearance_detector_pending(false);
-            } else {
-                if (!saved_sheet.is_empty())
-                    document->set_native_appearance_user_style_sheet_text({});
-                if (is_preferred_scheme_owner)
-                    set_native_appearance_preferred_color_scheme({});
-                document->update_style();
-                bool system_dark = m_native_appearance_policy_context->get_bool("systemDark"sv).value_or(false);
-                bool is_dark = navigable.is_top_level_traversable();
-                Optional<bool> detected;
-                if (auto hints = initial_result.get_array("detectorHints"sv); hints.has_value())
-                    detected = detect_native_dark_theme(*document, *hints, system_dark, is_dark);
-                else
-                    detected = detect_native_dark_theme(*document, JsonArray {}, system_dark, is_dark);
-                if (is_preferred_scheme_owner)
-                    set_native_appearance_preferred_color_scheme(saved_preferred_scheme);
-                ErrorOr<void> restored;
-                if (!saved_sheet.is_empty())
-                    restored = document->style_scope().set_native_appearance_user_style_sheet(saved_sheet.utf16_view());
-                if (restored.is_error()) {
-                    dbgln("Could not restore native appearance stylesheet after dark-theme detection: {}", restored.error());
-                    document->set_native_appearance_user_style_sheet_text({});
-                } else if (!saved_sheet.is_empty()) {
-                    document->set_native_appearance_user_style_sheet_text(saved_sheet);
-                }
-                document->update_style();
-                if (detected.has_value()) {
-                    document->set_native_appearance_detected_dark_theme(*detected);
-                    document->set_native_appearance_detector_pending(false);
-                    second_evaluation_request.set("detectedDarkTheme"sv, *detected);
-                    evaluation = Web::Appearance::process(JsonValue { move(second_evaluation_request) });
-                } else {
-                    document->set_native_appearance_detector_pending(document->native_appearance_detector_attempt_count() < 32);
-                }
-            }
-        }
-    }
-    if (evaluation.is_error() || !evaluation.value().is_object()) {
-        dbgln("Native appearance evaluation failed for a hosted document");
-        clear_document_appearance();
-        return;
-    }
-
-    auto const& result = evaluation.value().as_object();
-    if (!result.get_bool("ok"sv).value_or(false) || !result.get_bool("enabled"sv).value_or(false)) {
-        clear_document_appearance();
-        return;
-    }
-
-    auto theme = result.get_object("theme"sv);
-    auto engine = result.get_string("engine"sv).value_or(String {});
-    if (!theme.has_value()) {
-        clear_document_appearance();
-        return;
-    }
-
-    Vector<DOM::Document::NativeAppearanceSvgFilter> native_svg_filters;
-    auto valid_filter_id = [](String const& id) {
-        auto view = id.bytes_as_string_view();
-        constexpr StringView main_prefix = "gribble-appearance-main-"sv;
-        constexpr StringView reverse_prefix = "gribble-appearance-reverse-"sv;
-        StringView prefix;
-        if (view.starts_with(main_prefix))
-            prefix = main_prefix;
-        else if (view.starts_with(reverse_prefix))
-            prefix = reverse_prefix;
-        else
-            return false;
-        if (!id.is_ascii() || view.length() > 96 || view.length() != prefix.length() + 16)
-            return false;
-        auto suffix = view.substring_view(prefix.length());
-        for (auto character : suffix) {
-            if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f')))
-                return false;
-        }
-        return true;
-    };
-    if (engine == "svgFilter"sv) {
-        if (auto svg_filters = result.get_array("svgFilters"sv); svg_filters.has_value()) {
-            for (auto const& value : svg_filters->values()) {
-                if (native_svg_filters.size() >= 2 || !value.is_object())
-                    break;
-                auto const& filter = value.as_object();
-                auto id = filter.get_string("id"sv);
-                auto matrix = filter.get_array("matrix"sv);
-                if (!id.has_value() || !valid_filter_id(*id) || !matrix.has_value() || matrix->size() != 20) {
-                    dbgln("Rejected malformed native SVG appearance filter record");
-                    continue;
-                }
-                DOM::Document::NativeAppearanceSvgFilter native_filter;
-                native_filter.id = Utf16String::from_utf8(id->bytes_as_string_view());
-                bool valid_matrix = true;
-                for (size_t index = 0; index < 20; ++index) {
-                    auto coefficient = matrix->at(index).get_float_with_precision_loss();
-                    if (!coefficient.has_value() || !__builtin_isfinite(*coefficient) || *coefficient < -32.0f || *coefficient > 32.0f) {
-                        valid_matrix = false;
-                        break;
-                    }
-                    native_filter.matrix[index] = *coefficient;
-                }
-                if (!valid_matrix) {
-                    dbgln("Rejected out-of-range native SVG appearance matrix");
-                    continue;
-                }
-                native_svg_filters.append(move(native_filter));
-            }
-        }
-    }
-    document->set_native_appearance_svg_filters(move(native_svg_filters));
-
-    auto mode = theme->get_integer<u8>("mode"sv).value_or(1);
-    if (is_preferred_scheme_owner) {
-        if (theme->get_bool("styleSystemControls"sv).value_or(true))
-            set_native_appearance_preferred_color_scheme(mode == 1 ? CSS::PreferredColorScheme::Dark : CSS::PreferredColorScheme::Light);
-        else
-            set_native_appearance_preferred_color_scheme({});
-    }
-    auto theme_color = [&](StringView key, Gfx::Color fallback) {
-        auto value = theme->get_string(key);
-        if (!value.has_value())
-            return fallback;
-        return Gfx::Color::from_string(value->bytes_as_string_view()).value_or(fallback);
-    };
-
-    auto dark_background = theme_color("darkSchemeBackgroundColor"sv, Gfx::Color { 24, 26, 27 });
-    auto dark_text = theme_color("darkSchemeTextColor"sv, Gfx::Color { 232, 230, 227 });
-    auto light_background = theme_color("lightSchemeBackgroundColor"sv, Gfx::Color { 220, 218, 215 });
-    auto light_text = theme_color("lightSchemeTextColor"sv, Gfx::Color { 24, 26, 27 });
-    auto dynamic_engine = engine == "dynamicTheme"sv;
-    auto non_static_engine = engine == "cssFilter"sv || engine == "svgFilter"sv || dynamic_engine;
-
-    auto background_variable = non_static_engine ? "#ffffff"_string : (mode == 1 ? dark_background.to_string_without_alpha() : light_background.to_string_without_alpha());
-    auto text_variable = non_static_engine ? "#000000"_string : (mode == 1 ? dark_text.to_string_without_alpha() : light_text.to_string_without_alpha());
-    auto border_variable = non_static_engine ? "#808080"_string : "#777777"_string;
-    auto selection_background_variable = non_static_engine ? "#b3d7ff"_string : "#4a78b8"_string;
-
-    StringBuilder stylesheet_builder;
-    stylesheet_builder.append(":root {"sv);
-    stylesheet_builder.appendff(
-        " --gribble-appearance-background: {}; --gribble-appearance-text: {}; --gribble-appearance-border: {}; --gribble-appearance-foreground: {}; --gribble-appearance-neutral-background: {}; --gribble-appearance-neutral-text: {}; --gribble-appearance-selection-background: {}; --gribble-appearance-selection-text: {}; }}",
-        background_variable, text_variable, border_variable, text_variable, background_variable, text_variable,
-        selection_background_variable, text_variable);
-    stylesheet_builder.append("\n"sv);
-    if (auto compatibility_stylesheet = result.get_string("stylesheet"sv); compatibility_stylesheet.has_value())
-        stylesheet_builder.append(compatibility_stylesheet->bytes_as_string_view());
-
-    // PDF page canvases bypass the native dynamic color resolver. This marker is set only for
-    // Ladybird's bundled PDF viewer, so ordinary website canvases are not filtered by this rule.
-    // CSS/SVG filter engines already transform the viewer canvas with their document-wide filter.
-    if (document->is_pdf_viewer_document() && mode == 1 && (dynamic_engine || engine == "staticTheme"sv))
-        stylesheet_builder.append("canvas { filter: invert(100%) hue-rotate(180deg) contrast(90%) !important; }\n"sv);
-
-    if (dynamic_engine) {
-        Vector<String> invert_selectors;
-        size_t selector_bytes = 0;
-        size_t skipped_inversion_selectors = 0;
-        auto invert_values = result.get_array("invert"sv);
-        if (invert_values.has_value()) {
-            CSS::Parser::Parser selector_parser { CSS::Parser::ParsingParams { *document } };
-            for (auto const& value : invert_values->values()) {
-                if (!value.is_string()) {
-                    ++skipped_inversion_selectors;
-                    continue;
-                }
-                auto const& selector = value.as_string();
-                if (selector.is_empty() || selector.bytes().size() > 4096 || invert_selectors.size() >= 128 || selector_bytes + selector.bytes().size() > 16 * KiB) {
-                    ++skipped_inversion_selectors;
-                    continue;
-                }
-                auto utf16_selector = Utf16String::from_utf8(selector.bytes_as_string_view());
-                if (!selector_parser.parse_as_selector(utf16_selector.utf16_view()).has_value()) {
-                    ++skipped_inversion_selectors;
-                    continue;
-                }
-                selector_bytes += selector.bytes().size();
-                invert_selectors.append(selector);
-            }
-        }
-        if (skipped_inversion_selectors > 0)
-            dbgln("Ignored {} invalid or over-limit native inversion selectors", skipped_inversion_selectors);
-        if (!invert_selectors.is_empty()) {
-            StringBuilder filter;
-            if (mode == 1)
-                filter.append("invert(100%) hue-rotate(180deg)"sv);
-            auto append_filter = [&](StringView name, float value, float default_value) {
-                if (value == default_value)
-                    return;
-                if (!filter.is_empty())
-                    filter.append(' ');
-                filter.appendff("{}({}%)", name, value);
-            };
-            append_filter("brightness"sv, theme->get_float_with_precision_loss("brightness"sv).value_or(100.0f), 100.0f);
-            auto contrast = theme->get_float_with_precision_loss("contrast"sv).value_or(100.0f);
-            if (mode == 1)
-                contrast = contrast > 10.0f ? contrast - 10.0f : 0.0f;
-            append_filter("contrast"sv, contrast, 100.0f);
-            append_filter("grayscale"sv, theme->get_float_with_precision_loss("grayscale"sv).value_or(0.0f), 0.0f);
-            append_filter("sepia"sv, theme->get_float_with_precision_loss("sepia"sv).value_or(0.0f), 0.0f);
-            if (!filter.is_empty()) {
-                for (size_t index = 0; index < invert_selectors.size(); ++index) {
-                    if (index)
-                        stylesheet_builder.append(",\n"sv);
-                    stylesheet_builder.append(invert_selectors[index].bytes_as_string_view());
-                }
-                stylesheet_builder.append(" { color-scheme: only light !important; filter: "sv);
-                stylesheet_builder.append(filter.string_view());
-                stylesheet_builder.append(" !important; }\n"sv);
-            }
-        }
-    }
-
-    if (dynamic_engine) {
-        Vector<String> image_analysis_exceptions;
-        size_t image_exception_bytes = 0;
-        size_t skipped_image_exceptions = 0;
-        if (auto selectors = result.get_array("ignoreImageAnalysis"sv); selectors.has_value()) {
-            CSS::Parser::Parser selector_parser { CSS::Parser::ParsingParams { *document } };
-            for (auto const& value : selectors->values()) {
-                if (!value.is_string()) {
-                    ++skipped_image_exceptions;
-                    continue;
-                }
-                auto const& selector = value.as_string();
-                if (selector.is_empty() || selector.bytes().size() > 4096 || image_analysis_exceptions.size() >= 128 || image_exception_bytes + selector.bytes().size() > 16 * KiB) {
-                    ++skipped_image_exceptions;
-                    continue;
-                }
-                auto utf16_selector = Utf16String::from_utf8(selector.bytes_as_string_view());
-                if (!selector_parser.parse_as_selector(utf16_selector.utf16_view()).has_value()) {
-                    ++skipped_image_exceptions;
-                    continue;
-                }
-                image_exception_bytes += selector.bytes().size();
-                image_analysis_exceptions.append(selector);
-            }
-        }
-        if (skipped_image_exceptions > 0)
-            dbgln("Ignored {} invalid or over-limit native image-analysis selectors", skipped_image_exceptions);
-        if (!image_analysis_exceptions.is_empty()) {
-            for (auto const& selector : image_analysis_exceptions) {
-                stylesheet_builder.append(selector.bytes_as_string_view());
-                stylesheet_builder.append(" { --gribble-internal-appearance-ignore-image-analysis: 1 !important; }\n"sv);
-            }
-        }
-    }
-
-    auto css = Utf16String::from_utf8(stylesheet_builder.string_view());
-    if (document->native_appearance_user_style_sheet_text() != css) {
-        auto stylesheet_result = document->style_scope().set_native_appearance_user_style_sheet(css.utf16_view());
-        if (stylesheet_result.is_error()) {
-            dbgln("Rejected native appearance stylesheet: {}", stylesheet_result.error());
-            clear_document_appearance();
-            return;
-        }
-        document->set_native_appearance_user_style_sheet_text(move(css));
-    }
-
-    if (!dynamic_engine) {
-        navigable.set_native_appearance_theme({});
-        return;
-    }
-
-    HTML::NativeAppearancePaintTheme paint_theme;
-    paint_theme.mode = mode;
-    paint_theme.brightness = theme->get_float_with_precision_loss("brightness"sv).value_or(100.0f);
-    paint_theme.contrast = theme->get_float_with_precision_loss("contrast"sv).value_or(100.0f);
-    paint_theme.grayscale = theme->get_float_with_precision_loss("grayscale"sv).value_or(0.0f);
-    paint_theme.sepia = theme->get_float_with_precision_loss("sepia"sv).value_or(0.0f);
-    paint_theme.style_system_controls = theme->get_bool("styleSystemControls"sv).value_or(true);
-    paint_theme.dark_background = dark_background;
-    paint_theme.dark_text = dark_text;
-    paint_theme.light_background = light_background;
-    paint_theme.light_text = light_text;
-    navigable.set_native_appearance_theme(paint_theme);
 }
 
 GC::Ptr<HTML::Navigable> Page::navigable_with_id(HTML::CrossProcessId id) const
@@ -1712,7 +1173,7 @@ GC::Ptr<HTML::LocalNavigable> Page::fullscreen_element_and_its_containers(GC::Re
         doc.fullscreen_element_within_doc(fullscreen_element, request_type);
 
         // 5. Append (fullscreenchange, element) to doc's list of pending fullscreen events.
-        doc.append_pending_fullscreen_change(DOM::PendingFullscreenEvent::Type::Change, fullscreen_element, request_type);
+        doc.append_pending_fullscreen_change(DOM::RustFFI::PendingFullscreenEventType::Change, fullscreen_element, request_type);
     }
 
     // NB: The walk stops at the navigable whose container another process holds. That process runs these steps for
@@ -1745,7 +1206,7 @@ void Page::unfullscreen_descendant_documents(Vector<GC::Root<HTML::Navigable>> c
 
         // 1. Append (fullscreenchange, descendantDoc's fullscreen element) to descendantDoc's list of pending
         //    fullscreen events.
-        descendant_doc->append_pending_fullscreen_change(DOM::PendingFullscreenEvent::Type::Change, *fullscreen_element, fullscreen_element->fullscreen_request_type());
+        descendant_doc->append_pending_fullscreen_change(DOM::RustFFI::PendingFullscreenEventType::Change, *fullscreen_element, fullscreen_element->fullscreen_request_type());
 
         // 2. Unfullscreen descendantDoc.
         descendant_doc->unfullscreen();
@@ -1848,21 +1309,21 @@ void Page::did_complete_window_rect_request(u64 completion_id)
         m_window_rect_observer->function()({ window_position(), window_size() }, completion_id);
 }
 
-void Page::did_receive_network_activity(Fetch::Engine::Event::NetworkActivity const& network_activity)
+void Page::did_receive_network_activity(Fetch::Engine::Event::TransportActivity const& network_activity)
 {
     auto request_id = network_activity.request_id.value();
     network_activity.activity.visit(
-        [&](Fetch::Engine::Event::NetworkActivity::RequestStarted const& started) {
+        [&](Fetch::Engine::Event::TransportActivity::RequestStarted const& started) {
             auto referrer_policy = MUST(String::from_utf8(ReferrerPolicy::to_string(started.referrer_policy)));
             client().page_did_start_network_request(request_id, started.url, started.method, started.headers, started.body.bytes(), started.initiator_type, referrer_policy, started.is_navigation_request, started.priority);
         },
-        [&](Fetch::Engine::Event::NetworkActivity::ResponseHeaders const& headers) {
+        [&](Fetch::Engine::Event::TransportActivity::ResponseHeaders const& headers) {
             client().page_did_receive_network_response_headers(request_id, headers.status_code, headers.reason_phrase, headers.headers, headers.cache_state);
         },
-        [&](Fetch::Engine::Event::NetworkActivity::ResponseBodyBytes const& body_bytes) {
+        [&](Fetch::Engine::Event::TransportActivity::ResponseBodyBytes const& body_bytes) {
             client().page_did_receive_network_response_body(request_id, body_bytes.bytes.bytes());
         },
-        [&](Fetch::Engine::Event::NetworkActivity::RequestFinished const& finished) {
+        [&](Fetch::Engine::Event::TransportActivity::RequestFinished const& finished) {
             client().page_did_finish_network_request(request_id, finished.total_size, finished.timing_info, finished.network_error);
         });
 }
@@ -2023,6 +1484,7 @@ void Page::did_request_color_picker(GC::Weak<HTML::HTMLInputElement> target, Col
 {
     if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::None) {
         m_pending_non_blocking_dialog = PendingNonBlockingDialog::ColorPicker;
+        m_value_before_color_picker = target ? Optional<Utf16String> { target->value() } : OptionalNone {};
         m_pending_non_blocking_dialog_target = move(target);
 
         m_client->page_did_request_color_picker(current_color);
@@ -2040,7 +1502,10 @@ void Page::color_picker_update(Optional<Color> picked_color, HTML::ColorPickerUp
 
         if (m_pending_non_blocking_dialog_target) {
             auto& input_element = as<HTML::HTMLInputElement>(*m_pending_non_blocking_dialog_target);
-            input_element.did_pick_color(move(picked_color), state);
+            if (picked_color.has_value())
+                input_element.did_pick_color(move(picked_color), state);
+            else if (state == HTML::ColorPickerUpdateState::Closed)
+                input_element.did_dismiss_color_picker(exchange(m_value_before_color_picker, {}));
             if (state == HTML::ColorPickerUpdateState::Closed)
                 m_pending_non_blocking_dialog_target = nullptr;
         }
@@ -2182,6 +1647,51 @@ void Page::when_writing_suggestion_requested(GC::Ref<GC::Function<void()>> callb
     m_writing_suggestion_requested_callbacks.append(callback);
 }
 
+void Page::request_text_replacement(Utf16String const& text, TextReplacementRequest request)
+{
+    auto request_id = m_next_text_replacement_request_id++;
+    m_pending_text_replacement_requests.set(request_id, request);
+    client().page_did_request_text_replacement(request_id, text);
+}
+
+void Page::did_find_text_replacement(u64 request_id, Optional<TextReplacement> replacement)
+{
+    if (auto request = m_pending_text_replacement_requests.take(request_id); request.has_value())
+        (*request)->function()(move(replacement));
+    if (!m_pending_text_replacement_requests.is_empty())
+        return;
+    // No answer is left to find a word that a replacement moved.
+    m_text_replacement_shifts.clear();
+    GC::RootVector callbacks { exchange(m_text_replacements_settled_callbacks, {}) };
+    for (auto& callback : callbacks)
+        callback->function()();
+}
+
+void Page::record_text_replacement(DOM::Text const& text, size_t old_end, i64 delta)
+{
+    m_text_replacement_shifts.append({ text, old_end, delta, ++m_text_replacement_serial });
+}
+
+// Each recorded replacement is in the text as the ones before it left it, so they're applied in order.
+i64 Page::text_replacement_shift_since(DOM::Text const& text, u64 serial, size_t position) const
+{
+    auto moved = static_cast<i64>(position);
+    for (auto const& recorded : m_text_replacement_shifts) {
+        if (recorded.serial > serial && recorded.text.ptr().ptr() == &text && static_cast<i64>(recorded.old_end) <= moved)
+            moved += recorded.delta;
+    }
+    return moved - static_cast<i64>(position);
+}
+
+void Page::when_text_replacements_settled(GC::Ref<GC::Function<void()>> callback)
+{
+    if (!m_pending_text_replacement_requests.is_empty()) {
+        m_text_replacements_settled_callbacks.append(callback);
+        return;
+    }
+    callback->function()();
+}
+
 static bool writing_suggestions_are_settled(Page& page)
 {
     if (page.has_pending_writing_suggestions())
@@ -2319,11 +1829,11 @@ void Page::unregister_emulated_position_data_observer(u64 observer_id)
     m_emulated_position_data_observers.remove(observer_id);
 }
 
-void Page::request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, PermissionPromptCallback callback)
+void Page::request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, bool names_device, PermissionPromptCallback callback)
 {
     auto request_id = m_next_permission_request_id++;
     m_pending_permission_requests.set(request_id, callback);
-    client().page_did_request_permission(request_id, requesting_document_id, name);
+    client().page_did_request_permission(request_id, requesting_document_id, name, names_device);
 }
 
 void Page::permission_request_completed(u64 request_id, Web::Permissions::EffectiveState state)
@@ -2362,6 +1872,70 @@ void Page::notification_show_failed(u64 notification_id)
 {
     if (auto notification = m_notifications_list.get(notification_id); notification.has_value())
         (*notification)->did_fail_to_show();
+}
+
+u64 Page::make_credential(HTML::CrossProcessId document_id, WebAuthentication::MakeCredentialRequest const& request, MakeCredentialCallback callback)
+{
+    auto request_id = m_next_web_authentication_request_id++;
+    m_pending_make_credential_requests.set(request_id, callback);
+    m_documents_of_web_authentication_requests.set(request_id, document_id);
+    client().page_did_request_make_credential(request_id, document_id, request);
+    return request_id;
+}
+
+void Page::make_credential_completed(u64 request_id, WebAuthentication::MakeCredentialResult const& result)
+{
+    m_documents_of_web_authentication_requests.remove(request_id);
+    if (auto callback = m_pending_make_credential_requests.take(request_id); callback.has_value())
+        callback.value()->function()(result);
+}
+
+u64 Page::get_assertion(HTML::CrossProcessId document_id, WebAuthentication::GetAssertionRequest const& request, GetAssertionCallback callback)
+{
+    auto request_id = m_next_web_authentication_request_id++;
+    m_pending_get_assertion_requests.set(request_id, callback);
+    m_documents_of_web_authentication_requests.set(request_id, document_id);
+    client().page_did_request_get_assertion(request_id, document_id, request);
+    return request_id;
+}
+
+void Page::cancel_web_authentication_request(u64 request_id)
+{
+    m_documents_of_web_authentication_requests.remove(request_id);
+    bool was_pending = m_pending_make_credential_requests.remove(request_id);
+    was_pending |= m_pending_get_assertion_requests.remove(request_id);
+    if (was_pending)
+        client().page_did_cancel_web_authentication_request(request_id);
+}
+
+void Page::cancel_web_authentication_requests_of_document(HTML::CrossProcessId document_id)
+{
+    Vector<u64> request_ids;
+    for (auto const& [request_id, document_of_request] : m_documents_of_web_authentication_requests) {
+        if (document_of_request == document_id)
+            request_ids.append(request_id);
+    }
+    for (auto request_id : request_ids) {
+        // NB: The ceremony gets an answer, so that it lets go of what it holds for the request, such as the abort
+        //     algorithm on a signal that can outlive the document.
+        auto make_credential_callback = m_pending_make_credential_requests.take(request_id);
+        auto get_assertion_callback = m_pending_get_assertion_requests.take(request_id);
+        m_documents_of_web_authentication_requests.remove(request_id);
+        if (!make_credential_callback.has_value() && !get_assertion_callback.has_value())
+            continue;
+        client().page_did_cancel_web_authentication_request(request_id);
+        if (make_credential_callback.has_value())
+            make_credential_callback.value()->function()(WebAuthentication::MakeCredentialResult { WebAuthentication::AuthenticatorError::NotAllowed });
+        if (get_assertion_callback.has_value())
+            get_assertion_callback.value()->function()(WebAuthentication::GetAssertionResult { WebAuthentication::AuthenticatorError::NotAllowed });
+    }
+}
+
+void Page::get_assertion_completed(u64 request_id, WebAuthentication::GetAssertionResult const& result)
+{
+    m_documents_of_web_authentication_requests.remove(request_id);
+    if (auto callback = m_pending_get_assertion_requests.take(request_id); callback.has_value())
+        callback.value()->function()(result);
 }
 
 void Page::notification_clicked(u64 notification_id)
@@ -2543,6 +2117,42 @@ void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Docu
     });
 }
 
+void Page::when_compositor_reconnects(Function<void()> callback)
+{
+    if (!m_compositor_lost) {
+        callback();
+        return;
+    }
+    m_waiting_for_compositor_reconnection.append(move(callback));
+}
+
+void Page::did_lose_compositor()
+{
+    m_compositor_lost = true;
+}
+
+void Page::did_reconnect_compositor()
+{
+    m_compositor_lost = false;
+}
+
+void Page::did_finish_reconnecting_compositor()
+{
+    // The relaunched process can be lost too, and what hasn't run by then waits again, ahead of anything queued since.
+    auto callbacks = exchange(m_waiting_for_compositor_reconnection, {});
+    for (size_t i = 0; i < callbacks.size(); ++i) {
+        if (m_compositor_lost) {
+            Vector<Function<void()>> still_waiting;
+            for (; i < callbacks.size(); ++i)
+                still_waiting.append(move(callbacks[i]));
+            still_waiting.extend(move(m_waiting_for_compositor_reconnection));
+            m_waiting_for_compositor_reconnection = move(still_waiting);
+            return;
+        }
+        callbacks[i]();
+    }
+}
+
 void Page::restore_all_media_element_video_sinks()
 {
     for_each_media_element([&](auto& media_element) {
@@ -2603,7 +2213,7 @@ void Page::prepare_canvas_contexts_for_compositing()
 
 void Page::notify_all_canvas_elements_of_lost_backing_storage()
 {
-    web_webgl_restore_contexts_of_this_thread(JS::HostABI::vm_to_abi(JS::VM::the()));
+    web_webgl_restore_contexts_of_this_thread();
     for_each_canvas_element([](auto& canvas_element) {
         canvas_element.notify_compositor_backing_storage_lost();
     });
@@ -2611,7 +2221,7 @@ void Page::notify_all_canvas_elements_of_lost_backing_storage()
 
 void Page::notify_all_webgl_contexts_lost()
 {
-    web_webgl_lose_contexts_of_this_thread(JS::HostABI::vm_to_abi(JS::VM::the()));
+    web_webgl_lose_contexts_of_this_thread();
 }
 
 void Page::record_context_menu_request(Badge<EventHandler>, ContextMenuRequest request)
@@ -2669,6 +2279,24 @@ void Page::toggle_media_loop_state()
         media_element->remove_attribute(HTML::AttributeNames::loop);
     else
         media_element->set_attribute_value(HTML::AttributeNames::loop, Utf16String {});
+}
+
+void Page::toggle_media_statistics_state()
+{
+    auto media_element = media_context_menu_element();
+    if (!media_element || !is<HTML::HTMLVideoElement>(*media_element))
+        return;
+
+    media_element->set_showing_statistics(!media_element->is_showing_statistics());
+}
+
+void Page::set_media_playback_rate(double playback_rate)
+{
+    auto media_element = media_context_menu_element();
+    if (!media_element)
+        return;
+
+    media_element->set_playback_rate_from_user(playback_rate);
 }
 
 void Page::toggle_media_fullscreen_state()
@@ -2824,21 +2452,23 @@ void Page::set_content_blocking_policy(bool enabled, ReadonlySpan<String> disabl
     invalidate_user_style();
 }
 
-Vector<GC::Root<DOM::Document>> Page::documents_in_active_window() const
+// The documents find-in-page searches: the active document, and then those of the navigables nested in it that this
+// process hosts, in tree order.
+Vector<GC::Root<DOM::Document>> Page::documents_to_search() const
 {
     if (!has_local_traversable())
         return {};
-
-    auto documents = HTML::main_thread_event_loop().documents_in_this_event_loop_matching([&](auto& document) {
-        return document.window() == local_traversable()->active_window();
-    });
-
+    Vector<GC::Root<DOM::Document>> documents;
+    for (auto const& navigable : local_traversable()->hosted_inclusive_descendant_navigables()) {
+        if (auto document = navigable->active_document(); document && document->window())
+            documents.append(*document);
+    }
     return documents;
 }
 
 void Page::clear_selection()
 {
-    for (auto const& document : documents_in_active_window()) {
+    for (auto const& document : documents_to_search()) {
         auto selection = document->get_selection();
         if (!selection)
             continue;
@@ -2854,9 +2484,12 @@ Page::FindInPageResult Page::perform_find_in_page_query(FindInPageQuery const& q
     Vector<GC::Root<DOM::Range>> all_matches;
 
     auto active_match = find_in_page_active_match();
+    // Find carries on from the selection in the document the user is in, which can be a nested one.
     auto search_start_range = [&]() -> GC::Ptr<DOM::Range> {
-        auto active_document = local_traversable()->active_document();
-        if (auto selection = active_document ? active_document->get_selection() : nullptr; selection && selection->range())
+        GC::Ptr<DOM::Document> document = local_traversable()->active_document();
+        if (auto focused_navigable = hosted_focused_navigable(); focused_navigable && focused_navigable->active_document())
+            document = focused_navigable->active_document();
+        if (auto selection = document ? document->get_selection() : nullptr; selection && selection->range())
             return selection->range();
         return active_match;
     }();
@@ -2876,7 +2509,7 @@ Page::FindInPageResult Page::perform_find_in_page_query(FindInPageQuery const& q
 
     auto should_update_match_index = false;
     auto active_match_is_still_a_match = false;
-    for (auto const& document : documents_in_active_window()) {
+    for (auto const& document : documents_to_search()) {
         auto matches = document->find_matching_text(query.string, query.case_sensitivity);
         if (search_start_range) {
             if (&search_start_range->start_container()->document() == document.ptr()) {
@@ -2892,7 +2525,9 @@ Page::FindInPageResult Page::perform_find_in_page_query(FindInPageQuery const& q
                         && match.end_offset() == active_match->end_offset();
                 }
                 should_update_match_index = true;
-                m_find_in_page_match_index = new_match_index.value_or(0) + all_matches.size();
+                // With no match after the boundary point in this document, the next one is the first match in the
+                // documents that follow it.
+                m_find_in_page_match_index = new_match_index.value_or(matches.size()) + all_matches.size();
             }
         } else if (GC::Ptr { document.ptr() } == local_traversable()->active_document()) {
             m_find_in_page_match_index = all_matches.size();
@@ -2927,7 +2562,12 @@ Page::FindInPageResult Page::perform_find_in_page_query(FindInPageQuery const& q
     }
 
     update_find_in_page_active_match(all_matches);
-    update_find_in_page_highlighted_matches(all_matches, query.highlight_all_matches);
+    update_find_in_page_highlighted_matches(all_matches, query.highlight_all_matches || query.dim_page);
+    set_find_in_page_dimmed_document(query.dim_page && !all_matches.is_empty() ? local_traversable()->active_document() : nullptr);
+    if (auto current_match = find_in_page_active_match(); current_match && m_find_in_page_dimmed_document) {
+        auto current_match_moved = !active_match || *active_match != *current_match;
+        bounce_find_in_page_current_match(current_match_moved);
+    }
 
     return Page::FindInPageResult {
         .current_match_index = m_find_in_page_match_index,
@@ -2943,7 +2583,8 @@ Page::FindInPageResult Page::find_in_page(FindInPageQuery const& query)
     if (query.string.is_empty()) {
         m_last_find_in_page_query = {};
         set_find_in_page_active_match(nullptr);
-        clear_find_in_page_highlighted_matches();
+        set_find_in_page_dimmed_document(nullptr);
+        clear_find_in_page_highlighted_matches_once_dim_has_faded();
         return {};
     }
 
@@ -2980,11 +2621,25 @@ void Page::clear_find_in_page_active_match()
 
 void Page::find_in_page_end()
 {
-    clear_find_in_page_highlighted_matches();
+    set_find_in_page_dimmed_document(nullptr);
+    clear_find_in_page_highlighted_matches_once_dim_has_faded();
     auto active_match = find_in_page_active_match();
     set_find_in_page_active_match(nullptr);
     if (!active_match || active_match->collapsed())
         return;
+
+    // A match in the value of a text control that has a selection becomes the control's selection, which its caret
+    // follows, rather than the document's.
+    if (auto shadow_root = active_match->start_container()->containing_shadow_root()) {
+        if (auto* control = as_if<HTML::FormAssociatedTextControlElement>(shadow_root->host())) {
+            auto const* input = as_if<HTML::HTMLInputElement>(shadow_root->host());
+            auto value_text = control->form_associated_element_to_text_node();
+            if ((!input || input->selection_or_range_applies()) && value_text && active_match->start_container() == value_text && active_match->end_container() == value_text) {
+                control->set_the_selection_range(active_match->start_offset(), active_match->end_offset());
+                return;
+            }
+        }
+    }
 
     auto selection = active_match->start_container()->document().get_selection();
     if (!selection || selection->range())
@@ -3044,6 +2699,183 @@ void Page::update_find_in_page_highlighted_matches(Vector<GC::Root<DOM::Range>> 
 void Page::clear_find_in_page_highlighted_matches()
 {
     update_find_in_page_highlighted_matches({}, false);
+}
+
+bool Page::has_find_in_page_highlighted_matches() const
+{
+    return any_of(m_find_in_page_highlighted_documents, [](auto const& document) {
+        return document && !document->find_in_page_highlighted_matches().is_empty();
+    });
+}
+
+static void repaint_find_in_page_dim(DOM::Document& document)
+{
+    document.set_needs_to_record_display_list_keeping_hit_test_items_on_screen();
+    if (auto navigable = document.navigable())
+        navigable->set_needs_repaint();
+    document.page().client().request_frame();
+}
+
+bool Page::is_dimmed_for_find_in_page(DOM::Document const& document) const
+{
+    return m_find_in_page_dimmed_document.ptr().ptr() == &document;
+}
+
+void Page::stop_dimming_for_find_in_page()
+{
+    if (!m_find_in_page_dimmed_document)
+        return;
+    set_find_in_page_dimmed_document(nullptr);
+    clear_find_in_page_highlighted_matches_once_dim_has_faded();
+}
+
+void Page::clear_find_in_page_highlighted_matches_once_dim_has_faded()
+{
+    if (m_find_in_page_dimmed_document || !m_find_in_page_dim_fade_start_time.has_value()) {
+        clear_find_in_page_highlighted_matches();
+        return;
+    }
+    m_find_in_page_clears_highlighted_matches_after_dim_fade = true;
+}
+
+void Page::set_find_in_page_dimmed_document(GC::Ptr<DOM::Document> document)
+{
+    GC::Ptr<DOM::Document> previous_document = m_find_in_page_dimmed_document.ptr();
+    if (previous_document == document)
+        return;
+    auto fading_document = document ? document : previous_document;
+    auto start_opacity = find_in_page_dim_opacity(*fading_document);
+    m_find_in_page_dimmed_document = document;
+
+    for (auto document_to_repaint : { previous_document, document }) {
+        if (document_to_repaint) {
+            document_to_repaint->note_find_in_page_dim_changed();
+            repaint_find_in_page_dim(*document_to_repaint);
+        }
+    }
+
+    fade_find_in_page_dim(*fading_document, start_opacity);
+}
+
+static constexpr auto FIND_IN_PAGE_ANIMATION_FRAME_INTERVAL = AK::Duration::from_milliseconds(16);
+static constexpr auto FIND_IN_PAGE_DIM_FADE_DURATION = AK::Duration::from_milliseconds(200);
+static constexpr auto FIND_IN_PAGE_CURRENT_MATCH_BOUNCE_DURATION = AK::Duration::from_milliseconds(120);
+
+static bool animates_find_in_page_dim(Page const& page)
+{
+    return !HTML::Window::in_test_mode() && page.preferred_motion() != CSS::PreferredMotion::Reduce;
+}
+
+static float find_in_page_animation_progress(MonotonicTime start_time, AK::Duration duration)
+{
+    auto elapsed = MonotonicTime::now() - start_time;
+    return clamp(elapsed.to_milliseconds() / static_cast<float>(duration.to_milliseconds()), 0.0f, 1.0f);
+}
+
+static void advance_find_in_page_animation(Optional<MonotonicTime>& start_time, AK::Duration duration, Core::Timer& timer, GC::Ptr<DOM::Document> document)
+{
+    if (!document || MonotonicTime::now() - *start_time >= duration) {
+        start_time = {};
+        timer.stop();
+    }
+    if (document)
+        repaint_find_in_page_dim(*document);
+}
+
+void Page::fade_find_in_page_dim(DOM::Document& document, float start_opacity)
+{
+    m_find_in_page_dim_fade_start_time = {};
+    m_find_in_page_clears_highlighted_matches_after_dim_fade = false;
+    if (!animates_find_in_page_dim(*this)) {
+        if (m_find_in_page_dim_fade_timer)
+            m_find_in_page_dim_fade_timer->stop();
+        return;
+    }
+
+    m_find_in_page_dim_fade_document = document;
+    m_find_in_page_dim_fade_start_time = MonotonicTime::now();
+    m_find_in_page_dim_fade_start_opacity = start_opacity;
+    if (!m_find_in_page_dim_fade_timer) {
+        m_find_in_page_dim_fade_timer = Core::Timer::create_repeating(FIND_IN_PAGE_ANIMATION_FRAME_INTERVAL, [this] {
+            advance_find_in_page_animation(m_find_in_page_dim_fade_start_time, FIND_IN_PAGE_DIM_FADE_DURATION, *m_find_in_page_dim_fade_timer, m_find_in_page_dim_fade_document.ptr());
+            if (!m_find_in_page_dim_fade_start_time.has_value() && exchange(m_find_in_page_clears_highlighted_matches_after_dim_fade, false))
+                clear_find_in_page_highlighted_matches();
+        });
+    }
+    m_find_in_page_dim_fade_timer->start();
+}
+
+float Page::find_in_page_dim_opacity(DOM::Document const& document) const
+{
+    auto opacity = is_dimmed_for_find_in_page(document) ? 1.0f : 0.0f;
+    if (!is_fading_find_in_page_dim(document))
+        return opacity;
+
+    auto progress = find_in_page_animation_progress(*m_find_in_page_dim_fade_start_time, FIND_IN_PAGE_DIM_FADE_DURATION);
+    return mix(m_find_in_page_dim_fade_start_opacity, opacity, progress);
+}
+
+bool Page::is_fading_find_in_page_dim(DOM::Document const& document) const
+{
+    return m_find_in_page_dim_fade_document.ptr().ptr() == &document && m_find_in_page_dim_fade_start_time.has_value();
+}
+
+void Page::bounce_find_in_page_current_match(bool current_match_moved)
+{
+    if (!animates_find_in_page_dim(*this))
+        return;
+
+    auto now = MonotonicTime::now();
+    auto follows_previous_request = m_find_in_page_current_match_bounce_request_time.has_value()
+        && now - *m_find_in_page_current_match_bounce_request_time < FIND_IN_PAGE_CURRENT_MATCH_BOUNCE_DURATION;
+    m_find_in_page_current_match_bounce_request_time = now;
+
+    if (!current_match_moved) {
+        if (!m_find_in_page_current_match_bounce_start_time.has_value())
+            start_find_in_page_current_match_bounce();
+        return;
+    }
+
+    // A request that closely follows another bounces its match only if no other follows it.
+    if (!follows_previous_request) {
+        start_find_in_page_current_match_bounce();
+        return;
+    }
+
+    if (m_find_in_page_current_match_bounce_start_time.has_value()) {
+        m_find_in_page_current_match_bounce_start_time = {};
+        m_find_in_page_current_match_bounce_timer->stop();
+    }
+
+    if (!m_find_in_page_current_match_deferred_bounce_timer) {
+        m_find_in_page_current_match_deferred_bounce_timer = Core::Timer::create_single_shot(FIND_IN_PAGE_CURRENT_MATCH_BOUNCE_DURATION, [this] {
+            if (m_find_in_page_dimmed_document && animates_find_in_page_dim(*this))
+                start_find_in_page_current_match_bounce();
+        });
+    }
+    m_find_in_page_current_match_deferred_bounce_timer->restart();
+}
+
+void Page::start_find_in_page_current_match_bounce()
+{
+    if (m_find_in_page_current_match_deferred_bounce_timer)
+        m_find_in_page_current_match_deferred_bounce_timer->stop();
+    m_find_in_page_current_match_bounce_start_time = MonotonicTime::now();
+    if (!m_find_in_page_current_match_bounce_timer) {
+        m_find_in_page_current_match_bounce_timer = Core::Timer::create_repeating(FIND_IN_PAGE_ANIMATION_FRAME_INTERVAL, [this] {
+            advance_find_in_page_animation(m_find_in_page_current_match_bounce_start_time, FIND_IN_PAGE_CURRENT_MATCH_BOUNCE_DURATION, *m_find_in_page_current_match_bounce_timer, m_find_in_page_dimmed_document.ptr());
+        });
+    }
+    m_find_in_page_current_match_bounce_timer->start();
+}
+
+float Page::find_in_page_current_match_scale(DOM::Document const& document) const
+{
+    if (!is_dimmed_for_find_in_page(document) || !m_find_in_page_current_match_bounce_start_time.has_value())
+        return 1;
+
+    auto progress = find_in_page_animation_progress(*m_find_in_page_current_match_bounce_start_time, FIND_IN_PAGE_CURRENT_MATCH_BOUNCE_DURATION);
+    return 1 + 0.25f * (1 - abs(2 * progress - 1));
 }
 
 GC::Ptr<DOM::Range> Page::find_in_page_active_match()
@@ -3140,11 +2972,11 @@ void Page::process_pending_fullscreen_operations()
                     // 10. If error is true:
                     if (enter.error != DOM::RequestFullscreenError::False) {
                         // 1. Append (fullscreenerror, this) to pendingDoc's list of pending fullscreen events.
-                        enter.pending_doc->append_pending_fullscreen_change(DOM::PendingFullscreenEvent::Type::Error, enter.element, enter.request_type);
+                        enter.pending_doc->append_pending_fullscreen_change(DOM::RustFFI::PendingFullscreenEventType::Error, enter.element, enter.request_type);
 
                         // 2. Reject promise with a TypeError exception and terminate these steps.
                         if (enter.promise)
-                            WebIDL::reject_promise(*enter.promise, JS::TypeError::create(realm, DOM::request_fullscreen_error_to_string(enter.error)));
+                            WebIDL::reject_promise(realm, *enter.promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::from_utf16(DOM::request_fullscreen_error_to_string(enter.error)) });
                         return true;
                     }
 
@@ -3224,7 +3056,7 @@ void Page::process_pending_fullscreen_operations()
 
                     // 1. Append (fullscreenchange, exitDoc's fullscreen element) to exitDoc's list of pending
                     //    fullscreen events.
-                    exit_doc->append_pending_fullscreen_change(DOM::PendingFullscreenEvent::Type::Change, *fullscreen_element, fullscreen_element->fullscreen_request_type());
+                    exit_doc->append_pending_fullscreen_change(DOM::RustFFI::PendingFullscreenEventType::Change, *fullscreen_element, fullscreen_element->fullscreen_request_type());
 
                     // 2. If resize is true, unfullscreen exitDoc.
                     if (exit.resize)
@@ -3309,17 +3141,7 @@ void PageClient::request_navigation_start(HTML::LocalNavigable&, NavigationTarge
     VERIFY_NOT_REACHED();
 }
 
-void PageClient::navigation_params_creation_finished(HTML::LocalNavigable&, HTML::NavigationPopulationRequest, HTML::NavigationPopulationResult)
-{
-    VERIFY_NOT_REACHED();
-}
-
 void PageClient::changing_navigable_history_job_reached_population(HTML::CrossProcessId, HTML::CrossProcessId, HTML::NavigationSourceSnapshot)
-{
-    VERIFY_NOT_REACHED();
-}
-
-void PageClient::history_navigation_params_creation_finished(HTML::CrossProcessId, HTML::CrossProcessId, HTML::NavigationPopulationResult)
 {
     VERIFY_NOT_REACHED();
 }
@@ -3329,7 +3151,7 @@ NonnullRefPtr<Media::AudioOutputFactory> PageClient::create_audio_output_factory
     VERIFY_NOT_REACHED();
 }
 
-NonnullOwnPtr<MediaClient::RemotePlaybackManager> PageClient::create_media_playback_manager()
+NonnullOwnPtr<MediaClient::RemotePlaybackManager> PageClient::create_media_playback_manager(Media::PlaybackMode)
 {
     VERIFY_NOT_REACHED();
 }
@@ -3484,9 +3306,35 @@ void Page::when_translation_settled(GC::Ref<GC::Function<void()>> callback)
     notify_translation_progress();
 }
 
+NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView, Camera::StreamRequest, Camera::CaptureStream::FrameCallback)
+{
+    return Camera::CaptureStream::CreatePromise::rejected(Error::from_errno(EIO));
+}
+
 NonnullRefPtr<Audio::RecordStream::CreatePromise> PageClient::create_audio_record_stream(StringView, Audio::RecordStream::RecordCallback)
 {
     VERIFY_NOT_REACHED();
+}
+
+void Page::set_listen_for_dom_mutations(bool listen_for_dom_mutations)
+{
+    m_listen_for_dom_mutations = listen_for_dom_mutations;
+    update_documents_with_mutation_listeners();
+}
+
+void Page::set_accessibility_interested(bool accessibility_interested)
+{
+    m_accessibility_interested = accessibility_interested;
+    update_documents_with_mutation_listeners();
+}
+
+void Page::update_documents_with_mutation_listeners()
+{
+    auto documents = HTML::main_thread_event_loop().documents_in_this_event_loop_matching([&](auto& document) {
+        return &document.page() == this;
+    });
+    for (auto& document : documents)
+        document->update_has_mutation_listener();
 }
 
 }

@@ -7,13 +7,13 @@
  */
 
 #include <AK/ScopeGuard.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/Runtime/Object.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
@@ -22,15 +22,12 @@
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/AudioTrackList.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/HTML/VideoPlaybackQuality.h>
 #include <LibWeb/HTML/VideoTrack.h>
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
@@ -48,10 +45,42 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLVideoElement);
+// NB: The VideoFrameCallbackMetadata dictionary of the latest presented frame of a video, which
+//     web_html_run_video_frame_request_callbacks() in Bindings/Rust/src/html/html_video_element.rs converts.
+struct VideoFrameCallbackMetadata {
+    double presentation_time;
+    double expected_display_time;
+    u32 width;
+    u32 height;
+    double media_time;
+    double presented_frames;
+};
+static_assert(offsetof(VideoFrameCallbackMetadata, media_time) == 24 && sizeof(VideoFrameCallbackMetadata) == 40);
 
-HTMLVideoElement::HTMLVideoElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLMediaElement(document, move(qualified_name))
+extern "C" {
+// Defined by Bindings/Rust/src/html/html_video_element.rs. Invokes each callback being run, in order, unless it is
+// canceled, with the timestamp and the metadata.
+void web_html_run_video_frame_request_callbacks(HTMLVideoElement&, JSObject* global_object, double now, VideoFrameCallbackMetadata const&);
+// Called by Bindings/Rust/src/html/html_video_element.rs.
+bool web_html_video_element_running_video_frame_request_callback(HTMLVideoElement&, size_t index, WebIDL::CallbackType** callback);
+}
+
+bool web_html_video_element_running_video_frame_request_callback(HTMLVideoElement& video, size_t index, WebIDL::CallbackType** callback)
+{
+    GC::Ptr<WebIDL::CallbackType> running_callback;
+    if (!video.running_video_frame_request_callback(index, running_callback))
+        return false;
+    *callback = running_callback.ptr();
+    return true;
+}
+
+// NB: The video element is not to grow.
+#if defined(AK_OS_LINUX)
+static_assert(sizeof(HTMLVideoElement) == 984);
+#endif
+
+HTMLVideoElement::HTMLVideoElement(DOM::RustMadePrefix prefix)
+    : HTMLMediaElement(prefix)
 {
 }
 
@@ -65,7 +94,6 @@ void HTMLVideoElement::finalize()
 void HTMLVideoElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_video_track);
     visitor.visit(m_fetch_controller);
     visitor.visit(m_picture_in_picture_window);
     visitor.visit(m_pending_picture_in_picture_promises);
@@ -148,11 +176,6 @@ void HTMLVideoElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
         if (!old_value.has_value() && value.has_value())
             run_disable_picture_in_picture_steps();
     }
-}
-
-CSS::ElementBoxKind HTMLVideoElement::box_kind() const
-{
-    return CSS::ElementBoxKind::Video;
 }
 
 void HTMLVideoElement::set_intrinsic_video_dimensions(Optional<Gfx::Size<u32>> dimensions)
@@ -319,7 +342,6 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
             return;
         auto& self = *weak_self;
         auto& realm = HTML::relevant_realm(self);
-        auto& global = self.document().relevant_settings_object().realm().global_object();
 
         if (response->is_network_error()) {
             finalize(self, nullptr);
@@ -369,13 +391,13 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
                 });
         });
 
-        auto on_body_read_error = GC::create_function(GC::Heap::the(), GC::captures(weak_self), [](auto& weak_self, JS::Value) {
+        auto on_body_read_error = GC::create_function(GC::Heap::the(), GC::captures(weak_self), [](auto& weak_self, Streams::StreamError) {
             if (!weak_self)
                 return;
             finalize(*weak_self, nullptr);
         });
 
-        response->body()->fully_read(realm, on_image_data_read, on_body_read_error, GC::Ref { global });
+        response->body()->fully_read(realm, on_image_data_read, on_body_read_error, GC::Ref { self.document().relevant_settings_object() });
     });
 
     m_fetch_controller = Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
@@ -479,7 +501,7 @@ GC::Ref<WebIDL::Promise> HTMLVideoElement::request_picture_in_picture()
     if (is_picture_in_picture_element()) {
         // 1. Return a promise resolved with the Picture-in-Picture window associated with doc's Picture-in-Picture
         //    element.
-        return WebIDL::create_resolved_promise(realm, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *m_picture_in_picture_window }));
+        return WebIDL::create_resolved_promise(realm, GC::Ref<Bindings::Wrappable> { *m_picture_in_picture_window });
     }
 
     // 9. Let global be this's relevant global object.
@@ -533,26 +555,6 @@ void HTMLVideoElement::run_disable_picture_in_picture_steps()
     //         the picture-in-picture parallel queue, given the document and no promise.
     if (is_picture_in_picture_element())
         document().page().picture_in_picture_controller().enqueue_exit(document(), nullptr);
-}
-
-WebIDL::CallbackType* HTMLVideoElement::onenterpictureinpicture()
-{
-    return event_handler_attribute(HTML::EventNames::enterpictureinpicture);
-}
-
-void HTMLVideoElement::set_onenterpictureinpicture(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::enterpictureinpicture, event_handler);
-}
-
-WebIDL::CallbackType* HTMLVideoElement::onleavepictureinpicture()
-{
-    return event_handler_attribute(HTML::EventNames::leavepictureinpicture);
-}
-
-void HTMLVideoElement::set_onleavepictureinpicture(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::leavepictureinpicture, event_handler);
 }
 
 // https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-requestvideoframecallback
@@ -635,16 +637,16 @@ void HTMLVideoElement::run_the_video_frame_request_callbacks(HighResolutionTime:
     // 5. Set the last presented frame identifier to presentedFrames.
     m_last_presented_frame_identifier = presented_frames;
 
-    auto& realm = relevant_realm(*this);
     auto& global = relevant_global_object(*this);
-    auto metadata = JS::Object::create(realm, realm.intrinsics().object_prototype());
     auto presentation_time = HighResolutionTime::relative_high_resolution_time(presented_frame->presentation_time.to_seconds_f64() * 1000.0, global);
-    MUST(metadata->create_data_property_or_throw("presentationTime"_utf16_fly_string, JS::Value(max(0.0, presentation_time))));
-    MUST(metadata->create_data_property_or_throw("expectedDisplayTime"_utf16_fly_string, JS::Value(now + document().page().client().rendering_frame_interval_in_milliseconds())));
-    MUST(metadata->create_data_property_or_throw("width"_utf16_fly_string, JS::Value(presented_frame->width)));
-    MUST(metadata->create_data_property_or_throw("height"_utf16_fly_string, JS::Value(presented_frame->height)));
-    MUST(metadata->create_data_property_or_throw("mediaTime"_utf16_fly_string, JS::Value(presented_frame->media_time.to_seconds_f64())));
-    MUST(metadata->create_data_property_or_throw("presentedFrames"_utf16_fly_string, JS::Value(static_cast<double>(presented_frames))));
+    VideoFrameCallbackMetadata metadata {
+        .presentation_time = max(0.0, presentation_time),
+        .expected_display_time = now + document().page().client().rendering_frame_interval_in_milliseconds(),
+        .width = presented_frame->width,
+        .height = presented_frame->height,
+        .media_time = presented_frame->media_time.to_seconds_f64(),
+        .presented_frames = static_cast<double>(presented_frames),
+    };
 
     // 6. Let callbacks be the list of video frame request callbacks.
     // 7. Set video's list of video frame request callbacks to be empty.
@@ -656,17 +658,19 @@ void HTMLVideoElement::run_the_video_frame_request_callbacks(HighResolutionTime:
     };
 
     // 8. For each entry of callbacks:
-    for (size_t index = 0; index < m_running_video_frame_request_callbacks.size(); index++) {
-        // 1. If entry's canceled boolean is true, continue.
-        auto callback = m_running_video_frame_request_callbacks[index].callback;
-        if (!callback)
-            continue;
+    //    1. If entry's canceled boolean is true, continue.
+    //    2. Invoke entry with « now, metadata » and "report".
+    // NB: The Rust bindings convert the metadata to a dictionary object of the relevant realm of the video, and
+    //     report what a callback throws to its console.
+    web_html_run_video_frame_request_callbacks(*this, JS::HostABI::object_to_abi(&global), now, metadata);
+}
 
-        // 2. Invoke entry with « now, metadata » and "report".
-        auto result = WebIDL::invoke_callback(*callback, {}, { { JS::Value(now), metadata } });
-        if (result.is_error())
-            report_exception(result, realm);
-    }
+bool HTMLVideoElement::running_video_frame_request_callback(size_t index, GC::Ptr<WebIDL::CallbackType>& callback) const
+{
+    if (index >= m_running_video_frame_request_callbacks.size())
+        return false;
+    callback = m_running_video_frame_request_callbacks[index].callback;
+    return true;
 }
 
 void HTMLVideoElement::request_rendering_update_for_video_frame_callbacks()
@@ -678,22 +682,28 @@ void HTMLVideoElement::request_rendering_update_for_video_frame_callbacks()
         document().page().client().request_frame();
 }
 
-// https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality
-GC::Ref<VideoPlaybackQuality> HTMLVideoElement::get_video_playback_quality()
-{
-    auto frame_counts = video_frame_counts_since_last_load();
-    auto clamp_count = [](u64 count) { return static_cast<WebIDL::UnsignedLong>(min(count, NumericLimits<WebIDL::UnsignedLong>::max())); };
+// The current high resolution time of the relevant global object of a video element and its video frame counts since
+// it last loaded, which getVideoPlaybackQuality() in html_video_element.rs makes its VideoPlaybackQuality of.
+struct VideoPlaybackQualityValues {
+    double current_time;
+    u64 presented_frames;
+    u64 dropped_frames;
+};
+static_assert(offsetof(VideoPlaybackQualityValues, presented_frames) == 8 && sizeof(VideoPlaybackQualityValues) == 24);
 
-    // 1. Let playbackQuality be a new instance of VideoPlaybackQuality.
-    // 2. Set playbackQuality.creationTime to the current high resolution time.
-    // 3. Set playbackQuality.totalVideoFrames to the current value of the total video frame count.
-    // 4. Set playbackQuality.droppedVideoFrames to the current value of the dropped video frame count.
-    // 5. [DEPRECATED] Set playbackQuality.corruptedVideoFrames to the current value of the corrupted video frame count.
-    // 6. Return playbackQuality.
-    return VideoPlaybackQuality::create(
-        HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)),
-        clamp_count(frame_counts.dropped),
-        clamp_count(frame_counts.presented + frame_counts.dropped));
+extern "C" {
+// Called by Bindings/Rust/src/html/html_video_element.rs.
+WEB_API VideoPlaybackQualityValues web_html_video_element_playback_quality_values(HTMLVideoElement*);
+}
+
+VideoPlaybackQualityValues web_html_video_element_playback_quality_values(HTMLVideoElement* video)
+{
+    auto frame_counts = video->video_frame_counts_since_last_load();
+    return {
+        .current_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(*video)),
+        .presented_frames = frame_counts.presented,
+        .dropped_frames = frame_counts.dropped,
+    };
 }
 
 }

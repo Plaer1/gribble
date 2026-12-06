@@ -18,10 +18,10 @@ enum class ProcessType : u8 {
     Compositor,
     WebContent,
     RequestServer,
-    UserCSSCompiler,
     ImageDecoder,
     MediaServer,
     AudioServer,
+    CameraServer,
     VideoDecoderServer,
     WebRTCClient,
 };

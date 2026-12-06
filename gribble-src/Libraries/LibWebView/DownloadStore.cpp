@@ -5,14 +5,10 @@
  */
 
 #include <AK/Array.h>
-#include <AK/Base64.h>
-#include <AK/ByteString.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
-#include <AK/NumericLimits.h>
 #include <LibDatabase/Database.h>
-#include <LibURL/Parser.h>
 #include <LibWebView/DownloadStore.h>
 
 namespace WebView {
@@ -20,191 +16,7 @@ namespace WebView {
 static constexpr u32 DOWNLOAD_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 DOWNLOAD_SCHEMA_RESTARTABILITY_VERSION = 2u;
 static constexpr u32 DOWNLOAD_SCHEMA_REPLACEMENT_VERSION = 3u;
-static constexpr u32 DOWNLOAD_SCHEMA_CONTEXTS_VERSION = 4u;
-static constexpr u32 DOWNLOAD_SCHEMA_CONTEXT_RECONCILIATION_VERSION = 5u;
-static constexpr size_t maximum_request_context_headers = 256;
-static constexpr size_t maximum_request_context_raw_bytes = 64 * 1024;
-static constexpr size_t maximum_request_context_json_bytes = 128 * 1024;
-static constexpr size_t maximum_request_referrer_bytes = 4096;
-
-static bool is_valid_request_referrer(URL::URL const& url)
-{
-    return (url.scheme() == "http"sv || url.scheme() == "https"sv)
-        && url.host().has_value()
-        && url.username().is_empty()
-        && url.password().is_empty()
-        && url.serialize().bytes().size() <= maximum_request_referrer_bytes;
-}
-
-static bool is_allowed_request_context_header(StringView name)
-{
-    static constexpr auto allowed_headers = to_array<StringView>({
-        "Accept"sv,
-        "Accept-Language"sv,
-        "User-Agent"sv,
-        "Upgrade-Insecure-Requests"sv,
-        "Sec-Fetch-Dest"sv,
-        "Sec-Fetch-Mode"sv,
-        "Sec-Fetch-Site"sv,
-        "Sec-Fetch-User"sv,
-        "Pragma"sv,
-        "Cache-Control"sv,
-        "Sec-GPC"sv,
-        "Sec-CH-UA"sv,
-        "Sec-CH-UA-Mobile"sv,
-        "Sec-CH-UA-Platform"sv,
-    });
-    return any_of(allowed_headers, [&](auto allowed) { return name.equals_ignoring_ascii_case(allowed); });
-}
-
-static ErrorOr<void> validate_download_request_context(DownloadRequestContext const& context)
-{
-    if (context.include_credentials != HTTP::Cookie::IncludeCredentials::Yes
-        && context.include_credentials != HTTP::Cookie::IncludeCredentials::No)
-        return Error::from_string_literal("Invalid download request credential mode");
-    if (context.headers.size() > maximum_request_context_headers)
-        return Error::from_string_literal("Download request context has too many headers");
-    if (context.maximum_retries > 10 || context.retry_delay_ms > 60'000)
-        return Error::from_string_literal("Download retry settings are outside their supported bounds");
-    if (context.referrer.has_value() && !is_valid_request_referrer(*context.referrer))
-        return Error::from_string_literal("Download request context contains an invalid referrer URL");
-
-    size_t raw_bytes = 0;
-    size_t user_agent_count = 0;
-    Vector<StringView> seen_names;
-    seen_names.ensure_capacity(context.headers.size());
-    for (auto const& header : context.headers) {
-        if (!HTTP::is_header_name(header.name) || !HTTP::is_header_value(header.value))
-            return Error::from_string_literal("Download request context contains an invalid HTTP header");
-        if (!is_allowed_request_context_header(header.name))
-            return Error::from_string_literal("Download request context contains a disallowed HTTP header");
-        if (header.name.equals_ignoring_ascii_case("User-Agent"sv))
-            ++user_agent_count;
-        if (any_of(seen_names, [&](auto name) { return name.equals_ignoring_ascii_case(header.name); }))
-            return Error::from_string_literal("Download request context contains duplicate header names");
-        seen_names.append(header.name);
-
-        if (header.name.length() > maximum_request_context_raw_bytes - raw_bytes)
-            return Error::from_string_literal("Download request context exceeds the byte limit");
-        raw_bytes += header.name.length();
-        if (header.value.length() > maximum_request_context_raw_bytes - raw_bytes)
-            return Error::from_string_literal("Download request context exceeds the byte limit");
-        raw_bytes += header.value.length();
-    }
-    if (user_agent_count != 1)
-        return Error::from_string_literal("Download request context must contain exactly one User-Agent header");
-    return {};
-}
-
-ErrorOr<String> serialize_download_request_context(DownloadRequestContext const& context)
-{
-    TRY(validate_download_request_context(context));
-
-    JsonArray headers;
-    for (auto const& header : context.headers) {
-        JsonObject serialized_header;
-        serialized_header.set("name"sv, TRY(String::from_utf8(header.name.view())));
-        serialized_header.set("valueBase64"sv, TRY(encode_base64(header.value.bytes())));
-        headers.must_append(move(serialized_header));
-    }
-
-    JsonObject serialized;
-    serialized.set("version"sv, 3);
-    serialized.set("includeCredentials"sv, context.include_credentials == HTTP::Cookie::IncludeCredentials::Yes ? "include"sv : "omit"sv);
-    serialized.set("headers"sv, move(headers));
-    serialized.set("maximumRetries"sv, context.maximum_retries);
-    serialized.set("retryDelayMs"sv, context.retry_delay_ms);
-    serialized.set("referrer"sv, context.referrer.has_value() ? context.referrer->serialize() : ""_string);
-    auto result = serialized.serialized();
-    if (result.bytes().size() > maximum_request_context_json_bytes)
-        return Error::from_string_literal("Serialized download request context exceeds the byte limit");
-    return result;
-}
-
-ErrorOr<DownloadRequestContext> parse_download_request_context(StringView serialized)
-{
-    if (serialized.bytes().size() > maximum_request_context_json_bytes)
-        return Error::from_string_literal("Serialized download request context exceeds the byte limit");
-    auto json = JsonValue::from_string(serialized);
-    if (json.is_error() || !json.value().is_object())
-        return Error::from_string_literal("Invalid serialized download request context");
-
-    auto const& object = json.value().as_object();
-    auto version = object.get_integer<u32>("version"sv);
-    if (!version.has_value() || (*version != 1u && *version != 2u && *version != 3u) || object.size() != (*version == 1u ? 3uz : *version == 2u ? 5uz : 6uz))
-        return Error::from_string_literal("Unsupported serialized download request context");
-    auto credential_mode = object.get_string("includeCredentials"sv);
-    auto serialized_headers = object.get_array("headers"sv);
-    if (!credential_mode.has_value() || !serialized_headers.has_value() || serialized_headers->size() > maximum_request_context_headers)
-        return Error::from_string_literal("Invalid serialized download request context fields");
-
-    Optional<HTTP::Cookie::IncludeCredentials> include_credentials;
-    if (*credential_mode == "include"sv)
-        include_credentials = HTTP::Cookie::IncludeCredentials::Yes;
-    else if (*credential_mode == "omit"sv)
-        include_credentials = HTTP::Cookie::IncludeCredentials::No;
-    if (!include_credentials.has_value())
-        return Error::from_string_literal("Invalid serialized download credential mode");
-
-    DownloadRequestContext context;
-    context.include_credentials = *include_credentials;
-    if (*version >= 2u) {
-        auto maximum_retries = object.get_integer<u8>("maximumRetries"sv);
-        auto retry_delay_ms = object.get_integer<u32>("retryDelayMs"sv);
-        if (!maximum_retries.has_value() || !retry_delay_ms.has_value())
-            return Error::from_string_literal("Invalid serialized download retry policy");
-        context.maximum_retries = *maximum_retries;
-        context.retry_delay_ms = *retry_delay_ms;
-    }
-    if (*version == 3u) {
-        auto referrer_text = object.get_string("referrer"sv);
-        if (!referrer_text.has_value() || referrer_text->bytes().size() > maximum_request_referrer_bytes)
-            return Error::from_string_literal("Invalid serialized download referrer");
-        if (!referrer_text->is_empty()) {
-            auto referrer = URL::Parser::basic_parse(*referrer_text);
-            if (!referrer.has_value() || !is_valid_request_referrer(*referrer))
-                return Error::from_string_literal("Invalid serialized download referrer");
-            context.referrer = referrer.release_value();
-        }
-    }
-    context.headers.ensure_capacity(serialized_headers->size());
-    for (auto const& value : serialized_headers->values()) {
-        if (!value.is_object() || value.as_object().size() != 2)
-            return Error::from_string_literal("Invalid serialized download request header");
-        auto name = value.as_object().get_string("name"sv);
-        auto encoded_value = value.as_object().get_string("valueBase64"sv);
-        if (!name.has_value() || !encoded_value.has_value() || encoded_value->bytes().size() > maximum_request_context_raw_bytes * 4 / 3 + 8)
-            return Error::from_string_literal("Invalid serialized download request header");
-        auto decoded_value = decode_base64(*encoded_value, AK::LastChunkHandling::Strict);
-        if (decoded_value.is_error())
-            return Error::from_string_literal("Invalid base64 download request header value");
-        HTTP::Header header {
-            .name = name->to_byte_string(),
-            .value = ByteString::copy(decoded_value.value().bytes()),
-        };
-        context.headers.append(move(header));
-    }
-
-    TRY(validate_download_request_context(context));
-    return context;
-}
-
-static ErrorOr<bool> download_column_exists(Database::Database& database, StringView column_name)
-{
-    bool exists = false;
-    auto statement = TRY(database.prepare_statement("SELECT 1 FROM pragma_table_info('Downloads') WHERE name = ?;"sv));
-    TRY(database.try_execute_statement(statement, [&](auto) -> ErrorOr<void> {
-        exists = true;
-        return {}; }, TRY(String::from_utf8(column_name))));
-    return exists;
-}
-
-static ErrorOr<void> ensure_download_column(Database::Database& database, StringView column_name, StringView declaration)
-{
-    if (TRY(download_column_exists(database, column_name)))
-        return {};
-    return database.execute_raw(ByteString::formatted("ALTER TABLE Downloads ADD COLUMN {} {};", column_name, declaration));
-}
+static constexpr u32 DOWNLOAD_SCHEMA_SAME_SITE_CONTEXT_VERSION = 4u;
 
 static String serialize_segments(Vector<DownloadSegmentRecord> const& segments)
 {
@@ -293,25 +105,12 @@ ErrorOr<Database::MigrationOutcome> DownloadStore::migrate_schema(Database::Data
             )#"sv,
         },
         {
-            .version = DOWNLOAD_SCHEMA_CONTEXTS_VERSION,
+            .version = DOWNLOAD_SCHEMA_SAME_SITE_CONTEXT_VERSION,
             .sql = R"#(
-                ALTER TABLE Downloads ADD COLUMN request_context TEXT;
                 ALTER TABLE Downloads ADD COLUMN same_site INTEGER NOT NULL DEFAULT 1;
                 ALTER TABLE Downloads ADD COLUMN top_level_navigation INTEGER NOT NULL DEFAULT 0;
                 ALTER TABLE Downloads ADD COLUMN safe_method INTEGER NOT NULL DEFAULT 0;
             )#"sv,
-        },
-        {
-            // Version 4 was independently used for request_context and SameSiteContext.
-            // Reconcile either already-migrated schema without dropping persisted download state.
-            .version = DOWNLOAD_SCHEMA_CONTEXT_RECONCILIATION_VERSION,
-            .backfill = [](Database::Database& database) -> ErrorOr<void> {
-                TRY(ensure_download_column(database, "request_context"sv, "TEXT"sv));
-                TRY(ensure_download_column(database, "same_site"sv, "INTEGER NOT NULL DEFAULT 1"sv));
-                TRY(ensure_download_column(database, "top_level_navigation"sv, "INTEGER NOT NULL DEFAULT 0"sv));
-                TRY(ensure_download_column(database, "safe_method"sv, "INTEGER NOT NULL DEFAULT 0"sv));
-                return {};
-            },
         },
     });
 
@@ -335,14 +134,13 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
             segments,
             can_restart_from_zero,
             may_replace_destination,
-            request_context,
             same_site,
             top_level_navigation,
             safe_method,
             created_time,
             updated_time
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             url = excluded.url,
             display_url = excluded.display_url,
@@ -354,7 +152,6 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
             segments = excluded.segments,
             can_restart_from_zero = excluded.can_restart_from_zero,
             may_replace_destination = excluded.may_replace_destination,
-            request_context = excluded.request_context,
             same_site = excluded.same_site,
             top_level_navigation = excluded.top_level_navigation,
             safe_method = excluded.safe_method,
@@ -367,17 +164,7 @@ ErrorOr<NonnullOwnPtr<DownloadStore>> DownloadStore::create(Database::Database& 
     )#"sv));
 
     statements.list_downloads = TRY(database.prepare_statement(R"#(
-        SELECT id, url, display_url, destination, temporary_destination, total_size, etag, last_modified, segments, can_restart_from_zero, created_time, may_replace_destination,
-            CASE WHEN request_context IS NULL THEN 0 ELSE 1 END AS has_request_context,
-            CASE WHEN request_context IS NOT NULL AND typeof(request_context) = 'text' AND length(CAST(request_context AS BLOB)) <= 131072 THEN request_context ELSE NULL END AS bounded_request_context,
-            CASE WHEN request_context IS NULL OR (typeof(request_context) = 'text' AND length(CAST(request_context AS BLOB)) <= 131072) THEN 1 ELSE 0 END AS request_context_is_bounded_text,
-            same_site,
-            top_level_navigation,
-            safe_method,
-            CASE WHEN typeof(same_site) = 'integer' AND same_site IN (0, 1)
-                AND typeof(top_level_navigation) = 'integer' AND top_level_navigation IN (0, 1)
-                AND typeof(safe_method) = 'integer' AND safe_method IN (0, 1)
-                THEN 1 ELSE 0 END AS same_site_context_is_valid
+        SELECT id, url, display_url, destination, temporary_destination, total_size, etag, last_modified, segments, can_restart_from_zero, created_time, may_replace_destination, same_site, top_level_navigation, safe_method
         FROM Downloads
         ORDER BY id ASC;
     )#"sv));
@@ -409,17 +196,6 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         return;
     if (download.id < 0 || download.total_size < 0)
         return;
-    if (download.same_site_context.status != HTTP::Cookie::SameSiteStatus::SameSite
-        && download.same_site_context.status != HTTP::Cookie::SameSiteStatus::CrossSite)
-        return;
-
-    Optional<String> request_context;
-    if (download.request_context.has_value()) {
-        auto serialized_context = serialize_download_request_context(*download.request_context);
-        if (serialized_context.is_error())
-            return;
-        request_context = serialized_context.release_value();
-    }
 
     m_database->execute_statement(
         m_statements.upsert_download,
@@ -435,7 +211,6 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         serialize_segments(download.segments),
         download.can_restart_from_zero,
         download.may_replace_destination,
-        request_context,
         download.same_site_context.status == HTTP::Cookie::SameSiteStatus::SameSite,
         download.same_site_context.is_top_level_navigation,
         download.same_site_context.is_safe_method,
@@ -465,23 +240,10 @@ Vector<DownloadRecord> DownloadStore::resumable_downloads()
             auto total_size = m_database->result_i64_checked(statement_id, 5);
             if (id.is_error() || total_size.is_error() || id.value() < 0 || total_size.value() < 0)
                 return {};
-            if (!m_database->result_column<bool>(statement_id, 18))
-                return {};
 
             auto segments = deserialize_segments(m_database->result_column<String>(statement_id, 8));
             if (!segments.has_value())
                 return {};
-
-            Optional<DownloadRequestContext> request_context;
-            if (m_database->result_column<bool>(statement_id, 12)) {
-                if (!m_database->result_column<bool>(statement_id, 14))
-                    return {};
-                auto serialized_context = m_database->result_column<String>(statement_id, 13);
-                auto parsed_context = parse_download_request_context(serialized_context);
-                if (parsed_context.is_error())
-                    return {};
-                request_context = parsed_context.release_value();
-            }
 
             auto etag = m_database->result_column<String>(statement_id, 6);
             auto last_modified = m_database->result_column<String>(statement_id, 7);
@@ -490,8 +252,8 @@ Vector<DownloadRecord> DownloadStore::resumable_downloads()
                 .id = id.value(),
                 .url = m_database->result_column<String>(statement_id, 1),
                 .display_url = m_database->result_column<String>(statement_id, 2),
-                .destination = m_database->result_column<String>(statement_id, 3),
-                .temporary_destination = m_database->result_column<String>(statement_id, 4),
+                .destination = m_database->result_column<ByteString>(statement_id, 3),
+                .temporary_destination = m_database->result_column<ByteString>(statement_id, 4),
                 .total_size = total_size.value(),
                 .etag = etag.is_empty() ? Optional<String> {} : Optional<String> { move(etag) },
                 .last_modified = last_modified.is_empty() ? Optional<String> {} : Optional<String> { move(last_modified) },
@@ -499,11 +261,10 @@ Vector<DownloadRecord> DownloadStore::resumable_downloads()
                 .created_time = m_database->result_column<UnixDateTime>(statement_id, 10),
                 .can_restart_from_zero = m_database->result_column<bool>(statement_id, 9),
                 .may_replace_destination = m_database->result_column<bool>(statement_id, 11),
-                .request_context = move(request_context),
                 .same_site_context = {
-                    .status = m_database->result_column<bool>(statement_id, 15) ? HTTP::Cookie::SameSiteStatus::SameSite : HTTP::Cookie::SameSiteStatus::CrossSite,
-                    .is_top_level_navigation = m_database->result_column<bool>(statement_id, 16),
-                    .is_safe_method = m_database->result_column<bool>(statement_id, 17),
+                    .status = m_database->result_column<bool>(statement_id, 12) ? HTTP::Cookie::SameSiteStatus::SameSite : HTTP::Cookie::SameSiteStatus::CrossSite,
+                    .is_top_level_navigation = m_database->result_column<bool>(statement_id, 13),
+                    .is_safe_method = m_database->result_column<bool>(statement_id, 14),
                 },
             });
 

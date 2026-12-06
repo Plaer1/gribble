@@ -14,7 +14,7 @@ use super::dump_format::{
     json_float_rect, json_int_rect, json_name, path_description, push_clip_radii, push_fields, push_value,
 };
 use super::layers::planning::{LayerStackInputs, PlannedLayers, plan_layer_stack};
-use super::layers::{LayerIndex, VisualContextNodeNamer, WindowServerCompositing, WindowServerPresentationOfMedia};
+use super::layers::{LayerContent, LayerIndex, VisualContextNodeNamer, WindowServerPresentationOfMedia};
 use super::nested_records::{
     NestedRecordsRole, for_each_command_including_nested, for_each_nested_record_span, span_bytes,
 };
@@ -31,8 +31,8 @@ use crate::painting::visual_context::dump::{DumpedNode, SlotKind, tree_section_t
 use crate::stage::MainThread;
 use libcompositing_rust::visual_context::CompositorScrollTable;
 use libgfx_rust::path::Path;
-use libgfx_rust::{FloatPoint, FloatRect, IntRect};
-use std::collections::HashMap;
+use libgfx_rust::{FloatPoint, FloatRect, IntRect, IntSize};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fmt::Write;
 
@@ -72,6 +72,7 @@ pub struct FfiPaintingDumpCallbacks {
     append_text: extern "C" fn(context: *mut c_void, bytes: *const u8, byte_count: usize),
     /// Describes the font, a `Gfx::Font`, by its family, pixel size and weight.
     describe_font: extern "C" fn(context: *mut c_void, font: *const c_void, description_sink: *mut c_void),
+    gain_map_size: extern "C" fn(context: *mut c_void, image_frame: *const c_void, size: &mut IntSize),
 }
 
 impl FfiPaintingDumpCallbacks {
@@ -89,6 +90,12 @@ impl FfiPaintingDumpCallbacks {
         // keeps the font alive for the call.
         (self.describe_font)(self.context, font.as_raw(), (&raw mut description).cast());
         String::from_utf8_lossy(&description).into_owned()
+    }
+
+    fn gain_map_size(&self, _: &MainThread, frame: &libgfx_rust::image_frame::ImageFrameHandle) -> Option<IntSize> {
+        let mut size = IntSize::default();
+        (self.gain_map_size)(self.context, frame.as_raw(), &mut size);
+        (!size.is_empty()).then_some(size)
     }
 
     fn append_text(&self, _: &MainThread, text: &str) {
@@ -186,10 +193,10 @@ pub unsafe extern "C" fn render_state_dump_compositor_animations(
                 (kind, element)
             })
             .collect::<Vec<_>>();
-        let summary = tree.visual_animation_summary();
         (
             lines,
-            u8::from(summary.share_timing_anchor) | (u8::from(summary.targets_are_valid) << 1),
+            u8::from(tree.visual_animations_share_timing_anchor())
+                | (u8::from(tree.visual_animations_target_valid_nodes()) << 1),
         )
     });
     for (kind, element) in lines {
@@ -346,10 +353,14 @@ pub unsafe extern "C" fn painting_dump(
         .filter(|_| options.owners)
         .map(|notes| owner_labels(host, read, &main_thread, &callbacks, notes))
         .unwrap_or_default();
+    let resources = recording.resources.with_vector_image_resources();
+    let gain_map_sizes: HashMap<u64, IntSize> = resources
+        .image_frames
+        .iter()
+        .filter_map(|(id, frame)| Some((*id, callbacks.gain_map_size(&main_thread, frame)?)))
+        .collect();
     let font_descriptions = options.fonts.then(|| {
-        recording
-            .resources
-            .with_vector_image_resources()
+        resources
             .fonts
             .iter()
             .map(|(id, font)| (*id, callbacks.describe_font(&main_thread, font)))
@@ -408,7 +419,6 @@ pub unsafe extern "C" fn painting_dump(
         &tree_of_layer_plans,
         scroll_offsets,
         device_viewport_rect,
-        WINDOW_SERVER_THE_DUMP_TELLS_LAYERS_FOR,
     );
     dump_layers(
         &mut output,
@@ -417,6 +427,7 @@ pub unsafe extern "C" fn painting_dump(
         &planned_layers,
         &presentation_of_media,
         record_ids.as_ref(),
+        &gain_map_sizes,
         options.jsonl,
     );
     if !options.jsonl {
@@ -436,6 +447,7 @@ pub unsafe extern "C" fn painting_dump(
             prints_glyph_run_texts: options.text,
         }),
         font_descriptions,
+        gain_map_sizes: &gain_map_sizes,
         chunk_starts: if options.chunks {
             ChunkStart::of_list(&display_list)
         } else {
@@ -686,15 +698,10 @@ fn dump_compositor_scroll_table(
     }
 }
 
-// A dump tells what the most capable window server can show of the layers, whichever window server shows the page, if
-// any does, so that it reads the same on every platform.
-const WINDOW_SERVER_THE_DUMP_TELLS_LAYERS_FOR: WindowServerCompositing = WindowServerCompositing {
-    shows_tiles_of_painted_layers: true,
-    filters_what_is_below_layers: true,
-};
 const HEADER_OF_LAYERS_SECTION: &str =
     "Layers (for a window server that shows tiles and filters what is below layers):";
 
+#[allow(clippy::too_many_arguments)]
 fn dump_layers(
     output: &mut String,
     names: &mut DumpNames,
@@ -702,6 +709,7 @@ fn dump_layers(
     planned_layers: &PlannedLayers,
     presentation_of_media: &WindowServerPresentationOfMedia,
     record_ids: Option<&RecordIdsOfTopLevelRecords>,
+    gain_map_sizes: &HashMap<u64, IntSize>,
     jsonl: bool,
 ) {
     let record_id_ranges_by_layer = record_ids.map(|record_ids| {
@@ -710,9 +718,48 @@ fn dump_layers(
             layers_labelling_top_level_record(planned_layers, &header, position)
         })
     });
+    let mut layers_with_gain_maps = HashSet::new();
+    if !gain_map_sizes.is_empty() {
+        for (index, chunk) in display_list.chunks().iter().enumerate() {
+            for_each_command(chunk.records(), |header, offset, _| {
+                let position = ListPosition::new(ChunkIndexInList(index as u32), offset as u32);
+                let mut draws_gain_map = false;
+                let end = offset + HEADER_SIZE + header.payload_size as usize;
+                for_each_command_including_nested(&chunk.records()[offset..end], &mut |command_type, _, payload| {
+                    draws_gain_map |= gain_map_size_of_command(gain_map_sizes, command_type, payload).is_some();
+                });
+                if draws_gain_map {
+                    layers_with_gain_maps.extend(layers_labelling_top_level_record(planned_layers, header, position));
+                }
+            });
+        }
+    }
     let names = DumpNodeNamer(std::cell::RefCell::new(names));
+    let describe_records = |layer: LayerIndex| {
+        record_id_ranges_by_layer
+            .as_ref()
+            .filter(|_| !jsonl)
+            .map(|ranges| describe_record_id_ranges(&ranges[layer.0]))
+    };
+    let lines = planned_layers
+        .layer_lines(presentation_of_media, &names, describe_records)
+        .into_iter()
+        .map(|(layer, mut line)| {
+            if let Some(layer) = layer
+                && layers_with_gain_maps.contains(&layer)
+                && matches!(planned_layers.stack.layers[layer.0].content, LayerContent::Painted)
+            {
+                write!(
+                    line,
+                    " ({})",
+                    presentation_of_media.gain_map_description_of_painted_layer(&planned_layers.stack, layer)
+                )
+                .unwrap();
+            }
+            (layer, line)
+        });
     if jsonl {
-        for (layer, line) in planned_layers.layer_lines(presentation_of_media, &names, |_| None) {
+        for (layer, line) in lines {
             let mut object = serde_json::Map::new();
             object.insert("type".into(), serde_json::json!("layer"));
             if let Some(layer) = layer {
@@ -727,12 +774,7 @@ fn dump_layers(
         return;
     }
     writeln!(output, "\n{HEADER_OF_LAYERS_SECTION}").unwrap();
-    let describe_records = |layer: LayerIndex| {
-        record_id_ranges_by_layer
-            .as_ref()
-            .map(|ranges| describe_record_id_ranges(&ranges[layer.0]))
-    };
-    for (_, line) in planned_layers.layer_lines(presentation_of_media, &names, describe_records) {
+    for (_, line) in lines {
         writeln!(output, "  {line}").unwrap();
     }
 }
@@ -931,6 +973,7 @@ struct RecordDump<'a> {
     record_notes: Option<RecordNotesInDumpOrder>,
     // The descriptions of the fonts the glyph runs draw with, by their ids, where the dump prints them.
     font_descriptions: Option<HashMap<u64, String>>,
+    gain_map_sizes: &'a HashMap<u64, IntSize>,
     // The chunks of the list in paint order, where the dump marks them.
     chunk_starts: Vec<ChunkStart>,
     current_chunk: Option<String>,
@@ -1094,10 +1137,13 @@ impl RecordDump<'_> {
                 if self.prints_record_ids {
                     write!(self.output, "#{record_id} ").unwrap();
                 }
-                write!(self.output, "{}@", header.command_type.name()).unwrap();
+                write!(self.output, "{:?}@", header.command_type).unwrap();
                 write_context(self.output, self.names, context);
                 let fields = command_fields(header.command_type, payload);
                 push_fields(self.output, &fields, self.names);
+                if let Some(size) = gain_map_size_of_command(self.gain_map_sizes, header.command_type, payload) {
+                    write!(self.output, " gain_map={}x{}", size.width, size.height).unwrap();
+                }
                 if header.inline_clip_count > 0 {
                     dump_inline_clips(self.output, self.names, header, payload);
                 }
@@ -1205,7 +1251,7 @@ impl RecordDump<'_> {
         let mut record = serde_json::Map::new();
         record.insert("type".into(), json!("record"));
         record.insert("id".into(), json!(record_id));
-        record.insert("op".into(), json!(header.command_type.name()));
+        record.insert("op".into(), json!(format!("{:?}", header.command_type)));
         record.insert("depth".into(), json!(place.depth));
         if let Some((parent_id, role)) = place.nested_in {
             record.insert("parent".into(), json!(parent_id));
@@ -1218,6 +1264,9 @@ impl RecordDump<'_> {
         record.insert("context".into(), json_context(self.names, context));
         let fields = command_fields(header.command_type, payload);
         record.insert("fields".into(), json_fields(&fields, self.names));
+        if let Some(size) = gain_map_size_of_command(self.gain_map_sizes, header.command_type, payload) {
+            record.insert("gain_map".into(), json!({ "width": size.width, "height": size.height }));
+        }
         if header.inline_clip_count > 0 {
             record.insert("inline_clips".into(), json_inline_clips(self.names, header, payload));
         }
@@ -1245,6 +1294,19 @@ impl RecordDump<'_> {
         }
         push_json_line(self.output, Value::Object(record));
     }
+}
+
+fn gain_map_size_of_command(
+    gain_map_sizes: &HashMap<u64, IntSize>,
+    command_type: DisplayListCommandType,
+    payload: &[u8],
+) -> Option<IntSize> {
+    if command_type != DisplayListCommandType::DrawScaledDecodedImageFrame {
+        return None;
+    }
+    gain_map_sizes
+        .get(&read_command::<DrawScaledDecodedImageFrame>(payload).frame_id.0)
+        .copied()
 }
 
 fn push_json_line(output: &mut String, value: serde_json::Value) {
@@ -1460,7 +1522,7 @@ mod tests {
             let bytes = builder.bytes();
             let header = read_header(bytes);
             let payload = &bytes[HEADER_SIZE..HEADER_SIZE + header.payload_size as usize];
-            let mut output = format!("{}@", header.command_type.name());
+            let mut output = format!("{:?}@", header.command_type);
             let mut names = DumpNames::default();
             write_context(&mut output, &mut names, builder.command_runs()[0].context);
             push_fields(&mut output, &command_fields(header.command_type, payload), &mut names);

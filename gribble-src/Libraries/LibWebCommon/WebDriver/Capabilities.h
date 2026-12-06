@@ -49,7 +49,6 @@ struct WEBCOMMON_API LadybirdOptions {
 
     bool headless { false };
     bool enable_test_hooks { false };
-    bool enable_content_blocker_validator_test_hook { false };
 };
 
 WEBCOMMON_API Response process_capabilities(JsonValue const& parameters, SessionFlags flags);

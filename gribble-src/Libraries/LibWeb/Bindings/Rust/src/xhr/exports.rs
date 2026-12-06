@@ -5,22 +5,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The C ABI through which LibWeb's C++ creates FormData objects, reads their entry lists and creates entries.
+//! The C ABI through which LibWeb's C++ creates FormData objects and reads their entry lists.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Vm};
+use libjs_rust::api::{Gc, Vm};
 
-use super::form_data::{Entry, FormData, FormDataEntryValue, StringOrBlob, create_an_entry};
+use super::form_data::{Entry, FormData, FormDataEntryValue};
 use super::xml_http_request::{NullOrFailureOrBytes, SyncSendRef, XMLHttpRequest};
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_from_abi, cell_into_abi};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
-use crate::file_api::exports::any_blob_from_abi;
 
 #[repr(C)]
 pub(crate) struct EntryValueAbi {
@@ -50,7 +50,7 @@ impl EntryValueAbi {
 }
 
 impl EntryAbi {
-    fn from_entry((name, value): &Entry) -> Self {
+    pub(crate) fn from_entry((name, value): &Entry) -> Self {
         Self {
             name: name.as_utf16_string().clone().into_raw(),
             value: EntryValueAbi::from_value(value),
@@ -63,7 +63,7 @@ impl EntryAbi {
     ///
     /// The entry must be one that C++ hands over: its strings are raw strings that it owns a reference to, and its file
     /// is the live cell of a File.
-    unsafe fn into_entry(self) -> Entry {
+    pub(crate) unsafe fn into_entry(self) -> Entry {
         // SAFETY: The caller hands over the name.
         let name = unsafe { Utf16String::from_raw_owned(self.name) };
         let value = if self.value.file.is_null() {
@@ -82,9 +82,10 @@ impl EntryAbi {
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, and `entries` entries that C++ hands over, whose files it keeps alive for the call.
+/// and `entries` entries that C++ hands over, whose files it keeps alive for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_form_data_create(vm: &Vm, entries: ak::Span<'_, EntryAbi>) -> *mut c_void {
+pub unsafe extern "C" fn web_form_data_create(entries: ak::Span<'_, EntryAbi>) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(allocate(vm, |defer_gc| {
         let entry_list = entries
             .as_slice()
@@ -112,53 +113,24 @@ pub extern "C" fn web_form_data_entry(cell: &InterfaceCell, index: usize) -> Ent
     EntryAbi::from_entry(&form_data.entry_list()[index])
 }
 
-/// The value of the first entry named `name`, a raw AK::Utf16String that C++ hands over. C++ owns the string of the
-/// value.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_form_data_value_named(
-    cell: &InterfaceCell,
-    name: Utf16String,
-    out_value: &mut EntryValueAbi,
-) -> bool {
-    let (form_data, name): (Ref<FormData>, _) = (cell.object(), name);
-    let Some(value) = form_data.value_named(&UsvString::from_utf16_string(&name)) else {
-        return false;
-    };
-    *out_value = EntryValueAbi::from_value(&value);
-    true
-}
-
-/// Creates an entry with the name and the Blob or File `blob`, or the string if `blob` is null. C++ hands over the raw
-/// AK::Utf16Strings and owns those of the entry,
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#create-an-entry
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_create_an_entry(
-    vm: &Vm,
-    name: Utf16String,
-    blob: Option<&InterfaceCell>,
-    string: Utf16String,
-) -> EntryAbi {
-    let value = match blob {
-        Some(blob) => StringOrBlob::Blob(any_blob_from_abi(blob)),
-        None => StringOrBlob::String(string),
-    };
-    EntryAbi::from_entry(&create_an_entry(vm, &name, value, None))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_xhr_create(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
+pub extern "C" fn web_rust_xhr_create(
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> *mut c_void {
+    let vm = settings_object.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
     cell_into_abi(XMLHttpRequest::create(vm, realm))
 }
 
 /// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_xhr_process_request_body_chunk_length(
-    vm: &Vm,
     xhr: &InterfaceCell,
     request: *mut c_void,
     request_body_length: u64,
     bytes_length: u64,
 ) {
+    let vm = xhr.vm();
     let xhr = xhr.object::<XMLHttpRequest>();
     if xhr.is_fetching(request) {
         xhr.process_request_body_chunk_length(vm, request_body_length, bytes_length);
@@ -168,11 +140,11 @@ pub extern "C" fn web_rust_xhr_process_request_body_chunk_length(
 /// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_xhr_process_request_end_of_body(
-    vm: &Vm,
     xhr: &InterfaceCell,
     request: *mut c_void,
     request_body_length: u64,
 ) {
+    let vm = xhr.vm();
     let xhr = xhr.object::<XMLHttpRequest>();
     if xhr.is_fetching(request) {
         xhr.process_request_end_of_body(vm, request_body_length);
@@ -182,11 +154,11 @@ pub extern "C" fn web_rust_xhr_process_request_end_of_body(
 /// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_xhr_process_response(
-    vm: &Vm,
     xhr: &InterfaceCell,
     request: *mut c_void,
     response: &LentCppCell<cpp_class::ResponseView>,
 ) {
+    let vm = xhr.vm();
     let (xhr, response) = (xhr.object::<XMLHttpRequest>(), CppResponseView::from_lent(response));
     if xhr.is_fetching(request) {
         XMLHttpRequest::process_response(xhr, vm, request, response);
@@ -196,12 +168,12 @@ pub extern "C" fn web_rust_xhr_process_response(
 /// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_xhr_process_body_chunk(
-    vm: &Vm,
     xhr: &InterfaceCell,
     request: *mut c_void,
     length: u64,
     bytes: ak::Span<'_, u8>,
 ) {
+    let vm = xhr.vm();
     let xhr = xhr.object::<XMLHttpRequest>();
     if xhr.is_fetching(request) {
         xhr.process_body_chunk(vm, length, bytes.as_slice());
@@ -210,7 +182,8 @@ pub extern "C" fn web_rust_xhr_process_body_chunk(
 
 /// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_xhr_process_end_of_body(vm: &Vm, xhr: &InterfaceCell, request: *mut c_void) {
+pub extern "C" fn web_rust_xhr_process_end_of_body(xhr: &InterfaceCell, request: *mut c_void) {
+    let vm = xhr.vm();
     let xhr = xhr.object::<XMLHttpRequest>();
     if xhr.is_fetching(request) {
         xhr.process_end_of_body(vm);
@@ -219,7 +192,8 @@ pub extern "C" fn web_rust_xhr_process_end_of_body(vm: &Vm, xhr: &InterfaceCell,
 
 /// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_xhr_process_body_error(vm: &Vm, xhr: &InterfaceCell, request: *mut c_void) {
+pub extern "C" fn web_rust_xhr_process_body_error(xhr: &InterfaceCell, request: *mut c_void) {
+    let vm = xhr.vm();
     let xhr = xhr.object::<XMLHttpRequest>();
     if xhr.is_fetching(request) {
         xhr.process_body_error(vm);
@@ -233,7 +207,6 @@ pub extern "C" fn web_rust_xhr_process_body_error(vm: &Vm, xhr: &InterfaceCell, 
 /// `sync_send` must be the live flags of the send() of the XMLHttpRequest.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_xhr_process_response_consume_body(
-    _vm: &Vm,
     xhr: &InterfaceCell,
     sync_send: *mut c_void,
     response: &LentCppCell<cpp_class::ResponseView>,
@@ -253,10 +226,10 @@ pub unsafe extern "C" fn web_rust_xhr_process_response_consume_body(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_xhr_fetch_stopped(
-    vm: &Vm,
     xhr: &InterfaceCell,
     fetch_controller: &LentCppCell<cpp_class::FetchController>,
 ) {
+    let vm = xhr.vm();
     let (xhr, fetch_controller) = (
         xhr.object::<XMLHttpRequest>(),
         CppFetchController::from_lent(fetch_controller),

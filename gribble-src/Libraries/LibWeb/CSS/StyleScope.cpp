@@ -6,12 +6,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/CharacterTypes.h>
-#include <AK/QuickSort.h>
+#include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/Parser/Parser.h>
@@ -27,30 +28,14 @@
 #include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/DOM/AdoptedStyleSheets.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/ValueParserRustFFI.h>
 
 namespace Web::CSS {
-
-static constexpr size_t maximum_customization_user_style_sheet_count = 256;
-static constexpr size_t maximum_customization_user_style_sheet_id_bytes = 128;
-static constexpr size_t maximum_customization_user_style_source_bytes = 2 * MiB;
-static constexpr size_t maximum_customization_user_style_total_bytes = 16 * MiB;
-
-static bool is_valid_customization_installation_id(StringView id)
-{
-    if (id.is_empty() || id.bytes().size() > maximum_customization_user_style_sheet_id_bytes)
-        return false;
-    for (auto byte : id.bytes()) {
-        if (!is_ascii_alphanumeric(byte) && byte != '-' && byte != '_')
-            return false;
-    }
-    return true;
-}
 
 // https://www.w3.org/TR/cssom/#remove-a-css-style-sheet
 void StyleScope::remove_a_css_style_sheet(CSS::StyleSheetState& sheet, StyleEngineUpdate style_engine_update)
@@ -235,10 +220,7 @@ void StyleScope::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_node);
     visitor.visit(m_user_style_sheet);
-    visitor.visit(m_native_appearance_user_style_sheet);
     visitor.visit(m_style_sheets);
-    for (auto& customization_sheet : m_customization_user_style_sheets)
-        visitor.visit(customization_sheet.sheet);
 }
 
 StyleScope::StyleScope(GC::Ref<DOM::Node> node)
@@ -249,12 +231,13 @@ StyleScope::StyleScope(GC::Ref<DOM::Node> node)
 StyleScope::~StyleScope()
 {
     Parser::ValueParserFFI::rust_counter_styles_release(m_counter_styles);
+    StyleEngineFFI::style_engine_published_position_try_rules_release(m_published_position_try_rules);
 }
 
 void StyleScope::build_rule_cache()
 {
     if (!m_rule_cache.has_value()) {
-        m_rule_cache = StyleRuleCache {};
+        m_rule_cache.emplace();
         add_rules_to_rule_cache(CascadeOrigin::Author);
 
         // NB: A shadow root's scope holds only its own sheets. What the user and user-agent sheets define is found
@@ -298,170 +281,20 @@ void StyleScope::invalidate_style_cache()
 
 void StyleScope::invalidate_user_style_sheet()
 {
+    m_user_style_sheet_needs_update = true;
     m_user_style_sheet = nullptr;
     invalidate_style_cache();
     invalidate_counter_style_cache();
 }
 
-ErrorOr<void> StyleScope::replace_customization_user_style_sheets(ReadonlySpan<CustomizationUserStyleSheetInput> inputs)
-{
-    if (!m_node->is_document())
-        return Error::from_string_literal("Customization user styles can only be installed in a document scope");
-    if (inputs.size() > maximum_customization_user_style_sheet_count)
-        return Error::from_string_literal("Customization user style count exceeds limit");
-
-    // Preflight every candidate through the syntax-only parser before constructing any
-    // StyleSheetState. Creating a StyleSheetState starts @import fetches, so checking its
-    // import_rules() after parse_css_stylesheet() is too late and can produce network side
-    // effects even when the replacement is rejected.
-    size_t aggregate_source_bytes = 0;
-    for (size_t index = 0; index < inputs.size(); ++index) {
-        auto const& input = inputs[index];
-        auto id = input.installation_id.bytes_as_string_view();
-        if (!is_valid_customization_installation_id(id))
-            return Error::from_string_literal("Customization user style installation ID is invalid");
-        if (input.revision == 0)
-            return Error::from_string_literal("Customization user style revision must be nonzero");
-        for (size_t previous = 0; previous < index; ++previous) {
-            if (inputs[previous].installation_id == input.installation_id)
-                return Error::from_string_literal("Customization user style installation IDs must be unique");
-        }
-
-        auto source_utf8 = input.css_text.to_utf8();
-        auto source_bytes = source_utf8.bytes().size();
-        if (source_bytes > maximum_customization_user_style_source_bytes)
-            return Error::from_string_literal("Customization user style source exceeds 2 MiB");
-        if (source_bytes > maximum_customization_user_style_total_bytes - min(aggregate_source_bytes, maximum_customization_user_style_total_bytes))
-            return Error::from_string_literal("Aggregate customization user style source exceeds 16 MiB");
-        aggregate_source_bytes += source_bytes;
-
-        Parser::Parser syntax_parser { Parser::ParsingParams { document() } };
-        auto rules = syntax_parser.parse_as_stylesheet_contents(input.css_text.utf16_view());
-        bool has_import_rule = false;
-        rules.for_each_rule([&](RustRuleView const& rule) {
-            if (rule.type() == RustRule::Type::Import) {
-                has_import_rule = true;
-                return false;
-            }
-            return true;
-        });
-        // The syntax-only parser creates no StyleSheetState and performs no resource fetches.
-        // This native collection does not own import loading or its asynchronous lifecycle.
-        if (has_import_rule)
-            return Error::from_string_literal("Customization user styles with @import are not supported yet");
-    }
-
-    // All fallible input validation is complete. Only now construct the sheets that can
-    // initiate resource work, and publish the replacement set after they are all prepared.
-    Vector<CustomizationUserStyleSheet> replacement;
-    replacement.ensure_capacity(inputs.size());
-    for (auto const& input : inputs) {
-        auto sheet = parse_css_stylesheet(Parser::ParsingParams { document() }, input.css_text.utf16_view());
-        replacement.append(CustomizationUserStyleSheet {
-            .installation_id = input.installation_id,
-            .revision = input.revision,
-            .order = input.order,
-            .sheet = move(sheet),
-        });
-    }
-
-    AK::quick_sort(replacement, [](auto const& left, auto const& right) {
-        if (left.order != right.order)
-            return left.order < right.order;
-        return left.installation_id < right.installation_id;
-    });
-
-    m_customization_user_style_sheets = move(replacement);
-    invalidate_style_cache();
-    invalidate_counter_style_cache();
-    if (auto* style_computer = document().style_computer_if_created()) {
-        style_computer->non_author_style_sheets_key() = {};
-        record_non_author_stylesheets(document());
-    }
-    return {};
-}
-
-bool StyleScope::remove_customization_user_style_sheet(StringView installation_id, u32 expected_revision)
-{
-    if (!m_node->is_document())
-        return false;
-    Optional<size_t> index;
-    for (size_t i = 0; i < m_customization_user_style_sheets.size(); ++i) {
-        auto const& sheet = m_customization_user_style_sheets[i];
-        if (sheet.installation_id == installation_id && sheet.revision == expected_revision) {
-            index = i;
-            break;
-        }
-    }
-    if (!index.has_value())
-        return false;
-
-    m_customization_user_style_sheets.remove(*index);
-    invalidate_style_cache();
-    invalidate_counter_style_cache();
-    if (auto* style_computer = document().style_computer_if_created()) {
-        style_computer->non_author_style_sheets_key() = {};
-        record_non_author_stylesheets(document());
-    }
-    return true;
-}
-
-ErrorOr<void> StyleScope::set_native_appearance_user_style_sheet(Utf16View css_text)
-{
-    if (!m_node->is_document())
-        return Error::from_string_literal("Native appearance styles can only be installed in a document scope");
-
-    constexpr size_t maximum_native_appearance_style_bytes = 256 * KiB;
-    if (css_text.is_empty()) {
-        m_native_appearance_user_style_sheet = nullptr;
-    } else {
-        auto source_utf8 = TRY(css_text.to_utf8());
-        if (source_utf8.bytes().size() > maximum_native_appearance_style_bytes)
-            return Error::from_string_literal("Native appearance stylesheet exceeds 256 KiB");
-
-        // Constructing StyleSheetState can start resource work for @import. Inspect the
-        // syntax-only rule tree first, then create the ordinary document stylesheet only
-        // after the complete payload has passed this preflight.
-        Parser::Parser syntax_parser { Parser::ParsingParams { document() } };
-        auto rules = syntax_parser.parse_as_stylesheet_contents(css_text);
-        bool has_import_rule = false;
-        rules.for_each_rule([&](RustRuleView const& rule) {
-            if (rule.type() == RustRule::Type::Import) {
-                has_import_rule = true;
-                return false;
-            }
-            return true;
-        });
-        if (has_import_rule)
-            return Error::from_string_literal("Native appearance stylesheets with @import are not supported");
-
-        // The document ParsingParams retain the document's base URL and ordinary CSS
-        // resource policy. This dedicated slot does not replace Page::user_style or the
-        // customization stylesheet collection.
-        m_native_appearance_user_style_sheet = parse_css_stylesheet(Parser::ParsingParams { document() }, css_text);
-    }
-
-    invalidate_style_cache();
-    invalidate_counter_style_cache();
-    if (auto* style_computer = document().style_computer_if_created()) {
-        style_computer->non_author_style_sheets_key() = {};
-        record_non_author_stylesheets(document());
-    }
-    return {};
-}
-
 void StyleScope::build_user_style_sheet_if_needed()
 {
-    if (m_user_style_sheet)
+    if (!m_user_style_sheet_needs_update || !is<DOM::Document>(*m_node))
         return;
 
-    if (!is<DOM::Document>(*m_node))
-        return;
-
+    m_user_style_sheet_needs_update = false;
     auto user_style_source = document().page().user_style();
     auto const& content_blocker_style_source = document().content_blocker_style_sheet();
-    if (!user_style_source.has_value() && content_blocker_style_source.is_empty())
-        return;
 
     Utf16StringBuilder source;
     if (user_style_source.has_value())
@@ -472,7 +305,24 @@ void StyleScope::build_user_style_sheet_if_needed()
         source.append(content_blocker_style_source.utf16_view());
     }
 
-    m_user_style_sheet = parse_css_stylesheet(CSS::Parser::ParsingParams(document()), source.view());
+    Parser::ParsingParams params(document());
+    if (!document().is_decoded_svg()) {
+        auto const& origin = document().origin();
+        auto top_level_origin = document().relevant_settings_object().top_level_origin.value_or(origin);
+        auto selectors = current_loader_config()->config.site_compatibility->data.selectors_to_hide(top_level_origin, origin);
+        for (auto const& selector : selectors) {
+            auto text = Utf16String::from_utf8(selector);
+            auto parsed = parse_selector(params, text.utf16_view());
+            if (!parsed.has_value())
+                continue;
+            source.append_ascii('\n');
+            auto serialized = serialize_a_group_of_selectors(*parsed);
+            source.append(serialized.utf16_view());
+            source.append_ascii(" { display: none !important; }"sv);
+        }
+    }
+    if (!source.is_empty())
+        m_user_style_sheet = parse_css_stylesheet(params, source.view());
 }
 
 void StyleScope::build_rule_cache_if_needed() const
@@ -592,10 +442,6 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
         style_scope.build_user_style_sheet_if_needed();
         if (style_scope.m_user_style_sheet)
             callback(*style_scope.m_user_style_sheet);
-        for (auto& customization_sheet : style_scope.m_customization_user_style_sheets)
-            callback(*customization_sheet.sheet);
-        if (style_scope.m_native_appearance_user_style_sheet)
-            callback(*style_scope.m_native_appearance_user_style_sheet);
     }
     if (cascade_origin == CascadeOrigin::Author) {
         for_each_active_css_style_sheet(move(callback));
@@ -618,38 +464,38 @@ void StyleScope::add_rules_to_rule_cache(CascadeOrigin cascade_origin)
     });
 }
 
+StyleRuleCache::StyleRuleCache()
+    : m_cache(StyleEngineFFI::style_engine_rule_cache_create())
+{
+}
+
+StyleRuleCache::~StyleRuleCache()
+{
+    StyleEngineFFI::style_engine_rule_cache_release(m_cache);
+}
+
 void StyleRuleCache::add_rules_from_cache(StyleRuleCache const& other)
 {
-    for (auto const& [name, keyframe_set] : other.rules_by_animation_keyframes)
-        rules_by_animation_keyframes.set(name, keyframe_set);
-    for (auto const& [name, declarations] : other.rules_by_position_try)
-        rules_by_position_try.set(name, RustDeclarationBlockSnapshot { Parser::ValueParserFFI::rust_declaration_data_retain(declarations.data()) });
-    function_rules.extend(other.function_rules);
-    has_size_container_queries |= other.has_size_container_queries;
+    StyleEngineFFI::style_engine_rule_cache_add_rules_from_cache(m_cache, other.m_cache);
 }
 
 void StyleRuleCache::add_rules_from_sheet(StyleSheetState& sheet, CascadeOrigin cascade_origin)
 {
     auto& rule_sheet = sheet.shared_compiled_style_sheet() ? sheet.shared_compiled_style_sheet()->contents() : sheet;
-    rule_sheet.for_each_effective_rule_data(TraversalOrder::Preorder, [&](RustRuleView const& rule, Utf16View layer_prefix) {
-        if (rule.type() == RustRule::Type::Container && Parser::ValueParserFFI::rust_container_conditions_contains_size_feature(rule.container()))
-            has_size_container_queries = true;
-        if (rule.type() == RustRule::Type::Function)
-            function_rules.append({ rule.compile_function(), Utf16FlyString::from_utf16(layer_prefix), cascade_origin });
-        if (rule.type() == RustRule::Type::PositionTry) {
-            if (auto* declarations = rule.position_try_declarations())
-                rules_by_position_try.set(Utf16FlyString { rule.name() }, RustDeclarationBlockSnapshot { declarations });
-            return;
-        }
-        if (rule.type() != RustRule::Type::Keyframes)
-            return;
+    auto base_url = sheet.style_resource_base_url();
+    auto base_url_string = base_url.has_value() ? base_url->to_string() : String {};
+    StyleEngineFFI::style_engine_rule_cache_add_rules_from_sheet(
+        m_cache, rule_sheet.native_sheet().handle(), cascade_origin_precedence(cascade_origin), base_url_string.bytes(), sheet.is_origin_clean());
+}
 
-        auto base_url = sheet.style_resource_base_url();
-        auto base_url_string = base_url.has_value() ? base_url->to_string() : String {};
-        auto keyframe_set = Animations::KeyframeSetHandle::adopt(Animations::RustFFI::animations_keyframe_set_from_keyframes_rule(
-            &rule.native_view(), true, base_url_string.bytes(), sheet.is_origin_clean()));
-        rules_by_animation_keyframes.set(Utf16FlyString { rule.name() }, move(keyframe_set));
-    });
+bool StyleRuleCache::has_functions() const
+{
+    return StyleEngineFFI::style_engine_rule_cache_has_functions(m_cache);
+}
+
+bool StyleRuleCache::has_starting_style_rules() const
+{
+    return StyleEngineFFI::style_engine_rule_cache_has_starting_style_rules(m_cache);
 }
 
 void StyleScope::publish_cascade_layer_order(StyleSheetState* pending_attachment)
@@ -676,61 +522,19 @@ void StyleScope::publish_cascade_layer_order(StyleSheetState* pending_attachment
         [](void* document) { static_cast<DOM::Document*>(document)->flush_deferred_style_change_event(); });
 }
 
-// The `@keyframes` this scope defines, as the rule cache just built resolved them. The style computation resolves an
-// animation's keyframes from these, so it never builds a rule cache itself.
 void StyleScope::publish_animation_keyframes()
 {
-    auto const& keyframes = m_rule_cache->rules_by_animation_keyframes;
-    Vector<u32> name_lengths;
-    Vector<u16> name_units;
-    Vector<size_t> keyframe_sets;
-    name_lengths.ensure_capacity(keyframes.size());
-    keyframe_sets.ensure_capacity(keyframes.size());
-    for (auto const& [name, keyframe_set] : keyframes) {
-        name_lengths.unchecked_append(name.length_in_code_units());
-        for (size_t index = 0; index < name.length_in_code_units(); ++index)
-            name_units.append(name.code_unit_at(index));
-        keyframe_sets.unchecked_append(bit_cast<size_t>(keyframe_set.ptr()));
-    }
-    // A scope that defined nothing before and defines nothing now has no row to replace.
-    if (keyframe_sets.is_empty() && !m_has_published_animation_keyframes)
-        return;
-    StyleEngineFFI::style_engine_set_tree_scope_animation_keyframes(
-        document().style_computer().style_engine().host(), style_engine_tree_scope().value(),
-        name_lengths.span(), name_units.span(),
-        keyframe_sets.span());
-    m_has_published_animation_keyframes = !keyframe_sets.is_empty();
+    m_has_published_animation_keyframes = StyleEngineFFI::style_engine_rule_cache_publish_animation_keyframes(
+        m_rule_cache->handle(), document().style_computer().style_engine().host(), style_engine_tree_scope().value(), m_has_published_animation_keyframes);
 }
 
-// The @position-try rules this scope defines, as the rule cache just built resolved them. The position options of an
-// absolutely positioned box are made from these.
 void StyleScope::publish_position_try_rules()
 {
-    auto const& rules = m_rule_cache->rules_by_position_try;
-    Vector<Utf16FlyString> names;
-    Vector<void const*> declarations;
-    names.ensure_capacity(rules.size());
-    declarations.ensure_capacity(rules.size());
-    for (auto const& [name, rule_declarations] : rules) {
-        names.unchecked_append(name);
-        declarations.unchecked_append(rule_declarations.data());
-    }
-    if (names == m_published_position_try_names && declarations == m_published_position_try_declarations)
+    auto* published = StyleEngineFFI::style_engine_rule_cache_publish_position_try_rules(
+        m_rule_cache->handle(), document().style_computer().style_engine().host(), style_engine_tree_scope().value(), m_published_position_try_rules);
+    if (published == m_published_position_try_rules)
         return;
-
-    Vector<u32> name_lengths;
-    Vector<u16> name_units;
-    name_lengths.ensure_capacity(names.size());
-    for (auto const& name : names) {
-        name_lengths.unchecked_append(name.length_in_code_units());
-        for (size_t index = 0; index < name.length_in_code_units(); ++index)
-            name_units.append(name.code_unit_at(index));
-    }
-    StyleEngineFFI::style_engine_set_tree_scope_position_try_rules(
-        document().style_computer().style_engine().host(), style_engine_tree_scope().value(), name_lengths.span(),
-        name_units.span(), declarations.span());
-    m_published_position_try_names = move(names);
-    m_published_position_try_declarations = move(declarations);
+    StyleEngineFFI::style_engine_published_position_try_rules_release(exchange(m_published_position_try_rules, published));
 
     // NB: The position options of a box are made from these rules as it is laid out, so a box whose options they
     //     moved must be laid out again.
@@ -741,9 +545,8 @@ Optional<StyleScope::DepartedAnimationKeyframes> StyleScope::take_published_anim
 {
     // The scope publishes again in the document it joins, if it joins one, under the tree scope that document gives it.
     m_has_published_rule_cache = false;
-    bool const has_position_try_rules = !m_published_position_try_names.is_empty();
-    m_published_position_try_names.clear();
-    m_published_position_try_declarations.clear();
+    bool const has_position_try_rules = m_published_position_try_rules != nullptr;
+    StyleEngineFFI::style_engine_published_position_try_rules_release(exchange(m_published_position_try_rules, nullptr));
     auto* shadow_root = as_if<DOM::ShadowRoot>(*m_node);
     bool const has_animation_keyframes = exchange(m_has_published_animation_keyframes, false);
     if (!shadow_root || (!has_animation_keyframes && !has_position_try_rules))
@@ -803,36 +606,15 @@ void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
     // Publish this scope's layer order before comparing definitions from different layers.
     build_rule_cache_if_needed();
 
-    struct CounterStyleRule {
-        Utf16FlyString name;
-        RustDescriptorBlock descriptors;
-        u8 origin;
-        u32 layer;
-    };
-    Vector<CounterStyleRule> rules;
+    auto* rules = Parser::ValueParserFFI::rust_counter_style_rules_create();
+    ScopeGuard release_rules = [&] { Parser::ValueParserFFI::rust_counter_style_rules_release(rules); };
     auto& style_engine = document().style_computer().style_engine();
     auto const tree_scope = style_engine_tree_scope();
-    // NB: Asking the style engine for the index of a layer waits on it, and the predefined counter styles alone are
-    //     over a hundred rules in one layer, so each layer is asked for once.
-    HashMap<u32, u32> layer_indices;
-    auto layer_index = [&](u32 layer) {
-        return layer_indices.ensure(layer, [&] { return StyleEngineFFI::style_engine_layer_index(style_engine.host(), &read, tree_scope, layer); });
-    };
     auto collect_counter_style_rules = [&](CSS::CascadeOrigin cascade_origin, CSS::StyleSheetState const& style_sheet) {
         if (!style_sheet.native_media_list().matches())
             return;
         auto const& rule_sheet = style_sheet.shared_compiled_style_sheet() ? style_sheet.shared_compiled_style_sheet()->contents() : style_sheet;
-        rule_sheet.for_each_effective_rule_data(TraversalOrder::Preorder, [&](RustRuleView const& rule, Utf16View layer_prefix) {
-            if (rule.type() != RustRule::Type::CounterStyle)
-                return;
-            auto const layer = layer_prefix.is_empty() ? 0 : style_engine.intern_atom(Utf16FlyString::from_utf16(layer_prefix)).value();
-            rules.append({
-                .name = Utf16FlyString { rule.name() },
-                .descriptors = rule.descriptors(),
-                .origin = cascade_origin_precedence(cascade_origin),
-                .layer = layer_index(layer),
-            });
-        });
+        Parser::ValueParserFFI::rust_counter_style_rules_add_rules_from_sheet(rules, rule_sheet.native_sheet().handle(), cascade_origin_precedence(cascade_origin));
     };
 
     bool const is_document = m_node->is_document();
@@ -844,29 +626,35 @@ void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
     //               and so is what a document that defines no counter style of its own registers. Every new iframe
     //               and SVG image registers them in its first style update, so they are made once.
     static Parser::ValueParserFFI::RegisteredCounterStyles const* user_agent_counter_styles = nullptr;
-    m_sheets_define_counter_styles = !rules.is_empty();
-    bool const registers_only_user_agent_counter_styles = is_document && rules.is_empty();
+    m_sheets_define_counter_styles = !Parser::ValueParserFFI::rust_counter_style_rules_is_empty(rules);
+    bool const registers_only_user_agent_counter_styles = is_document && !m_sheets_define_counter_styles;
+    // OPTIMIZATION: A shadow root's scope registers only the counter styles its own sheets define, and leaves every other
+    //               name to the outer scopes, so one whose sheets define none registers nothing. That spares asking the
+    //               style engine for the layers of no rules, which waits on it, for every new shadow root, such as the
+    //               user-agent shadow tree of each form control.
+    bool const registers_no_counter_styles = !is_document && !m_sheets_define_counter_styles;
     Parser::ValueParserFFI::RegisteredCounterStyles const* counter_styles = nullptr;
     if (registers_only_user_agent_counter_styles && user_agent_counter_styles) {
         counter_styles = Parser::ValueParserFFI::rust_counter_styles_retain(user_agent_counter_styles);
-    } else {
+    } else if (!registers_no_counter_styles) {
         // NB: Only the document's style scope registers the predefined counter styles, so that overrides of them are
         //     inherited by shadow roots.
         if (is_document)
             for_each_stylesheet(CSS::CascadeOrigin::UserAgent, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::UserAgent, sheet); });
-        Vector<Parser::ValueParserFFI::FfiCounterStyleRule> ffi_rules;
-        ffi_rules.ensure_capacity(rules.size());
-        for (auto const& rule : rules)
-            ffi_rules.unchecked_append({ Parser::ffi_utf16_view(rule.name), rule.descriptors.handle(), rule.origin, rule.layer });
         auto const* parent = parent_style_scope();
         auto outer_scopes = parent ? parent->counter_style_lookup_chain(read) : CounterStyleLookupChain {};
         auto length_resolution_context = to_ffi_length_resolution_context(CSS::Length::ResolutionContext::for_document(document()));
-        counter_styles = Parser::ValueParserFFI::rust_counter_styles_resolve(ffi_rules.data(), ffi_rules.size(), is_document, outer_scopes.data(), outer_scopes.size(), m_counter_styles, &length_resolution_context);
+        counter_styles = Parser::ValueParserFFI::rust_counter_styles_resolve(rules, style_engine.host(), &read, tree_scope.value(), is_document, outer_scopes.data(), outer_scopes.size(), m_counter_styles, &length_resolution_context);
         if (registers_only_user_agent_counter_styles)
             user_agent_counter_styles = Parser::ValueParserFFI::rust_counter_styles_retain(counter_styles);
     }
 
-    if (counter_styles != m_counter_styles) {
+    // NB: A scope that registers nothing resolves every name in the outer scopes, which may have changed, as they are what
+    //     rebuilds it then, so it takes a new identity every time but the first, before which no style can have read
+    //     its environment.
+    bool const outer_scopes_may_have_changed = registers_no_counter_styles && m_has_built_counter_style_cache;
+    m_has_built_counter_style_cache = true;
+    if (counter_styles != m_counter_styles || outer_scopes_may_have_changed) {
         m_counter_style_environment_identity = document().next_counter_style_environment_identity();
         // The style engine names the same registry on every record it computes against it.
         StyleEngineFFI::style_engine_set_counter_style_environment_identity(style_engine.host(), tree_scope, m_counter_style_environment_identity);

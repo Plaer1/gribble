@@ -18,23 +18,23 @@ use crate::host::{
     ContextTimer, DisplayTickInputs, DisplayTickResult, Host, PendingFrame, PresentRequest, PresentScheduling,
     PresentationId, Timer, WebContentClientId,
 };
-use crate::overlays::{UIOverlays, UIOverlaysChange};
+use crate::overlays::UIOverlays;
 use crate::presenting::ContextPresenting;
-use crate::raster_host::RasterHost;
+use crate::raster_host::{FfiDrawnResources, RasterHost};
 use crate::remote_layers::RemoteLayers;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
-use libcompositing_rust::display_list::layers::UnvalidatedLayerPlan;
+use libcompositing_rust::display_list::summary::DisplayListSummary;
 use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
-use libcompositing_rust::scrolling::{
-    AccumulatedVisualContextTree, CompositorContextId, DisplayList, KeyboardScrollState, ScrollStateSnapshot,
-};
+use libcompositing_rust::scrolling::{CompositorContextId, DisplayList, KeyboardScrollState, ScrollStateSnapshot};
 use libcompositing_rust::time::MonotonicTime;
-use libgfx_rust::{FloatPoint, IntSize};
+use libcompositing_rust::visual_context::VisualContextTree;
+use libgfx_rust::{FloatPoint, IntPoint, IntSize};
 use presenting::{GpuBackend, PendingAsyncPresent, PresentationCapabilities};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct CompositorCore {
     host: Rc<Host>,
@@ -218,7 +218,7 @@ impl CompositorCore {
         self.host
             .destroy_timers(|timer| matches!(timer, Timer::Context(id, _) if *id == context_id));
         self.display_list_chunk_stores.borrow_mut().forget_context(context_id);
-        self.update_scroll_capabilities();
+        self.update_scroll_capabilities(now);
         self.raster
             .set_maximum_display_refresh_rate(self.maximum_display_refresh_rate());
         self.finish_entry(now);
@@ -311,7 +311,7 @@ impl CompositorCore {
         else {
             return;
         };
-        let overlays_repaint_everything = context
+        let overlays_need_frame = context
             .borrow_mut()
             .viewport_size_updated(viewport_size, device_pixel_ratio);
         let is_page_presentation_context = {
@@ -324,8 +324,8 @@ impl CompositorCore {
             is_page_presentation_context && window_resize_in_progress,
         );
         self.resize_backing_stores_if_needed(context_id, now);
-        if overlays_repaint_everything {
-            self.request_present_repainting_everything(context_id, context);
+        if overlays_need_frame {
+            self.request_present_at_presented_viewport_rect(context_id);
         }
         if presenting.borrow().window_resize_in_progress() {
             presenting
@@ -341,30 +341,16 @@ impl CompositorCore {
         let Some(context) = self.context_if_present(context_id) else {
             return;
         };
-        let change = context.borrow_mut().set_ui_overlays(ui_overlays, now);
-        match change {
-            UIOverlaysChange::Nothing => {}
-            UIOverlaysChange::OnlyCompositorLayers => self.request_present_keeping_tiles(context_id),
-            UIOverlaysChange::RepaintsEverything => self.request_present_repainting_everything(context_id, context),
+        if context.borrow_mut().set_ui_overlays(ui_overlays, now) {
+            self.request_present_at_presented_viewport_rect(context_id);
         }
         self.finish_entry(now);
     }
 
-    fn request_present_keeping_tiles(&self, context_id: CompositorContextId) {
+    fn request_present_at_presented_viewport_rect(&self, context_id: CompositorContextId) {
         self.present_requests.borrow_mut().push(PresentRequest {
             context_id,
             viewport_rect: None,
-            forced_damage_rect: Default::default(),
-            scheduling: PresentScheduling::OnNextDisplayTick,
-        });
-    }
-
-    // A frame at the viewport rect the context is presented at, which repaints all of it.
-    fn request_present_repainting_everything(&self, context_id: CompositorContextId, context: &RefCell<ContextState>) {
-        self.present_requests.borrow_mut().push(PresentRequest {
-            context_id,
-            viewport_rect: None,
-            forced_damage_rect: context.borrow().viewport_rect(),
             scheduling: PresentScheduling::OnNextDisplayTick,
         });
     }
@@ -373,9 +359,10 @@ impl CompositorCore {
         let _entered = self.enter();
 
         self.presentations.borrow_mut().insert(presentation_id, capabilities);
+        let window_server = crate::window_server::create_for_presentation(&self.raster);
         self.remote_layers
             .borrow_mut()
-            .register_presentation(presentation_id, &self.raster);
+            .register_presentation(presentation_id, window_server);
     }
 
     // Leaves every context bound to the presentation unbound.
@@ -383,10 +370,7 @@ impl CompositorCore {
         let _entered = self.enter();
 
         let was_holding_changes = self.remote_layers.borrow().is_holding_changes();
-        let stopped = self
-            .remote_layers
-            .borrow_mut()
-            .unregister_presentation(presentation_id, &self.raster);
+        let stopped = self.remote_layers.borrow_mut().unregister_presentation(presentation_id);
         self.update_synchronized_resize_hold_timer(was_holding_changes);
         for context_id in stopped {
             self.stop_showing_context_in_remote_layer(context_id, now);
@@ -441,13 +425,24 @@ impl CompositorCore {
         self.finish_entry(now);
     }
 
-    pub fn set_scrollbar_track_press_jumps(&self, presentation_id: PresentationId, jumps: bool) {
+    pub fn set_scrollbar_track_press_jumps(&self, presentation_id: PresentationId, jumps: bool, now: MonotonicTime) {
         let _entered = self.enter();
 
         if let Some(capabilities) = self.presentations.borrow_mut().get_mut(&presentation_id) {
             capabilities.scrollbar_track_press_jumps = jumps;
         }
-        self.update_scroll_capabilities();
+        self.update_scroll_capabilities(now);
+        self.finish_entry(now);
+    }
+
+    pub fn set_scrollbars_always_shown(&self, presentation_id: PresentationId, always_shown: bool, now: MonotonicTime) {
+        let _entered = self.enter();
+
+        if let Some(capabilities) = self.presentations.borrow_mut().get_mut(&presentation_id) {
+            capabilities.scrollbars_always_shown = always_shown;
+        }
+        self.update_scroll_capabilities(now);
+        self.finish_entry(now);
     }
 
     fn invalidate_and_resize_backing_stores(&self, context_id: CompositorContextId, now: MonotonicTime) {
@@ -494,7 +489,7 @@ impl CompositorCore {
         }
         self.unbind_presentation_inner(context_id, now);
         context.borrow_mut().set_bound_presentation(Some(presentation_id));
-        self.update_scroll_capabilities();
+        self.update_scroll_capabilities(now);
         // The new presentation has seen none of the context's buffers, so it gets buffers of its own.
         self.invalidate_and_resize_backing_stores(context_id, now);
         self.finish_entry(now);
@@ -505,6 +500,7 @@ impl CompositorCore {
         context_id: CompositorContextId,
         display_id: Option<u64>,
         refresh_rate: f64,
+        high_dynamic_range_headroom: Option<f32>,
         now: MonotonicTime,
     ) {
         let _entered = self.enter();
@@ -513,11 +509,16 @@ impl CompositorCore {
         let Some(presenting) = self.presenting_of(context_id) else {
             return;
         };
-        let pending_present_frame_scheduled = {
+        let (pending_present_frame_scheduled, headroom_changed) = {
             let mut presenting = presenting.borrow_mut();
+            let previous_headroom = presenting.quantized_high_dynamic_range_headroom();
+            presenting.display_high_dynamic_range_headroom = high_dynamic_range_headroom;
             presenting.display_id = display_id;
             presenting.display_refresh_rate = refresh_rate;
-            presenting.pending_present_frame_scheduled()
+            (
+                presenting.pending_present_frame_scheduled(),
+                previous_headroom != presenting.quantized_high_dynamic_range_headroom(),
+            )
         };
         if pending_present_frame_scheduled {
             self.schedule_pending_present_frame(context_id, now);
@@ -526,6 +527,9 @@ impl CompositorCore {
             .set_maximum_display_refresh_rate(self.maximum_display_refresh_rate());
         // The contexts nested in it that know no display of their own are shown on its display too.
         self.resume_display_ticks_of_contexts_nested_in(context_id, now);
+        if headroom_changed && self.window_server_may_show_high_dynamic_range.get() {
+            self.present_current_frame(context_id, now);
+        }
         self.finish_entry(now);
     }
 
@@ -585,17 +589,6 @@ impl CompositorCore {
         self.finish_entry(now);
     }
 
-    pub fn request_rendering_opportunity(
-        &self,
-        context_id: CompositorContextId,
-        maximum_frames_per_second: f64,
-        now: MonotonicTime,
-    ) {
-        let _entered = self.enter();
-
-        self.request_rendering_opportunity_inner(context_id, maximum_frames_per_second, now);
-    }
-
     // Asks for the next display tick the context's maximum rate lets through, for its render clock.
     pub fn request_clock_tick(&self, context_id: CompositorContextId, maximum_frames_per_second: f64) {
         let _entered = self.enter();
@@ -613,14 +606,6 @@ impl CompositorCore {
         }
         let (display_id, refresh_rate) = self.display_of(context_id);
         self.raster.request_vsync(display_id, refresh_rate);
-    }
-
-    // Delivers the rendering opportunity a context requested now rather than at the next display tick: a viewport
-    // change that arrived while an animation's opportunity was outstanding starts its update at once.
-    pub fn hurry_rendering_opportunity(&self, context_id: CompositorContextId, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.hurry_rendering_opportunity_inner(context_id, now);
     }
 
     // A frame the page laid out at the viewport rect.
@@ -642,7 +627,7 @@ impl CompositorCore {
                 height: viewport_rect.height,
             };
             // The frame joins whatever is queued, so a frame queued earlier cannot be presented after it.
-            presenting.queue_present_frame(PendingFrame::repainting_changes(viewport_rect));
+            presenting.queue_present_frame(PendingFrame::within(viewport_rect));
         }
         if !self.try_present_frame_during_resize(context_id, now) {
             self.schedule_pending_present_frame(context_id, now);
@@ -660,27 +645,6 @@ impl CompositorCore {
             return;
         }
         self.schedule_pending_present_frame_if_unblocked(context_id, now);
-        self.finish_entry(now);
-    }
-
-    pub fn vsync(&self, display_id: Option<u64>, frame_time: MonotonicTime, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.vsync_inner(display_id, frame_time, now);
-        self.finish_entry(now);
-    }
-
-    pub fn gpu_work_finished(&self, token: u64, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.gpu_work_finished_inner(token, now);
-        self.finish_entry(now);
-    }
-
-    pub fn frame_ready_for_hand_off(&self, token: u64, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.frame_ready_for_hand_off_inner(token, now);
         self.finish_entry(now);
     }
 
@@ -717,24 +681,14 @@ impl CompositorCore {
         &self,
         context_id: CompositorContextId,
         target: &Rc<PaintingSurface>,
+        origin: IntPoint,
         now: MonotonicTime,
-        capture_viewport_device_offset: Option<FloatPoint>,
     ) -> bool {
         let _entered = self.enter();
 
-        let painted = self.paint_screenshot_inner(context_id, target, now, capture_viewport_device_offset);
+        let painted = self.paint_screenshot_inner(context_id, target, origin, now);
         self.finish_entry(now);
         painted
-    }
-
-    pub fn presented_frame_for_snapshot(
-        &self,
-        context_id: CompositorContextId,
-        now: MonotonicTime,
-    ) -> Option<(Rc<PaintingSurface>, IntSize)> {
-        let _entered = self.enter();
-
-        self.presented_frame_for_snapshot_inner(context_id, now)
     }
 
     // Returns false, leaving everything as it was, for scrolling state with numbers no scroll can be calculated with.
@@ -742,7 +696,7 @@ impl CompositorCore {
         &self,
         context_id: CompositorContextId,
         display_list: Rc<DisplayList>,
-        visual_context_tree: AccumulatedVisualContextTree,
+        visual_context_tree: Arc<VisualContextTree>,
         scroll_state_snapshot: ScrollStateSnapshot,
         keyboard_scroll_state: KeyboardScrollState,
         now: MonotonicTime,
@@ -761,64 +715,53 @@ impl CompositorCore {
         installed
     }
 
-    /// Forgets the plan of layers of the context, ahead of a display list or a visual context tree from WebContent that
-    /// the context may not install.
-    pub fn forget_layer_plan(&self, context_id: CompositorContextId) {
+    fn update_context<R>(&self, context_id: CompositorContextId, update: impl FnOnce(&mut ContextState) -> R) -> R {
         let _entered = self.enter();
 
-        let context = self.context_if_present(context_id).expect("context exists");
-        context.borrow_mut().forget_layer_plan();
+        update(
+            &mut self
+                .context_if_present(context_id)
+                .expect("context exists")
+                .borrow_mut(),
+        )
     }
 
-    /// Takes the plan of layers that came with the display list or the visual context tree the context just installed.
-    /// Fails for a plan that does not pass the checks against them.
-    pub fn take_layer_plan_of_installed_update(
-        &self,
-        context_id: CompositorContextId,
-        layer_plan: Option<UnvalidatedLayerPlan>,
-    ) -> Result<(), &'static str> {
-        let _entered = self.enter();
-
-        let context = self.context_if_present(context_id).expect("context exists");
-        context.borrow_mut().take_layer_plan_of_installed_update(layer_plan)
-    }
-
-    /// Takes the plan of layers that came with a scroll state, if any. Fails for a plan that does not pass the checks
-    /// against the display list and the visual context tree it is of.
-    pub fn take_layer_plan_of_scroll_state(
-        &self,
-        context_id: CompositorContextId,
-        layer_plan: Option<UnvalidatedLayerPlan>,
-    ) -> Result<(), &'static str> {
-        let _entered = self.enter();
-
-        let context = self.context_if_present(context_id).expect("context exists");
-        context.borrow_mut().take_layer_plan_of_scroll_state(layer_plan)
-    }
-
-    /// Tells the host which fonts, image frames, video sinks and SVG images the context draws, now that it took a
-    /// display list or a visual context tree. The host keeps those for it, and lets go of the others.
+    /// Tells the host which fonts, image frames, video sinks, SVG images, clip paths and layer filters the context
+    /// draws, now that it took a display list or a visual context tree. The host keeps those for it, and lets go of the
+    /// others.
     pub fn keep_only_drawn_resources(&self, context_id: CompositorContextId) {
         let _entered = self.enter();
 
         let Some(context) = self.context_if_present(context_id) else {
             return;
         };
-        let font_ids = context.borrow().font_ids_drawn();
-        self.raster.set_drawn_fonts(context_id, &font_ids);
-        let image_frame_ids = context.borrow().image_frame_ids_drawn();
-        self.raster.set_drawn_image_frames(context_id, &image_frame_ids);
-        let video_sink_handles = context.borrow().video_sink_handles_drawn();
-        self.raster.set_drawn_video_sinks(context_id, &video_sink_handles);
-        let vector_image_ids = context.borrow().vector_image_ids_drawn();
-        self.raster.set_drawn_vector_images(context_id, &vector_image_ids);
+        let context = context.borrow();
+        let display_list = context.display_list();
+        let summary = display_list
+            .as_ref()
+            .map(|display_list| display_list.storage().summary());
+        let drawn_by_list = |ids_of: fn(&DisplayListSummary) -> &[u64]| summary.map_or(&[][..], ids_of);
+        let image_frame_ids = context.image_frame_ids_drawn();
+        let clip_path_identities = context.clip_path_identities_drawn();
+        let layer_filter_cache_keys = context.layer_filter_cache_keys_drawn();
+        self.raster.set_drawn_resources(
+            context_id,
+            &FfiDrawnResources {
+                font_ids: ak::Span::new(drawn_by_list(|summary| &summary.font_ids)),
+                image_frame_ids: ak::Span::new(&image_frame_ids),
+                video_sink_handles: ak::Span::new(drawn_by_list(|summary| &summary.video_sink_handles)),
+                vector_image_ids: ak::Span::new(drawn_by_list(|summary| &summary.vector_image_ids)),
+                clip_path_identities: ak::Span::new(&clip_path_identities),
+                layer_filter_cache_keys: ak::Span::new(&layer_filter_cache_keys),
+            },
+        );
     }
 
     // Returns false for a tree that does not fit the installed display list, of which only the scroll state is taken.
     pub fn update_visual_context_tree(
         &self,
         context_id: CompositorContextId,
-        visual_context_tree: AccumulatedVisualContextTree,
+        visual_context_tree: Arc<VisualContextTree>,
         scroll_state_snapshot: ScrollStateSnapshot,
         keyboard_scroll_state: KeyboardScrollState,
         now: MonotonicTime,
@@ -879,6 +822,7 @@ impl CompositorCore {
         match self.host.timer_of_number(number) {
             Some(Timer::Context(context_id, timer)) => self.context_timer_fired(context_id, timer, now),
             Some(Timer::SynchronizedResizeHold) => self.synchronized_resize_hold_timed_out(),
+            Some(Timer::ReleaseContentWindowServerLetGoOf) => self.release_content_window_server_let_go_of(),
             None => {}
         }
         self.finish_entry(now);
@@ -916,12 +860,7 @@ impl CompositorCore {
             }
             _ => {
                 if context.borrow_mut().timer_fired(timer, now) {
-                    self.present_requests.borrow_mut().push(PresentRequest {
-                        context_id,
-                        viewport_rect: None,
-                        forced_damage_rect: Default::default(),
-                        scheduling: PresentScheduling::OnNextDisplayTick,
-                    });
+                    self.request_present_at_presented_viewport_rect(context_id);
                 }
             }
         }
@@ -981,7 +920,6 @@ impl CompositorCore {
         self.present_requests.borrow_mut().push(PresentRequest {
             context_id,
             viewport_rect: Some(frame.viewport_rect),
-            forced_damage_rect: frame.forced_damage_rect,
             scheduling: PresentScheduling::OnNextDisplayTick,
         });
     }
@@ -998,36 +936,28 @@ impl CompositorCore {
         let has_active_animation_on_display =
             context.borrow_mut().needs_animation_frames(now) && inputs.context_is_on_tick_display;
         let presents_on_display = inputs.present_is_scheduled_on_tick_display || has_active_animation_on_display;
+        let present_with_this_tick = |viewport_rect| {
+            self.present_requests.borrow_mut().push(PresentRequest {
+                context_id,
+                viewport_rect,
+                scheduling: PresentScheduling::WithDisplayTickInProgress,
+            });
+        };
         if presents_on_display {
             if inputs.context_is_on_tick_display {
                 let event = context.borrow_mut().take_scroll_fling_step(frame_time);
                 self.dispatch_scroll_fling_step(context_id, context, event, frame_time);
             }
             let animation_frame = context.borrow_mut().advance_smooth_scroll_animations(frame_time);
-            if let Some(animation_frame) = animation_frame {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: Some(animation_frame),
-                    forced_damage_rect: Default::default(),
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+            if animation_frame.is_some() {
+                present_with_this_tick(animation_frame);
             }
             let rebound_frame = context.borrow_mut().advance_elastic_overscroll_rebounds(frame_time);
-            if let Some(rebound_frame) = rebound_frame {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: Some(rebound_frame),
-                    forced_damage_rect: Default::default(),
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+            if rebound_frame.is_some() {
+                present_with_this_tick(rebound_frame);
             }
             if context.borrow_mut().advance_scrollbar_fades(frame_time) {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    forced_damage_rect: Default::default(),
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+                present_with_this_tick(None);
             }
         }
 
@@ -1040,31 +970,14 @@ impl CompositorCore {
         if presents_on_display {
             self.publish_pending_async_scroll_updates(context);
             let needs_frame = context.borrow_mut().visual_animations_need_frame(now);
-            if needs_frame {
-                context.borrow_mut().advance_visual_animations(frame_time);
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    forced_damage_rect: Default::default(),
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+            if needs_frame && context.borrow_mut().advance_visual_animations(frame_time) {
+                present_with_this_tick(None);
             }
-            let overlay_fade_damage_rect = context.borrow_mut().advance_overlay_fades(frame_time);
-            if let Some(overlay_fade_damage_rect) = overlay_fade_damage_rect {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    forced_damage_rect: overlay_fade_damage_rect,
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+            if context.borrow_mut().advance_overlay_fades(frame_time) {
+                present_with_this_tick(None);
             }
             if context.borrow_mut().compositor_layers_overlay_needs_frame(frame_time) {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    forced_damage_rect: Default::default(),
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+                present_with_this_tick(None);
             }
         }
         DisplayTickResult {
