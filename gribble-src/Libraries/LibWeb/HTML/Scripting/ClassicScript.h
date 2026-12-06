@@ -41,6 +41,7 @@ public:
     // Runs the script with rethrow errors set to false, and returns whether its evaluation status is a normal
     // completion.
     bool run();
+    JS::Completion run_and_rethrow_errors();
 
     // Runs the script with rethrow errors set to false, and returns the value of its evaluation status if that is a
     // normal completion whose value is a String.

@@ -267,8 +267,9 @@ struct ScreenshotRequestForPaintThread {
 
     Web::CompositorContextId context_id;
     Compositing::ScreenshotRequestId request_id;
-    Gfx::ShareableBitmap target;
-    Gfx::IntPoint origin;
+    Variant<Gfx::ShareableBitmap, FrameFlush> target;
+    Gfx::IntPoint origin {};
+    bool document_coordinates { false };
 };
 
 void CompositorConnection::hand_poster_to_paint_thread()
@@ -730,7 +731,26 @@ void CompositorConnection::hurry_rendering_opportunity(Web::CompositorContextId 
     async_hurry_rendering_opportunity(context_id);
 }
 
-void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
+void CompositorConnection::flush_screenshot_frame(Web::CompositorContextId context_id, Function<void(bool)>&& callback)
+{
+    if (!can_send_message_to_compositor()) {
+        if (callback)
+            callback(false);
+        return;
+    }
+
+    auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
+    m_screenshot_frame_flushes.set(request_id, move(callback));
+    // Goes through the Paint thread strictly after the committed display list so Compositor has the latest frame
+    // before the browser's trusted Presentation client captures the SVG.
+    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread {
+        .context_id = context_id,
+        .request_id = request_id,
+        .target = ScreenshotRequestForPaintThread::FrameFlush {},
+    });
+}
+
+void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, bool document_coordinates, Function<void(ScreenshotResult)>&& callback)
 {
     if (!can_send_message_to_compositor()) {
         // A transport that has closed may not have told the page yet.
@@ -746,7 +766,7 @@ void CompositorConnection::request_screenshot(Web::CompositorContextId context_i
     auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
     m_screenshots.set(request_id, PendingScreenshot { move(target_bitmap), move(callback) });
     // The screenshot is of what the compositor composes, so it goes after the frames handed to the Paint thread before.
-    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, move(shareable_bitmap), origin });
+    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, move(shareable_bitmap), origin, document_coordinates });
 }
 
 void CompositorConnection::key_event(u64 page_id, Web::KeyEvent event)
@@ -1016,7 +1036,13 @@ extern "C" WEB_API bool web_compositor_connection_register_image_frames(Web::Com
 extern "C" WEB_API bool web_compositor_post_screenshot_request(void* poster, void* request_pointer)
 {
     auto request = adopt_own(*static_cast<Web::Compositor::ScreenshotRequestForPaintThread*>(request_pointer));
-    auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(request->context_id, request->request_id, request->target, request->origin));
+    auto encoded_message = request->target.visit(
+        [&](Gfx::ShareableBitmap const& bitmap) {
+            return MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(request->context_id, request->request_id, bitmap, request->origin, request->document_coordinates));
+        },
+        [&](Web::Compositor::ScreenshotRequestForPaintThread::FrameFlush const&) {
+            return MUST(Messages::CompositorWebContentServer::FlushScreenshotFrame::static_encode(request->context_id, request->request_id));
+        });
     return static_cast<IPC::ThreadSafeMessagePoster*>(poster)->try_post(encoded_message);
 }
 

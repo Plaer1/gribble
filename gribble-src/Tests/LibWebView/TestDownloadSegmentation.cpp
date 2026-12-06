@@ -201,7 +201,8 @@ TEST_CASE(retry_after)
     EXPECT(!retry_after({ { "Retry-After", "" } }).has_value());
     EXPECT(!retry_after({ { "Retry-After", "-5" } }).has_value());
 
-    EXPECT(!retry_after({ { "Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT" } }).has_value());
+    EXPECT_EQ(retry_after({ { "Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT" } }), AK::Duration::zero());
+    EXPECT(!retry_after({ { "Retry-After", "tomorrow" } }).has_value());
 }
 
 TEST_CASE(estimated_time_remaining)

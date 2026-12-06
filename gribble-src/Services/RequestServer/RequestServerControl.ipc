@@ -16,6 +16,9 @@ endpoint RequestServerControl
     // The client IDs let the UI process tell whose cookies a client may use.
     connect_new_client(::RequestServer::IsPrivate is_private, ::RequestServer::SiteBinding site_binding) => (IPC::TransportHandle handle, int client_id)
 
+    // Creates the trusted UI data connection for browser-owned navigations.
+    connect_browser_client(::RequestServer::IsPrivate is_private) => (IPC::TransportHandle handle, int client_id)
+
     // Lets a bound client make requests for documents of frame_site under a top-level document of top_level_site. This
     // is synchronous, so the binding is in place before the UI process lets the client's process host such a document.
     // may_be_without_cross_site_ancestor is true if one of those documents has no cross-site ancestor, and

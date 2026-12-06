@@ -214,6 +214,7 @@ static constexpr int LOCATION_TRAILING_ACTION_HEIGHT = 22;
 static constexpr int LOCATION_PILL_HEIGHT = 22;
 static constexpr int LOCATION_PILL_HORIZONTAL_PADDING = 16;
 
+static constexpr int LOCATION_ZOOM_CHIP_MIN_WIDTH = 54;
 static constexpr int LOCATION_ZOOM_CHIP_GAP = 3;
 // The translate button's pulse while a download runs: one breath, and how far it fades.
 static constexpr int TRANSLATE_PULSE_DURATION_MS = 1600;
@@ -475,10 +476,54 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
     m_completion_title->setFont(completion_title_font);
     m_completion_title->hide();
 
+    m_zoom_indicator_button = new QToolButton(this);
+    m_zoom_indicator_button->setObjectName("LadybirdLocationZoomIndicator");
+    m_zoom_indicator_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_zoom_indicator_button->setFixedHeight(LOCATION_PILL_HEIGHT);
+    m_zoom_indicator_button->setAutoRaise(true);
+    m_zoom_indicator_button->setFocusPolicy(Qt::NoFocus);
+    m_zoom_indicator_button->setCursor(Qt::ArrowCursor);
+    m_zoom_indicator_button->hide();
+    m_zoom_indicator_opacity = new QGraphicsOpacityEffect(m_zoom_indicator_button);
+    m_zoom_indicator_button->setGraphicsEffect(m_zoom_indicator_opacity);
+    m_zoom_indicator_fade = new QVariantAnimation(this);
+    m_zoom_indicator_fade->setDuration(Motion::FAST);
+    m_zoom_indicator_fade->setEndValue(1.0);
+    connect(m_zoom_indicator_fade, &QVariantAnimation::valueChanged, this, [this](QVariant const& value) {
+        m_zoom_indicator_opacity->setOpacity(value.toReal());
+    });
+    connect(m_zoom_indicator_fade, &QVariantAnimation::finished, this, [this] {
+        if (m_zoom_indicator_opacity->opacity() > 0)
+            return;
+        m_zoom_indicator_button->hide();
+        update_text_margins();
+        update_trailing_item_positions();
+    });
+    connect(m_zoom_indicator_button, &QToolButton::clicked, this, [this] {
+        if (on_zoom_requested)
+            on_zoom_requested();
+    });
+
     m_location_in_use_chip = new InUseChip(this, ChromeIcon::Location, "Using your location", "This page is using your location");
     m_microphone_in_use_chip = new InUseChip(this, ChromeIcon::Microphone, "Using your microphone", "This page is using your microphone");
+    m_site_skin_chip = new InUseChip(this, ChromeIcon::Moon, tr("Force dark mode"), tr("Open Force dark controls for this site."));
+    m_site_skin_chip->setAccessibleName(tr("Force dark mode. Open site controls"));
+    m_site_skin_chip->setFocusPolicy(Qt::TabFocus);
+    m_site_skin_chip->setCursor(Qt::PointingHandCursor);
+    m_site_skin_chip->set_pinned(true);
+    m_adblock_chip = new InUseChip(this, ChromeIcon::ContentBlocking, tr("Content blocking"), tr("Open content blocking controls for this site."));
+    m_adblock_chip->setAccessibleName(tr("Content blocking. Open site controls"));
+    m_adblock_chip->setFocusPolicy(Qt::TabFocus);
+    m_adblock_chip->setCursor(Qt::PointingHandCursor);
+    m_adblock_chip->set_pinned(true);
+    // Scripts/styles sits with the moon and shield at the trailing end of the field.
+    m_scripts_styles_button = new SiteCustomizationsButton(this);
+    m_scripts_styles_button->setAccessibleName(tr("Scripts and user CSS for this site"));
+    m_scripts_styles_button->setCursor(Qt::PointingHandCursor);
+    m_scripts_styles_button->setFixedHeight(LOCATION_PILL_HEIGHT);
+    m_scripts_styles_button->show();
     m_camera_in_use_chip = new InUseChip(this, ChromeIcon::Camera, "Using your camera", "This page is using your camera");
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip }) {
         chip->on_size_change = [this] {
             update_text_margins();
             update_trailing_item_positions();
@@ -505,7 +550,7 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
     }
     update_in_use_chip_icons();
 
-    for (auto* button : { m_leading_icon_button, m_trailing_action_button, m_translate_button, m_zoom_indicator_button, static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip) })
+    for (auto* button : { m_leading_icon_button, m_trailing_action_button, m_translate_button, m_zoom_indicator_button, static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip), static_cast<QToolButton*>(m_site_skin_chip), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_scripts_styles_button) })
         button->installEventFilter(this);
 
     update_text_margins();
@@ -737,6 +782,7 @@ void LocationEdit::update_trailing_action_visibility()
 {
     m_trailing_action_button->setVisible(m_trailing_action_button->defaultAction() && !m_is_editing_location && !m_url_is_hidden);
     update_translate_button();
+    update_zoom_indicator();
     update_text_margins();
     update_trailing_item_positions();
 }
@@ -755,6 +801,27 @@ void LocationEdit::update_completion_title()
     update_location_icon();
     update_text_margins();
     update_trailing_item_positions();
+}
+
+QAction* LocationEdit::trailing_action() const
+{
+    return m_trailing_action_button->defaultAction();
+}
+
+void LocationEdit::set_zoom_action(QAction* action)
+{
+    if (m_zoom_action == action)
+        return;
+
+    if (m_zoom_action)
+        QObject::disconnect(m_zoom_action, nullptr, this, nullptr);
+
+    m_zoom_action = action;
+
+    if (m_zoom_action)
+        connect(m_zoom_action, &QAction::changed, this, &LocationEdit::update_zoom_indicator);
+
+    update_zoom_indicator();
 }
 
 void LocationEdit::set_translate_action(QAction* action)
@@ -1242,7 +1309,7 @@ QSize LocationEdit::minimumSizeHint() const
 int LocationEdit::in_use_chips_width_beyond_icons() const
 {
     auto width = 0;
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip }) {
         if (chip)
             width += chip->width_beyond_icon();
     }
@@ -1255,10 +1322,10 @@ void LocationEdit::fit_in_use_chips()
 {
     auto margins = textMargins();
     auto width_for_words = NativeTextEditingLineEdit::minimumSizeHint().width() - margins.left() - margins.right() + m_text_leading_margin + trailing_text_margin();
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip })
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip })
         width_for_words += chip->width_missing_for_words();
 
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip })
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip })
         chip->set_words_fit(width() >= width_for_words);
 }
 
@@ -1290,11 +1357,17 @@ void LocationEdit::update_trailing_item_positions()
     auto completion_title_size = m_completion_title->size();
     m_completion_title->move(width() - LOCATION_TRAILING_EDGE_MARGIN - LOCATION_TEXT_PADDING - completion_title_size.width(), (height() - completion_title_size.height()) / 2);
 
-    // The microphone chip stands before the location chip, when there is one.
+    auto zoom_button_size = m_zoom_indicator_button->size();
+    auto zoom_y = (height() - zoom_button_size.height()) / 2;
+    m_zoom_indicator_button->move(items_x - LOCATION_ZOOM_CHIP_GAP - zoom_button_size.width(), zoom_y);
+    m_zoom_indicator_button->raise();
+
     auto chip_x = items_x;
     if (!m_zoom_indicator_button->isHidden())
         chip_x -= LOCATION_ZOOM_CHIP_GAP + zoom_button_size.width();
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
+    for (auto* chip : { static_cast<QToolButton*>(m_scripts_styles_button), static_cast<QToolButton*>(m_site_skin_chip), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_trailing_action_button), static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip) }) {
+        if (!chip)
+            continue;
         auto chip_size = chip->size();
         if (chip_size.isEmpty())
             chip_size = chip->sizeHint();
@@ -1374,7 +1447,7 @@ int LocationEdit::trailing_text_margin() const
         margin += m_translate_button->width();
     if (m_zoom_indicator_button && !m_zoom_indicator_button->isHidden())
         margin += m_zoom_indicator_button->width() + LOCATION_ZOOM_CHIP_GAP;
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
+    for (auto* chip : { static_cast<QToolButton*>(m_scripts_styles_button), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_site_skin_chip), static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip) }) {
         if (chip && !chip->isHidden())
             margin += chip->width() + LOCATION_ZOOM_CHIP_GAP;
     }
@@ -1393,6 +1466,7 @@ void LocationEdit::update_chrome_style()
     if (styleSheet() != style_sheet)
         setStyleSheet(style_sheet);
     m_is_updating_chrome_style = false;
+    update_zoom_indicator();
     update_in_use_chip_icons();
 }
 
@@ -1409,6 +1483,7 @@ void LocationEdit::schedule_chrome_style_update()
         // NB: The editing icon's color follows the appearance.
         m_editing_icon_kind = {};
         update_location_icon();
+        update_zoom_indicator();
         highlight_location();
         update();
         m_has_pending_chrome_style_update = false;
@@ -1555,6 +1630,59 @@ void LocationEdit::update_location_icon()
     set_panel_open(*m_leading_icon_button, m_site_settings_popover && m_site_settings_popover->isVisible());
 }
 
+void LocationEdit::update_zoom_indicator()
+{
+    if (!m_zoom_indicator_button)
+        return;
+
+    if (m_is_editing_location || m_url_is_hidden) {
+        m_zoom_indicator_fade->stop();
+        m_zoom_indicator_button->hide();
+        return;
+    }
+
+    // The chip fades in when the page is zoomed and out when the zoom is reset. Its number changes in place.
+    auto fade_to = [this](qreal opacity) {
+        if (SystemAppearance::prefers_reduced_motion()) {
+            m_zoom_indicator_fade->stop();
+            m_zoom_indicator_opacity->setOpacity(opacity);
+            if (opacity == 0) {
+                m_zoom_indicator_button->hide();
+                update_text_margins();
+                update_trailing_item_positions();
+            }
+            return;
+        }
+        m_zoom_indicator_fade->stop();
+        m_zoom_indicator_fade->setEasingCurve(opacity > 0 ? Motion::enter_easing() : Motion::exit_easing());
+        m_zoom_indicator_fade->setStartValue(m_zoom_indicator_opacity->opacity());
+        m_zoom_indicator_fade->setEndValue(opacity);
+        m_zoom_indicator_fade->start();
+    };
+
+    auto visible = m_zoom_action && m_zoom_action->isVisible() && !m_zoom_action->text().isEmpty();
+    if (!visible) {
+        if (!m_zoom_indicator_button->isHidden())
+            fade_to(0);
+        return;
+    }
+
+    m_zoom_indicator_button->setText(m_zoom_action->text());
+    m_zoom_indicator_button->setToolTip(m_zoom_action->toolTip());
+
+    auto width = max(LOCATION_ZOOM_CHIP_MIN_WIDTH, m_zoom_indicator_button->fontMetrics().horizontalAdvance(m_zoom_indicator_button->text()) + LOCATION_PILL_HORIZONTAL_PADDING);
+    m_zoom_indicator_button->setFixedSize(width, LOCATION_PILL_HEIGHT);
+    if (m_zoom_indicator_button->isHidden() || m_zoom_indicator_fade->endValue().toReal() == 0) {
+        if (m_zoom_indicator_button->isHidden())
+            m_zoom_indicator_opacity->setOpacity(0);
+        m_zoom_indicator_button->show();
+        fade_to(1);
+    }
+
+    update_text_margins();
+    update_trailing_item_positions();
+}
+
 void LocationEdit::set_location_in_use(bool in_use)
 {
     m_location_in_use_chip->set_in_use(in_use);
@@ -1565,6 +1693,52 @@ void LocationEdit::set_microphone_in_use(bool in_use)
     m_microphone_in_use_chip->set_in_use(in_use);
 }
 
+QWidget& LocationEdit::force_dark_chip() const
+{
+    return *m_site_skin_chip;
+}
+
+QWidget& LocationEdit::content_blocking_chip() const
+{
+    return *m_adblock_chip;
+}
+
+SiteCustomizationsButton& LocationEdit::scripts_styles_button() const
+{
+    return *m_scripts_styles_button;
+}
+
+void LocationEdit::set_site_skin_active(bool active, bool light)
+{
+    m_site_skin_chip->set_icon_kind(active && light ? ChromeIcon::Sun : ChromeIcon::Moon, Theme::chrome_palette(*this));
+    if (active) {
+        m_site_skin_chip->set_status_text(tr("Site skin active"),
+            light ? tr("Gribble is forcing light mode. Open site controls.") : tr("Gribble is forcing dark mode. Open site controls."),
+            light ? tr("Force light mode active. Open site controls") : tr("Site skin active. Open site controls"));
+        m_site_skin_chip->set_shaded(true);
+    } else {
+        m_site_skin_chip->set_status_text(tr("Force dark mode"),
+            tr("Open Force dark controls for this site."),
+            tr("Force dark mode. Open site controls"));
+        m_site_skin_chip->set_shaded(false);
+    }
+    m_site_skin_chip->set_pinned(true);
+}
+
+void LocationEdit::set_adblock_active(bool active)
+{
+    if (active) {
+        m_adblock_chip->set_status_text(tr("Content blocking on"),
+            tr("Content blocking is on for this site. Open site controls."),
+            tr("Content blocking on. Open site controls"));
+    } else {
+        m_adblock_chip->set_status_text(tr("Content blocking"),
+            tr("Open site settings for content blocking."),
+            tr("Content blocking. Open site controls"));
+    }
+    m_adblock_chip->set_pinned(true);
+}
+
 void LocationEdit::set_camera_in_use(bool in_use)
 {
     m_camera_in_use_chip->set_in_use(in_use);
@@ -1572,7 +1746,7 @@ void LocationEdit::set_camera_in_use(bool in_use)
 
 void LocationEdit::update_in_use_chip_icons()
 {
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip }) {
+    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip }) {
         if (chip)
             chip->update_icon(Theme::chrome_palette(*this));
     }

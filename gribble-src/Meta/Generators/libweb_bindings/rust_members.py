@@ -60,6 +60,8 @@ SUPPORTED_ATTRIBUTE_EXTENDED_ATTRIBUTES = {
     "LegacyNullToEmptyString",
     # NB: An unforgeable attribute of an interface implemented in C++ is defined on the object itself.
     "LegacyUnforgeable",
+    "NavigatorIdentityProperty",
+    "UserAgentClientHints",
     # NB: The member is exposed only in that navigator compatibility mode.
     "NavigatorCompatibilityMode",
     "NeedsCallerRealm",
@@ -122,8 +124,16 @@ def member_exposure_condition(extended_attributes: dict) -> Optional[str]:
         if condition is not None:
             conditions.append(condition)
     mode = extended_attributes.get("NavigatorCompatibilityMode")
+    scalar = extended_attributes.get("NavigatorIdentityProperty")
     if mode is not None:
-        conditions.append(f"navigator_compatibility_mode_is(NavigatorCompatibilityMode::{mode})")
+        compatible = f"navigator_compatibility_mode_is(realm, NavigatorCompatibilityMode::{mode})"
+        if scalar is not None:
+            compatible = f"({compatible} || navigator_realm_has_explicit_scalar(realm, NavigatorScalarProperty::{scalar}))"
+        conditions.append(compatible)
+    if scalar is not None:
+        conditions.append(f"navigator_realm_exposes_scalar(realm, NavigatorScalarProperty::{scalar})")
+    if "UserAgentClientHints" in extended_attributes:
+        conditions.append("navigator_realm_exposes_client_hints(realm)")
     if not conditions:
         return None
     return " && ".join(conditions)

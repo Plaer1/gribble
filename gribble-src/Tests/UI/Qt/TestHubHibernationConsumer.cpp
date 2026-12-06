@@ -230,7 +230,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Vector<URL::URL> initial_urls;
     initial_urls.append(parse_url(MUST(String::formatted("{}/a", base))));
     auto& window = application->new_window(initial_urls, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::Yes);
-    auto* background = window.try_new_tab_from_url(parse_url(MUST(String::formatted("{}/hibernation-live", base))),
+    bool loading_fixture = fixture_mode == "loading"sv;
+    auto background_url = parse_url(MUST(String::formatted("{}/{}", base, loading_fixture ? "pending-get"sv : "hibernation-live"sv)));
+    auto* background = window.try_new_tab_from_url(background_url,
         Web::HTML::ActivateTab::No, BrowserWindow::TabLocation::end());
     if (!background)
         return Error::from_string_literal("Unable to create the background hibernation fixture tab");
@@ -243,6 +245,31 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     auto* harness = new BrowserWindowTabTestHarness(window);
     Vector<BrowserWindowTabTestHarness::Step> steps;
+    if (loading_fixture) {
+        steps.append({ "wait for the first background GET", [&] {
+                          return background->pending_initial_get_for_hibernation() == background_url;
+                      }, [&] {
+                          outln("HIBERNATION_WAIT_FOR_PENDING_GET");
+                          std::fflush(stdout);
+                          if (!await_fixture_ack('A')) {
+                              harness->expect(false, "server did not receive the first GET"sv);
+                              return;
+                          }
+                          window.hibernate_background_tabs();
+                      } });
+        steps.append({ "activate the deferred tab with its original URL", [&] {
+                          auto* candidate = harness->tab(id);
+                          auto const* record = window.session().tab_model().tab(id);
+                          return candidate && !candidate->is_loaded() && record && record->lifecycle == WebView::TabLifecycle::Hibernated;
+                      }, [&] {
+                          auto* candidate = harness->tab(id);
+                          harness->expect(candidate != window.current_tab() && candidate->url() == background_url, "hibernation lost the pending GET or changed selection"sv);
+                          window.activate_tab(window.tab_index(candidate));
+                      } });
+        steps.append({ "fresh GET completes after activation", [&] { return harness->title_is(id, "Awake pending GET"sv); }, {} });
+        harness->run(move(steps), "PASS: manual background hibernation retained the pending GET until explicit wake."sv);
+        return application->execute();
+    }
     pid_t cycle_one_pid { 0 };
     pid_t cycle_two_pid { 0 };
     u64 cycle_one_source_ui_epoch { 0 };

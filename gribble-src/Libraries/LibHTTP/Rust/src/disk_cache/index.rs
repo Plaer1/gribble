@@ -196,6 +196,24 @@ pub struct CacheIndex {
     pub on_total_estimated_size_change: Option<Box<dyn FnMut()>>,
 }
 
+// Unversioned RequestServers could write the same network chunk twice into a cached body.
+// The baseline invalidates those bodies. A stamped baseline skips this migration.
+fn remove_unversioned_cache_files(database: &Database) {
+    let Some(directory) = database.database_path().and_then(Path::parent) else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            // Cache body files use the 32 hexadecimal digits of their digest. Leave SQLite and unrelated files alone.
+            if bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 impl CacheIndex {
     pub fn migrate_schema(database: &Database, mode: MigrationMode) -> Result<MigrationOutcome, Error> {
         let migrations = [Migration {
@@ -213,7 +231,9 @@ impl CacheIndex {
                     last_access_time INTEGER,
                     PRIMARY KEY(cache_key, vary_key)
                 );
+                DELETE FROM CacheIndex;
             ",
+            after_sql: remove_unversioned_cache_files,
         }];
 
         database.migrate("CacheIndex", &migrations, mode)

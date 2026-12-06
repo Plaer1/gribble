@@ -53,10 +53,12 @@ public:
     ~BrowserOwnedNavigation();
 
     NetworkResult request_network(RequestServerInstance&, int permitted_consumer_client_id, i32 native_process_id, u64 native_page_id, StringView fingerprint);
-    bool matches_issued_population_result(Web::HTML::NavigationPopulationResult const&, BrowsingSession const&, int permitted_consumer_client_id, i32 native_process_id, u64 native_page_id) const;
     bool decline_before_start();
     bool is_declined() const;
-    ErrorOr<void> normalize_population_result(Web::HTML::NavigationPopulationResult&);
+    ErrorOr<void> normalize_issued_response();
+    void observe_native_request(RequestServerInstance&, Requests::Request&, Web::Loader::BrowserNavigationRequest const&);
+    bool confirm_native_response(Requests::Request const&, URL::URL const& response_url, u16 response_status);
+    void record_native_prefix(ReadonlyBytes);
     void acquire_response_body(Function<void(bool)> completion);
     ErrorOr<bool> seal_for_final_consumer(RequestServerInstance&, int final_client_id);
     ErrorOr<u64> adopt_as_download(LexicalPath destination, FileDownloader::ResponseFinished = {});
@@ -126,6 +128,7 @@ private:
 
     Vector<u8> m_native_prefix;
     bool m_is_file_backed { false };
+    bool m_native_fetch { false };
     Function<void(bool)> m_completion;
     u64 m_completion_generation { 0 };
     bool m_completion_scheduled { false };

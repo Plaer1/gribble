@@ -257,24 +257,24 @@ pub(crate) fn app_version(this: &CppInterface, _: &mut CallContext) -> WebIdlRes
     Ok(navigator_mixins::app_version(&settings_of(this)))
 }
 
-pub(crate) fn platform(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    Ok(navigator_mixins::platform())
+pub(crate) fn platform(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    Ok(navigator_mixins::platform(&settings_of(this)))
 }
 
-pub(crate) fn product(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    Ok(navigator_mixins::product())
+pub(crate) fn product(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    Ok(navigator_mixins::product(&settings_of(this)))
 }
 
-pub(crate) fn product_sub(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    Ok(navigator_mixins::product_sub())
+pub(crate) fn product_sub(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    Ok(navigator_mixins::product_sub(&settings_of(this)))
 }
 
 pub(crate) fn user_agent(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
     Ok(navigator_mixins::user_agent(&settings_of(this)))
 }
 
-pub(crate) fn vendor(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    Ok(navigator_mixins::vendor())
+pub(crate) fn vendor(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    Ok(navigator_mixins::vendor(&settings_of(this)))
 }
 
 pub(crate) fn vendor_sub(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
@@ -289,8 +289,8 @@ pub(crate) fn oscpu(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Ut
     Ok(navigator_mixins::oscpu(&settings_of(this)))
 }
 
-pub(crate) fn build_id(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    Ok(navigator_mixins::build_id())
+pub(crate) fn build_id(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    Ok(navigator_mixins::build_id(&settings_of(this)))
 }
 
 pub(crate) fn language(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {

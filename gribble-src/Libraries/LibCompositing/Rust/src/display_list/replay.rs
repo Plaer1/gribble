@@ -838,6 +838,9 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 dst_rect.x = dst_rect.x.round();
                 dst_rect.y = dst_rect.y.round();
             }
+            if context.frame.composited_contexts.replay_into_painter(command.child_context_id.0, dst_rect) {
+                return;
+            }
             let Some(resolved_context) = context.frame.composited_contexts.resolve(
                 command.child_context_id.0,
                 dst_rect,

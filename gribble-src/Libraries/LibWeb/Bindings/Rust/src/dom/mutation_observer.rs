@@ -38,6 +38,8 @@ use crate::bindings::{CallContext, Exception, WebIdlResult};
 unsafe extern "C" {
     /// The relevant agent's mutation observer counter, which the hook then increases by 1, see
     /// DOM/MutationObserver.cpp.
+    fn web_mutation_observer_register_with_world(world: *mut c_void, observer: *mut c_void) -> bool;
+    fn web_mutation_observer_unregister_from_world(world: *mut c_void, observer: *mut c_void);
     fn web_mutation_observer_take_creation_index(global_object: *mut c_void) -> u64;
 }
 
@@ -192,6 +194,16 @@ impl MutationObserver {
         let attribute_filter: Vec<usize> = attribute_filter.iter().map(Utf16FlyString::raw_identity).collect();
         let observer = observer_cell(*this);
 
+        let world = crate::bindings::realm_data::wrapper_world_of(cx.vm(), this.callback.callback_realm());
+        // SAFETY: The realm owns its world and the observer is live.
+        if !world.is_main_world()
+            && !unsafe { web_mutation_observer_register_with_world(world.as_ptr(), this.as_ptr().cast()) }
+        {
+            return Err(Exception::range_error(
+                "This extension world cannot register another mutation observer",
+            ));
+        }
+
         // 7. Let registered be the registered observer in target’s registered observer list that is not a transient
         //    registered observer and whose observer is this, if any; otherwise null.
         // SAFETY: The node and the observer are live, and this runs on the main thread.
@@ -239,6 +251,16 @@ impl MutationObserver {
 
     // https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect
     pub(crate) fn disconnect(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+        Self::disconnect_from_nodes(this, cx.vm());
+        Ok(())
+    }
+
+    fn disconnect_from_nodes(this: &Ref<Self>, vm: &Vm) {
+        let world = crate::bindings::realm_data::wrapper_world_of(vm, this.callback.callback_realm());
+        if !world.is_main_world() {
+            // SAFETY: The callback realm owns its world and the observer is live.
+            unsafe { web_mutation_observer_unregister_from_world(world.as_ptr(), this.as_ptr().cast()) }
+        }
         // 1. For each node of this’s node list, remove any registered observer from node’s registered observer list for which this is the observer.
         let observer = observer_cell(*this);
         for node in this.node_list.borrow().iter() {
@@ -259,8 +281,7 @@ impl MutationObserver {
         this.node_list.borrow_mut().clear();
 
         // 4. Empty this’s record queue.
-        this.record_queue.borrow_mut(cx.vm()).clear();
-        Ok(())
+        this.record_queue.borrow_mut(vm).clear();
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationobserver-takerecords
@@ -320,6 +341,11 @@ impl MutationObserver {
         this.callback
             .invoke_with_this_and_report(vm, wrapped_observer, &[wrapped_records, wrapped_observer]);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_mutation_observer_disconnect(observer: &InterfaceCell) {
+    MutationObserver::disconnect_from_nodes(&observer.object::<MutationObserver>(), observer.vm());
 }
 
 /// The creation index of the observer, which notifying the mutation observers sorts them by.

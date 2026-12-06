@@ -14,10 +14,14 @@
 
 use core::cell::OnceCell;
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::Trace;
 
+use crate::bindings::conversions::CppInterface;
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWorkerGlobalScope;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
@@ -33,6 +37,7 @@ use crate::web_locks::lock_manager::LockManager;
 #[derive(Trace)]
 pub(crate) struct WorkerNavigator {
     global_scope: CppWorkerGlobalScope,
+    user_agent_data: OnceCell<CppCell>,
 
     // https://w3c.github.io/media-capabilities/#dom-workernavigator-mediacapabilities
     media_capabilities: OnceCell<Ref<MediaCapabilities>>,
@@ -50,6 +55,18 @@ impl WorkerNavigator {
     /// WorkerGlobalScope, which is the global object of the realm that the bindings run its members in.
     fn settings(cx: &CallContext) -> CppEnvironmentSettingsObject {
         relevant_settings_object(cx.realm().global_object())
+    }
+
+    pub(crate) fn user_agent_data(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+        unsafe extern "C" {
+            fn web_html_create_worker_navigator_ua_data(settings: *mut c_void) -> *mut c_void;
+        }
+        let data = self.user_agent_data.get_or_init(|| {
+            // SAFETY: The settings object lives through the call, which returns a new NavigatorUAData.
+            unsafe { CppCell::from_raw(web_html_create_worker_navigator_ua_data(Self::settings(cx).as_ptr())) }
+        });
+        // SAFETY: The traced cell keeps the NavigatorUAData wrappable alive.
+        Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, NonNull::new(data.as_ptr()).unwrap())) })
     }
 
     pub(crate) fn media_capabilities(&self, cx: &mut CallContext) -> WebIdlResult<Ref<MediaCapabilities>> {
@@ -80,24 +97,24 @@ impl WorkerNavigator {
         Ok(navigator_mixins::app_version(&Self::settings(cx)))
     }
 
-    pub(crate) fn platform(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-        Ok(navigator_mixins::platform())
+    pub(crate) fn platform(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+        Ok(navigator_mixins::platform(&Self::settings(cx)))
     }
 
-    pub(crate) fn product(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-        Ok(navigator_mixins::product())
+    pub(crate) fn product(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+        Ok(navigator_mixins::product(&Self::settings(cx)))
     }
 
-    pub(crate) fn product_sub(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-        Ok(navigator_mixins::product_sub())
+    pub(crate) fn product_sub(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+        Ok(navigator_mixins::product_sub(&Self::settings(cx)))
     }
 
     pub(crate) fn user_agent(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
         Ok(navigator_mixins::user_agent(&Self::settings(cx)))
     }
 
-    pub(crate) fn vendor(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-        Ok(navigator_mixins::vendor())
+    pub(crate) fn vendor(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+        Ok(navigator_mixins::vendor(&Self::settings(cx)))
     }
 
     pub(crate) fn vendor_sub(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
@@ -108,8 +125,8 @@ impl WorkerNavigator {
         Ok(navigator_mixins::oscpu(&Self::settings(cx)))
     }
 
-    pub(crate) fn build_id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-        Ok(navigator_mixins::build_id())
+    pub(crate) fn build_id(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+        Ok(navigator_mixins::build_id(&Self::settings(cx)))
     }
 
     pub(crate) fn language(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
@@ -154,6 +171,7 @@ pub extern "C" fn web_rust_worker_navigator_create(global_scope: *mut c_void) ->
     let global_scope = unsafe { CppWorkerGlobalScope::from_raw(global_scope) };
     cell_into_abi(allocate(vm, |_| WorkerNavigator {
         global_scope,
+        user_agent_data: OnceCell::new(),
         media_capabilities: OnceCell::new(),
         service_worker_container: OnceCell::new(),
         permissions: OnceCell::new(),

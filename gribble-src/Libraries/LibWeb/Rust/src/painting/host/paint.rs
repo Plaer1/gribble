@@ -557,8 +557,19 @@ pub struct FfiVectorImageRenderRequest {
     pub css_height: crate::css::css_pixels::CssPixels,
     pub raster_scale: f32,
     pub color_scheme: u8,
-    /// Whether a force-dark page draws the image, which the host then classifies for force dark.
-    pub classifies_for_force_dark: bool,
+    pub force_dark_enabled: bool,
+    pub force_dark_foreground_threshold: i32,
+    pub force_dark_background_threshold: i32,
+    pub appearance_theme_enabled: bool,
+    pub appearance_mode: u8,
+    pub appearance_brightness: f32,
+    pub appearance_contrast: f32,
+    pub appearance_grayscale: f32,
+    pub appearance_sepia: f32,
+    pub appearance_dark_background: Color,
+    pub appearance_dark_text: Color,
+    pub appearance_light_background: Color,
+    pub appearance_light_text: Color,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -102,6 +102,8 @@ pub struct Client {
     pub has_misbehaved: Cell<bool>,
     pub site_binding: RequestServer_SiteBinding,
     pub is_private: bool,
+    pub is_browser: Cell<bool>,
+    pub last_navigation_id: Cell<Option<u64>>,
     /// The multi handle that the requests of the client run in.
     pub multi: Rc<Multi>,
     /// The multi handle that the WebSockets of the client connect in.
@@ -164,6 +166,8 @@ impl Client {
             has_misbehaved: Cell::new(false),
             site_binding,
             is_private,
+            is_browser: Cell::new(false),
+            last_navigation_id: Cell::new(None),
             multi,
             websocket_multi,
             resolver,

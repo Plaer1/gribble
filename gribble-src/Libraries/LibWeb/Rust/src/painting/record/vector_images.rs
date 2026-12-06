@@ -7,6 +7,7 @@
 use crate::css::css_pixels::CssPixels;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::DisplayListResourceId;
+use crate::painting::force_dark::{ForceDarkSettings, NativeAppearanceTheme};
 use crate::painting::host::{FfiLayerImageList, FfiVectorImageRenderRequest};
 use libgfx_rust::{FloatRect, FloatSize, IntSize};
 
@@ -47,12 +48,16 @@ pub(crate) struct VectorImageRenderRequest {
     css_width_raw: i32,
     css_height_raw: i32,
     raster_scale_bits: u32,
-    /// What the SVG image shows, which the host renders it from: a request with the same identity, size, scale and
-    /// color scheme renders the same display list.
+    /// What the SVG image shows, which the host renders it from: a request with the same identity, size, scale, color
+    /// scheme and force-dark settings renders the same display list.
     content_identity: u64,
     /// The color scheme the host renders the SVG image in.
     color_scheme: u8,
-    classifies_for_force_dark: bool,
+    /// The force-dark settings of the page that draws the image, which the host renders the image's content with.
+    force_dark_enabled: bool,
+    force_dark_foreground_threshold: i32,
+    force_dark_background_threshold: i32,
+    appearance_theme: Option<NativeAppearanceTheme>,
 }
 
 impl VectorImageRenderRequest {
@@ -63,8 +68,9 @@ impl VectorImageRenderRequest {
         raster_scale: f32,
         content_identity: u64,
         color_scheme: u8,
-        classifies_for_force_dark: bool,
+        force_dark: Option<ForceDarkSettings>,
     ) -> Self {
+        let force_dark_settings = force_dark.unwrap_or_default();
         Self {
             source,
             css_width_raw: css_width.raw_value(),
@@ -72,7 +78,10 @@ impl VectorImageRenderRequest {
             raster_scale_bits: raster_scale.to_bits(),
             content_identity,
             color_scheme,
-            classifies_for_force_dark,
+            force_dark_enabled: force_dark.is_some(),
+            force_dark_foreground_threshold: force_dark_settings.foreground_brightness_threshold,
+            force_dark_background_threshold: force_dark_settings.background_brightness_threshold,
+            appearance_theme: force_dark_settings.appearance_theme,
         }
     }
 
@@ -99,7 +108,19 @@ impl VectorImageRenderRequest {
             css_height: CssPixels::from_raw(self.css_height_raw),
             raster_scale: self.raster_scale(),
             color_scheme: self.color_scheme,
-            classifies_for_force_dark: self.classifies_for_force_dark,
+            force_dark_enabled: self.force_dark_enabled,
+            force_dark_foreground_threshold: self.force_dark_foreground_threshold,
+            force_dark_background_threshold: self.force_dark_background_threshold,
+            appearance_theme_enabled: self.appearance_theme.is_some(),
+            appearance_mode: appearance_theme.mode,
+            appearance_brightness: f32::from_bits(appearance_theme.brightness_bits),
+            appearance_contrast: f32::from_bits(appearance_theme.contrast_bits),
+            appearance_grayscale: f32::from_bits(appearance_theme.grayscale_bits),
+            appearance_sepia: f32::from_bits(appearance_theme.sepia_bits),
+            appearance_dark_background: appearance_theme.dark_background,
+            appearance_dark_text: appearance_theme.dark_text,
+            appearance_light_background: appearance_theme.light_background,
+            appearance_light_text: appearance_theme.light_text,
         }
     }
 }

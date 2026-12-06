@@ -362,6 +362,7 @@ endpoint HubServer
     view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_cancel(u64 view_id) =|
+    view_run_javascript(u64 view_id, String js_source) =|
     view_start_native_node_picker(u64 view_id, u64 generation) =|
     view_stop_native_node_picker(u64 view_id, u64 generation) =|
     view_cancel_native_node_capture(u64 view_id, u64 generation) =|

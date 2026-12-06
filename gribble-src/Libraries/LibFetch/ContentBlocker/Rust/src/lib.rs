@@ -1854,6 +1854,18 @@ mod tests {
     }
 
     #[test]
+    fn infix_hostname_anchor_requires_a_complete_label() {
+        let engine = engine("||ads", false);
+        for (url, expected) in [
+            ("https://subdomain.ads.example/", true),
+            ("https://www.adsuffix.example/", false),
+        ] {
+            let request = adblock::request::Request::new(url, "https://source.example/", "script", "GET").unwrap();
+            assert_eq!(engine.engine.check_network_request(&request).should_block(), expected, "{url}");
+        }
+    }
+
+    #[test]
     fn policy_source_bundle_decodes_exact_records_and_preserves_provenance() {
         let sources = vec![
             policy_source(
@@ -2016,7 +2028,7 @@ mod tests {
         );
 
         let mut impossible_count = valid.clone();
-        impossible_count[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+        impossible_count[8..16].copy_from_slice(&2u64.to_be_bytes());
         assert_eq!(
             decode_policy_source_bundle(&impossible_count),
             Err(PolicySourceBundleError::Truncated)
@@ -2979,7 +2991,7 @@ mod tests {
             0
         );
         let serialized = blocker.engine.serialize();
-        assert_eq!(serialized[4], 18);
+        assert_eq!(serialized[4], 19);
         let mut restored = adblock::engine::Engine::default();
         restored.deserialize(&serialized).unwrap();
         let mut round_trip = ContentBlockerEngine {
@@ -3257,7 +3269,7 @@ mod tests {
         );
 
         let serialized = engine("||ads.example^$strict3p", false).engine.serialize();
-        assert_eq!(serialized[4], 18);
+        assert_eq!(serialized[4], 19);
         let mut restored = adblock::engine::Engine::default();
         restored.deserialize(&serialized).unwrap();
         let round_trip = ContentBlockerEngine {
@@ -3987,7 +3999,7 @@ mod tests {
         );
 
         let serialized = blocker.engine.serialize();
-        assert_eq!(serialized[4], 18);
+        assert_eq!(serialized[4], 19);
         let mut restored = adblock::engine::Engine::default();
         restored.deserialize(&serialized).unwrap();
         let mut restored = ContentBlockerEngine {
@@ -5142,7 +5154,7 @@ mod tests {
         unsafe { rust_content_blocker_free_decision(badfilter_result) };
 
         let serialized = negated.engine.serialize();
-        assert_eq!(serialized[4], 18);
+        assert_eq!(serialized[4], 19);
         let mut old_v17_cache = serialized.clone();
         old_v17_cache[4] = 17;
         assert!(adblock::engine::Engine::default().deserialize(&old_v17_cache).is_err());
@@ -5386,7 +5398,7 @@ mod tests {
         let rules = "||ads.example^$empty,domain=page.example";
         let engine = engine_with_resource_pack(rules, &pack);
         let serialized = engine.engine.serialize();
-        assert_eq!(serialized[4], 18);
+        assert_eq!(serialized[4], 19);
         let mut old_v17_cache = serialized;
         old_v17_cache[4] = 17;
         assert!(adblock::engine::Engine::default().deserialize(&old_v17_cache).is_err());
@@ -6083,7 +6095,7 @@ mod tests {
         }
 
         let serialized = all.engine.serialize();
-        assert_eq!(serialized[4], 18);
+        assert_eq!(serialized[4], 19);
         let mut current_format_engine = adblock::engine::Engine::default();
         current_format_engine.deserialize(&serialized).unwrap();
         let current_format = ContentBlockerEngine {

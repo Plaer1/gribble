@@ -32,6 +32,7 @@ target_link_libraries(UserCSSCompiler PRIVATE usercsscompilerservice LibCore Lib
 if (WIN32)
     ladybird_windows_bin(UserCSSCompiler CONSOLE)
 endif()
+set_target_properties(UserCSSCompiler PROPERTIES OUTPUT_NAME ladybird-usercss)
 ladybird_sign_helper_process(UserCSSCompiler)
 
 install(FILES

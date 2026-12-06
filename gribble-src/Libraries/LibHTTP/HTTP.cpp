@@ -7,9 +7,18 @@
 #include <AK/GenericLexer.h>
 #include <AK/StringBuilder.h>
 #include <LibHTTP/HTTP.h>
+#include <LibHTTP/Header.h>
 #include <LibHTTP/RustFFI.h>
 
 namespace HTTP {
+
+Optional<UnixDateTime> parse_http_date(StringView value)
+{
+    auto time = FFI::http_parse_date(value.bytes());
+    if (!time.has_value)
+        return {};
+    return UnixDateTime::from_seconds_since_epoch(time.seconds);
+}
 
 ResponseHeaderLine parse_response_header_line(StringView line)
 {

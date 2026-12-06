@@ -365,11 +365,11 @@ TEST_CASE(process_manager_auxiliary_child_registration_is_terminal_only_and_reje
         (void)pump_until(event_loop, [&] { return callback_called; });
     };
 
-    MUST(manager.register_auxiliary_child(pid, [&](Optional<int> status) {
+    MUST(manager.register_auxiliary_child(child, [&](Optional<int> status) {
         callback_called = true;
         exit_status = status;
     }));
-    EXPECT(manager.register_auxiliary_child(pid, [](Optional<int>) { }).is_error());
+    EXPECT(manager.register_auxiliary_child(child, [](Optional<int>) { }).is_error());
     EXPECT(!manager.find_process(pid).has_value());
     MUST(Core::System::kill(pid, SIGTERM));
     EXPECT(pump_until(event_loop, [&] { return callback_called; }));

@@ -55,6 +55,48 @@ ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder& decoder)
 }
 
 template<>
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::BrowserOwnedNavigationResponseBodyHandle const& body)
+{
+    constexpr size_t max_top_level_site_code_units = 16 * 1024;
+    if (body.handle.request_server_client_id < 0)
+        return Error::from_string_literal("Invalid RequestServer client ID in browser-owned body handle");
+    if (body.prefix.size() > Web::Fetch::Infrastructure::MAX_SNIFF_BYTES)
+        return Error::from_string_literal("Browser-owned navigation body prefix exceeds its limit");
+    if (body.handle.request_server_top_level_site.has_value()
+        && body.handle.request_server_top_level_site->length_in_code_units() > max_top_level_site_code_units)
+        return Error::from_string_literal("Browser-owned navigation body site exceeds its limit");
+
+    TRY(encoder.encode(body.handle));
+    TRY(encoder.encode(body.prefix));
+    return {};
+}
+
+template<>
+ErrorOr<Web::HTML::BrowserOwnedNavigationResponseBodyHandle> decode(Decoder& decoder)
+{
+    constexpr size_t max_top_level_site_code_units = 16 * 1024;
+    auto client_id = TRY(decoder.decode<int>());
+    if (client_id < 0)
+        return Error::from_string_literal("Invalid RequestServer client ID in browser-owned body handle");
+
+    auto request_id = TRY(decoder.decode<u64>());
+    Optional<Utf16String> top_level_site;
+    if (TRY(decoder.decode<bool>()))
+        top_level_site = TRY(decoder.decode_with_max_size<Utf16String>(max_top_level_site_code_units));
+    auto devtools_request_id = TRY(decoder.decode<Optional<u64>>());
+    auto prefix = TRY(decoder.decode_with_max_size<ByteBuffer>(Web::Fetch::Infrastructure::MAX_SNIFF_BYTES));
+    return Web::HTML::BrowserOwnedNavigationResponseBodyHandle {
+        .handle = {
+            .request_server_client_id = client_id,
+            .request_server_request_id = request_id,
+            .request_server_top_level_site = move(top_level_site),
+            .devtools_request_id = devtools_request_id,
+        },
+        .prefix = move(prefix),
+    };
+}
+
+template<>
 ErrorOr<void> encode(Encoder& encoder, Web::Fetch::Infrastructure::ConnectionTimingInfo const& timing_info)
 {
     TRY(encoder.encode(timing_info.domain_lookup_start_time));
@@ -119,6 +161,7 @@ ErrorOr<Web::HTML::NavigationFetchTimingInfoDescriptor> decode(Decoder& decoder)
 template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::DocumentInitialization const& initialization)
 {
+    TRY(encoder.encode(initialization.document_identity));
     TRY(encoder.encode(initialization.document_id));
     TRY(encoder.encode(initialization.creation_url));
     TRY(encoder.encode(initialization.origin));
@@ -174,6 +217,7 @@ template<>
 ErrorOr<Web::HTML::DocumentInitialization> decode(Decoder& decoder)
 {
     return Web::HTML::DocumentInitialization {
+        .document_identity = TRY(decoder.decode<Optional<String>>()),
         .document_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
         .creation_url = TRY(decoder.decode<URL::URL>()),
         .origin = TRY(decoder.decode<URL::Origin>()),

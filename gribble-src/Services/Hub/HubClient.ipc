@@ -28,6 +28,7 @@
 #include <LibWebView/AccessibilityTreeManager.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ContextMenuRequest.h>
+#include <LibWebView/Customization/SiteHotlist.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HistoryVisitTransition.h>
@@ -316,6 +317,9 @@ struct Hub::ViewState {
     bool uses_location_indicator_visible;
     bool uses_microphone_indicator_visible;
     bool uses_camera_indicator_visible;
+    bool site_skin_active;
+    bool site_skin_light;
+    bool uses_window_backdrop;
     Gfx::Color page_background_color;
     Optional<URL::Origin> permission_origin;
     Vector<WebView::SitePermissionRow> site_permission_rows;
@@ -400,6 +404,8 @@ endpoint HubClient
     web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private, Optional<u64> owner_view_id) =|
     web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_closed(u64 web_ui_id) =|
+    view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id, Optional<Gfx::IntRect> bounds) =|
+    view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) =|
     view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) =|
     view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) =|
     view_visited_page(u64 view_id, URL::URL url, Optional<String> title, WebView::HistoryVisitTransition transition) =|
@@ -457,6 +463,8 @@ endpoint HubClient
     view_input_method_state_change(u64 view_id) =|
     view_enter_tooltip_area(u64 view_id, ByteString tooltip) =|
     view_leave_tooltip_area(u64 view_id) =|
+    view_site_customizations_result(u64 view_id, WebView::Customization::SiteHotlistPage page) =|
+    view_site_customizations_activity_changed(u64 view_id, u64 revision, URL::URL current_url, u32 executed_script_count, u32 active_style_count, bool complete) =|
     view_content_blocking_change(u64 view_id, WebView::ContentBlockingSnapshot snapshot) =|
     view_request_alert(u64 view_id, Utf16String message) =|
     view_request_confirm(u64 view_id, Utf16String message) =|

@@ -27,6 +27,8 @@
 
 namespace Web::HTML {
 
+WEB_API Vector<Utf16String> collect_srcset_urls(Utf16String const&);
+
 class HTMLImageElement final
     : public HTMLElement
     , public LazyLoadingElement<HTMLImageElement>

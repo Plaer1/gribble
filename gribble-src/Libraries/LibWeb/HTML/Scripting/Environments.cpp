@@ -624,6 +624,7 @@ SerializedEnvironment Environment::serialized_environment() const
         .creation_url = creation_url,
         .top_level_creation_url = top_level_creation_url,
         .top_level_origin = top_level_origin,
+        .content_blocking_site_url = content_blocking_site_url,
     };
 }
 

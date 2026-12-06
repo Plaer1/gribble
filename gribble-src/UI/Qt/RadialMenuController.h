@@ -11,11 +11,11 @@
 #include <LibWebCommon/Interaction/MouseConfiguration.h>
 #include <LibWebView/ContextMenuRequest.h>
 
+class QMenu;
 class QMouseEvent;
 
 namespace Ladybird {
 
-class Menu;
 class WebContentView;
 
 // Owns the delayed right-press decision and the one transient radial presentation for a loaded view.
@@ -31,7 +31,7 @@ public:
     bool handle_native_mouse_move(QMouseEvent const&);
     void commit_pending_press();
     void handle_native_mouse_release(QMouseEvent const&);
-    bool take_context_menu(Menu&, WebView::ContextMenuRequest const&);
+    bool take_context_menu(QMenu&, WebView::ContextMenuRequest const&);
     void cancel(bool discard_late_request = false);
 
 private:

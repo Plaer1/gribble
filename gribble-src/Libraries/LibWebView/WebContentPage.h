@@ -40,6 +40,10 @@
 
 namespace WebView {
 
+namespace Customization {
+struct DocumentScriptSnapshotPayload;
+}
+
 class SharedSystemSleepInhibitor;
 
 // A reply a page owes its traversable for a message the traversable sent it.
@@ -128,7 +132,8 @@ public:
     // Starts creating the navigation params of a navigation of the navigable, from the source document that the request's
     // fetch client names. Returns null if the request names one and the source is not given.
     NonnullRefPtr<NetworkLoader> create_network_loader(MayReadLocalFile);
-    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, Function<void(NavigationPopulationResult)> completion_steps);
+    Customization::DocumentScriptSnapshotPayload document_script_snapshot(Web::HTML::NavigationPopulation const&, NavigationLoader const&);
+    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, Function<void(NavigationPopulationResult)> completion_steps, RefPtr<BrowserOwnedNavigation> = {});
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
 
     // Whether the document of an environment the page hosts has a cross-site ancestor, or nothing if the page hosts no
@@ -206,7 +211,6 @@ public:
 
     void begin_top_level_load(URL::URL const&);
     void begin_navigation_unload_check(CanonicalNavigable&, Utf16String const& navigation_id);
-    Messages::WebContentClient::DidRequestBrowserNavigationResponse did_request_browser_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint);
 
     void request_close();
     void discard();
@@ -234,6 +238,8 @@ public:
     };
     Optional<PresentedBackingStores> take_presented_backing_stores();
     void release_presented_bitmap(i32 bitmap_id);
+    bool start_download_candidate_collection(u64 request_id, bool selection_only, bool text_links, Function<void(JsonValue)> callback);
+    void cancel_download_candidate_collection(u64 request_id);
     void reset_state_for_testing();
 
 private:
@@ -284,7 +290,7 @@ private:
     virtual void did_get_accessibility_tree(u64 sequence, EncodedAccessibilityTree tree) override;
     virtual void did_change_accessibility_tree(u64 base_sequence, u64 sequence, EncodedAccessibilityTreeDelta delta) override;
     virtual void did_accessibility_focus_change(i64 focused_node_id) override;
-    virtual void did_get_node_id_at_position(u64 request_id, Web::UniqueNodeID node_id) override;
+    virtual void did_get_node_id_at_position(u64 request_id, Web::UniqueNodeID node_id, Optional<Gfx::IntRect> bounds) override;
     virtual void did_list_style_sheets(Vector<Web::CSS::StyleSheetIdentifier> stylesheets) override;
     virtual void did_get_style_sheet_source(Web::CSS::StyleSheetIdentifier identifier, URL::URL base_url, Utf16String source) override;
     virtual void did_list_devtools_sources(u64 request_id, Vector<Web::HTML::ScriptRegistryDescription> sources) override;
@@ -464,6 +470,7 @@ private:
     virtual void did_request_webdriver_mouse_event(u64 request_id, Web::HTML::CrossProcessId local_root_id, Web::MouseEvent event) override;
     virtual void did_request_pinch_event_for_testing(Web::HTML::CrossProcessId local_root_id, Web::PinchEvent event) override;
     virtual void request_unload_check(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId check_id) override;
+    virtual void close_worker_agent(Web::HTML::WorkerAgentId, Web::HTML::WorkerAgentOwnerToken) override;
     Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::HTML::WorkerAgentStartRequest request);
     void register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport);
     Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::HTML::EnvironmentId environment_id);
@@ -509,6 +516,8 @@ private:
     HashMap<u64, Function<void(JsonValue)>> m_download_candidate_callbacks;
     WeakPtr<CanonicalTraversable> m_traversable;
     bool m_is_open { true };
+    WebCommon::ContentBlockingLogBatchSequence m_content_blocking_log_batch_sequence;
+    WebCommon::ReportedContentBlockingCountSequence m_reported_content_blocking_count_sequence;
 
     // The requests of the page that a WebAuthn ceremony runs for, each with what takes it back and with the timer
     // that ends it.

@@ -348,6 +348,12 @@ bool HTMLInputElement::should_apply_middle_ellipsis() const
     return !state || !state->selected_files || state->selected_files->length() <= 1;
 }
 
+bool HTMLInputElement::has_selected_files() const
+{
+    auto const* state = m_type_specific_state.ptr();
+    return state && state->selected_files && state->selected_files->length() > 0;
+}
+
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
 GC::Ptr<FileAPI::FileList> HTMLInputElement::files()
 {
@@ -615,6 +621,8 @@ WebIDL::ExceptionOr<void> HTMLInputElement::run_input_activation_behavior(DOM::E
 void HTMLInputElement::did_edit_text_node(Utf16FlyString const& input_type, Optional<Utf16String> const& data, Utf16View previous_value)
 {
     set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE, true);
+    if (type_state() == TypeAttributeState::Password)
+        set_text_control_flag(DOM::RustFFI::INPUT_PASSWORD_VALUE_WAS_DIRTY, true);
     if (relevant_value() != previous_value)
         set_value_was_last_changed_by_user_edit(true);
     set_has_uncommitted_changes(true);
@@ -2028,6 +2036,8 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
     //     hidden upload input on every keystroke, and rebuilding the internal shadow tree each time is wasteful.
     if (old_state == new_state)
         return;
+    if (new_state == TypeAttributeState::Password && dirty_value_flag())
+        set_text_control_flag(DOM::RustFFI::INPUT_PASSWORD_VALUE_WAS_DIRTY, true);
 
     // OPTIMIZATION: An element that cannot record a state change, such as one that is not connected, has no use for
     //               the states it matched before the change, nor for the ones it matches after it. Only a form owner,

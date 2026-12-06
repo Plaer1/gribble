@@ -291,6 +291,13 @@ void Transport::flush()
     FFI::ipc_transport_flush(m_transport);
 }
 
+#if defined(AK_OS_LINUX)
+bool Transport::flush_until(MonotonicTime deadline)
+{
+    return FFI::ipc_transport_flush_until(m_transport, deadline.nanoseconds());
+}
+#endif
+
 void Transport::wait_until_incoming_is_current()
 {
     FFI::ipc_transport_wait_until_incoming_is_current(m_transport);

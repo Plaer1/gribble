@@ -738,6 +738,7 @@ class Navigation;
 struct NavigationAPIMethodTracker;
 class NavigationObserver;
 class Navigator;
+class NavigatorUAData;
 class OffscreenCanvas;
 class OffscreenCanvasRenderingContext2D;
 class PluginArray;

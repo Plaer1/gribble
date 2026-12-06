@@ -574,6 +574,12 @@ ErrorOr<void> HibernationCoordinator::abort_wake_bootstrap(u64 view_id, u64 nonc
     auto& operation = wake_it->value;
     if (!operation.process_handle.has_value()) {
         auto* view = m_application.find_view(view_id);
+        if (view && !view->has_traversable() && !operation.process_bound) {
+            // Page creation failed before the restored jar was attached to a traversable.
+            TRY(operation.journal->abort_wake(Badge<HibernationCoordinator> {}, operation.wake_ticket));
+            m_wake_operations.remove(view_id);
+            return {};
+        }
         if (!view || !view->page().is_open() || !view->page().client().is_open())
             return Error::from_string_literal("The failed wake has no exact live renderer handle to retire");
         WebView::ChildIdentity child { view->page().client().child_id(), view->page().client().pid() };

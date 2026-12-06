@@ -76,6 +76,26 @@ fn substring(string: &ak::Utf16String, start: usize, end: usize) -> ak::Utf16Str
     }
 }
 
+/// Reports each URL accepted by the HTML srcset parser, in source order.
+///
+/// # Safety
+/// `srcset` must remain live during this call. The callback takes ownership of each string
+/// and may use `context` only for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_collect_srcset_urls(
+    srcset: usize,
+    context: *mut std::ffi::c_void,
+    append: extern "C" fn(*mut std::ffi::c_void, usize),
+) {
+    // SAFETY: The caller holds the string.
+    let srcset = unsafe { BorrowedString::from_raw(srcset) }.to_utf16_string();
+    for source in parse_a_srcset_attribute(srcset.as_units()) {
+        if let SourceUrl::Srcset { start, end } = source.url {
+            append(context, substring(&srcset, start, end).into_raw());
+        }
+    }
+}
+
 const COMMA: u16 = b',' as u16;
 
 /// https://html.spec.whatwg.org/multipage/images.html#parse-a-srcset-attribute
@@ -833,4 +853,27 @@ pub unsafe extern "C" fn rust_html_image_dimension_attribute_source(img: &NodeCe
     let source = dimension_attribute_source(&mut main_thread, img_ref)?;
     // SAFETY: The source element is a live child of the parent of the img element, which outlives the call.
     Some(unsafe { &*core::ptr::from_ref(source.cell()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srcset_collection_returns_valid_urls_in_source_order() {
+        extern "C" fn append(context: *mut std::ffi::c_void, url: usize) {
+            // SAFETY: The caller passes the live output vector and transfers the string reference.
+            let urls = unsafe { &mut *context.cast::<Vec<ak::Utf16String>>() };
+            urls.push(unsafe { ak::Utf16String::from_raw_owned(url) });
+        }
+
+        let srcset = ak::Utf16String::from_utf8("first.png 1x, invalid.png 1x 2x, 雪.png 2x, data:image/png,abc 3x");
+        let mut urls = Vec::<ak::Utf16String>::new();
+        // SAFETY: Both the attribute string and the vector outlive the synchronous callback.
+        unsafe { rust_html_collect_srcset_urls(srcset.raw_identity(), (&raw mut urls).cast(), append) };
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[0], "first.png");
+        assert_eq!(urls[1], "雪.png");
+        assert_eq!(urls[2], "data:image/png,abc");
+    }
 }

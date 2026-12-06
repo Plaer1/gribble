@@ -8,7 +8,7 @@
 
 #include <AK/Optional.h>
 #include <AK/StringView.h>
-#include <UI/Qt/Actions.h>
+#include <UI/Qt/RadialActionID.h>
 
 namespace Ladybird {
 

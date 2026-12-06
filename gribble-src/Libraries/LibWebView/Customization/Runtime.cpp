@@ -2489,7 +2489,7 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
             requested_name = LexicalPath::basename(url->serialize_path());
         auto filename = Web::sanitize_suggested_download_filename(LexicalPath::basename(requested_name));
         if (filename.is_empty())
-            filename = "download"sv;
+            filename = "download"_string;
         auto destination = LexicalPath::join(Core::StandardPaths::downloads_directory(), filename);
         if (!m_download_watcher)
             m_download_watcher = make<DownloadWatcher>(*this);

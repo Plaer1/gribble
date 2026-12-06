@@ -8,6 +8,7 @@
 #include <AK/QuickSort.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Event.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -17,6 +18,27 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 
 namespace Web::DOM {
+
+extern "C" {
+void web_mutation_observer_disconnect(MutationObserver&);
+bool web_mutation_observer_register_with_world(Bindings::WrapperWorld*, MutationObserver*);
+void web_mutation_observer_unregister_from_world(Bindings::WrapperWorld*, MutationObserver*);
+}
+
+bool web_mutation_observer_register_with_world(Bindings::WrapperWorld* world, MutationObserver* observer)
+{
+    return world->register_mutation_observer(*observer);
+}
+
+void web_mutation_observer_unregister_from_world(Bindings::WrapperWorld* world, MutationObserver* observer)
+{
+    world->unregister_mutation_observer(*observer);
+}
+
+void MutationObserver::disconnect()
+{
+    web_mutation_observer_disconnect(*this);
+}
 
 extern "C" {
 // Defined in Bindings/Rust/src/dom/mutation_observer.rs.

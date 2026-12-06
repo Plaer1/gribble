@@ -478,6 +478,11 @@ pub extern "C" fn http_cookie_expiry_time_from_max_age_attribute(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn http_parse_date(value: Span<'_, u8>) -> FfiOptionalUnixDateTime {
+    abort_on_panic(|| crate::cache::parse_http_date(value.as_slice()).into())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn http_parse_cookie_date(date_string: Span<'_, u8>) -> FfiOptionalUnixDateTime {
     abort_on_panic(|| parse_cookie_date(&lossy_str_from_span(date_string)).into())
 }

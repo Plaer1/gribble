@@ -124,8 +124,8 @@ public:
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     void navigate(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     Web::HTML::PreparedNavigationDescriptor prepare_navigation(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
-    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page = {});
-    void admit_navigation(Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker);
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page = {}, NativeURLNavigation = NativeURLNavigation::No);
+    void admit_navigation(Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker, NativeURLNavigation = NativeURLNavigation::No);
 
     CanonicalBrowsingContext::BrowsingContextAndDocument obtain_a_browsing_context_to_use_for_a_navigation_response(NavigationParams const&);
 
@@ -305,6 +305,7 @@ private:
     struct WaitingNavigation {
         Web::HTML::PreparedNavigationDescriptor navigation;
         RefPtr<WebContentPage> source_page;
+        NativeURLNavigation native_url_navigation { NativeURLNavigation::No };
     };
     struct Handoff {
         Web::HTML::CrossProcessId operation_id;

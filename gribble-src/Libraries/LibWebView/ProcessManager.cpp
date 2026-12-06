@@ -31,6 +31,8 @@ Optional<ProcessType> process_type_from_name(StringView name)
         return ProcessType::WebContent;
     if (name == "ladybird-net"sv)
         return ProcessType::RequestServer;
+    if (name == "ladybird-usercss"sv)
+        return ProcessType::UserCSSCompiler;
     if (name == "ladybird-image"sv)
         return ProcessType::ImageDecoder;
     if (name == "ladybird-media"sv)
@@ -64,6 +66,8 @@ StringView process_name_from_type(ProcessType type)
         return "ladybird-render"sv;
     case ProcessType::RequestServer:
         return "ladybird-net"sv;
+    case ProcessType::UserCSSCompiler:
+        return "ladybird-usercss"sv;
     case ProcessType::ImageDecoder:
         return "ladybird-image"sv;
     case ProcessType::MediaServer:
@@ -511,14 +515,15 @@ ErrorOr<void> ProcessManager::rearm_hibernation_after_abort(HibernationOperation
     return {};
 }
 
-ErrorOr<void> ProcessManager::register_auxiliary_child(pid_t pid, Function<void(Optional<int>)> on_exit)
+ErrorOr<void> ProcessManager::register_auxiliary_child(Core::Process const& process, Function<void(Optional<int>)> on_exit)
 {
     verify_event_loop();
+    auto pid = process.pid();
     if (pid <= 0 || pid == Core::System::getpid() || m_child_ids_by_pid.contains(pid) || m_auxiliary_exit_handlers.contains(pid))
         return Error::from_errno(EEXIST);
 
     m_auxiliary_exit_handlers.set(pid, move(on_exit));
-    if (!m_process_monitor.add_auxiliary_process(pid)) {
+    if (!m_process_monitor.add_auxiliary_process(process)) {
         m_auxiliary_exit_handlers.remove(pid);
         return Error::from_errno(EEXIST);
     }

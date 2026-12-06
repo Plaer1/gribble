@@ -26,6 +26,9 @@ namespace Web::DOM {
 // agent's pending mutation observers hold them as this.
 class MutationObserver final : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(MutationObserver, mutation_observer)
+
+public:
+    WEB_API void disconnect();
 };
 
 WEB_API void queue_mutation_observer_microtask(HTML::SimilarOriginWindowAgent&);

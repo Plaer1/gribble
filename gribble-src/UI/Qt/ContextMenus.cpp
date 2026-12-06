@@ -22,6 +22,12 @@
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
 
+#include <AK/JsonArray.h>
+#include <AK/StringBuilder.h>
+#include <UI/Qt/StringUtils.h>
+#include <QApplication>
+#include <QMessageBox>
+#include <QStatusBar>
 #include <QMenu>
 
 namespace Ladybird {
@@ -47,11 +53,12 @@ static Function<void()> on_view(u64 view_id, Callback callback)
 
 // The application actions follow keyboard focus or the active tab. The popup's commands follow the view that opened it.
 template<typename Callback>
-static QAction& add_view_action(QMenu& menu, QAction const& application_action, u64 view_id, Callback callback)
+static QAction& add_view_action(QMenu& menu, QAction const& application_action, ActionID id, u64 view_id, Callback callback)
 {
     auto* action = menu.addAction(application_action.text(), &menu, on_view(view_id, move(callback)));
     action->setShortcutVisibleInContextMenu(application_action.isShortcutVisibleInContextMenu());
     set_shortcut_hint(*action, application_action);
+    set_radial_action_id(*action, id);
     return *action;
 }
 
@@ -63,7 +70,7 @@ static void copy_text(ByteString const& text)
 
 static void add_copy_url_action(QMenu& menu, StringView text, URL::URL const& url)
 {
-    add_menu_action(menu, text, [url]() {
+    add_menu_action(menu, text, ActionID::CopyURL, [url]() {
         copy_text(WebView::url_text_to_copy(url));
     });
 }
@@ -72,7 +79,7 @@ static void add_copy_url_action(QMenu& menu, StringView text, URL::URL const& ur
 // user selected it as text.
 static void add_open_in_new_tab_action(QMenu& menu, u64 view_id, StringView text, URL::URL const& url, Optional<Web::HTML::PreparedNavigationDescriptor> const& navigation)
 {
-    add_menu_action(menu, text, on_view(view_id, [url, navigation](RemoteView& view) {
+    add_menu_action(menu, text, ActionID::OpenInNewTab, on_view(view_id, [url, navigation](RemoteView& view) {
         if (navigation.has_value())
             view.open_navigation_in_new_tab(*navigation, Web::HTML::ActivateTab::No);
         else
@@ -85,7 +92,7 @@ static void add_open_url_actions(QMenu& menu, RemoteView& view, URL::URL const& 
     auto view_id = view.view_id();
     add_open_in_new_tab_action(menu, view_id, "Open Link in New Tab"sv, url, navigation);
     if (view.is_private() == WebView::IsPrivate::No) {
-        add_menu_action(menu, "Open Link in New Window"sv, on_view(view_id, [url, navigation](RemoteView& view) {
+        add_menu_action(menu, "Open Link in New Window"sv, ActionID::OpenInNewWindow, on_view(view_id, [url, navigation](RemoteView& view) {
             if (navigation.has_value())
                 view.open_navigation_in_new_window(*navigation, WebView::IsPrivate::No);
             else
@@ -93,7 +100,7 @@ static void add_open_url_actions(QMenu& menu, RemoteView& view, URL::URL const& 
         }));
     }
     if (Application::the().supports_private_browsing_windows()) {
-        add_menu_action(menu, "Open Link in Private Window"sv, on_view(view_id, [url, navigation](RemoteView& view) {
+        add_menu_action(menu, "Open Link in Private Window"sv, ActionID::OpenInNewPrivateWindow, on_view(view_id, [url, navigation](RemoteView& view) {
             if (!navigation.has_value()) {
                 view.open_url_in_new_window(url, WebView::IsPrivate::Yes);
                 return;
@@ -105,6 +112,235 @@ static void add_open_url_actions(QMenu& menu, RemoteView& view, URL::URL const& 
             view.open_navigation_in_new_window(move(private_navigation), WebView::IsPrivate::Yes);
         }));
     }
+}
+
+static BrowserWindow* browser_window_for_view(RemoteView& view)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = qobject_cast<BrowserWindow*>(widget);
+        if (window && window->tab_for_view(view))
+            return window;
+    }
+    return nullptr;
+}
+
+static void add_queue_selection_action(QMenu& menu, u64 view_id)
+{
+    add_menu_action(menu, "Collect Links from Selection…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [](RemoteView& source_view) {
+        auto* window = browser_window_for_view(source_view);
+        if (!window)
+            return;
+        DownloadPickerDialog::open_selection_for(*window, source_view.view_id(), source_view.is_private());
+    }));
+}
+
+
+// Selection-aware bulk actions: copy, open and download everything the selection (or box select) contains.
+static void collect_selection_candidates(u64 view_id, Function<void(JsonArray)> callback)
+{
+    RemoteDownloadCenter::the().collect(view_id, true, true, [callback = move(callback)](JsonValue result) mutable {
+        if (!result.is_object())
+            return;
+        auto const& object = result.as_object();
+        if (!object.get_bool("ok"sv).value_or(false))
+            return;
+        auto candidates = object.get_array("candidates"sv);
+        if (!candidates.has_value())
+            return;
+        callback(*candidates);
+    });
+}
+
+static Vector<String> selection_urls_of_kinds(JsonArray const& candidates, ReadonlySpan<StringView> kinds)
+{
+    Vector<String> urls;
+    HashTable<String> seen;
+    for (auto const& entry : candidates.values()) {
+        if (!entry.is_object())
+            continue;
+        auto const& item = entry.as_object();
+        auto kind = item.get_string("kind"sv).value_or(String {});
+        bool matches = false;
+        for (auto wanted : kinds) {
+            if (kind == wanted) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches)
+            continue;
+        auto url = item.get_string("url"sv).value_or(String {});
+        if (url.is_empty() || seen.contains(url))
+            continue;
+        seen.set(url);
+        urls.append(move(url));
+    }
+    return urls;
+}
+
+static void copy_urls_to_clipboard(Vector<String> const& urls)
+{
+    if (urls.is_empty())
+        return;
+    StringBuilder builder;
+    for (size_t i = 0; i < urls.size(); ++i) {
+        if (i)
+            builder.append('\n');
+        builder.append(urls[i]);
+    }
+    Application::the().set_clipboard_text(MUST(builder.to_string()));
+}
+
+static void add_selection_bulk_actions(QMenu& menu, RemoteView& view, bool has_selected_text)
+{
+    if (!has_selected_text)
+        return;
+    auto view_id = view.view_id();
+    auto* window = browser_window_for_view(view);
+
+    menu.addSeparator();
+    auto* selection_menu = menu.addMenu(QStringLiteral("Selection"));
+
+    add_menu_action(*selection_menu, "Copy All Links"sv, ActionID::CopyAllLinksFromSelection, on_view(view_id, [](RemoteView& source_view) {
+        collect_selection_candidates(source_view.view_id(), [](JsonArray candidates) {
+            constexpr StringView kinds[] = { "link"sv };
+            copy_urls_to_clipboard(selection_urls_of_kinds(candidates, kinds));
+        });
+    }));
+
+    add_menu_action(*selection_menu, "Copy All Media URLs"sv, ActionID::CopyAllMediaURLsFromSelection, on_view(view_id, [](RemoteView& source_view) {
+        collect_selection_candidates(source_view.view_id(), [](JsonArray candidates) {
+            constexpr StringView kinds[] = { "media"sv };
+            copy_urls_to_clipboard(selection_urls_of_kinds(candidates, kinds));
+        });
+    }));
+
+    add_menu_action(*selection_menu, "Open All Links in New Tabs"sv, ActionID::OpenAllLinksFromSelection, on_view(view_id, [](RemoteView& source_view) {
+        collect_selection_candidates(source_view.view_id(), [view_id = source_view.view_id()](JsonArray candidates) {
+            constexpr StringView kinds[] = { "link"sv };
+            auto urls = selection_urls_of_kinds(candidates, kinds);
+            // A runaway paste of a huge page should not open hundreds of tabs.
+            constexpr size_t max_tabs = 32;
+            for (size_t i = 0; i < urls.size() && i < max_tabs; ++i) {
+                auto* live = RemoteView::find(view_id);
+                if (!live)
+                    continue;
+                auto parsed = URL::Parser::basic_parse(urls[i]);
+                if (parsed.has_value())
+                    live->open_url_in_new_tab(*parsed, Web::HTML::ActivateTab::No);
+            }
+        });
+    }));
+
+    if (window) {
+        QPointer<BrowserWindow> source_window = window;
+        add_menu_action(*selection_menu, "Download All Linked Files…"sv, ActionID::DownloadAllFilesFromSelection, [source_window, view_id, is_private = view.is_private()] {
+            if (source_window)
+                DownloadPickerDialog::open_selection_for(*source_window, view_id, is_private, DownloadPickerDialog::SelectionKind::Files);
+        });
+        add_menu_action(*selection_menu, "Download All Media…"sv, ActionID::DownloadAllMediaFromSelection, [source_window, view_id, is_private = view.is_private()] {
+            if (source_window)
+                DownloadPickerDialog::open_selection_for(*source_window, view_id, is_private, DownloadPickerDialog::SelectionKind::Media);
+        });
+    }
+
+}
+
+// Box-selection support. The boxed payload lives in the page as window.__gribbleBoxSelection.{html,text}.
+static void show_status_for_view(RemoteView& view, char const* message)
+{
+    if (auto* window = browser_window_for_view(view))
+        window->statusBar()->showMessage(QString::fromUtf8(message), 8000);
+}
+
+static void dispatch_selection_command(RemoteView& source_view, StringView command_id, char const* failure_message)
+{
+    auto* window = browser_window_for_view(source_view);
+    auto* tab = window ? window->tab_for_view(source_view) : nullptr;
+    if (!tab || !BrowserCommandDispatcher::dispatch(*tab, command_id, {}))
+        show_status_for_view(source_view, failure_message);
+}
+
+// The page's copy hook supplies the boxed payload when the native copy event arrives.
+static void copy_box_selection(RemoteView& view, bool with_formatting)
+{
+    view.run_javascript(with_formatting
+            ? "if (window.__gribbleBoxSelection) window.__gribbleBoxSelection.copyPlainUntil = 0;"_string
+            : "if (window.__gribbleBoxSelection) window.__gribbleBoxSelection.copyPlainUntil = Date.now() + 5000;"_string);
+
+    // Ctrl+C is the page's own copy path, with a user trigger, so the copy event reaches the clipboard.
+    Web::KeyEvent key_down { Web::KeyEvent::Type::KeyDown, Web::UIEvents::KeyCode::Key_C, Web::UIEvents::Mod_PlatformCtrl, 0, false, false, {} };
+    Web::KeyEvent key_up { Web::KeyEvent::Type::KeyUp, Web::UIEvents::KeyCode::Key_C, Web::UIEvents::Mod_PlatformCtrl, 0, false, false, {} };
+    view.enqueue_input_event(move(key_down));
+    view.enqueue_input_event(move(key_up));
+}
+
+// The boxed region of the visible page becomes an image through the native screenshot save flow.
+static void convert_box_selection_to_screenshot(RemoteView& view, QRect const& box_rect)
+{
+    // NB: The pending callback is stored on the view itself, so the view outlives it.
+    auto scale = view.device_pixel_ratio();
+    view.take_frame_snapshot([&view, box_rect, scale](Optional<Gfx::ShareableBitmap> snapshot) {
+        if (!snapshot.has_value() || !snapshot->is_valid()) {
+            show_status_for_view(view, "Could not capture the page image for a screenshot.");
+            return;
+        }
+        auto const* bitmap = snapshot->bitmap();
+        QImage image(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), bitmap->pitch(), QImage::Format_RGB32);
+        // The selection rect is in widget coordinates, the frame in device pixels.
+        QRect frame_rect { qRound(box_rect.x() * scale), qRound(box_rect.y() * scale), qRound(box_rect.width() * scale), qRound(box_rect.height() * scale) };
+        frame_rect = frame_rect.intersected(image.rect());
+        if (frame_rect.isEmpty()) {
+            show_status_for_view(view, "The box selection does not overlap the visible page image.");
+            return;
+        }
+        auto cropped = image.copy(frame_rect).convertToFormat(QImage::Format_ARGB32);
+        auto wrapped = Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Unpremultiplied, { cropped.width(), cropped.height() }, cropped.bytesPerLine(), cropped.bits());
+        if (wrapped.is_error()) {
+            show_status_for_view(view, "Could not prepare the selection screenshot.");
+            return;
+        }
+        view.save_screenshot(*wrapped.release_value());
+    });
+}
+
+static QMenu& create_box_selection_context_menu(WebContentView& view, QRect const& box_rect)
+{
+    auto view_id = view.view_id();
+    auto* menu = new QMenu(QStringLiteral("Box Selection Context Menu"), &view);
+
+    add_menu_action(*menu, "Open All Links in Background Tabs"sv, ActionID::OpenAllLinksFromSelection, on_view(view_id, [](RemoteView& source_view) {
+        dispatch_selection_command(source_view, "COMMAND_OPEN_ALL_LINKS_FROM_SELECTION"sv, "Could not open the selection's links.");
+    }));
+    add_menu_action(*menu, "Copy All Links"sv, ActionID::CopyAllLinksFromSelection, on_view(view_id, [](RemoteView& source_view) {
+        dispatch_selection_command(source_view, "COMMAND_COPY_ALL_LINKS_FROM_SELECTION"sv, "Could not copy the selection's links.");
+    }));
+    add_menu_action(*menu, "Download All Linked Files…"sv, ActionID::DownloadAllFilesFromSelection, on_view(view_id, [](RemoteView& source_view) {
+        dispatch_selection_command(source_view, "COMMAND_DOWNLOAD_ALL_FILES_FROM_SELECTION"sv, "Could not start downloading the selection's files.");
+    }));
+    add_menu_action(*menu, "Download All Media…"sv, ActionID::DownloadAllMediaFromSelection, on_view(view_id, [](RemoteView& source_view) {
+        dispatch_selection_command(source_view, "COMMAND_DOWNLOAD_ALL_MEDIA_FROM_SELECTION"sv, "Could not start downloading the selection's media.");
+    }));
+    menu->addSeparator();
+    add_menu_action(*menu, "Copy Selection with Formatting"sv, ActionID::CopySelection, on_view(view_id, [](RemoteView& source_view) {
+        copy_box_selection(source_view, true);
+    }));
+    add_menu_action(*menu, "Copy Selection without Formatting"sv, ActionID::CopySelection, on_view(view_id, [](RemoteView& source_view) {
+        copy_box_selection(source_view, false);
+    }));
+    menu->addSeparator();
+    add_menu_action(*menu, "Convert Selection to Screenshot"sv, ActionID::TakeScreenshot, on_view(view_id, [box_rect](RemoteView& source_view) {
+        convert_box_selection_to_screenshot(source_view, box_rect);
+    }));
+    add_menu_action(*menu, "Save Selection as MHTML…"sv, ActionID::TakeScreenshot, on_view(view_id, [box_rect](RemoteView& source_view) {
+        auto scale = source_view.device_pixel_ratio();
+        auto left = qRound(box_rect.x() * scale);
+        auto top = qRound(box_rect.y() * scale);
+        auto right = qRound((box_rect.x() + box_rect.width()) * scale);
+        auto bottom = qRound((box_rect.y() + box_rect.height()) * scale);
+        source_view.take_and_save_svg_screenshot(RemoteView::ScreenshotType::Visible, Gfx::IntRect { left, top, right - left, bottom - top }, WebView::ScreenshotFormat::MHTML, {});
+    }));
+    return *menu;
 }
 
 static void add_link_actions(QMenu& menu, RemoteView& view, Web::HTML::PreparedNavigationDescriptor const& navigation)
@@ -125,11 +361,21 @@ static void add_link_actions(QMenu& menu, RemoteView& view, Web::HTML::PreparedN
     add_open_url_actions(menu, view, url, navigation);
     menu.addSeparator();
     add_copy_url_action(menu, copy_url_text, url);
-    add_menu_action(menu, "Download Linked File"sv, on_view(view.view_id(), [url](RemoteView& view) {
+    add_menu_action(menu, "Download Linked File"sv, ActionID::DownloadLinkedFile, on_view(view.view_id(), [url](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::No);
     }));
-    add_menu_action(menu, "Save Link As…"sv, on_view(view.view_id(), [url](RemoteView& view) {
+    add_menu_action(menu, "Save Link As…"sv, ActionID::DownloadLinkedFileAs, on_view(view.view_id(), [url](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::Yes);
+    }));
+    add_menu_action(menu, "Queue Link in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view.view_id(), [url](RemoteView& source_view) {
+        auto* window = browser_window_for_view(source_view);
+        if (!window)
+            return;
+        JsonObject candidate;
+        candidate.set("kind"sv, "link"_string);
+        candidate.set("url"sv, url.serialize());
+        candidate.set("sourceUrl"sv, source_view.url().serialize());
+        DownloadPickerDialog::open_for_candidate(*window, source_view.view_id(), source_view.is_private(), move(candidate));
     }));
 }
 
@@ -138,13 +384,13 @@ static void add_text_edit_actions(QMenu& menu, u64 view_id, bool is_editable, bo
 {
     auto& application = Application::the();
     if (is_editable)
-        add_view_action(menu, *application.cut_selection_action(), view_id, [](RemoteView& view) { view.cut_selection(); });
+        add_view_action(menu, *application.cut_selection_action(), ActionID::CutSelection, view_id, [](RemoteView& view) { view.cut_selection(); });
     if (is_editable || has_selected_text)
-        add_view_action(menu, *application.copy_selection_action(), view_id, [](RemoteView& view) { view.copy_selection(); });
+        add_view_action(menu, *application.copy_selection_action(), ActionID::CopySelection, view_id, [](RemoteView& view) { view.copy_selection(); });
     if (is_editable) {
-        add_view_action(menu, *application.paste_action(), view_id, [](RemoteView& view) { view.paste(Web::Clipboard::PasteMode::AllMimeTypes); });
-        add_view_action(menu, *application.paste_and_match_style_action(), view_id, [](RemoteView& view) { view.paste(Web::Clipboard::PasteMode::PlainTextOnly); });
-        add_view_action(menu, *application.select_all_action(), view_id, [](RemoteView& view) { view.select_all(); });
+        add_view_action(menu, *application.paste_action(), ActionID::Paste, view_id, [](RemoteView& view) { view.paste(Web::Clipboard::PasteMode::AllMimeTypes); });
+        add_view_action(menu, *application.paste_and_match_style_action(), ActionID::PasteAndMatchStyle, view_id, [](RemoteView& view) { view.paste(Web::Clipboard::PasteMode::PlainTextOnly); });
+        add_view_action(menu, *application.select_all_action(), ActionID::SelectAll, view_id, [](RemoteView& view) { view.select_all(); });
     }
 }
 
@@ -153,13 +399,13 @@ static void add_look_up_action(QMenu& menu, u64 view_id, ContextMenuRequest cons
     if (!request.dictionary_lookup.has_value())
         return;
 
-    add_menu_action(menu, "Look Up"sv, on_view(view_id, [lookup = *request.dictionary_lookup, position = request.dictionary_lookup_position](RemoteView& view) {
+    add_menu_action(menu, "Look Up"sv, ActionID::LookUpSelectedText, on_view(view_id, [lookup = *request.dictionary_lookup, position = request.dictionary_lookup_position](RemoteView& view) {
         if (view.on_request_dictionary_lookup)
             view.on_request_dictionary_lookup(lookup, position);
     }));
 }
 
-static void add_search_action(QMenu& menu, u64 view_id, Optional<String> const& selected_text)
+static void add_search_action(QMenu& menu, RemoteView& source_view, Optional<String> const& selected_text)
 {
     if (!selected_text.has_value())
         return;
@@ -170,11 +416,15 @@ static void add_search_action(QMenu& menu, u64 view_id, Optional<String> const& 
     if (navigation.is_error())
         return;
 
-    auto url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(*selected_text));
-    VERIFY(url.has_value());
-
-    add_menu_action(menu, search_engine->format_search_query_for_display(*selected_text), on_view(view_id, [url = url.release_value()](RemoteView& view) {
-        view.open_url_in_new_tab(url, Web::HTML::ActivateTab::Yes);
+    auto view_id = source_view.view_id();
+    auto label = resolved->engine.format_search_query_for_display(resolved->query);
+    auto engine = resolved->engine;
+    auto remember_engine = resolved->used_nickname;
+    auto activate = Application::settings().search_engine_settings().search_selection_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
+    add_menu_action(menu, label, ActionID::SearchSelectedText, on_view(view_id, [navigation = navigation.release_value(), engine = move(engine), remember_engine, activate](RemoteView& view) {
+        if (remember_engine)
+            Application::settings().remember_search_engine_use(engine);
+        view.open_navigation_in_new_tab(navigation, activate);
     }));
 }
 
@@ -184,38 +434,58 @@ static void add_spelling_actions(QMenu& menu, u64 view_id, ContextMenuRequest co
         return;
 
     for (auto const& guess : request.spelling_guesses) {
-        add_menu_action(menu, MUST(guess.utf16_view().to_utf8()), [view_id, guess]() {
+        add_menu_action(menu, MUST(guess.utf16_view().to_utf8()), ActionID::SpellingGuess, [view_id, guess]() {
             HubConnection::the().async_view_replace_context_menu_misspelling(view_id, guess);
         });
     }
     if (request.spelling_guesses.is_empty()) {
-        auto* no_guesses_action = add_menu_action(menu, "No Guesses Found"sv);
+        auto* no_guesses_action = add_menu_action(menu, "No Guesses Found"sv, ActionID::NoSpellingGuesses);
         no_guesses_action->setEnabled(false);
     }
     menu.addSeparator();
-    add_menu_action(menu, "Ignore Spelling"sv, [view_id, word = *request.misspelled_word]() {
+    add_menu_action(menu, "Ignore Spelling"sv, ActionID::IgnoreSpelling, [view_id, word = *request.misspelled_word]() {
         HubConnection::the().async_view_ignore_misspelling(view_id, word);
     });
-    add_menu_action(menu, "Learn Spelling"sv, [view_id, word = *request.misspelled_word]() {
+    add_menu_action(menu, "Learn Spelling"sv, ActionID::LearnSpelling, [view_id, word = *request.misspelled_word]() {
         HubConnection::the().async_view_learn_misspelling(view_id, word);
     });
 }
 
+static void add_content_blocking_actions(QMenu& menu, RemoteView& view)
+{
+    auto snapshot = view.content_blocking_snapshot();
+    if (!snapshot.site.has_value() || !snapshot.enabled())
+        return;
+    auto view_id = view.view_id();
+    menu.addSeparator();
+    add_menu_action(menu, "Block element on this site…"sv, ActionID::BlockElement, on_view(view_id, [](RemoteView& current_view) {
+        current_view.start_content_blocker_element_picker(0);
+    }));
+    add_menu_action(menu, "Temporarily hide element…"sv, ActionID::TemporarilyHideElement, on_view(view_id, [](RemoteView& current_view) {
+        current_view.start_content_blocker_element_picker(1);
+    }));
+}
+
 static void add_copy_link_to_highlight_action(QMenu& menu, RemoteView& view, ContextMenuRequest const& request)
 {
-    if (request.makes_link_to_highlight)
+    if (request.makes_link_to_highlight) {
+        set_radial_action_id(view.copy_link_to_highlight_action(), ActionID::CopyLinkToHighlight);
         menu.addAction(&view.copy_link_to_highlight_action());
+    }
 }
 
 // The element is the one under the cursor when the context menu opened, so a page that changes while the menu is open
 // still has the element the user clicked on.
 static void add_inspect_element_action(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
 {
-    if (!request.can_inspect_element)
-        return;
     menu.addSeparator();
-    add_menu_action(menu, "Inspect Element"sv, [view_id]() {
+    auto* inspect = menu.addMenu(QStringLiteral("Inspect"));
+    auto* element = add_menu_action(*inspect, "Element"sv, ActionID::InspectElement, [view_id]() {
         HubConnection::the().async_view_inspect_context_menu_element(view_id);
+    });
+    element->setEnabled(request.can_inspect_element);
+    add_menu_action(*inspect, "Page"sv, ActionID::InspectPage, [view_id] {
+        Application::the().open_devtools_inspector(view_id);
     });
 }
 
@@ -232,9 +502,11 @@ static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest 
     menu->addSeparator();
     add_look_up_action(*menu, view_id, request);
     if (is_about_page) {
+        set_radial_action_id(view.navigate_back_action(), ActionID::NavigateBack);
         menu->addAction(&view.navigate_back_action());
+        set_radial_action_id(view.navigate_forward_action(), ActionID::NavigateForward);
         menu->addAction(&view.navigate_forward_action());
-        add_view_action(*menu, *application.reload_action(), view_id, [](RemoteView& view) {
+        add_view_action(*menu, *application.reload_action(), ActionID::Reload, view_id, [](RemoteView& view) {
             view.reload();
             if (auto* active_tab = Application::the().active_tab())
                 active_tab->view().setFocus();
@@ -243,18 +515,24 @@ static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest 
     menu->addSeparator();
     add_text_edit_actions(*menu, view_id, request.is_editable, request.selected_text.has_value());
     menu->addSeparator();
-    add_search_action(*menu, view_id, request.selected_text);
+    add_search_action(*menu, view, request.selected_text);
+    add_selection_bulk_actions(*menu, view, request.selected_text.has_value());
+    if (request.selected_text.has_value())
+        add_queue_selection_action(*menu, view_id);
     add_copy_link_to_highlight_action(*menu, view, request);
+    add_content_blocking_actions(*menu, view);
     menu->addSeparator();
     if (is_about_page) {
-        auto& view_source_action = add_view_action(*menu, *application.view_source_action(), view_id, [](RemoteView& view) { view.view_source(); });
+        auto& view_source_action = add_view_action(*menu, *application.view_source_action(), ActionID::ViewSource, view_id, [](RemoteView& view) { view.view_source(); });
         view_source_action.setEnabled(view.can_view_source());
     }
-    auto& report_website_issue_action = add_view_action(*menu, *application.report_website_issue_action(), view_id, [](RemoteView& view) { view.report_website_issue(); });
+    set_radial_action_id(view.reset_zoom_action(), ActionID::ResetZoom);
+    menu->addAction(&view.reset_zoom_action());
+    auto& report_website_issue_action = add_view_action(*menu, *application.report_website_issue_action(), ActionID::ReportWebsiteIssue, view_id, [](RemoteView& view) { view.report_website_issue(); });
     report_website_issue_action.setEnabled(view.can_report_website_issue());
     menu->addSeparator();
     if (is_about_page) {
-        add_menu_action(*menu, "Take Screenshot..."sv, on_view(view_id, [](RemoteView& view) {
+        add_menu_action(*menu, "Take Screenshot..."sv, ActionID::TakeScreenshot, on_view(view_id, [](RemoteView& view) {
             if (view.on_request_screenshot)
                 view.on_request_screenshot();
         }));
@@ -273,7 +551,10 @@ static QMenu& create_selected_text_link_context_menu(WebContentView& view, Conte
     menu->addSeparator();
     add_text_edit_actions(*menu, view_id, request.is_editable, true);
     menu->addSeparator();
-    add_search_action(*menu, view_id, request.selected_text);
+    add_search_action(*menu, view, request.selected_text);
+    add_selection_bulk_actions(*menu, view, request.selected_text.has_value());
+    if (request.selected_text.has_value())
+        add_queue_selection_action(*menu, view_id);
     add_copy_link_to_highlight_action(*menu, view, request);
     add_inspect_element_action(*menu, view_id, request);
     return *menu;
@@ -306,6 +587,7 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
 
         Application::the().insert_clipboard_item({ { { "image/png"_string, ByteString { encoded.value().bytes() } } } });
     });
+    set_radial_action_id(*copy_image_action, ActionID::CopyImage);
     copy_image_action->setEnabled(request.image_bitmap.has_value());
 
     if (request.link_navigation.has_value()) {
@@ -313,15 +595,68 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
         menu->addSeparator();
     }
     add_open_in_new_tab_action(*menu, view_id, "Open Image in New Tab"sv, url, navigation);
-    add_menu_action(*menu, "Open Image"sv, on_view(view_id, [navigation](RemoteView& view) {
+    add_menu_action(*menu, "Open Image"sv, ActionID::OpenImage, on_view(view_id, [navigation](RemoteView& view) {
         view.load(navigation);
     }));
     menu->addSeparator();
     menu->addAction(copy_image_action);
     add_copy_url_action(*menu, "Copy Image Address"sv, url);
-    add_menu_action(*menu, "Save Image As…"sv, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
+    add_menu_action(*menu, "Save Image As…"sv, ActionID::SaveImage, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::Yes, image_mime_type);
     }));
+    add_menu_action(*menu, "Queue Image in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& source_view) {
+        auto* window = browser_window_for_view(source_view);
+        if (!window)
+            return;
+        JsonObject candidate;
+        candidate.set("kind"sv, "media"_string);
+        candidate.set("url"sv, url.serialize());
+        candidate.set("sourceUrl"sv, source_view.url().serialize());
+        if (image_mime_type.has_value())
+            candidate.set("mime"sv, *image_mime_type);
+        DownloadPickerDialog::open_for_candidate(*window, source_view.view_id(), source_view.is_private(), move(candidate));
+    }));
+    auto image_engine = Application::settings().image_search_engine();
+    if (image_engine.has_value()) {
+        auto engine = image_engine.release_value();
+        auto requires_image_data = engine.image_search.has_value()
+            && (engine.image_search->action_url.contains("{{imageDataBase64}}"sv)
+                || any_of(engine.image_search->parameters, [](auto const& parameter) { return parameter.value_template.contains("{{imageDataBase64}}"sv); }));
+        auto label = MUST(String::formatted("Search {} for Image", engine.name));
+        auto* image_search = add_menu_action(*menu, move(label), ActionID::SearchImage, on_view(view_id, [navigation, bitmap = request.image_bitmap, requires_image_data, engine = move(engine)](RemoteView& view) mutable {
+            Optional<ByteBuffer> png;
+            if (requires_image_data) {
+                if (!bitmap.has_value() || !bitmap->is_valid()) {
+                    show_search_error("This image search engine requires image data, but the selected image is unavailable"sv);
+                    return;
+                }
+                auto const& image = *bitmap->bitmap();
+                constexpr size_t max_image_pixels = 2 * 1024 * 1024;
+                auto dimensions = image.size();
+                if (dimensions.width() <= 0 || dimensions.height() <= 0 || static_cast<size_t>(dimensions.width()) > max_image_pixels / static_cast<size_t>(dimensions.height())) {
+                    show_search_error("Image is too large for this search engine"sv);
+                    return;
+                }
+                auto encoded = Gfx::PNGWriter::encode(image);
+                if (encoded.is_error()) {
+                    show_search_error("Unable to encode the selected image"sv);
+                    return;
+                }
+                if (encoded.value().size() > 2 * 1024 * 1024) {
+                    show_search_error("Image is too large for this search engine"sv);
+                    return;
+                }
+                png = encoded.release_value();
+            }
+            auto prepared = WebView::prepare_image_search_navigation(engine, navigation.url, png);
+            if (prepared.is_error()) {
+                show_search_error(prepared.error().string_literal());
+                return;
+            }
+            view.open_navigation_in_new_tab(prepared.release_value(), Web::HTML::ActivateTab::Yes);
+        }));
+        image_search->setEnabled(url.scheme().is_one_of("http"sv, "https"sv) && url.username().is_empty() && url.password().is_empty());
+    }
     add_inspect_element_action(*menu, view_id, request);
     return *menu;
 }
@@ -339,18 +674,19 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
 
     auto* menu = new QMenu("Media Context Menu", &view);
     if (media.is_playing)
-        add_menu_action(*menu, "Pause"sv, send(ContextMenuMediaAction::TogglePlay));
+        add_menu_action(*menu, "Pause"sv, ActionID::PauseMedia, send(ContextMenuMediaAction::TogglePlay));
     else
-        add_menu_action(*menu, "Play"sv, send(ContextMenuMediaAction::TogglePlay));
+        add_menu_action(*menu, "Play"sv, ActionID::PlayMedia, send(ContextMenuMediaAction::TogglePlay));
     if (media.is_muted)
-        add_menu_action(*menu, "Unmute"sv, send(ContextMenuMediaAction::ToggleMute));
+        add_menu_action(*menu, "Unmute"sv, ActionID::UnmuteMedia, send(ContextMenuMediaAction::ToggleMute));
     else
-        add_menu_action(*menu, "Mute"sv, send(ContextMenuMediaAction::ToggleMute));
+        add_menu_action(*menu, "Mute"sv, ActionID::MuteMedia, send(ContextMenuMediaAction::ToggleMute));
     if (media.has_user_agent_controls)
-        add_menu_action(*menu, "Hide Controls"sv, send(ContextMenuMediaAction::ToggleControls));
+        add_menu_action(*menu, "Hide Controls"sv, ActionID::HideControls, send(ContextMenuMediaAction::ToggleControls));
     else
-        add_menu_action(*menu, "Show Controls"sv, send(ContextMenuMediaAction::ToggleControls));
+        add_menu_action(*menu, "Show Controls"sv, ActionID::ShowControls, send(ContextMenuMediaAction::ToggleControls));
     auto* loop_action = add_checkable_menu_action(*menu, "Loop"sv, [toggle_loop = send(ContextMenuMediaAction::ToggleLoop)](bool) { toggle_loop(); });
+    set_radial_action_id(*loop_action, ActionID::ToggleMediaLoopState);
     loop_action->setChecked(media.is_looping);
     if (media.playback_rate.has_value()) {
         auto set_playback_rate = [view_id] {
@@ -370,24 +706,35 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
     }
     menu->addSeparator();
     if (media.is_picture_in_picture)
-        add_menu_action(*menu, "Exit Picture in Picture"sv, send(ContextMenuMediaAction::TogglePictureInPicture));
+        add_menu_action(*menu, "Exit Picture in Picture"sv, ActionID::ExitPictureInPicture, send(ContextMenuMediaAction::TogglePictureInPicture));
     else if (media.can_enter_picture_in_picture)
-        add_menu_action(*menu, "Picture in Picture"sv, send(ContextMenuMediaAction::TogglePictureInPicture));
+        add_menu_action(*menu, "Picture in Picture"sv, ActionID::EnterPictureInPicture, send(ContextMenuMediaAction::TogglePictureInPicture));
     if (media.is_video && media.is_fullscreen)
-        add_menu_action(*menu, "Exit Full Screen"sv, send(ContextMenuMediaAction::ToggleFullscreen));
+        add_menu_action(*menu, "Exit Full Screen"sv, ActionID::ExitFullscreen, send(ContextMenuMediaAction::ToggleFullscreen));
     else if (media.is_video)
-        add_menu_action(*menu, "Full Screen"sv, send(ContextMenuMediaAction::ToggleFullscreen));
+        add_menu_action(*menu, "Full Screen"sv, ActionID::EnterFullscreen, send(ContextMenuMediaAction::ToggleFullscreen));
     menu->addSeparator();
     if (media.media_url.has_value()) {
         auto url = *media.media_url;
         // NB: The page controls the media URL, so it's opened only as a navigation from the page.
         if (request.navigation.has_value()) {
             add_open_in_new_tab_action(*menu, view_id, media.is_video ? "Open Video in New Tab"sv : "Open Audio in New Tab"sv, url, request.navigation);
-            add_menu_action(*menu, media.is_video ? "Open Video"sv : "Open Audio"sv, on_view(view_id, [navigation = *request.navigation](RemoteView& view) {
+            add_menu_action(*menu, media.is_video ? "Open Video"sv : "Open Audio"sv, media.is_video ? ActionID::OpenVideo : ActionID::OpenAudio, on_view(view_id, [navigation = *request.navigation](RemoteView& view) {
                 view.load(navigation);
             }));
         }
         add_copy_url_action(*menu, media.is_video ? "Copy Video Address"sv : "Copy Audio Address"sv, url);
+        add_menu_action(*menu, media.is_video ? "Queue Video in Download Center…"sv : "Queue Audio in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [url, is_video = media.is_video](RemoteView& source_view) {
+            auto* window = browser_window_for_view(source_view);
+            if (!window)
+                return;
+            JsonObject candidate;
+            candidate.set("kind"sv, "media"_string);
+            candidate.set("url"sv, url.serialize());
+            candidate.set("sourceUrl"sv, source_view.url().serialize());
+            candidate.set("mediaKind"sv, is_video ? "video"_string : "audio"_string);
+            DownloadPickerDialog::open_for_candidate(*window, source_view.view_id(), source_view.is_private(), move(candidate));
+        }));
     }
     add_inspect_element_action(*menu, view_id, request);
     return *menu;
@@ -395,10 +742,10 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
 
 QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
 {
-    if (auto* content_view = content_view_for(view); content_view && content_view->has_box_selection())
-        return create_box_selection_context_menu(view, content_view->box_selection_rect());
+    if (view.has_box_selection())
+        return create_box_selection_context_menu(view, view.box_selection_rect());
 
-    auto menu = [&]() -> NonnullRefPtr<Menu> {
+    auto& menu = [&]() -> QMenu& {
         switch (request.kind) {
         case ContextMenuKind::Page:
             if (request.selected_text.has_value()) {
@@ -423,10 +770,10 @@ QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& reque
     }();
 
     auto page_url = view.url();
-    menu->add_separator();
-    menu->add_action(Action::create("Copy Page URL"sv, ActionID::CopyPageURL, [page_url = move(page_url)] {
+    menu.addSeparator();
+    add_menu_action(menu, "Copy Page URL"sv, ActionID::CopyPageURL, [page_url = move(page_url)] {
         copy_text(WebView::url_text_to_copy(page_url));
-    }));
+    });
     return menu;
 }
 

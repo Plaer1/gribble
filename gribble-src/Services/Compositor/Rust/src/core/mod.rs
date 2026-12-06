@@ -682,12 +682,20 @@ impl CompositorCore {
         context_id: CompositorContextId,
         target: &Rc<PaintingSurface>,
         origin: IntPoint,
+        document_coordinates: bool,
         now: MonotonicTime,
-        capture_viewport_device_offset: Option<FloatPoint>,
     ) -> bool {
         let _entered = self.enter();
 
-        let painted = self.paint_screenshot_inner(context_id, target, origin, now);
+        let painted = self.paint_screenshot_inner(context_id, target, origin, document_coordinates, now);
+        self.finish_entry(now);
+        painted
+    }
+
+    pub fn paint_svg_screenshot(&self, context_id: CompositorContextId, now: MonotonicTime, full_page: bool) -> bool {
+        let _entered = self.enter();
+
+        let painted = self.paint_svg_screenshot_inner(context_id, now, full_page);
         self.finish_entry(now);
         painted
     }

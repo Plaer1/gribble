@@ -126,6 +126,7 @@ NonnullRefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> navigatio
         .top_level_traversable_id = source_navigable.top_level_traversable().id(),
         .referrer_source = move(referrer_source),
         .content_blocker_source_url = source_navigable.active_document_url(),
+        .requesting_document_url = source_navigable.active_document_url(),
         .keepalive_quota_accountant = Web::Fetch::Infrastructure::KeepaliveQuotaAccountant::create(),
     });
 }

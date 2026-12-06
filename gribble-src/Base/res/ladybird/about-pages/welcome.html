@@ -174,6 +174,15 @@ SPDX-License-Identifier: BSD-2-Clause
                         />
                     </div>
                     <div class="switch-row control-row">
+                        <label for="enable-force-dark">
+                            <h2 id="force-dark-title">Force dark or light theme</h2>
+                            <p class="muted small description">
+                                Apply the selected website appearance policy to eligible pages.
+                            </p>
+                        </label>
+                        <input id="enable-force-dark" type="checkbox" switch aria-labelledby="force-dark-title" />
+                    </div>
+                    <div class="switch-row control-row">
                         <label for="enable-update-checks">
                             <h2 id="update-checks-title">Check for updates</h2>
                             <p class="muted small description">
@@ -181,7 +190,7 @@ SPDX-License-Identifier: BSD-2-Clause
                                 type, without an identifier.
                             </p>
                         </label>
-                        <input id="enable-force-dark" type="checkbox" switch aria-labelledby="force-dark-title" />
+                        <input id="enable-update-checks" type="checkbox" switch aria-labelledby="update-checks-title" />
                     </div>
                     <div id="default-browser" class="switch-row hidden">
                         <label id="default-browser-label">

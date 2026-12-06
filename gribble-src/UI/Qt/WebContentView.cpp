@@ -40,6 +40,7 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
 #include <UI/Qt/RadialMenuController.h>
@@ -154,8 +155,66 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .owner_view_id = initial_state.owner_view_id,
               .websites_prefer_dark = websites_prefer_dark(),
               .is_tab = initial_state.is_tab,
+              .logical_tab_identity = initial_state.logical_tab_identity,
+              .logical_window_id = initial_state.logical_window_id,
+              .requires_logical_tab_identity_binding = initial_state.requires_logical_tab_identity_binding,
+              .tab_restore_disposition = initial_state.tab_restore_disposition,
+              .restore_failure_message = initial_state.restore_failure_message,
           })
 {
+#ifdef Q_OS_LINUX
+    if (initial_state.is_tab)
+        HubConnection::the().async_view_set_window_backdrop_supported(view_id(), true);
+#endif
+    m_waiting_for_restored_document = initial_state.is_restoring_deferred_tab;
+    on_page_navigation_started = [this] {
+        cancel_element_screenshot_capture();
+        if (m_screenshot_selection_overlay && m_screenshot_selection_overlay->selecting_elements())
+            m_screenshot_selection_overlay->dismiss();
+    };
+    on_native_node_picker_result = [this](u64 generation, Optional<u64> node_id, Optional<Gfx::IntRect> bounds) {
+        if (!m_element_screenshot_capture_active || generation != m_element_screenshot_capture_generation)
+            return;
+        if (m_screenshot_selection_overlay && m_screenshot_selection_overlay->selecting_elements()) {
+            if (node_id.has_value() && bounds.has_value()) {
+                auto viewport = Gfx::IntRect { {}, viewport_size().to_type<int>() };
+                // Widen before adding the renderer-provided coordinates and dimensions.
+                auto clipped = bounds->to_type<i64>().intersected(viewport.to_type<i64>()).to_type<int>();
+                auto scale = device_pixel_ratio();
+                if (clipped.is_empty() || scale <= 0)
+                    return;
+                auto overlay_bounds = QRectF(clipped.x() / scale, clipped.y() / scale, clipped.width() / scale, clipped.height() / scale);
+                m_screenshot_selection_overlay->toggle_selected_element(*node_id, overlay_bounds.toAlignedRect());
+            }
+            return;
+        }
+        if (node_id.has_value()) {
+            m_element_screenshot_capture_active = false;
+            stop_native_node_picker(generation);
+            capture_node_screenshot(generation, *node_id);
+        } else {
+            cancel_element_screenshot_capture();
+        }
+    };
+    on_dom_node_screenshot_ready = [this](u64 generation, ByteString path, String error) {
+        if (generation != m_element_screenshot_capture_generation)
+            return;
+        m_element_screenshot_capture_generation = 0;
+        m_element_screenshot_capture_active = false;
+        if (path.is_empty()) {
+            if (!error.is_empty()) {
+                warnln("Element screenshot failed: {}", error);
+                QToolTip::showText(mapToGlobal(rect().center()), tr("Could not capture this element: %1").arg(qstring_from_ak_string(error)), this, rect(), 5000);
+            }
+            return;
+        }
+        auto image_path = QString::fromLocal8Bit(path.characters(), static_cast<qsizetype>(path.length()));
+        QImage image(image_path);
+        if (!image.isNull())
+            QApplication::clipboard()->setImage(image);
+        else
+            warnln("Element screenshot was saved but could not be loaded for clipboard copy: {}", path);
+    };
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
     // The page is shown by a layer of this widget's own native view, and Qt paints the widget only while that layer does
     // not cover it (see update_whether_qt_paints_view()).
@@ -990,6 +1049,169 @@ void WebContentView::handle_pointer_leave()
     enqueue_native_event(Web::MouseEvent::Type::MouseLeave, mouse_event);
 }
 
+// Left+right hold rubber-band: keep only the text, images and elements inside the box.
+void WebContentView::start_box_select(QPointF const& local_position)
+{
+    cancel_radial_menu();
+    clear_box_selection();
+    m_box_select_active = true;
+    m_box_select_origin = local_position;
+    m_box_select_pointer = local_position;
+    m_box_select_rect = QRect(local_position.toPoint(), QSize());
+    if (!m_box_select_band) {
+        m_box_select_band = new QRubberBand(QRubberBand::Rectangle, this);
+        m_box_select_band->setObjectName("LadybirdBoxSelectBand");
+    }
+    m_box_select_band->setGeometry(m_box_select_rect.normalized());
+    m_box_select_band->show();
+    m_box_select_scroll_timer.start();
+    clear_page_text_selection();
+}
+
+void WebContentView::update_box_select(QPointF const& local_position)
+{
+    if (!m_box_select_active)
+        return;
+    m_box_select_pointer = local_position;
+    m_box_select_rect = QRect(m_box_select_origin.toPoint(), local_position.toPoint()).normalized();
+    if (m_box_select_band)
+        m_box_select_band->setGeometry(m_box_select_rect);
+    apply_box_selection_in_page(m_box_select_rect);
+}
+
+void WebContentView::clear_box_selection()
+{
+    m_box_select_rect = {};
+    run_javascript("if (window.__gribbleBoxSelection) {"
+        " window.__gribbleBoxSelection = null;"
+        " for (const el of document.querySelectorAll(\"[data-gribble-box-selected]\"))"
+        "  el.removeAttribute(\"data-gribble-box-selected\"); }"_string);
+}
+
+void WebContentView::finish_box_select()
+{
+    if (!m_box_select_active)
+        return;
+    m_box_select_active = false;
+    m_box_select_scroll_timer.stop();
+    if (m_box_select_band)
+        m_box_select_band->hide();
+    if (m_box_select_rect.width() <= 1 || m_box_select_rect.height() <= 1) {
+        clear_box_selection();
+        return;
+    }
+    apply_box_selection_in_page(m_box_select_rect);
+    run_javascript("window.__gribbleBoxSelection = window.__gribbleBoxSelection || { html: \"\", text: \"\" };"
+        "if (!window.__gribbleBoxCopyHooked) { window.__gribbleBoxCopyHooked = true;"
+        " document.addEventListener(\"copy\", (event) => {"
+        " const current = window.__gribbleBoxSelection;"
+        " if (!current || (!current.html && !current.text)) return;"
+        " if (event.clipboardData) {"
+        "  if (current.html && !(Date.now() < current.copyPlainUntil))"
+        "   event.clipboardData.setData(\"text/html\", current.html);"
+        "  if (current.text) event.clipboardData.setData(\"text/plain\", current.text); }"
+        " current.copyPlainUntil = 0;"
+        " event.preventDefault(); }, true); }"_string);
+}
+
+void WebContentView::apply_box_selection_in_page(QRect const& local_rect)
+{
+    auto scale = zoom_level();
+    auto script = MUST(String::formatted(
+        "(() => {{"
+        " const rect = {{ left: {0}, top: {1}, right: {2}, bottom: {3} }};"
+        " const intersects = (r) => !(r.right < rect.left || r.left > rect.right || r.bottom < rect.top || r.top > rect.bottom);"
+        " const marker = \"data-gribble-box-selected\";"
+        " for (const el of document.querySelectorAll(\"[\" + marker + \"]\")) el.removeAttribute(marker);"
+        " const selected = new Set(); const textParts = [];"
+        " const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);"
+        " while (walker.nextNode()) {{"
+        "  const node = walker.currentNode;"
+        "  if (!node.nodeValue || !node.nodeValue.trim()) continue;"
+        "  const parent = node.parentElement; if (!parent) continue;"
+        "  const range = document.createRange(); range.selectNodeContents(node);"
+        "  let hit = false;"
+        "  for (const r of range.getClientRects()) {{ if (intersects(r)) {{ hit = true; break; }} }}"
+        "  if (!hit) continue;"
+        "  selected.add(parent.closest(\"a[href]\") || parent); textParts.push(node.nodeValue); }}"
+        " for (const el of document.querySelectorAll(\"a[href], img, picture, svg, audio, video, canvas, embed, object, iframe\")) {{"
+        "  const r = el.getBoundingClientRect();"
+        "  if (!intersects(r) || r.width < 1 || r.height < 1) continue;"
+        "  selected.add(el); if (el.alt) textParts.push(el.alt); }}"
+        " const htmlParts = [];"
+        " for (const el of selected) {{"
+        "  let covered = false;"
+        "  for (let ancestor = el.parentElement; ancestor; ancestor = ancestor.parentElement)"
+        "   if (selected.has(ancestor)) {{ covered = true; break; }}"
+        "  if (!covered) htmlParts.push(el.outerHTML); }}"
+        " if (!document.getElementById(\"gribble-box-selection-style\")) {{"
+        "  const style = document.createElement(\"style\"); style.id = \"gribble-box-selection-style\";"
+        "  style.textContent = \"[data-gribble-box-selected] {{ outline: 1px solid rgba(246, 190, 72, 0.85) !important;"
+        "   background-color: rgba(246, 190, 72, 0.12) !important; }}\";"
+        "  (document.head || document.documentElement).append(style); }}"
+        " for (const el of selected) el.setAttribute(marker, \"1\");"
+        " window.__gribbleBoxSelection = {{ html: htmlParts.join(\"\\n\"), text: textParts.join(\"\\n\") }};"
+        "}})();",
+        local_rect.left() / scale,
+        local_rect.top() / scale,
+        local_rect.right() / scale,
+        local_rect.bottom() / scale));
+    run_javascript(script);
+}
+
+void WebContentView::clear_page_text_selection()
+{
+    run_javascript("(() => { const sel = getSelection(); if (sel) sel.removeAllRanges(); })();"_string);
+}
+
+// Scroll faster as the held pointer moves closer to a viewport edge.
+void WebContentView::box_select_scroll_tick()
+{
+    if (!m_box_select_active)
+        return;
+
+    constexpr double edge_zone_px = 48.0;
+    constexpr double dead_zone_px = 6.0;
+    constexpr double px_per_px_per_tick = 0.2;
+    constexpr int minimum_speed_px_per_tick = 1;
+    constexpr int maximum_speed_px_per_tick = 20;
+
+    auto speed_near_edge = [&](double distance_to_edge) -> int {
+        auto over = edge_zone_px - distance_to_edge - dead_zone_px;
+        if (over <= 0.0)
+            return 0;
+        auto speed = static_cast<int>(over * px_per_px_per_tick);
+        if (speed < minimum_speed_px_per_tick)
+            speed = minimum_speed_px_per_tick;
+        if (speed > maximum_speed_px_per_tick)
+            speed = maximum_speed_px_per_tick;
+        return speed;
+    };
+
+    auto viewport = rect();
+    auto position = m_box_select_pointer;
+    double dx = 0;
+    double dy = 0;
+    if (auto speed = speed_near_edge(viewport.width() - position.x()); speed > 0)
+        dx = speed;
+    else if (auto speed = speed_near_edge(position.x()); speed > 0)
+        dx = -speed;
+    if (auto speed = speed_near_edge(viewport.height() - position.y()); speed > 0)
+        dy = speed;
+    else if (auto speed = speed_near_edge(position.y()); speed > 0)
+        dy = -speed;
+    if (dx == 0 && dy == 0)
+        return;
+
+    run_javascript(MUST(String::formatted("window.scrollBy({0}, {1});", dx / zoom_level(), dy / zoom_level())));
+    // The origin corner rides the content under the scroll; the pointer corner keeps following the pointer.
+    m_box_select_origin -= QPointF(dx, dy);
+    m_box_select_rect = QRect(m_box_select_origin.toPoint(), m_box_select_pointer.toPoint()).normalized();
+    if (m_box_select_band)
+        m_box_select_band->setGeometry(m_box_select_rect);
+    apply_box_selection_in_page(m_box_select_rect);
+}
+
 void WebContentView::cancel_mouse_press()
 {
     static QMouseEvent mouse_event { QEvent::Type::MouseButtonRelease, {}, {}, Qt::MouseButton::NoButton, Qt::MouseButton::NoButton, Qt::KeyboardModifier::NoModifier };
@@ -1095,6 +1317,8 @@ void WebContentView::wheelEvent(QWheelEvent* event)
         event->accept();
         return;
     }
+
+    cancel_radial_menu();
 
     // The momentum that remains of a scroll on a touchpad goes on moving the page by a pixel or so for a while after it
     // looks to have stopped, which a screenshot selection does not wait for.
@@ -2819,10 +3043,33 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
     return mapToGlobal(QPoint { position.x(), position.y() } / device_pixel_ratio());
 }
 
+void WebContentView::reconfigure_mouse_interactions()
+{
+    auto const& configuration = Application::settings().mouse_settings();
+    if (!m_radial_menu_controller && configuration.mode != Web::Interaction::MouseInteractionMode::Radial
+        && configuration.mode != Web::Interaction::MouseInteractionMode::Combined)
+        return;
+    if (!m_radial_menu_controller)
+        m_radial_menu_controller = make<RadialMenuController>(*this, [this](QMouseEvent const& press) { enqueue_native_event(Web::MouseEvent::Type::MouseDown, press); });
+    m_radial_menu_controller->reconfigure(configuration);
+}
+
+void WebContentView::cancel_radial_menu()
+{
+    if (m_radial_menu_controller)
+        m_radial_menu_controller->cancel(true);
+}
+
+void WebContentView::show_conventional_context_menu(QMenu& menu, Gfx::IntPoint widget_position)
+{
+    execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(widget_position));
+}
+
 void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
     auto& menu = create_context_menu(*this, request);
-    execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(request.widget_position));
+    if (!m_radial_menu_controller || !m_radial_menu_controller->take_context_menu(menu, request))
+        show_conventional_context_menu(menu, request.widget_position);
 }
 
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER) || defined(LADYBIRD_HAS_WAYLAND_GPU_QUERY)

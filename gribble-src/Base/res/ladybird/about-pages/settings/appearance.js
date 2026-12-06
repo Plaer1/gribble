@@ -1,3 +1,5 @@
+import { BACKGROUND_EFFECT_CONTROLS, getBackgroundControls, normalizeBackgroundControls } from "../background-controls.js";
+
 const showAllTabsButton = document.querySelector("#show-all-tabs-button");
 const showSidebarButton = document.querySelector("#show-sidebar-button");
 const showMenuBar = document.querySelector("#show-menu-bar");

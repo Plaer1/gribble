@@ -2803,7 +2803,7 @@ void WindowToolbar::show_feedback_popover()
 void WindowToolbar::show_downloads_popover()
 {
     auto downloads = RemoteDownloads::the().downloads_of_session(m_is_private);
-    if (!downloads_button_state(downloads).has_downloads) {
+    if (downloads.is_empty()) {
         Application::the().open_downloads_action()->trigger();
         return;
     }

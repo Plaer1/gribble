@@ -199,7 +199,7 @@ TEST_CASE(browser_navigation_request_builder_keeps_raw_wire_bytes_distinct_from_
 TEST_CASE(browser_navigation_request_builder_uses_site_compatibility_for_native_and_fallback)
 {
     auto site_data = Web::SiteCompatibilityData {};
-    site_data.add_rule(MUST(Web::SiteCompatibilityRule::create({ "https://example.com/*"_string }, { Web::UserAgentTransformation::HideLadybird })));
+    site_data.add_rule(MUST(Web::SiteCompatibilityRule::create({ "https://example.com"_string }, { Web::UserAgentTransformation::HideLadybird })));
     auto loader = Web::LoaderConfig {
         .user_agent = "Ladybird/1.0 Chrome/120.0.0.0"_string,
         .site_compatibility = adopt_ref(*new Web::SharedSiteCompatibilityData(move(site_data))),

@@ -6,7 +6,7 @@
 #
 # Builds Base/res/ladybird/content-blocking/scriptlet-resources.json from the scriptlet sources in this directory.
 # The browser merges that pack with redirect resources at startup. Executable payload changes must also update
-# Libraries/LibWeb/ContentBlocker/Rust/scriptlet-resource-manifest.json and rebuild the browser before admission.
+# Libraries/LibFetch/ContentBlocker/Rust/scriptlet-resource-manifest.json and rebuild the browser before admission.
 
 import base64
 import json

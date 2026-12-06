@@ -763,7 +763,6 @@ Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewVi
         .logical_window_id = request.logical_window_id,
         .requires_logical_tab_identity_binding = request.requires_logical_tab_identity_binding,
         .restore_failure_message = {},
-        .initial_session_storage = {},
     });
     if (!view) {
         Hub::ViewState state {};
@@ -1658,6 +1657,12 @@ void ConnectionFromUI::view_node_picker_cancel(u64 view_id)
         view->node_picker_cancel();
         view->push_state_to_ui();
     }
+}
+
+void ConnectionFromUI::view_run_javascript(u64 view_id, String js_source)
+{
+    if (auto* view = find_view(view_id))
+        view->run_javascript(js_source);
 }
 
 void ConnectionFromUI::view_start_native_node_picker(u64 view_id, u64 generation)

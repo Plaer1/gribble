@@ -486,7 +486,6 @@ public:
     // Tells DevTools what happened to a RequestServer request of a navigation the UI process fetches for the view,
     // under the id the view allocated for it.
     u64 allocate_ui_process_network_request_id() { return m_next_ui_process_network_request_id++; }
-    bool has_devtools_client() const { return m_devtools_connected; }
     static bool is_ui_process_network_request_id(u64 request_id) { return request_id >= s_first_ui_process_network_request_id; }
     void did_receive_network_activity(u64 request_id, Web::Fetch::Engine::Event::TransportActivity const&);
     u64 add_indexed_database_change_listener(DevTools::DevToolsDelegate::OnIndexedDatabaseChange);
@@ -579,8 +578,8 @@ public:
 
     void set_listen_for_dom_mutations(bool);
     void did_connect_devtools_client();
-    void did_disconnect_devtools_client();
     bool has_devtools_client() const { return m_devtools_connected; }
+    void did_disconnect_devtools_client();
     void start_sending_console_output(bool messages, bool errors);
     void get_dom_node_inner_html(Web::UniqueNodeID node_id);
     void get_dom_node_outer_html(Web::UniqueNodeID node_id);
@@ -1047,7 +1046,7 @@ protected:
     Gfx::Color preferred_canvas_background_color() const;
     Web::CSS::PreferredColorScheme preferred_color_scheme_for_page(WebContentPage const&) const;
 
-    ErrorOr<void> initialize_tab(Web::HTML::VisibilityState, Optional<CanonicalTraversable&> = {});
+    ErrorOr<void> initialize_tab(Web::HTML::VisibilityState, Optional<CanonicalTraversable&> = {}, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage = {});
     void display_traversable(CanonicalTraversable&, Web::HTML::VisibilityState);
     void display_page_changed(RefPtr<WebContentPage> previous_page);
     void cancel_all_native_geolocation_requests();

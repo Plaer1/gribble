@@ -17,6 +17,7 @@ namespace WebView {
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-params
 // The Hub's result of creating navigation params, before selecting the destination document.
 struct NavigationParams {
+    Optional<String> document_identity {};
     RefPtr<Web::Fetch::Infrastructure::Request const> request;
     NonnullRefPtr<Web::Fetch::Infrastructure::Response const> response;
     Web::HTML::NavigationResponseBody response_body {};

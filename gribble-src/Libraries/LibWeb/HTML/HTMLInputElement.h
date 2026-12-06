@@ -94,6 +94,11 @@ public:
     bool run_input_step(DOM::RustFFI::InputStep, bool flag);
     Utf16String input_string(DOM::RustFFI::InputString, Utf16String value);
 
+    bool password_value_was_dirty() const { return has_text_control_flag(DOM::RustFFI::INPUT_PASSWORD_VALUE_WAS_DIRTY); }
+    bool dirty_checkedness_flag() const { return has_text_control_flag(DOM::RustFFI::INPUT_DIRTY_CHECKEDNESS); }
+    bool has_selected_files() const;
+    size_t current_value_length() const { return m_text_control_core.value.length_in_code_units(); }
+
     bool user_validity() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY); }
     void set_user_validity(bool);
 

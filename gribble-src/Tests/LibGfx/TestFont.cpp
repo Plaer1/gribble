@@ -646,29 +646,15 @@ TEST_CASE(frozen_cascade_comparison_includes_fallback_fonts)
     EXPECT(build(first_font)->equals(*build(first_font)));
 }
 
-static void count_emitted_glyphs(void* sink, Gfx::FFI::ShapedGlyph const*, size_t glyph_count, float, size_t, float, float, bool)
-{
-    *static_cast<size_t*>(sink) += glyph_count;
-}
-
-// The text length a shaping entry takes is one HarfBuzz's buffer APIs carry as a signed 32-bit
-// count: one past that bound must shape nothing, not truncate to a negative count that has
-// HarfBuzz scan past the text.
 TEST_CASE(shaping_rejects_a_text_longer_than_the_harfbuzz_length)
 {
     auto font = load_text_font(16);
+    Gfx::FFI::FfiShapingFont shaping_font {};
+    shaping_font.harfbuzz_font = font->harfbuzz_font();
     u16 const text[] = { u'A', u'B', u'C' };
-    Gfx::FFI::JoiningContext const joining { false, false };
-    size_t emitted_glyphs = 0;
-
-    Gfx::FFI::ladybird_gfx_shape_text_uncached(font.ptr(), text, 3, Gfx::FFI::TextType::Common, 0, 0, joining, &emitted_glyphs, count_emitted_glyphs);
-    EXPECT(emitted_glyphs > 0);
-
-    emitted_glyphs = 0;
+    EXPECT(Gfx::FFI::ladybird_gfx_font_measure_text_width(shaping_font, Gfx::FFI::TextStorage::Utf16, text, 3) > 0);
     auto const too_long = static_cast<size_t>(NumericLimits<int>::max()) + 1;
-    Gfx::FFI::ladybird_gfx_shape_text_uncached(font.ptr(), text, too_long, Gfx::FFI::TextType::Common, 0, 0, joining, &emitted_glyphs, count_emitted_glyphs);
-    EXPECT_EQ(emitted_glyphs, 0u);
-    EXPECT_EQ(Gfx::FFI::ladybird_gfx_font_measure_text_width(font.ptr(), text, too_long), 0.0f);
+    EXPECT_EQ(Gfx::FFI::ladybird_gfx_font_measure_text_width(shaping_font, Gfx::FFI::TextStorage::Utf16, nullptr, too_long), 0.0f);
 }
 
 static Optional<size_t> sfnt_table_span(Gfx::FontDataReader const& data, Gfx::FourCC tag, size_t& length)
@@ -718,10 +704,7 @@ TEST_CASE(shaping_a_face_with_out_of_bounds_feature_variations_does_not_crash)
         if (typeface.is_error())
             continue;
         auto font = adopt_ref(*new Gfx::Font(typeface.release_value(), 16, 16, {}, {}));
-        u16 const text[] = { u'A', u'B', u'C' };
-        Gfx::FFI::JoiningContext const joining { false, false };
-        size_t emitted_glyphs = 0;
-        Gfx::FFI::ladybird_gfx_shape_text_uncached(font.ptr(), text, 3, Gfx::FFI::TextType::Common, 0, 0, joining, &emitted_glyphs, count_emitted_glyphs);
+        (void)font->width(Utf16View { u"ABC", 3 });
     }
     EXPECT_EQ(patched_tables, 2u);
 }

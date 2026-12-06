@@ -2021,43 +2021,8 @@ ErrorOr<Core::AnonymousBuffer> Application::create_content_blocker_source_bundle
 
 ErrorOr<bool> Application::load_content_blocker_lists()
 {
-    auto custom_filters = m_settings->custom_content_blocker_filters();
-    if (m_browser_options.content_blocker_list_paths.is_empty() && custom_filters.is_empty()) {
-        if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->size() == 0)
-            return false;
-        m_content_blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(0));
-        install_content_blocker_rules_in_ui_process();
-        return true;
-    }
-
-    Checked<size_t> total_size = 0;
-    for (auto const& path : m_browser_options.content_blocker_list_paths) {
-        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
-        total_size += TRY(file->size());
-        total_size += 1;
-    }
-    total_size += custom_filters.bytes().size();
-    total_size += 1;
-
-    if (total_size.has_overflow() || total_size.value() > maximum_combined_content_blocker_list_size)
-        return Error::from_string_literal("Content blocker lists are too large");
-
-    auto blocker_list_buffer = TRY(Core::AnonymousBuffer::create_with_size(total_size.value()));
-    auto bytes = Bytes { blocker_list_buffer.data<u8>(), blocker_list_buffer.size() };
-    size_t offset = 0;
-
-    for (auto const& path : m_browser_options.content_blocker_list_paths) {
-        auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
-        auto file_size = TRY(file->size());
-        TRY(file->read_until_filled(bytes.slice(offset, file_size)));
-        offset += file_size;
-        bytes[offset++] = '\n';
-    }
-    custom_filters.bytes().copy_to(bytes.slice(offset));
-    offset += custom_filters.bytes().size();
-    bytes[offset++] = '\n';
-    VERIFY(offset == bytes.size());
-
+    load_content_blocker_list_compatibility_warnings();
+    auto blocker_list_buffer = TRY(create_content_blocker_source_bundle());
     if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->bytes() == blocker_list_buffer.bytes())
         return false;
     m_content_blocker_list_buffer = move(blocker_list_buffer);
@@ -2065,9 +2030,315 @@ ErrorOr<bool> Application::load_content_blocker_lists()
     return true;
 }
 
+void Application::clear_content_blocker_list_candidate_validation()
+{
+    if (!m_pending_content_blocker_list_candidate.has_value())
+        return;
+    if (m_pending_content_blocker_list_candidate->timeout)
+        m_pending_content_blocker_list_candidate->timeout->stop();
+    m_pending_content_blocker_list_candidate.clear();
+}
+
+void Application::begin_content_blocker_list_candidate_validation(u64 generation, ReadonlyBytes payload)
+{
+    if (!is_current_content_blocker_list_update_attempt(generation) || !m_active_content_blocker_list_update.has_value())
+        return;
+    if (m_pending_content_blocker_list_candidate.has_value())
+        return;
+    if (!m_content_blocker_list_buffer.has_value() || !m_content_blocker_resource_pack_buffer.has_value() || !m_dynamic_content_blocking_rules_buffer.has_value()) {
+        auto identifier = m_active_content_blocker_list_update->identifier;
+        m_content_blocker_list_update_errors.set(identifier, "Current content blocker policy snapshot is unavailable"_string);
+        finish_current_content_blocker_list_update(generation);
+        return;
+    }
+
+    auto candidate_rules = create_content_blocker_source_bundle(m_active_content_blocker_list_update->identifier, payload);
+    if (candidate_rules.is_error()) {
+        auto identifier = m_active_content_blocker_list_update->identifier;
+        m_content_blocker_list_update_errors.set(identifier, MUST(String::formatted("Unable to compose candidate policy: {}", candidate_rules.error())));
+        finish_current_content_blocker_list_update(generation);
+        return;
+    }
+
+    Optional<WebContentClient&> validator;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (!client.is_open())
+            return IterationDecision::Continue;
+        if (!validator.has_value() || client.has_enabled_content_blocking_log())
+            validator = client;
+        return client.has_enabled_content_blocking_log() ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    if (!validator.has_value()) {
+        auto identifier = m_active_content_blocker_list_update->identifier;
+        m_content_blocker_list_update_errors.set(identifier, "No live WebContent validator is available; cached list was retained"_string);
+        finish_current_content_blocker_list_update(generation);
+        return;
+    }
+
+    VERIFY(m_next_content_blocker_validation_request_id < NumericLimits<u64>::max());
+    auto request_id = ++m_next_content_blocker_validation_request_id;
+    auto payload_copy = ByteBuffer::copy(payload);
+    if (payload_copy.is_error()) {
+        auto identifier = m_active_content_blocker_list_update->identifier;
+        m_content_blocker_list_update_errors.set(identifier, MUST(String::formatted("Unable to retain candidate list: {}", payload_copy.error())));
+        finish_current_content_blocker_list_update(generation);
+        return;
+    }
+
+    PendingContentBlockerListCandidate candidate {
+        .request_id = request_id,
+        .update_generation = generation,
+        .policy_revision = m_content_blocker_policy_revision,
+        .active_tag_mask = m_settings->content_blocker_social_embed_tag_mask(),
+        .validator_child_id = validator->child_id(),
+        .identifier = m_active_content_blocker_list_update->identifier,
+        .local_name = {},
+        .local_import = false,
+        .local_import_completion = {},
+        .path = m_active_content_blocker_list_update->path,
+        .payload = payload_copy.release_value(),
+        .base_rules = *m_content_blocker_list_buffer,
+        .candidate_rules = candidate_rules.release_value(),
+        .resource_pack = *m_content_blocker_resource_pack_buffer,
+        .dynamic_rules = *m_dynamic_content_blocking_rules_buffer,
+        .timeout = {},
+    };
+    candidate.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [this, request_id, generation] {
+        fail_content_blocker_list_candidate_validation(request_id, generation, "WebContent candidate validation timed out"_string, false);
+    });
+    auto timeout = candidate.timeout;
+    m_pending_content_blocker_list_candidate = move(candidate);
+    timeout->start();
+
+    validator->async_validate_content_blockers(request_id,
+        m_pending_content_blocker_list_candidate->candidate_rules,
+        m_pending_content_blocker_list_candidate->resource_pack,
+        m_pending_content_blocker_list_candidate->dynamic_rules,
+        m_pending_content_blocker_list_candidate->active_tag_mask);
+}
+
+void Application::begin_local_content_blocker_list_import_validation(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion)
+{
+    auto fail = [&](String error) {
+        completion({}, move(error));
+    };
+
+    if (content_blocker_list_update_in_progress() || m_pending_content_blocker_list_candidate.has_value()) {
+        fail("A content blocker list update is already in progress; try importing again after it finishes"_string);
+        return;
+    }
+    if (!m_content_blocker_list_buffer.has_value() || !m_content_blocker_resource_pack_buffer.has_value() || !m_dynamic_content_blocking_rules_buffer.has_value()) {
+        fail("Current content blocker policy snapshot is unavailable"_string);
+        return;
+    }
+
+    String identifier;
+    ByteString path;
+    do {
+        identifier = m_settings->generate_content_blocker_list_identifier();
+        path = content_blocker_list_path(identifier);
+    } while (FileSystem::exists(path) || any_of(m_explicit_content_blocker_list_paths, [&](auto const& explicit_path) { return explicit_path == path; }));
+
+    auto candidate_rules = create_content_blocker_source_bundle(identifier, contents.bytes(), true);
+    if (candidate_rules.is_error()) {
+        fail(MUST(String::formatted("Unable to compose candidate policy: {}", candidate_rules.error())));
+        return;
+    }
+
+    Optional<WebContentClient&> validator;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (!client.is_open())
+            return IterationDecision::Continue;
+        if (!validator.has_value() || client.has_enabled_content_blocking_log())
+            validator = client;
+        return client.has_enabled_content_blocking_log() ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    if (!validator.has_value()) {
+        fail("No live WebContent validator is available"_string);
+        return;
+    }
+
+    auto payload_copy = ByteBuffer::copy(contents.bytes());
+    if (payload_copy.is_error()) {
+        fail(MUST(String::formatted("Unable to retain candidate list: {}", payload_copy.error())));
+        return;
+    }
+    VERIFY(m_next_content_blocker_validation_request_id < NumericLimits<u64>::max());
+    auto request_id = ++m_next_content_blocker_validation_request_id;
+    PendingContentBlockerListCandidate candidate {
+        .request_id = request_id,
+        .policy_revision = m_content_blocker_policy_revision,
+        .active_tag_mask = m_settings->content_blocker_social_embed_tag_mask(),
+        .validator_child_id = validator->child_id(),
+        .identifier = identifier,
+        .local_name = move(name),
+        .local_import = true,
+        .local_import_completion = move(completion),
+        .path = move(path),
+        .payload = payload_copy.release_value(),
+        .base_rules = *m_content_blocker_list_buffer,
+        .candidate_rules = candidate_rules.release_value(),
+        .resource_pack = *m_content_blocker_resource_pack_buffer,
+        .dynamic_rules = *m_dynamic_content_blocking_rules_buffer,
+        .timeout = {},
+    };
+    candidate.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [this, request_id] {
+        fail_content_blocker_list_candidate_validation(request_id, 0, "WebContent candidate validation timed out"_string, false);
+    });
+    auto timeout = candidate.timeout;
+    m_pending_content_blocker_list_candidate = move(candidate);
+    timeout->start();
+
+    validator->async_validate_content_blockers(request_id,
+        m_pending_content_blocker_list_candidate->candidate_rules,
+        m_pending_content_blocker_list_candidate->resource_pack,
+        m_pending_content_blocker_list_candidate->dynamic_rules,
+        m_pending_content_blocker_list_candidate->active_tag_mask);
+}
+
+void Application::fail_content_blocker_list_candidate_validation(u64 request_id, u64 generation, String error, bool retry_mirror)
+{
+    if (!m_pending_content_blocker_list_candidate.has_value()
+        || m_pending_content_blocker_list_candidate->request_id != request_id
+        || m_pending_content_blocker_list_candidate->update_generation != generation)
+        return;
+    if (m_pending_content_blocker_list_candidate->local_import) {
+        if (generation != 0)
+            return;
+        auto completion = move(m_pending_content_blocker_list_candidate->local_import_completion);
+        clear_content_blocker_list_candidate_validation();
+        completion({}, move(error));
+        start_next_content_blocker_list_update();
+        return;
+    }
+    if (!is_current_content_blocker_list_update_attempt(generation))
+        return;
+    auto identifier = m_pending_content_blocker_list_candidate->identifier;
+    clear_content_blocker_list_candidate_validation();
+    if (retry_mirror) {
+        retry_content_blocker_list_update_attempt(generation, move(error));
+        return;
+    }
+    m_content_blocker_list_update_errors.set(identifier, move(error));
+    finish_current_content_blocker_list_update(generation);
+}
+
+void Application::content_blocker_validator_did_lose(WebContentClient const& client)
+{
+    if (!m_pending_content_blocker_list_candidate.has_value()
+        || m_pending_content_blocker_list_candidate->validator_child_id != client.child_id())
+        return;
+
+    // Finish after the disconnect/process-exit stack removes the dead client from
+    // the validator registry. Otherwise a remote update retry could select that
+    // same client again. The request and child IDs make this harmless if a timeout
+    // or a queued acknowledgement wins before the deferred callback runs.
+    auto request_id = m_pending_content_blocker_list_candidate->request_id;
+    auto generation = m_pending_content_blocker_list_candidate->update_generation;
+    bool const local_import = m_pending_content_blocker_list_candidate->local_import;
+    Core::deferred_invoke([this, request_id, generation, local_import] {
+        if (!m_pending_content_blocker_list_candidate.has_value()
+            || m_pending_content_blocker_list_candidate->request_id != request_id
+            || m_pending_content_blocker_list_candidate->update_generation != generation
+            || m_pending_content_blocker_list_candidate->local_import != local_import)
+            return;
+        fail_content_blocker_list_candidate_validation(
+            request_id,
+            generation,
+            "WebContent validator exited before validating the candidate policy"_string,
+            !local_import);
+    });
+}
+
+void Application::did_validate_content_blocker_list_candidate(WebContentClient& client, u64 request_id, bool accepted, String error)
+{
+    if (!m_pending_content_blocker_list_candidate.has_value())
+        return;
+    auto& candidate = m_pending_content_blocker_list_candidate.value();
+    if (candidate.request_id != request_id || candidate.validator_child_id != client.child_id())
+        return;
+    auto generation = candidate.update_generation;
+    bool const is_local_import = candidate.local_import;
+    if (!is_local_import && !is_current_content_blocker_list_update_attempt(generation)) {
+        clear_content_blocker_list_candidate_validation();
+        return;
+    }
+    if (!accepted) {
+        fail_content_blocker_list_candidate_validation(request_id, generation,
+            error.is_empty() ? "WebContent rejected candidate content blocker policy"_string : move(error), !is_local_import);
+        return;
+    }
+
+    auto configured_list = m_settings->content_blocker_list(candidate.identifier);
+    bool policy_inputs_unchanged = candidate.policy_revision == m_content_blocker_policy_revision
+        && candidate.active_tag_mask == m_settings->content_blocker_social_embed_tag_mask()
+        && (is_local_import ? !configured_list.has_value() : (configured_list.has_value() && configured_list->enabled))
+        && m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->bytes() == candidate.base_rules.bytes()
+        && m_content_blocker_resource_pack_buffer.has_value() && m_content_blocker_resource_pack_buffer->bytes() == candidate.resource_pack.bytes()
+        && m_dynamic_content_blocking_rules_buffer.has_value() && m_dynamic_content_blocking_rules_buffer->bytes() == candidate.dynamic_rules.bytes();
+    if (!policy_inputs_unchanged) {
+        fail_content_blocker_list_candidate_validation(request_id, generation, "Content blocker settings changed during candidate validation; cached list was retained"_string, false);
+        return;
+    }
+
+    auto saved = save_content_blocker_list(candidate.path, candidate.payload.bytes());
+    if (saved.is_error()) {
+        fail_content_blocker_list_candidate_validation(request_id, generation, MUST(String::formatted("Unable to save validated content blocker list: {}", saved.error())), false);
+        return;
+    }
+
+    if (is_local_import) {
+        update_content_blocker_list_compatibility_warning(candidate.identifier, candidate.payload.bytes());
+        m_committing_content_blocker_list_candidate = true;
+        auto inserted = m_settings->add_content_blocker_list_checked(candidate.identifier, candidate.local_name);
+        m_committing_content_blocker_list_candidate = false;
+        if (inserted.is_error()) {
+            m_content_blocker_list_compatibility_warnings.remove(candidate.identifier);
+            auto cleanup = FileSystem::remove(candidate.path, FileSystem::RecursionMode::Disallowed);
+            auto error = MUST(String::formatted("Unable to persist imported list settings: {}", inserted.error()));
+            if (cleanup.is_error())
+                error = MUST(String::formatted("{}; unable to remove staged cache file: {}", error, cleanup.error()));
+            fail_content_blocker_list_candidate_validation(request_id, generation, move(error), false);
+            return;
+        }
+    }
+
+    auto identifier = candidate.identifier;
+    auto local_import_completion = move(candidate.local_import_completion);
+    auto local_import_identifier = candidate.identifier;
+    if (!is_local_import)
+        update_content_blocker_list_compatibility_warning(identifier, candidate.payload.bytes());
+    auto rules = candidate.candidate_rules;
+    auto resource_pack = candidate.resource_pack;
+    auto dynamic_rules = candidate.dynamic_rules;
+    clear_content_blocker_list_candidate_validation();
+    VERIFY(m_content_blocker_policy_revision < NumericLimits<u64>::max());
+    ++m_content_blocker_policy_revision;
+    advance_content_blocker_snapshot_revisions_for_all_sessions();
+    m_content_blocker_list_buffer = rules;
+    m_content_blocker_resource_pack_buffer = resource_pack;
+    m_dynamic_content_blocking_rules_buffer = dynamic_rules;
+    install_content_blocker_rules_in_ui_process();
+    m_content_blocker_list_update_errors.remove(identifier);
+    if (!is_local_import)
+        m_content_blocker_list_update_had_success = true;
+
+    // The candidate is now validated and atomically saved. Send the exact accepted rule snapshot to each native page host.
+    WebContentClient::for_each_client([&](WebContentClient& current_client) {
+        send_content_blocker_snapshot(current_client, true);
+        return IterationDecision::Continue;
+    });
+    if (is_local_import) {
+        local_import_completion(move(local_import_identifier), {});
+        start_next_content_blocker_list_update();
+    } else {
+        finish_current_content_blocker_list_update(generation);
+    }
+}
+
 void Application::install_content_blocker_rules_in_ui_process()
 {
-    if (auto result = Web::ContentBlocker::the().set_rules_from_bytes(m_content_blocker_list_buffer->bytes()); result.is_error())
+    if (auto result = Web::ContentBlocker::the().set_policy_from_source_bundle(m_content_blocker_list_buffer->bytes(), m_content_blocker_resource_pack_buffer->bytes(), {}, false, m_settings->content_blocker_social_embed_tag_mask()); result.is_error())
         warnln("Unable to set the content blocker rules of the UI process: {}", result.error());
 }
 
@@ -2471,6 +2742,11 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
         open_url_in_new_tab(url, Web::HTML::ActivateTab::No);
 }
 
+static void send_browser_ui_presentation(WebContentClient& client, BrowserUIPresentation const& presentation)
+{
+    client.async_set_browser_ui_presentation(presentation.font_family, presentation.font_size, to_underlying(presentation.density), presentation.compact_tab_titles, to_underlying(presentation.theme), presentation.browser_background_json, presentation.chrome_roundness, presentation.low_motion);
+}
+
 ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(BrowsingSession& session, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt, Optional<Web::HTML::CrossProcessId> initial_document_state_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
 {
     auto cross_process_id_allocator = allocate_cross_process_id_allocator();
@@ -2500,6 +2776,7 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
         return entry;
     }();
     client->async_initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, initial_history_entry, initial_document_id, initial_environment_id, system_visibility_state);
+    send_browser_ui_presentation(*client, browser_ui_presentation());
 
     if (!navigable_to_adopt.has_value())
         client->set_initial_top_level_history_entry({}, move(initial_history_entry), initial_document_id, move(initial_environment_id));
@@ -4920,6 +5197,11 @@ void Application::appearance_changed(Badge<ApplicationSettingsObserver>)
 {
     update_website_color_scheme();
     platform_scrollbar_visibility_changed();
+    auto presentation = browser_ui_presentation();
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        send_browser_ui_presentation(client, presentation);
+        return IterationDecision::Continue;
+    });
 }
 
 void Application::tab_settings_changed(Badge<ApplicationSettingsObserver>)
@@ -5264,6 +5546,9 @@ void Application::apply_content_blocker_settings()
         warnln("Unable to apply content blocker settings: {}", result.error());
     else
         rules_changed = result.release_value();
+
+    if (!rules_changed && m_content_blocker_list_buffer.has_value() && Web::ContentBlocker::the().active_social_embed_tag_mask() != m_settings->content_blocker_social_embed_tag_mask())
+        install_content_blocker_rules_in_ui_process();
 
     bool dynamic_rules_changed = false;
     if (m_pending_dynamic_rule_base_buffer.has_value()) {

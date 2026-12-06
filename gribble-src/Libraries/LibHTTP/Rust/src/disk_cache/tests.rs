@@ -273,6 +273,44 @@ mod cache_index {
     }
 
     #[test]
+    fn unversioned_cache_bodies_are_invalidated_once() {
+        let directory = TemporaryDirectory::new("unversioned_cache_bodies");
+        let database = Database::create(&directory.path, INDEX_DATABASE).unwrap();
+        CacheIndex::migrate_schema(&database, MigrationMode::Apply).unwrap();
+        database
+            .execute_raw("DROP TABLE SchemaVersions; INSERT INTO CacheIndex(url) VALUES ('legacy');")
+            .unwrap();
+        let body = path_for_cache_entry(&directory.path, &key(1), &key(2));
+        let unrelated = directory.path.join("unrelated");
+        std::fs::write(&body, b"duplicatedduplicated").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let row_count = || {
+            let mut count = 0;
+            database
+                .prepare_statement("SELECT COUNT(*) FROM CacheIndex")
+                .unwrap()
+                .execute(&[], |row| count = row.integer(0))
+                .unwrap();
+            count
+        };
+        CacheIndex::migrate_schema(&database, MigrationMode::CheckOnly).unwrap();
+        assert!(body.exists());
+        assert_eq!(row_count(), 1);
+        CacheIndex::migrate_schema(&database, MigrationMode::Apply).unwrap();
+        assert!(!body.exists());
+        assert!(unrelated.exists());
+        assert_eq!(row_count(), 0);
+
+        database
+            .execute_raw("INSERT INTO CacheIndex(url) VALUES ('new');")
+            .unwrap();
+        std::fs::write(&body, b"new").unwrap();
+        CacheIndex::migrate_schema(&database, MigrationMode::Apply).unwrap();
+        assert_eq!(std::fs::read(body).unwrap(), b"new");
+        assert_eq!(row_count(), 1);
+    }
+
+    #[test]
     fn newer_cache_index_schema_reports_database_too_new() {
         let database = Database::create_memory_backed().unwrap();
 

@@ -17,9 +17,7 @@
 #include <LibURL/InternalURLs.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/HubConnection.h>
-#include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/Bookmarks.h>
-#include <UI/Qt/Menu.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <AK/StringBuilder.h>
 #include <UI/Qt/DownloadPickerDialog.h>
@@ -28,6 +26,7 @@
 #include <UI/Qt/StringUtils.h>
 
 #include <QAction>
+#include <QActionGroup>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QPoint>
@@ -105,49 +104,42 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         return true;
     }
 
-    auto& actions = ApplicationActions::the();
-    auto activate_if_enabled = [](Action& action) {
-        if (!action.enabled() || !action.visible())
+    auto& actions = Application::the();
+    auto activate_if_enabled = [](QAction* action) {
+        if (!action || !action->isEnabled() || !action->isVisible())
             return false;
-        action.activate();
+        action->trigger();
         return true;
     };
-    auto activate_existing_menu_action = [&](Menu& menu, ActionID id) {
-        Action* matching_action = nullptr;
-        menu.for_each_action([&](Action& action) {
-            if (!matching_action && action.id() == id)
-                matching_action = &action;
-        });
-        return matching_action && activate_if_enabled(*matching_action);
+    auto activate_menu_command = [&](QMenu* menu) {
+        return menu && menu->menuAction()->isVisible()
+            && activate_if_enabled(menu->findChild<QAction*>(qstring_from_ak_string(command_id)));
     };
-    auto choose_native_menu_action = [&](Menu& menu, bool require_debug_menu = false) {
-        if ((require_debug_menu && !actions.debug_menu().visible()) || !menu.visible())
+    auto choose_native_menu_action = [&](QList<QAction*> const& source_actions, bool require_debug_menu = false) {
+        if (require_debug_menu && !actions.debug_menu()->menuAction()->isVisible())
             return false;
-
         struct Choice {
-            QAction* native_action { nullptr };
-            WeakPtr<Action> source_action;
+            QAction* native_action;
+            QPointer<QAction> source_action;
         };
         Vector<Choice> choices;
         QMenu native_menu;
-        native_menu.setTitle(qstring_from_ak_string(menu.title()));
-        bool has_unsupported_submenu = false;
-        for (auto& item : menu.items()) {
-            item.visit(
-                [&](NonnullRefPtr<Action>& action) {
-                    if (!action->visible())
-                        return;
-                    auto* native_action = native_menu.addAction(qstring_from_ak_string(action->text()));
-                    native_action->setEnabled(action->enabled());
-                    native_action->setCheckable(action->is_checkable());
-                    if (action->is_checkable())
-                        native_action->setChecked(action->checked());
-                    choices.append({ native_action, action->make_weak_ptr() });
-                },
-                [&](NonnullRefPtr<Menu>&) { has_unsupported_submenu = true; },
-                [&](Separator) { native_menu.addSeparator(); });
+        for (auto* source : source_actions) {
+            if (!source->isVisible())
+                continue;
+            if (source->menu())
+                return false;
+            if (source->isSeparator()) {
+                native_menu.addSeparator();
+                continue;
+            }
+            auto* native_action = native_menu.addAction(source->text());
+            native_action->setEnabled(source->isEnabled());
+            native_action->setCheckable(source->isCheckable());
+            native_action->setChecked(source->isChecked());
+            choices.append({ native_action, source });
         }
-        if (has_unsupported_submenu || choices.is_empty())
+        if (choices.is_empty())
             return false;
 
         QPointer<BrowserWindow> origin_window(window);
@@ -174,12 +166,8 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         auto selected = choices.find_if([&](auto const& choice) { return choice.native_action == selected_native_action; });
         if (selected == choices.end())
             return false;
-        auto source_action = selected->source_action.strong_ref();
-        if (!source_action || !source_action->visible() || !source_action->enabled() || !menu.visible()
-            || (require_debug_menu && !actions.debug_menu().visible()))
-            return false;
-        source_action->activate();
-        return true;
+        return (!require_debug_menu || actions.debug_menu()->menuAction()->isVisible())
+            && activate_if_enabled(selected->source_action.data());
     };
 
     if (command_id == "COMMAND_PAGE_VIEW_SOURCE"sv)
@@ -255,9 +243,9 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
     if (command_id == "COMMAND_PAGE_TOGGLE_FORCE_DARK"sv)
         return activate_if_enabled(actions.force_dark_action());
     if (command_id == "COMMAND_PAGE_TOGGLE_BOOKMARK"sv)
-        return activate_if_enabled(tab.view().toggle_bookmark_action());
+        return activate_if_enabled(&tab.view().toggle_bookmark_action());
     if (command_id == "COMMAND_PAGE_COPY_LINK_TO_HIGHLIGHT"sv)
-        return activate_if_enabled(tab.view().copy_link_to_highlight_action());
+        return activate_if_enabled(&tab.view().copy_link_to_highlight_action());
     if (command_id == "COMMAND_PAGE_COPY_URL"sv) {
         QGuiApplication::clipboard()->setText(qstring_from_ak_string(tab.url().serialize()));
         return true;
@@ -314,22 +302,20 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         return true;
     }
     if (command_id == "COMMAND_OPEN_SETTINGS"sv)
-        return activate_if_enabled(actions.open_settings_page_action());
+        return activate_if_enabled(actions.open_settings_action());
     if (command_id == "COMMAND_OPEN_MAGIC_BOX"sv) {
         window->show_magic_box();
         return true;
     }
     if (command_id == "COMMAND_OPEN_COLOR_SCHEME_CHOOSER"sv)
-        return choose_native_menu_action(actions.color_scheme_menu());
+        return choose_native_menu_action(actions.color_scheme_actions()->actions());
     if (command_id == "COMMAND_OPEN_CONTRAST_CHOOSER"sv)
-        return choose_native_menu_action(actions.contrast_menu());
+        return choose_native_menu_action(actions.contrast_actions()->actions());
     if (command_id == "COMMAND_OPEN_MOTION_CHOOSER"sv)
-        return choose_native_menu_action(actions.motion_menu());
+        return choose_native_menu_action(actions.motion_actions()->actions());
     if (command_id == "COMMAND_OPEN_USER_AGENT_CHOOSER"sv || command_id == "COMMAND_OPEN_NAVIGATOR_MODE_CHOOSER"sv) {
-        if (!actions.debug_menu().visible())
-            return false;
-        auto& menu = command_id == "COMMAND_OPEN_USER_AGENT_CHOOSER"sv ? actions.user_agent_menu() : actions.navigator_compatibility_mode_menu();
-        return choose_native_menu_action(menu, true);
+        auto* menu = actions.debug_menu()->findChild<QMenu*>(qstring_from_ak_string(command_id));
+        return menu && choose_native_menu_action(menu->actions(), true);
     }
     if (command_id == "COMMAND_OPEN_CUSTOMIZATIONS"sv) {
         window->open_customizations();
@@ -345,16 +331,6 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
     }
     if (command_id == "COMMAND_TOGGLE_DEVTOOLS"sv)
         return activate_if_enabled(actions.toggle_devtools_action());
-    if (command_id == "COMMAND_TOGGLE_SCRIPTING"sv)
-        return actions.debug_menu().visible() && activate_if_enabled(actions.enable_scripting_action());
-    if (command_id == "COMMAND_TOGGLE_POPUP_BLOCKING"sv)
-        return actions.debug_menu().visible() && activate_if_enabled(actions.block_pop_ups_action());
-    if (command_id == "COMMAND_TOGGLE_LINE_BOX_BORDERS"sv)
-        return actions.debug_menu().visible() && activate_if_enabled(actions.show_line_box_borders_action());
-    if (command_id == "COMMAND_TOGGLE_CARET_HIT_TEST_OVERLAY"sv)
-        return actions.debug_menu().visible() && activate_if_enabled(actions.show_caret_hit_test_debug_overlay_action());
-    if (command_id == "COMMAND_TOGGLE_TAB_PERFORMANCE_MONITOR"sv)
-        return actions.debug_menu().visible() && activate_if_enabled(actions.show_tab_performance_monitor_action());
     if (command_id == "COMMAND_OPEN_NEW_WINDOW"sv) {
         Application::the().open_new_window(WebView::IsPrivate::No);
         return true;
@@ -368,7 +344,7 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         return true;
     }
     if (command_id == "COMMAND_OPEN_CLEAR_BROWSING_DATA"sv)
-        return activate_existing_menu_action(actions.history_menu(), ActionID::ClearBrowsingData);
+        return activate_menu_command(actions.history_menu());
     if (command_id == "COMMAND_OPEN_BLOCKING_SETTINGS"sv || command_id == "COMMAND_OPEN_PERMISSIONS_SETTINGS"sv || command_id == "COMMAND_OPEN_LANGUAGE_SETTINGS"sv) {
         auto url = URL::about_settings();
         if (command_id == "COMMAND_OPEN_BLOCKING_SETTINGS"sv)
@@ -390,7 +366,7 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         return true;
     }
     if (command_id == "COMMAND_ADD_BOOKMARK_ALL_TABS"sv)
-        return activate_existing_menu_action(Application::bookmarks().menu(), ActionID::AddBookmarkAllTabs);
+        return activate_if_enabled(Application::bookmarks().bookmark_all_tabs_action());
     if (command_id == "COMMAND_QUICK_DOWNLOAD"sv) {
         if (!tab.is_loaded())
             return false;
@@ -467,22 +443,17 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         return true;
     }
     if (command_id == "COMMAND_OPEN_DOWNLOADS"sv)
-        return activate_if_enabled(actions.open_downloads_page_action());
+        return activate_if_enabled(actions.open_downloads_action());
     if (command_id == "COMMAND_OPEN_ABOUT"sv)
-        return activate_if_enabled(actions.open_about_page_action());
+        return activate_menu_command(actions.help_menu());
     if (command_id == "COMMAND_TOGGLE_MENU_BAR"sv)
         return activate_if_enabled(actions.toggle_menu_bar_action());
     if (command_id == "COMMAND_OPEN_HISTORY"sv)
-        return activate_existing_menu_action(actions.history_menu(), ActionID::ViewHistory);
+        return activate_menu_command(actions.history_menu());
     if (command_id == "COMMAND_TOGGLE_BOOKMARKS_BAR"sv)
         return activate_if_enabled(Application::bookmarks().toggle_bookmark_bar_action());
-    if (command_id == "COMMAND_TOGGLE_SIDEBAR"sv) {
-        auto* action = Application::the().toggle_sidebar_action();
-        if (!action || !action->isEnabled())
-            return false;
-        action->trigger();
-        return true;
-    }
+    if (command_id == "COMMAND_TOGGLE_SIDEBAR"sv)
+        return activate_if_enabled(actions.toggle_sidebar_action());
     if (command_id == "COMMAND_TOGGLE_VERTICAL_TABS_EXPANDED"sv) {
         auto settings = Application::settings().tab_settings();
         settings.vertical_tabs_expanded = !settings.vertical_tabs_expanded;
@@ -749,24 +720,9 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         return false;
     }
 
-    auto activate_debug_action = [&](ActionID id) {
-        return actions.debug_menu().visible() && activate_existing_menu_action(actions.debug_menu(), id);
-    };
-    if (command_id == "COMMAND_DEBUG_DUMP_SESSION_HISTORY"sv) return activate_debug_action(ActionID::DumpSessionHistoryTree);
-    if (command_id == "COMMAND_DEBUG_DUMP_DOM"sv) return activate_debug_action(ActionID::DumpDOMTree);
-    if (command_id == "COMMAND_DEBUG_DUMP_LAYOUT"sv) return activate_debug_action(ActionID::DumpLayoutTree);
-    if (command_id == "COMMAND_DEBUG_DUMP_STACKING_CONTEXT"sv) return activate_debug_action(ActionID::DumpStackingContextTree);
-    if (command_id == "COMMAND_DEBUG_DUMP_SITE_ISOLATION"sv) return activate_debug_action(ActionID::DumpSiteIsolationProcessTree);
-    if (command_id == "COMMAND_DEBUG_DUMP_DISPLAY_LIST"sv) return activate_debug_action(ActionID::DumpDisplayList);
-    if (command_id == "COMMAND_DEBUG_DUMP_STYLESHEETS"sv) return activate_debug_action(ActionID::DumpStyleSheets);
-    if (command_id == "COMMAND_DEBUG_DUMP_STYLES"sv) return activate_debug_action(ActionID::DumpStyles);
-    if (command_id == "COMMAND_DEBUG_DUMP_CSS_ERRORS"sv) return activate_debug_action(ActionID::DumpCSSErrors);
-    if (command_id == "COMMAND_DEBUG_DUMP_COOKIES"sv) return activate_debug_action(ActionID::DumpCookies);
-    if (command_id == "COMMAND_DEBUG_DUMP_LOCAL_STORAGE"sv) return activate_debug_action(ActionID::DumpLocalStorage);
-    if (command_id == "COMMAND_DEBUG_DUMP_SESSION_STORAGE"sv) return activate_debug_action(ActionID::DumpSessionStorage);
-    if (command_id == "COMMAND_DEBUG_DUMP_GC_GRAPH"sv) return activate_debug_action(ActionID::DumpGCGraph);
-    if (command_id == "COMMAND_DEBUG_REPORT_LEAKED_DOCUMENTS"sv) return activate_debug_action(ActionID::ReportLeakedDocuments);
-    if (command_id == "COMMAND_DEBUG_COLLECT_GARBAGE"sv) return activate_debug_action(ActionID::CollectGarbage);
+    if (activate_menu_command(actions.debug_menu()))
+        return true;
+
 
     bool is_link_command = command_id == "COMMAND_NEW_TAB_LINK"sv || command_id == "COMMAND_NEW_BACKGROUND_TAB_LINK"sv;
     bool is_hovered_link_command = is_link_command || command_id == "COMMAND_COPY_HOVERED_LINK_URL"sv

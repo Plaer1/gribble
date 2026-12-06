@@ -182,8 +182,9 @@ Web::HTML::NavigationResponseBodyHandle* NavigationLoader::response_body_handle(
     return nullptr;
 }
 
-NavigationLoader::NavigationLoader(Web::HTML::NavigationPopulationRequest request)
-    : m_request(move(request))
+NavigationLoader::NavigationLoader(Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> owner)
+    : m_browser_owned_navigation(move(owner))
+    , m_request(move(request))
 {
 }
 
@@ -199,6 +200,8 @@ void NavigationLoader::did_finish_navigation_params_creation(NavigationPopulatio
     VERIFY(!m_response_body_request);
     VERIFY(!m_completion_steps);
 
+    if (auto* params = result.navigation_params.get_pointer<NavigationParams>())
+        params->document_identity = m_request.document_identity;
     m_result = move(result);
 
     auto const* navigation_params = m_result->navigation_params.get_pointer<NavigationParams>();
@@ -222,6 +225,7 @@ void NavigationLoader::report_webdriver_bidi_response_end(Optional<StringView> e
 
 bool NavigationLoader::attempt_to_populate_the_history_entrys_document(CanonicalSessionHistoryEntry& entry, CanonicalNavigable& navigable, WebContentPage& population_page, Optional<WebContentPage::SourceOfNavigation> const& source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, PopulationCompletionSteps completion_steps)
 {
+    m_source_session = population_page.client().session();
     m_entry = entry;
     m_navigable = navigable.make_weak_ptr();
     m_displayed_document_id = navigable.active_document().id();
@@ -242,7 +246,7 @@ bool NavigationLoader::attempt_to_populate_the_history_entrys_document(Canonical
     m_navigation_params_creation = population_page.start_creating_navigation_params(navigable, m_request, m_expected_ongoing_navigation, source, allow_POST, may_read_local_file, [weak_this = make_weak_ptr()](NavigationPopulationResult result) {
         if (weak_this)
             weak_this->did_create_navigation_params(move(result));
-    });
+    }, m_browser_owned_navigation);
     if (!m_navigation_params_creation) {
         m_population_completion_steps = nullptr;
         return false;
@@ -266,6 +270,10 @@ void NavigationLoader::did_create_navigation_params(NavigationPopulationResult r
         return;
     }
 
+    if (m_browser_owned_navigation && m_response_body_request) {
+        if (auto* params = m_result->navigation_params.get_pointer<NavigationParams>(); params && params->response->url().has_value())
+            m_browser_owned_navigation->confirm_native_response(*m_response_body_request, *params->response->url(), params->response->status());
+    }
     if (!navigation_response_is_current()) {
         complete_population(nullptr);
         return;
@@ -407,31 +415,54 @@ void NavigationLoader::load_document()
 {
     auto handling = document_loading_result({});
     auto const* bytes_to_read = handling.get_pointer<ResponseBodyBytesToRead>();
-    if (!bytes_to_read) {
+    // A native navigation keeps a bounded receipt of the bytes used to identify its document.
+    // RequestServer reads these from the lease without advancing the destination's body stream.
+    bool keep_native_prefix = response_is_browser_owned()
+        && (bytes_to_read || handling.get<Web::HTML::NavigationResponseHandling>().has<Web::HTML::NavigationResponseLoadsADocument>());
+    if (!bytes_to_read && !keep_native_prefix) {
         did_decide_response_handling(handling.get<Web::HTML::NavigationResponseHandling>());
         return;
     }
-
     if (!m_response_body_request || !m_response_body_request_server || !m_response_body_transfer_lease.has_value()) {
         complete_population(nullptr);
         return;
     }
-    auto prefix = m_response_body_request_server->control_client().read_response_body_prefix(*m_response_body_transfer_lease, bytes_to_read->byte_count);
+    auto prefix = m_response_body_request_server->control_client().read_response_body_prefix(*m_response_body_transfer_lease, keep_native_prefix ? Web::MimeSniff::MAXIMUM_RESOURCE_HEADER_SIZE : bytes_to_read->byte_count);
     prefix->when_resolved([weak_this = make_weak_ptr()](Requests::RequestControlClient::ResponseBodyPrefix const& prefix) {
         auto self = weak_this.strong_ref();
         if (!self || !self->m_population_completion_steps)
             return;
-        if (!prefix.bytes.has_value() || !self->navigation_response_is_current()) {
+        if (!prefix.bytes.has_value()) {
+            self->did_fail_to_read_response_body_prefix();
+            return;
+        }
+        if (!self->navigation_response_is_current()) {
             self->end_population_before_deciding_response_handling();
             return;
         }
+        if (self->response_is_browser_owned())
+            self->m_browser_owned_navigation->record_native_prefix(prefix.bytes->bytes());
         auto handling = self->document_loading_result(prefix.bytes->bytes()).get<Web::HTML::NavigationResponseHandling>();
         self->did_decide_response_handling(move(handling), prefix.timing_info.has_value() ? &*prefix.timing_info : nullptr);
     });
     prefix->when_rejected([weak_this = make_weak_ptr()](Error&) {
         if (auto self = weak_this.strong_ref(); self && self->m_population_completion_steps)
-            self->end_population_before_deciding_response_handling();
+            self->did_fail_to_read_response_body_prefix();
     });
+}
+
+void NavigationLoader::did_fail_to_read_response_body_prefix()
+{
+    // An optional receipt must not prevent a document with a known type from loading.
+    if (response_is_browser_owned() && navigation_response_is_current()) {
+        m_browser_owned_navigation->cancel();
+        auto result = document_loading_result({});
+        if (auto* handling = result.get_pointer<Web::HTML::NavigationResponseHandling>()) {
+            did_decide_response_handling(move(*handling));
+            return;
+        }
+    }
+    end_population_before_deciding_response_handling();
 }
 
 void NavigationLoader::end_population_before_deciding_response_handling()
@@ -508,6 +539,8 @@ void NavigationLoader::populate_document(Web::HTML::NavigationDocumentContent co
         return;
     }
     auto placed = placed_or_error.release_value();
+    if (response_is_browser_owned() && is_navigation_failure == IsNavigationFailure::No && m_document_content->has<Web::HTML::NavigationResponseLoadsADocument>())
+        placed.document->set_browser_owned_navigation(m_browser_owned_navigation);
     did_place_document(placed.document, move(placed.initialization));
     choose_page_to_populate(placed.host);
     hand_response_body_to_document_host();
@@ -678,8 +711,9 @@ bool NavigationLoader::acquire_response_body_fetched_through(RefPtr<PartitionedR
 
     // The response lives in the RequestServer of the client that fetched it, which holds it until a host adopts it.
     auto request_server = RequestServerManager::the().instance_for_client(transfer_lease.source_client_id);
-    if (!request_server)
+    if (!request_server || (m_source_session && m_source_session.ptr() != &request_server->session()))
         return false;
+    m_source_session = request_server->session();
     m_response_body_client = move(client);
     m_response_body_request = move(request);
     m_response_body_request_server = request_server;
@@ -692,10 +726,16 @@ Optional<NavigationLoader::ResponseBodyForDownload> NavigationLoader::response_b
 {
     if (!m_response_body_request || !m_response_body_transfer_lease.has_value())
         return {};
+    Optional<DownloadRequestContext> context;
+    if (response_is_browser_owned()) {
+        auto const& request = m_browser_owned_navigation->request_data();
+        context = DownloadRequestContext { .headers = request.headers, .include_credentials = request.include_credentials };
+    }
     return ResponseBodyForDownload {
         .transfer_lease = *m_response_body_transfer_lease,
         .owner_client_id = m_response_body_request->request_server_client_id(),
         .same_site_context = m_same_site_context,
+        .request_context = move(context),
     };
 }
 
@@ -721,7 +761,7 @@ void NavigationLoader::set_response_body_callbacks(Requests::Request& request)
         });
 }
 
-void NavigationLoader::move_response_body_to(WebContentClient& host_client, Function<void(bool)> completion_steps)
+void NavigationLoader::move_response_body_to(RequestServerSiteBindings const& host_bindings, Function<void(bool)> completion_steps)
 {
     NonnullRefPtr protector { *this };
     VERIFY(!m_completion_steps);
@@ -986,12 +1026,6 @@ void NavigationLoader::did_acquire(bool succeeded)
 
 void NavigationLoader::release_response_body()
 {
-    if (m_response_is_browser_owned && !m_response_body_was_handed_off) {
-        if (m_browser_owned_navigation)
-            m_browser_owned_navigation->cancel();
-        m_response_body_request = nullptr;
-        return;
-    }
     if (!m_response_body_request)
         return;
 

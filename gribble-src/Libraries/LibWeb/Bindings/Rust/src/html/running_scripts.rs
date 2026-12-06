@@ -164,6 +164,12 @@ pub extern "C" fn web_html_run_a_classic_script(script: NonNull<c_void>) -> bool
     run_a_classic_script(vm, script, false, None).is_ok()
 }
 
+/// Runs a customization script and returns its completion to the world that requested it.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_run_and_rethrow_classic_script(script: NonNull<c_void>) -> JSCompletion {
+    completion_into_abi(run_a_classic_script(Vm::of_this_thread(), script, true, None))
+}
+
 /// run_a_classic_script(), for C++: runs the HTML::ClassicScript with rethrow errors set to false. Returns true,
 /// writing the string as a string that the caller owns, if its evaluation status is a normal completion whose value is
 /// a String.

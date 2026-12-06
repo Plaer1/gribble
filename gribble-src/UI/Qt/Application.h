@@ -68,6 +68,7 @@ class Application final
     , public WebView::CrashReportOutboxObserver {
     friend class Bookmarks;
     friend class BookmarksPage;
+    friend class DownloadCompletionObserver;
     friend class RemoteDownloads;
     friend class RemoteView;
     friend class HubConnection;
@@ -220,6 +221,15 @@ public:
 
     QAction* open_settings_action() const { return m_open_settings_action; }
     QAction* open_downloads_action() const { return m_open_downloads_action; }
+    QAction* undo_action() const { return m_undo_action; }
+    QAction* redo_action() const { return m_redo_action; }
+    QAction* toggle_devtools_action() const { return m_toggle_devtools_action; }
+    QAction* toggle_sidebar_action() const { return m_toggle_sidebar_action; }
+    QAction* toggle_menu_bar_action() const { return m_toggle_menu_bar_action; }
+    QAction* force_dark_action() const { return m_force_dark_action; }
+    QActionGroup* color_scheme_actions() const { return m_color_scheme_actions; }
+    QActionGroup* contrast_actions() const { return m_contrast_actions; }
+    QActionGroup* motion_actions() const { return m_motion_actions; }
     QAction* view_source_action() const { return m_view_source_action; }
 
     QAction* navigate_back_action() const { return m_navigate_back_action; }
@@ -442,6 +452,7 @@ private:
     OwnPtr<QApplication> m_application;
 
     // A widget owns the application menus and actions, including while no browser window is open.
+    Optional<QFont> m_platform_ui_font;
     OwnPtr<QWidget> m_application_menu_owner;
     OwnPtr<ActionSettingsObserver> m_action_settings_observer;
 
@@ -484,6 +495,7 @@ private:
     QAction* m_zoom_in_action { nullptr };
     QAction* m_zoom_out_action { nullptr };
     QAction* m_reset_zoom_action { nullptr };
+    QAction* m_force_dark_action { nullptr };
 
     QAction* m_undo_action { nullptr };
     QAction* m_redo_action { nullptr };

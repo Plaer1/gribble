@@ -279,6 +279,7 @@ public:
 
     // NB: Null once that session has ended, so a closed private tab is not offered back afterwards.
 
+    virtual bool is_expected_hibernation_process_release(ChildIdentity) const { return false; }
     static ProcessManager& process_manager() { return *the().m_process_manager; }
 #if defined(AK_OS_WINDOWS)
     static IPC::HandleBrokerServer& handle_broker_server() { return *the().m_handle_broker_server; }
@@ -583,6 +584,14 @@ private:
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
     void install_content_blocker_rules_in_ui_process();
+    void update_content_blocker_list_compatibility_warning(StringView identifier, ReadonlyBytes contents);
+    void load_content_blocker_list_compatibility_warnings();
+    void send_content_blocker_snapshot(WebContentClient&, bool force);
+    Core::AnonymousBuffer const& dynamic_content_blocking_rules_buffer_for_session(BrowsingSession const&) const;
+    u64 allocate_content_blocker_snapshot_revision();
+    Vector<RefPtr<BrowsingSession>> active_browsing_sessions();
+    void advance_content_blocker_snapshot_revisions_for_all_sessions();
+    void install_pending_dynamic_rule_rebase();
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;

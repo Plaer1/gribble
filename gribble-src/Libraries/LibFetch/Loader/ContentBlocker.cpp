@@ -9,7 +9,10 @@
 #include <AK/Vector.h>
 #include <LibFetch/ContentBlockerRustFFI.h>
 #include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/CspPolicyDecoder.h>
+#include <LibURL/Host.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/Loader/ContentBlockingSourceBundle.h>
 
 namespace Web {
 

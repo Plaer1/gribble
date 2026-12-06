@@ -20,6 +20,8 @@
 #include <LibFetch/Export.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
+#include <LibWebCommon/WebView/ContentBlockerSocialEmbedTags.h>
 
 namespace Web {
 

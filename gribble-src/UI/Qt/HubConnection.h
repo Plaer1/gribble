@@ -156,6 +156,8 @@ private:
     virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private, Optional<u64> owner_view_id) override;
     virtual void web_ui_message(u64 web_ui_id, String name, JsonValue data) override;
     virtual void web_ui_closed(u64 web_ui_id) override;
+    virtual void view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id, Optional<Gfx::IntRect> bounds) override;
+    virtual void view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) override;
     virtual void view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) override;
     virtual void view_did_make_link_to_highlight(u64 view_id, Optional<URL::URL> url) override;
     virtual void view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) override;
@@ -213,6 +215,8 @@ private:
     virtual void view_input_method_state_change(u64 view_id) override;
     virtual void view_enter_tooltip_area(u64 view_id, ByteString tooltip) override;
     virtual void view_leave_tooltip_area(u64 view_id) override;
+    virtual void view_site_customizations_result(u64 view_id, WebView::Customization::SiteHotlistPage page) override;
+    virtual void view_site_customizations_activity_changed(u64 view_id, u64 revision, URL::URL current_url, u32 executed_script_count, u32 active_style_count, bool complete) override;
     virtual void view_content_blocking_change(u64 view_id, WebView::ContentBlockingSnapshot snapshot) override;
     virtual void view_request_alert(u64 view_id, Utf16String message) override;
     virtual void view_request_confirm(u64 view_id, Utf16String message) override;

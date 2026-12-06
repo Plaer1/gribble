@@ -1063,12 +1063,30 @@ impl TransportSocket {
 
     /// Waits until everything posted so far has been written to the socket.
     pub fn flush(&self) {
+        self.flush_until(None);
+    }
+
+    /// A bounded flush succeeds only when the local queue drains on a live transport.
+    pub fn flush_until(&self, deadline: Option<MonotonicDeadline>) -> bool {
         let mut send = lock(&self.shared.send);
-        while self.shared.io_thread_state.load() != IoThreadState::Stopped
-            && !self.shared.send_failed.load(Ordering::Acquire)
-            && !send.backlog.is_empty()
-        {
-            let (guard, timed_out) = wait_for(&self.shared.sent, send, FLUSH_WAKEUP_REARM_INTERVAL);
+        loop {
+            if self.shared.io_thread_state.load() == IoThreadState::Stopped
+                || self.shared.send_failed.load(Ordering::Acquire)
+                || (deadline.is_some() && !self.is_open())
+            {
+                return false;
+            }
+            if send.backlog.is_empty() {
+                return true;
+            }
+            let mut timeout = FLUSH_WAKEUP_REARM_INTERVAL;
+            if let Some(deadline) = deadline {
+                let Some(remaining) = deadline.remaining() else {
+                    return false;
+                };
+                timeout = timeout.min(remaining);
+            }
+            let (guard, timed_out) = wait_for(&self.shared.sent, send, timeout);
             send = guard;
             // NB: The wakeup is best-effort, so re-arm it rather than wait forever if one is ever dropped.
             if timed_out {
@@ -1841,6 +1859,24 @@ mod tests {
         drop(stuck);
     }
 
+    fn flush_deadline_after(duration: Duration) -> MonotonicDeadline {
+        MonotonicDeadline::from_nanoseconds(
+            crate::transport::clock_monotonic_nanoseconds() + duration.as_nanos() as i64,
+        )
+    }
+
+    #[test]
+    fn a_peer_closing_with_messages_pending_fails_the_bounded_flush() {
+        let (transport, peer) = with_raw_peer();
+        for _ in 0..64 {
+            transport.post_message(vec![0; 32 * 1024], Vec::new()).unwrap();
+        }
+        assert!(transport.pending_message_count() > 0);
+        drop(peer);
+        assert!(!transport.flush_until(Some(flush_deadline_after(Duration::from_secs(3)))));
+        assert!(!transport.is_open());
+    }
+
     #[test]
     fn a_backlog_longer_than_one_turn_arrives_whole() {
         let (transport, mut peer) = with_raw_peer();
@@ -1849,18 +1885,29 @@ mod tests {
             transport.post_message(vec![i as u8; 32 * 1024], Vec::new()).unwrap();
         }
         assert!(transport.pending_message_count() > 0);
+        let deadline = flush_deadline_after(Duration::from_millis(10));
+        assert!(!transport.flush_until(Some(deadline)));
+        assert!(deadline.remaining().is_none());
+        assert!(transport.is_open());
         let flushed = std::thread::scope(|scope| {
-            let flushing = scope.spawn(|| transport.flush());
+            let flushing = scope.spawn(|| transport.flush_until(Some(flush_deadline_after(Duration::from_secs(10)))));
             let mut frame_bytes = vec![0; HEADER_SIZE + 32 * 1024];
             for i in 0..message_count {
                 peer.read_exact(&mut frame_bytes).unwrap();
                 assert_eq!(frame_bytes[..HEADER_SIZE], frame_header(PAYLOAD_FRAME, 32 * 1024, 0));
                 assert!(frame_bytes[HEADER_SIZE..].iter().all(|byte| *byte == i as u8));
             }
-            flushing.join().is_ok()
+            flushing.join().unwrap()
         });
         assert!(flushed);
         assert_eq!(transport.pending_message_count(), 0);
+        transport.post_message(vec![7], Vec::new()).unwrap();
+        assert!(transport.flush_until(Some(flush_deadline_after(Duration::from_secs(1)))));
+        transport.close();
+        let mut last_frame = vec![0; HEADER_SIZE + 1];
+        peer.read_exact(&mut last_frame).unwrap();
+        assert_eq!(last_frame, frame(PAYLOAD_FRAME, &[7], 0));
+        assert_peer_sees_end(&mut peer);
     }
 
     #[test]

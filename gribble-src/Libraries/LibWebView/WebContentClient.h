@@ -495,6 +495,16 @@ private:
     virtual Messages::WebContentClient::IndexedDbInspectResponse indexed_db_inspect(u64 client_id, ByteBuffer inspection) override;
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
 
+    virtual void did_validate_content_blockers(u64 request_id, bool accepted, String error) override;
+    virtual void did_set_content_blockers(u64 request_id, u64 requested_revision, bool accepted, u64 applied_revision, bool applied_debug_attribution, bool applied_procedural_snapshot_incomplete, u64 engine_generation, u8 applied_tag_mask, String error) override;
+    virtual void did_drain_storage_writes(u64 operation_nonce) override;
+    virtual void did_prepare_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity,
+        bool captured, Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state,
+        Optional<Web::HTML::FormStructureObservation::ActivityPageReply> activity, Optional<Web::HTML::FormStructureObservation::FormStatePageReply> form_state) override;
+    virtual void did_resume_hibernation(Web::PageId, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+        Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity) override;
+
     // StorageAreaListener: what the registry tells this process about the areas it mirrors.
     virtual void storage_area_changed(Web::StorageAPI::StorageAreaId, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url) override;
     virtual void storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId) override;

@@ -6,7 +6,9 @@
 
 #include <AK/Math.h>
 #include <AK/StringBuilder.h>
+#include <AK/WeakPtr.h>
 #include <LibCore/BrowserVersion.h>
+#include <LibCore/ImmutableBytes.h>
 #include <LibCore/Promise.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Loader/UserAgent.h>
@@ -18,6 +20,11 @@
 #include <LibWebView/WebCompatReport.h>
 
 namespace WebView {
+
+static constexpr auto diagnostics_reference = "diagnostics"sv;
+static constexpr auto diagnostics_name = "webcompat-diagnostics.txt"sv;
+static constexpr auto screenshot_reference = "screenshot"sv;
+static constexpr auto screenshot_name = "screenshot.png"sv;
 
 static constexpr auto browser_version = BROWSER_VERSION ""sv;
 static constexpr auto platform = OS_STRING ""sv;
@@ -124,17 +131,21 @@ void WebCompatReport::set_page_dumps(String dumps)
     m_page_dumps = MUST(String::formatted("{}\n(Truncated)\n", StringView { bytes.slice(0, length) }));
 }
 
-ByteString WebCompatReport::diagnostics(IncludePageDumps include_page_dumps) const
+ByteString WebCompatReport::diagnostics(IncludePageDumps include_page_dumps, IncludePlatformFeatures include_platform_features) const
 {
     StringBuilder builder;
-    builder.append("Ladybird web compatibility report, format 1\n"sv);
+    builder.appendff("{} web compatibility report, format 1\n", ForkMetadata::product_name);
+    builder.appendff("Upstream base: {}\n", ForkMetadata::upstream_base);
     append_build_information_for_process(builder, ProcessType::Browser);
     append_system_for_report(builder, m_system);
-    builder.appendff("URL: {}\n", m_page.url.serialize());
+    builder.appendff("URL: {}\n", page_url_without_credentials(m_page.url).serialize());
     builder.appendff("User agent: {}\n", m_page.user_agent);
     builder.appendff("Viewport size: {}\n", format_viewport_size(m_page.viewport_size));
     builder.appendff("Device pixel ratio: {}\n", m_page.device_pixel_ratio);
     builder.appendff("Zoom level: {}\n", format_zoom_level(m_page.zoom_level));
+
+    if (include_platform_features == IncludePlatformFeatures::Yes && m_platform_features.has_value())
+        builder.append(*m_platform_features);
 
     if (include_page_dumps == IncludePageDumps::Yes && m_page_dumps.has_value())
         builder.appendff("\n{}", *m_page_dumps);
@@ -142,10 +153,15 @@ ByteString WebCompatReport::diagnostics(IncludePageDumps include_page_dumps) con
     return builder.to_byte_string();
 }
 
-Optional<URL::URL> WebCompatReport::new_website_issue_url(StringView description) const
+Optional<String> WebCompatReport::send(String const& description, Optional<ByteBuffer> screenshot_png,
+    IncludePageDumps include_page_dumps, IncludePlatformFeatures include_platform_features)
 {
+    VERIFY(!m_submission);
+
     if (auto error = validate(description); error.has_value())
-        return {};
+        return error;
+    if (screenshot_png.has_value() && screenshot_png->size() > maximum_screenshot_bytes)
+        return "This screenshot is too large to include in a report."_string;
 
     auto diagnostics_text = diagnostics(include_page_dumps, include_platform_features);
     Vector<ReportSubmission::Attachment> attachments;
@@ -164,7 +180,7 @@ Optional<URL::URL> WebCompatReport::new_website_issue_url(StringView description
         });
     }
 
-    auto url = m_page.url.serialize();
+    auto url = page_url_without_credentials(m_page.url).serialize();
     auto viewport_size = format_viewport_size(m_page.viewport_size);
 
     ReportSubmission::Contents contents;
@@ -228,6 +244,21 @@ void WebCompatReport::start_submission()
             if (self->on_failed)
                 self->on_failed(failure, move(reason));
         }
+    };
+
+    m_submission = submission;
+    submission->start();
+}
+
+Optional<URL::URL> WebCompatReport::new_website_issue_url(StringView description) const
+{
+    if (auto error = validate(description); error.has_value())
+        return {};
+
+    StringBuilder url;
+    url.appendff("https://github.com/{}/issues/new?template=website_compatibility_report.yml", ForkMetadata::issue_repository);
+    auto append_field = [&](StringView id, StringView value) {
+        url.appendff("&{}={}", id, URL::percent_encode(value, URL::PercentEncodeSet::Component));
     };
 
     append_field("title"sv, "Website compatibility issue"sv);

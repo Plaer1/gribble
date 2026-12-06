@@ -33,6 +33,14 @@ public:
     explicit WrapperWorld(Type);
     virtual ~WrapperWorld() override;
 
+    bool is_detached() const { return m_detached; }
+    void detach();
+    void enable_mutation_observer_tracking();
+    bool register_mutation_observer(DOM::MutationObserver&);
+    void unregister_mutation_observer(DOM::MutationObserver&);
+    void disconnect_mutation_observers();
+    void set_realm(JS::Realm& realm) { m_realm = realm; }
+
     [[nodiscard]] Type type() const { return m_type; }
     [[nodiscard]] bool is_main_world() const { return m_type == Type::Main; }
 
@@ -41,8 +49,10 @@ private:
     //     (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs): the main world's in a slot of each wrappable, and
     //     any other world's in the data of its realm, as a world other than the main one has one realm.
     Type m_type { Type::Main };
-    // NB: Keeps the cell at least as large as a free cell, which the type alone would not.
-    [[maybe_unused]] u64 m_padding_for_a_free_cell { 0 };
+    bool m_detached { false };
+    bool m_tracks_mutation_observers { false };
+    GC::Weak<JS::Realm> m_realm;
+    Vector<GC::Weak<DOM::MutationObserver>> m_mutation_observers;
 };
 
 WEB_API WrapperWorld& host_defined_wrapper_world(JS::Realm&);

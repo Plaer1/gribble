@@ -72,9 +72,7 @@ static void invoke_async_flush_callback(void* context)
     auto* callback = static_cast<Function<void()>*>(context);
     auto callback_to_invoke = move(*callback);
     delete callback;
-    // The submit-failure path moves the callable out first; skip the empty husk.
-    if (callback_to_invoke)
-        callback_to_invoke();
+    callback_to_invoke();
 }
 
 static SkSurfaces::BackendSurfaceAccess backend_access_for(PaintingSurface const& surface)
@@ -88,27 +86,6 @@ void SkiaBackendContext::check_async_work_completion()
 {
     if (auto* context = sk_context())
         context->checkAsyncWorkCompletion();
-}
-
-void SkiaBackendContext::note_submit_failure()
-{
-    ++m_consecutive_submit_failures;
-    auto const now = MonotonicTime::now();
-    if (!m_last_submit_failure_log_time.has_value() || now - *m_last_submit_failure_log_time >= submit_failure_log_interval) {
-        m_last_submit_failure_log_time = now;
-        if (m_consecutive_submit_failures < submit_failure_give_up_threshold) {
-            dbgln("SkiaBackendContext: GPU submit failed ({} consecutive), dropping frame", m_consecutive_submit_failures);
-        } else if (m_consecutive_submit_failures == submit_failure_give_up_threshold) {
-            dbgln("SkiaBackendContext: GPU submit has failed {} consecutive times. Rendering is degraded. "
-                  "This may indicate a GPU driver issue (e.g. RADV/Mesa). Consider restarting the application or updating GPU drivers.",
-                  submit_failure_give_up_threshold);
-        }
-    }
-}
-
-void SkiaBackendContext::note_submit_success()
-{
-    m_consecutive_submit_failures = 0;
 }
 
 #ifdef USE_VULKAN

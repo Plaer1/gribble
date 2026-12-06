@@ -25,6 +25,22 @@
 
 namespace WebView {
 
+struct HibernationOperationTicket {
+    ChildIdentity child;
+    u64 nonce { 0 };
+    HibernationVerifiedProcessIdentity identity;
+};
+
+enum class HibernationOperationPhase : u8 {
+    AwaitingStop,
+    Stopped,
+    AbortPending,
+    AbortResumed,
+    Committed,
+    Terminal,
+    Unverifiable,
+};
+
 WEBVIEW_API Optional<ProcessType> process_type_from_name(StringView);
 WEBVIEW_API StringView process_name_from_type(ProcessType type);
 
@@ -48,7 +64,7 @@ public:
     ErrorOr<void> terminate_child(u64 child_id, Core::Process::TerminationMode);
     // Register a runtime child whose owner waits for it only through this manager. Auxiliary children receive a
     // terminal callback only; they do not become managed Processes and have no stop/signaling authority here.
-    ErrorOr<void> register_auxiliary_child(pid_t, Function<void(Optional<int> exit_status)> on_exit);
+    ErrorOr<void> register_auxiliary_child(Core::Process const&, Function<void(Optional<int> exit_status)> on_exit);
     void cancel_forced_exit(u64 child_id);
     void force_exit_after_timeout(u64 child_id, int timeout_ms);
 

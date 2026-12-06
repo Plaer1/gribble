@@ -299,6 +299,9 @@ extern "C" void web_bindings_remember_global_object_wrapper(void* realm);
 
 void cache_global_object_wrapper(JS::Realm& realm)
 {
+    auto& world = host_defined_wrapper_world(realm);
+    if (!world.is_main_world())
+        world.set_realm(realm);
     web_bindings_remember_global_object_wrapper(&realm);
 
     auto& global_object = realm.global_object();

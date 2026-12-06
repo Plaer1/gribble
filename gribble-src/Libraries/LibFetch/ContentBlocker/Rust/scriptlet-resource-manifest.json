@@ -1,0 +1,202 @@
+{
+  "version": 1,
+  "resources": [
+    {
+      "name": "ladybird-pattern.fn",
+      "mime": "fn/javascript",
+      "sha256": "b10d33c81c3ae0046577aaee5bd3ad1296df2d12a4389bf4afe573c3542c4672",
+      "aliases": [],
+      "dependencies": [],
+      "permission": 0
+    },
+    {
+      "name": "ladybird-defuse-timer.fn",
+      "mime": "fn/javascript",
+      "sha256": "6a98ac58d75aef7f2c62fd13db7b945356a66f33c85e2613ae95da1ba37a0409",
+      "aliases": [],
+      "dependencies": [
+        "ladybird-pattern.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "ladybird-dom-cleanup.fn",
+      "mime": "fn/javascript",
+      "sha256": "4c016eab0e7b047cd029c8d77672890766143930e453722da8560f06508982f4",
+      "aliases": [],
+      "dependencies": [],
+      "permission": 0
+    },
+    {
+      "name": "set-constant.js",
+      "mime": "application/javascript",
+      "sha256": "c8d0bfcf1fc6962393760c7111f6d7730ba250ba3978593c9cfaf35cd40e19d3",
+      "aliases": [
+        "set.js",
+        "set-constant",
+        "set"
+      ],
+      "dependencies": [],
+      "permission": 0
+    },
+    {
+      "name": "abort-on-property-read.js",
+      "mime": "application/javascript",
+      "sha256": "a3954e130f4bc90c5fba153739c7bc0b7411c3005df7e3d23ddb515ec43bc5f3",
+      "aliases": [
+        "aopr.js",
+        "aopr"
+      ],
+      "dependencies": [],
+      "permission": 0
+    },
+    {
+      "name": "abort-on-property-write.js",
+      "mime": "application/javascript",
+      "sha256": "73bc76e79a9f580d298f562a210a05ccc4484bae635d2e95e54bb2d8d2f7b48d",
+      "aliases": [
+        "aopw.js",
+        "aopw"
+      ],
+      "dependencies": [],
+      "permission": 0
+    },
+    {
+      "name": "abort-current-script.js",
+      "mime": "application/javascript",
+      "sha256": "6e88f673c0c1be08853d5ec029f88ba108e6975bd3606c0e57d3451093517544",
+      "aliases": [
+        "acs.js",
+        "acs",
+        "abort-current-inline-script.js",
+        "acis.js",
+        "acis"
+      ],
+      "dependencies": [
+        "ladybird-pattern.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "json-prune.js",
+      "mime": "application/javascript",
+      "sha256": "88fc56e05fe280ac75c60c2dcdccd792d2a1561624a69fa305564a1886699aa8",
+      "aliases": [
+        "json-prune"
+      ],
+      "dependencies": [],
+      "permission": 0
+    },
+    {
+      "name": "no-setTimeout-if.js",
+      "mime": "application/javascript",
+      "sha256": "9459db9b4a242d6d6d23ef2631e0e3a3c830fd5dc2a59197c2699cc0a7402345",
+      "aliases": [
+        "nostif.js",
+        "nostif",
+        "prevent-setTimeout.js",
+        "setTimeout-defuser.js"
+      ],
+      "dependencies": [
+        "ladybird-defuse-timer.fn",
+        "ladybird-pattern.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "no-setInterval-if.js",
+      "mime": "application/javascript",
+      "sha256": "c977aa3f3fa7f18d385fe3a7827fe1aa14f1bbed597b282a9a03231446ccd55e",
+      "aliases": [
+        "nosiif.js",
+        "nosiif",
+        "prevent-setInterval.js",
+        "setInterval-defuser.js"
+      ],
+      "dependencies": [
+        "ladybird-defuse-timer.fn",
+        "ladybird-pattern.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "no-fetch-if.js",
+      "mime": "application/javascript",
+      "sha256": "668fbcaf929199fdf129c089aeb1314e844cd866d72722cb612b4d8ef4dd01a8",
+      "aliases": [
+        "prevent-fetch.js",
+        "no-fetch-if"
+      ],
+      "dependencies": [
+        "ladybird-pattern.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "remove-attr.js",
+      "mime": "application/javascript",
+      "sha256": "4a20a89c6305f4e78a9d51cb9b0e97c6127b39890838f38cdbd74a44412ac7b0",
+      "aliases": [
+        "ra.js",
+        "ra"
+      ],
+      "dependencies": [
+        "ladybird-dom-cleanup.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "remove-class.js",
+      "mime": "application/javascript",
+      "sha256": "4fbfa3185e70386a95fc8b19ea29d6b27ca524da97bdbb39b54ba43a93c3afdd",
+      "aliases": [
+        "rc.js",
+        "rc"
+      ],
+      "dependencies": [
+        "ladybird-dom-cleanup.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "prevent-addEventListener.js",
+      "mime": "application/javascript",
+      "sha256": "cd41da08195ffc998c82e76530b74ccacea939dfe07cb80df7853c1b48542305",
+      "aliases": [
+        "addEventListener-defuser.js",
+        "aeld.js",
+        "aeld"
+      ],
+      "dependencies": [
+        "ladybird-pattern.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "prevent-window-open.js",
+      "mime": "application/javascript",
+      "sha256": "6a80483b02ad226dd448f2c9d20a54ea46c95e41d18502b5d49ba6404a53cd3b",
+      "aliases": [
+        "nowoif.js",
+        "nowoif",
+        "no-window-open-if.js",
+        "window.open-defuser.js"
+      ],
+      "dependencies": [
+        "ladybird-pattern.fn"
+      ],
+      "permission": 0
+    },
+    {
+      "name": "prevent-xhr.js",
+      "mime": "application/javascript",
+      "sha256": "8477961f3f76c80213ee4700ea82f37b19ef4a4f9f0ccb42cbae21c657f50274",
+      "aliases": [
+        "no-xhr-if.js",
+        "no-xhr-if"
+      ],
+      "dependencies": [],
+      "permission": 0
+    }
+  ]
+}

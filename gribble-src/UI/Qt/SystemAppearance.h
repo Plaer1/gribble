@@ -54,6 +54,7 @@ signals:
     void interface_appearance_changed();
     // The application font changed to the desktop's interface font.
     void interface_font_changed();
+    void motion_preference_changed();
 
 private:
     SystemAppearance();

@@ -20,6 +20,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.request_lock:
             self.server.requests.append(self.path)
+            first_pending_get = self.path == "/pending-get" and self.server.requests.count(self.path) == 1
             if self.path == "/hibernation-live":
                 self.server.hibernation_request_headers.append({
                     name.lower(): value
@@ -30,12 +31,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if fail_hibernation_request:
                 self.server.fail_next_hibernation = False
                 self.server.error_body_responses += 1
+        if first_pending_get:
+            self.server.pending_get_started.set()
+            self.connection.settimeout(30)
+            try:
+                self.server.pending_get_cancelled = self.connection.recv(1) == b""
+            except ConnectionResetError:
+                self.server.pending_get_cancelled = True
+            except TimeoutError:
+                pass
+            finally:
+                self.server.pending_get_finished.set()
+            return
         if fail_hibernation_request and not self.server.failure_response_release.wait(timeout=10):
             with self.server.request_lock:
                 self.server.failure_response_timed_out = True
         status = 200
         if self.path == "/a":
             title, body = "Active hibernation fixture tab", "<p>Keep this tab current while the candidate sleeps.</p>"
+        elif self.path == "/pending-get":
+            title, body = "Awake pending GET", "<p>Restored.</p>"
         elif self.path == "/favicon.ico":
             payload = b"not found"
             with self.server.request_lock:
@@ -382,9 +397,9 @@ def terminate_owned_process_group(process):
 
 def main():
     if len(sys.argv) not in (2, 3):
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestHubHibernationConsumer [restart|http-failure|reload-capture|reload-capture-bypass]")
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestHubHibernationConsumer [loading|restart|http-failure|reload-capture|reload-capture-bypass]")
     mode = sys.argv[2] if len(sys.argv) == 3 else "cycles"
-    if mode not in ("cycles", "restart", "http-failure", "reload-capture", "reload-capture-bypass"):
+    if mode not in ("cycles", "loading", "restart", "http-failure", "reload-capture", "reload-capture-bypass"):
         raise SystemExit(f"Unknown hibernation fixture mode: {mode}")
     if not Path("/proc/self/stat").is_file():
         raise SystemExit("The exact Linux process-birth proof requires /proc")
@@ -392,6 +407,9 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     server.request_lock = threading.Lock()
+    server.pending_get_started = threading.Event()
+    server.pending_get_finished = threading.Event()
+    server.pending_get_cancelled = False
     server.requests = []
     server.hibernation_request_headers = []
     server.responses = []
@@ -419,6 +437,20 @@ def main():
             environment["HUB_HIBERNATION_CONSUMER_BASE"] = f"http://127.0.0.1:{server.server_port}"
             if mode in ("reload-capture", "reload-capture-bypass"):
                 environment["HUB_HIBERNATION_MODE"] = mode
+            if mode == "loading":
+                process = launch_fixture(sys.argv[1], profile, config, server.server_port, mode)
+
+                def acknowledge_first_get(line, child):
+                    if line.startswith("HIBERNATION_WAIT_FOR_PENDING_GET"):
+                        assert server.pending_get_started.wait(10)
+                        child.stdin.write("A\n")
+                        child.stdin.flush()
+
+                exit_code, output, _ = consume_fixture(process, acknowledge_first_get)
+                assert exit_code == 0 and "PASS: manual background hibernation" in output
+                assert server.pending_get_finished.wait(5) and server.pending_get_cancelled
+                assert Counter(server.requests)["/pending-get"] == 2
+                return
             if mode == "restart":
                 run_restart_mode(sys.argv[1], profile, config, server)
                 return

@@ -18,6 +18,7 @@
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicyEnforcement.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
@@ -96,6 +97,10 @@ ErrorOr<void> NavigationParamsCreation::create_navigation_params_by_fetching(Ref
 {
     // NB: Steps 1 to 13 create the request.
     m_request = TRY(create_a_navigation_request(m_navigable, m_population_request, move(source_client_context)));
+    if (m_population_request.document_identity.has_value()) {
+        auto identity = TRY(Web::Identity::DocumentIdentityCodec::decode(*m_population_request.document_identity));
+        m_request->set_document_identity(adopt_ref(*new Web::Identity::SharedDocumentIdentity(move(identity))));
+    }
 
     // 14. Let coopEnforcementResult be a new opener policy enforcement result, with
     //     url: navigable's active document's URL

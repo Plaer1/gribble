@@ -64,11 +64,22 @@ public:
     void follow_bookmark_popover(QWidget&);
     void follow_translation_menu(QWidget&);
     // The translate button stands in the field, before the bookmark star, while the page can be translated.
+    QAction* trailing_action() const;
+    void set_zoom_action(QAction*);
     void set_translate_action(QAction*);
     QWidget& translate_button() const;
     // Shows, while the page uses the user's location or microphone, a chip that says so.
     void set_location_in_use(bool);
     void set_microphone_in_use(bool);
+    // The moon and shield stay in the field; these only report whether Force dark / blocking is on now.
+    void set_site_skin_active(bool active, bool light = false);
+    void set_adblock_active(bool);
+    // Moon chip opens a small Force dark panel at the chip, not site settings.
+    QWidget& force_dark_chip() const;
+    QWidget& content_blocking_chip() const;
+    SiteCustomizationsButton& scripts_styles_button() const;
+
+
     void set_camera_in_use(bool);
 
     Optional<URL::URL const&> url() const { return m_url; }
@@ -97,6 +108,7 @@ public:
     Function<void()> on_content_blocking_requested;
     // Asks for the page's translation menu, shown when the translate button is clicked.
     Function<void()> on_translate_requested;
+    Function<void()> on_zoom_requested;
     QWidget& trailing_action_button() const;
     QWidget& site_settings_button() const;
     Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>)> on_navigation;
@@ -137,6 +149,7 @@ private:
     void update_location_icon();
     void update_editing_icon();
     void update_translate_button();
+    void update_zoom_indicator();
     void update_in_use_chip_icons();
     void update_focus_ring(qreal opacity);
     void set_field_hovered(bool);
@@ -167,11 +180,18 @@ private:
     qreal m_site_settings_knob_travel { 0 };
     QToolButton* m_trailing_action_button { nullptr };
     QToolButton* m_translate_button { nullptr };
+    QToolButton* m_zoom_indicator_button { nullptr };
+    QGraphicsOpacityEffect* m_zoom_indicator_opacity { nullptr };
+    QVariantAnimation* m_zoom_indicator_fade { nullptr };
+    QAction* m_zoom_action { nullptr };
     QAction* m_translate_action { nullptr };
     QGraphicsOpacityEffect* m_translate_opacity { nullptr };
     QVariantAnimation* m_translate_pulse { nullptr };
     InUseChip* m_location_in_use_chip { nullptr };
     InUseChip* m_microphone_in_use_chip { nullptr };
+    InUseChip* m_site_skin_chip { nullptr };
+    InUseChip* m_adblock_chip { nullptr };
+    SiteCustomizationsButton* m_scripts_styles_button { nullptr };
     InUseChip* m_camera_in_use_chip { nullptr };
     QLabel* m_completion_title { nullptr };
     // The editing icon on the button, unless it has to be set afresh.

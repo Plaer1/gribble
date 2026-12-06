@@ -21,13 +21,8 @@ class Response;
 
 namespace Web::ReferrerPolicy {
 
-enum class OriginOnly {
-    Yes,
-    No,
-};
-
 FETCH_API ReferrerPolicy parse_a_referrer_policy_from_a_referrer_policy_header(Fetch::Infrastructure::Response const&);
 void set_request_referrer_policy_on_redirect(Fetch::Infrastructure::Request&, Fetch::Infrastructure::Response const&);
-WEB_API Optional<URL::URL> determine_requests_referrer(Fetch::Infrastructure::Request const&);
+FETCH_API Optional<URL::URL> determine_requests_referrer(Fetch::Infrastructure::Request const&);
 
 }

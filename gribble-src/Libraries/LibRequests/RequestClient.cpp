@@ -11,6 +11,33 @@
 
 namespace Requests {
 
+static constexpr size_t max_browser_navigation_headers = 256;
+static constexpr size_t max_browser_navigation_header_bytes = 8 * KiB;
+static constexpr size_t max_browser_navigation_total_header_bytes = 64 * KiB;
+
+static bool browser_navigation_headers_fit(Optional<HTTP::HeaderList const&> request_headers)
+{
+    if (!request_headers.has_value())
+        return true;
+    auto headers = request_headers->headers();
+    if (headers.size() > max_browser_navigation_headers)
+        return false;
+
+    size_t total = 0;
+    for (auto const& header : headers) {
+        auto name_size = header.name.length();
+        auto value_size = header.value.length();
+        if (name_size > max_browser_navigation_header_bytes || value_size > max_browser_navigation_header_bytes - name_size)
+            return false;
+        auto header_size = name_size + value_size;
+        if (header_size > max_browser_navigation_total_header_bytes - total)
+            return false;
+        total += header_size;
+    }
+    return true;
+}
+
+
 RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport)
     : IPC::ConnectionToServer<RequestClientEndpoint, RequestServerEndpoint>(*this, move(transport))
 {
@@ -356,7 +383,7 @@ void RequestClient::headers_became_available(u64 request_id, URL::URL server_req
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
     if (request)
-        request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version));
+        request->did_receive_headers({}, move(server_request_url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version));
     else if (is_unknown_request_id(request_id, m_next_request_id))
         warnln("Received headers for non-existent request {}", request_id);
 }

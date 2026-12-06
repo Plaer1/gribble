@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if self.path == "/start":
             title = "Native owner tab"
+        elif self.path.startswith("/window-tile/"):
+            title = "Window tile " + self.path.rsplit("/", 1)[1]
         elif self.path == "/ordinary-background":
             title = "Ordinary background tab"
         elif self.path == "/bulk/0":
@@ -162,8 +165,8 @@ def summarize_memory(stdout, samples):
     return result
 
 def main():
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("baseline", "phases", "stack-close-scope")):
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestNativeTabConsumer [baseline|phases|stack-close-scope]")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("baseline", "phases", "stack-close-scope", "window-recovery")):
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} TestNativeTabConsumer [baseline|phases|stack-close-scope|window-recovery]")
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -272,6 +275,24 @@ def main():
             assert counts["/ordinary-background"] == int(expect_ordinary_background), f"ordinary background GET mismatch: {requests}"
             assert not any(path.startswith("/nested/") for path in requests), f"a dormant nested leaf unexpectedly loaded: {requests}"
             return counts
+
+        if selected_mode == "window-recovery":
+            with tempfile.TemporaryDirectory(prefix="gribble-window-recovery-") as directory:
+                root = Path(directory)
+                profile, recovered, config = root / "seed", root / "copy", root / "config"
+                for path in (profile, recovered, config):
+                    path.mkdir()
+                seeded, _ = run_process(profile, config, "window-seed")
+                assert "PASS: created two windows" in seeded
+                source = next(profile.rglob("Sessions.db"))
+                target = recovered / source.relative_to(profile)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with sqlite3.connect(source) as original, sqlite3.connect(target) as copied:
+                    original.backup(copied)
+                    copied.execute("UPDATE SessionLifecycle SET clean_exit=0, consecutive_unclean_exits=0, restart=0 WHERE id=1")
+                restored, _ = run_process(recovered, config, "window-restore")
+                assert "PASS: restored two windows" in restored
+            return
 
         if selected_mode == "stack-close-scope":
             stdout, requests = fresh_profile_case("stack-close-scope")

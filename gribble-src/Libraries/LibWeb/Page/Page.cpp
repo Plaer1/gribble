@@ -86,7 +86,9 @@
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/Translation/DocumentTranslator.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
+#include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
@@ -176,13 +178,17 @@ Optional<bool> detect_native_dark_theme(DOM::Document& document, JsonArray const
     auto root_style = root->computed_style();
     if (!root_style)
         return {};
-    auto root_background = root_style->background_color();
+    auto background_for = [](DOM::Element const& element, CSS::ComputedValues const& style) {
+        auto const* background = element.style_group<CSS::ComputedValues::BackgroundValues>();
+        return background ? background->background_color_value(style.color()) : Gfx::Color::Transparent;
+    };
+    auto root_background = background_for(*root, *root_style);
     auto body = document.body();
     Gfx::Color body_background { Gfx::Color::Transparent };
     if (body) {
         auto body_style = body->computed_style();
         if (body_style)
-            body_background = body_style->background_color();
+            body_background = background_for(*body, *body_style);
     }
     auto text_color = root_style->color();
     auto srgb_lightness = [](Gfx::Color color) {
@@ -747,14 +753,11 @@ void Page::process_screenshot_requests()
                 client.page_did_take_screenshot({});
                 continue;
             }
-            // Node bounds are in document coordinates. Shift the screenshot's viewport transform to the node's
-            // border-box origin so the allocated image is exactly the selected box, even when the page is scrolled.
             auto rect = ScreenshotCaptureLimits::checked_capture_rect(Painting::border_box_rect_of_fragments(*layout_node), client.device_pixels_per_css_pixel());
             if (!rect.has_value()) {
                 client.page_did_take_screenshot({});
                 continue;
             }
-            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
             auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect->size());
             if (bitmap_or_error.is_error()) {
                 client.page_did_take_screenshot({});
@@ -768,7 +771,7 @@ void Page::process_screenshot_requests()
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
+            }, rect->location(), true);
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
             navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
@@ -787,16 +790,13 @@ void Page::process_screenshot_requests()
             }
             auto bitmap = bitmap_or_error.release_value();
             HTML::PaintConfig paint_config { .paint_overlay = true, .canvas_fill_rect = rect.value() };
-            // Scroll snapshots store the inverse of the CSS scroll offset as the compositor translation. Translate
-            // the document's scrollable-overflow origin to (0, 0) for this screenshot without changing live scroll.
-            auto viewport_device_offset = Gfx::FloatPoint { -static_cast<float>(rect->x()), -static_cast<float>(rect->y()) };
             navigable->render_screenshot(bitmap, paint_config, [bitmap, &client](auto result) {
                 if (result == Compositor::ScreenshotResult::Failed) {
                     client.page_did_take_screenshot({});
                     return;
                 }
                 client.page_did_take_screenshot(bitmap->to_shareable_bitmap());
-            }, Optional<Gfx::FloatPoint> { viewport_device_offset });
+            }, rect->location(), true);
         }
     }
 }
@@ -1499,7 +1499,7 @@ bool Page::update_website_background(DOM::Document& document, Gfx::Color fallbac
     if (!m_website_background_preferences.has_value() || m_system_visibility_state != HTML::VisibilityState::Visible
         || !document.is_fully_active() || !document.is_html_document()
         || !document.document_element() || document.readiness() != HTML::DocumentReadyState::Complete
-        || document.is_pdf_viewer_document() || !document.url().scheme().is_one_of("http"sv, "https"sv)) {
+        || document.is_pdf_viewer() || !document.url().scheme().is_one_of("http"sv, "https"sv)) {
         clear_website_background();
         return false;
     }
@@ -1580,11 +1580,11 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         // The wallpaper is not Force Dark. Still put the shared emoji scene under top-level sites
         // when the appearance setting is on, so regular websites match about: pages.
         if (is_top_level && has_window_emoji_backdrop() && document->is_html_document()
-            && (document->is_pdf_viewer_document()
+            && (document->is_pdf_viewer()
                 || document->url().scheme().is_one_of("http"sv, "https"sv, "about"sv, "file"sv))) {
             set_document_uses_window_backdrop(*document, true);
             // PDF.js paints a solid chrome around the page; let the wallpaper show in that padding.
-            Utf16String css = document->is_pdf_viewer_document()
+            Utf16String css = document->is_pdf_viewer()
                 ? u"@media screen { html, body, #outerContainer, #viewerContainer, #viewer, .pdfViewer { background: transparent !important; } }\n"_utf16
                 : u"@media screen { :root, :root > body { background: transparent !important; } }\n"_utf16;
             if (document->native_appearance_user_style_sheet_text() != css) {
@@ -1620,7 +1620,7 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
     request.set("dataId"sv, m_native_appearance_data_id);
     request.set("url"sv, document->url().serialize());
     request.set("isTopFrame"sv, navigable.is_top_level_traversable());
-    request.set("isPDF"sv, document->is_pdf_viewer_document());
+    request.set("isPDF"sv, document->is_pdf_viewer());
     if (auto detected = document->native_appearance_detected_dark_theme(); detected.has_value())
         request.set("detectedDarkTheme"sv, *detected);
     JsonValue evaluation_request { move(request) };
@@ -1790,7 +1790,7 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
     // PDF page canvases bypass the native dynamic color resolver. This marker is set only for
     // Ladybird's bundled PDF viewer, so ordinary website canvases are not filtered by this rule.
     // CSS/SVG filter engines already transform the viewer canvas with their document-wide filter.
-    if (document->is_pdf_viewer_document() && mode == 1 && (dynamic_engine || engine == "staticTheme"sv))
+    if (document->is_pdf_viewer() && mode == 1 && (dynamic_engine || engine == "staticTheme"sv))
         stylesheet_builder.append("canvas { filter: invert(100%) hue-rotate(180deg) contrast(90%) !important; }\n"sv);
 
     if (dynamic_engine) {
@@ -1892,11 +1892,11 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         // Wallpaper enabled in Appearance is enough; Force Dark's useBrowserBackground is optional.
         bool wants_background = theme->get_bool("useBrowserBackground"sv).value_or(false) || has_window_emoji_backdrop();
         use_window_backdrop = has_window_emoji_backdrop() && document->is_html_document()
-            && (document->is_pdf_viewer_document()
+            && (document->is_pdf_viewer()
                 || document->url().scheme().is_one_of("http"sv, "https"sv, "about"sv, "file"sv));
         if (use_window_backdrop || !wants_background)
             clear_website_background();
-        if (use_window_backdrop && document->is_pdf_viewer_document())
+        if (use_window_backdrop && document->is_pdf_viewer())
             stylesheet_builder.append("\n@media screen { html, body, #outerContainer, #viewerContainer, #viewer, .pdfViewer { background: transparent !important; } }\n"sv);
         else if (use_window_backdrop)
             stylesheet_builder.append("\n@media screen { :root, :root > body { background: transparent !important; } }\n"sv);

@@ -3146,6 +3146,182 @@ void TabBar::update_loading_ring_animation()
     update();
 }
 
+void TabBar::schedule_tab_preview(int index)
+{
+    if (!m_tab_preview_timer || !m_tab_preview_popup)
+        return;
+
+    if (!m_preview_enabled) {
+        hide_tab_preview();
+        return;
+    }
+
+    if (!m_tab_widget || index < 0 || index == currentIndex() || index >= count() || m_pressed_tab) {
+        hide_tab_preview();
+        return;
+    }
+
+    if (m_tab_preview_index == index && m_tab_preview_popup->isVisible())
+        return;
+
+    hide_tab_preview();
+    m_tab_preview_index = index;
+    hide_tooltip();
+    m_tab_preview_timer->start();
+}
+
+void TabBar::show_tab_preview()
+{
+    if (!m_preview_enabled || !m_tab_widget || !m_tab_preview_popup)
+        return;
+
+    auto index = m_tab_preview_index;
+    if (index < 0 || index != m_hovered_tab_index || index == currentIndex() || index >= count()) {
+        hide_tab_preview();
+        return;
+    }
+
+    auto* tab = m_tab_widget->tab(index);
+    if (!tab) {
+        hide_tab_preview();
+        return;
+    }
+
+    // A tab that hasn't loaded has no page to show, so its preview is its title and URL.
+    if (!tab->is_loaded()) {
+        m_tab_preview_popup->set_preview(palette(), tab->title(), qstring_from_ak_string(tab->url().serialize()), {});
+        m_tab_preview_popup->move(tab_preview_position_for(index, m_tab_preview_popup->sizeHint()));
+        m_tab_preview_popup->show();
+        m_tab_preview_popup->raise();
+        m_tab_preview_pointer_timer->start();
+        return;
+    }
+
+    if (!m_preview_thumbnails_enabled) {
+        m_tab_preview_popup->set_preview(palette(), tab->title(), qstring_from_ak_string(tab->url().serialize()), {});
+        m_tab_preview_popup->move(tab_preview_position_for(index, m_tab_preview_popup->sizeHint()));
+        m_tab_preview_popup->show();
+        m_tab_preview_popup->raise();
+        m_tab_preview_pointer_timer->start();
+        return;
+    }
+
+    if (m_previewed_tab != tab) {
+        stop_following_previewed_tab_frames();
+        m_previewed_tab = tab;
+        m_tab_preview_paint_connection = connect(&tab->view(), &WebContentView::ready_to_paint, this, &TabBar::show_tab_preview);
+        m_tab_preview_change_connection = connect(&tab->view(), &WebContentView::tab_preview_changed, this, &TabBar::show_tab_preview);
+        tab->view().add_frame_notification_interest();
+        // NB: Background tabs may never have painted. Allow rendering while their preview is requested,
+        //     without selecting the tab or showing its widget.
+        tab->view().set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+    }
+
+    auto thumbnail = tab->view().tab_preview_pixmap({ TAB_PREVIEW_THUMBNAIL_WIDTH, TAB_PREVIEW_THUMBNAIL_HEIGHT });
+    if (!thumbnail.has_value())
+        return;
+
+    m_tab_preview_popup->set_preview(palette(), tab->title(), qstring_from_ak_string(tab->view().url().serialize()), *thumbnail);
+    m_tab_preview_popup->move(tab_preview_position_for(index, m_tab_preview_popup->sizeHint()));
+    m_tab_preview_popup->show();
+    m_tab_preview_popup->raise();
+    m_tab_preview_pointer_timer->start();
+}
+
+void TabBar::stop_following_previewed_tab_frames()
+{
+    disconnect(m_tab_preview_paint_connection);
+    disconnect(m_tab_preview_change_connection);
+    if (m_previewed_tab && m_previewed_tab->is_loaded())
+        m_previewed_tab->view().remove_frame_notification_interest();
+}
+
+void TabBar::hide_tab_preview()
+{
+    stop_following_previewed_tab_frames();
+    if (m_previewed_tab) {
+        if (m_previewed_tab->is_loaded())
+            m_previewed_tab->view().set_system_visibility_state(m_previewed_tab->view().isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
+        m_previewed_tab = nullptr;
+    }
+
+    if (m_tab_preview_timer)
+        m_tab_preview_timer->stop();
+    if (m_tab_preview_pointer_timer)
+        m_tab_preview_pointer_timer->stop();
+
+    m_tab_preview_index = -1;
+
+    if (m_tab_preview_popup)
+        m_tab_preview_popup->hide();
+}
+
+void TabBar::set_preview_enabled(bool enabled)
+{
+    m_preview_enabled = enabled;
+    if (!enabled)
+        hide_tab_preview();
+}
+
+void TabBar::set_preview_thumbnails_enabled(bool enabled)
+{
+    if (m_preview_thumbnails_enabled == enabled)
+        return;
+    m_preview_thumbnails_enabled = enabled;
+    // Closing restores the background page's prior visibility. A later hover may request a fresh
+    // single-tab thumbnail under the new setting.
+    hide_tab_preview();
+}
+
+QPoint TabBar::tab_preview_position_for(int index, QSize const& popup_size) const
+{
+    auto tab_rect = visual_tab_rect(index);
+    auto screen = QGuiApplication::screenAt(mapToGlobal(tab_rect.center()));
+    if (!screen)
+        screen = window()->screen();
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    auto available_geometry = screen ? screen->availableGeometry() : QRect {};
+
+    QPoint position;
+    if (tab_layout() == TabLayout::Horizontal) {
+        position = mapToGlobal(QPoint {
+            tab_rect.center().x() - popup_size.width() / 2,
+            tab_rect.bottom() + TAB_PREVIEW_CARD_GAP - TAB_PREVIEW_SHADOW_MARGINS.top(),
+        });
+
+        if (position.y() + popup_size.height() > available_geometry.bottom())
+            position.setY(mapToGlobal(QPoint { 0, tab_rect.top() }).y() - popup_size.height() - TAB_PREVIEW_CARD_GAP + TAB_PREVIEW_SHADOW_MARGINS.bottom());
+    } else {
+        auto place_popup_to_right = !vertical_tabs_are_on_right();
+        // The popup sits beside the tab bar rather than the tab, so it never covers the other pinned tiles in a row.
+        auto bar_rect = rect();
+        position = mapToGlobal(QPoint {
+            place_popup_to_right
+                ? bar_rect.right() + TAB_PREVIEW_CARD_GAP - TAB_PREVIEW_SHADOW_MARGINS.left()
+                : bar_rect.left() - popup_size.width() - TAB_PREVIEW_CARD_GAP + TAB_PREVIEW_SHADOW_MARGINS.right(),
+            tab_rect.center().y() - popup_size.height() / 2,
+        });
+
+        if (place_popup_to_right && position.x() + popup_size.width() > available_geometry.right())
+            position.setX(mapToGlobal(QPoint { bar_rect.left(), 0 }).x() - popup_size.width() - TAB_PREVIEW_CARD_GAP + TAB_PREVIEW_SHADOW_MARGINS.right());
+        else if (!place_popup_to_right && position.x() < available_geometry.left())
+            position.setX(mapToGlobal(QPoint { bar_rect.right(), 0 }).x() + TAB_PREVIEW_CARD_GAP - TAB_PREVIEW_SHADOW_MARGINS.left());
+    }
+
+    auto minimum_x = available_geometry.left() + TAB_PREVIEW_CARD_GAP - TAB_PREVIEW_SHADOW_MARGINS.left();
+    auto maximum_x = available_geometry.right() - popup_size.width() - TAB_PREVIEW_CARD_GAP + TAB_PREVIEW_SHADOW_MARGINS.right();
+    if (minimum_x <= maximum_x)
+        position.setX(clamp(position.x(), minimum_x, maximum_x));
+
+    auto minimum_y = available_geometry.top() + TAB_PREVIEW_CARD_GAP - TAB_PREVIEW_SHADOW_MARGINS.top();
+    auto maximum_y = available_geometry.bottom() - popup_size.height() - TAB_PREVIEW_CARD_GAP + TAB_PREVIEW_SHADOW_MARGINS.bottom();
+    if (minimum_y <= maximum_y)
+        position.setY(clamp(position.y(), minimum_y, maximum_y));
+
+    return position;
+}
+
 void TabBar::set_load_progress_mode(WebView::TabLoadProgressMode mode)
 {
     if (m_load_progress_mode == mode)

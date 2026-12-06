@@ -14,6 +14,8 @@ ladybird_test_suite(LibWeb)
 
 set(TEST_SOURCES
     TestBlobBytes.cpp
+    TestContentBlockerSelectorCandidate.cpp
+    TestDynamicContentBlockingIntegration.cpp
     TestCSSDecodeBytes.cpp
     TestCSSIDSpeed.cpp
     TestCSSPropertyList.cpp
@@ -68,7 +70,7 @@ target_sources(TestLibWeb PRIVATE
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
 )
-target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCore LibCrypto LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
+target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCore LibCrypto LibFetch LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
 
 # This test needs a process of its own: its agents must not share one with the persistent main-thread VM of the suite.
 ladybird_test(TestAgentThreads.cpp LibWeb LIBS LibCore LibGC LibGfx LibIPC LibJS LibThreading LibURL LibWeb LibWebCommon)

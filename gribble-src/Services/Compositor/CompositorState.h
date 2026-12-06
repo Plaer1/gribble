@@ -18,6 +18,7 @@
 #include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/ContextRasterTargets.h>
+#include <Compositor/DisplayListPlayerSVG.h>
 #include <Compositor/Direct3DCompletionFence.h>
 #include <Compositor/DisplayListPlayerSkia.h>
 #include <Compositor/Forward.h>
@@ -91,7 +92,8 @@ public:
     IPC::RawMessage::OutcomeInRust handle_message_from_render_clock(WebContentClientId, IPC::RawMessage&);
     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
     // Paints once the video sinks that the screenshot draws have frames following their clocks, and tells the client.
-    void request_screenshot(ConnectionFromWebContent&, Web::CompositorContextId, Compositing::ScreenshotRequestId, Gfx::ShareableBitmap, Gfx::IntPoint origin);
+    void request_svg_screenshot(PresentationId, Web::CompositorContextId, u64 request_id, Gfx::IntRect, double device_pixel_ratio, bool full_page);
+    void request_screenshot(ConnectionFromWebContent&, Web::CompositorContextId, Compositing::ScreenshotRequestId, Gfx::ShareableBitmap, Gfx::IntPoint origin, bool document_coordinates);
     // Has each process that owns a descendant of the context in another process paint it, along with whatever lies below
     // it, and tells the requester once every one of them has handed over its frames, or gone away.
     void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId, u64 request_id);
@@ -142,6 +144,8 @@ private:
     static RustFFI::GpuBackend gpu_backend(RefPtr<Gfx::SkiaBackendContext> const&);
     Compositing::RustFFI::FfiRasterPainter begin_painting(Web::CompositorContextId, Gfx::PaintingSurface&, RustFFI::PaintingResources, bool allows_lcd_text, float gain_map_headroom);
     void end_painting();
+    Compositing::RustFFI::FfiRasterPainter begin_svg_painting(Web::CompositorContextId);
+    void end_svg_painting();
     bool create_store(Web::CompositorContextId, RustFFI::StoreKind, Gfx::IntSize, RustFFI::FfiNewStore&);
     void publish_stores(PresentationId, Web::CompositorContextId, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images);
     void retire_published_stores(PresentationId, Web::CompositorContextId, ReadonlySpan<i32> bitmap_ids);
@@ -263,8 +267,7 @@ private:
         Compositing::ScreenshotRequestId request_id;
         Gfx::ShareableBitmap target_bitmap;
         Gfx::IntPoint origin;
-        Vector<ScreenshotSink> sinks;
-        RefPtr<Core::Timer> deadline;
+        bool document_coordinates;
     };
     struct PresentationSVGTarget {
         PresentationId presentation_id;

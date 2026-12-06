@@ -1415,19 +1415,10 @@ WebIDL::ExceptionOr<GC::Ref<ScriptWorld>> ScriptWorld::create(DOM::Document& doc
 
     auto wrapper_world = GC::Heap::the().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension);
     wrapper_world->enable_mutation_observer_tracking();
-    auto execution_context = Bindings::create_a_new_javascript_realm(
-        Bindings::main_thread_vm(),
-        HTML::CrossOriginIsolationMode::None,
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            return Bindings::create_global_object_wrapper(realm, GC::Ref { *window });
-        },
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            return browsing_context->window_proxy_for(*wrapper_world, realm)->object();
-        });
+    auto execution_context = Bindings::create_a_new_javascript_realm(HTML::CrossOriginIsolationMode::None, *window, browsing_context, wrapper_world);
 
     auto& realm = *execution_context->realm();
-    auto intrinsics = realm.create<Bindings::Intrinsics>(realm);
-    realm.set_host_defined(realm.heap().allocate<Bindings::HostDefined>(intrinsics, *wrapper_world, window->principal_realm()));
+    realm.set_host_defined(realm.heap().allocate<Bindings::HostDefined>(*wrapper_world, window->principal_realm()));
     Bindings::cache_global_object_wrapper(realm);
 
     auto initialization = Bindings::initialize_window_web_interfaces(*window, realm);
@@ -1454,7 +1445,7 @@ ErrorOr<JS::Completion> ScriptWorld::run(Utf16View source)
     auto script_result = HTML::ClassicScript::create_in_isolated_world(move(filename), source, m_document->relevant_settings_object(), *m_realm, m_document->base_url());
     if (script_result.is_error())
         return Error::from_string_literal("Could not create a script in the isolated world");
-    return script_result.release_value()->run(HTML::ClassicScript::RethrowErrors::Yes);
+    return script_result.release_value()->run_and_rethrow_errors();
 }
 
 ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, StringView gm_payload, ReadonlySpan<WireDocumentScriptStoredValue> stored_values)
@@ -1561,8 +1552,8 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
 
             if (final_mime->is_html()) {
                 if (!document_encoding.has_value()) {
-                    if (auto sniffed_encoding = HTML::run_prescan_byte_stream_algorithm(*document, response_bytes.value()); sniffed_encoding.has_value())
-                        document_encoding = Utf16String::from_utf8(MUST(String::from_byte_string(sniffed_encoding.value())));
+                    if (auto sniffed_encoding = HTML::run_prescan_byte_stream_algorithm(response_bytes.value()); sniffed_encoding.has_value())
+                        document_encoding = Utf16String::from_utf8(*sniffed_encoding);
                 }
                 if (!document_encoding.has_value())
                     document_encoding = "UTF-8"_utf16;
@@ -1588,14 +1579,13 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
             document->set_origin(world->m_document->origin());
             document->set_content_type(Utf16FlyString::from_utf8(final_mime->serialized()));
             document->set_encoding(move(document_encoding));
-            return Bindings::wrap(world->m_wrapper_world, *world->m_realm, GC::Ref { *document });
+            return &Bindings::wrap(*world->m_realm, *document);
         }
         if (operation == "trackOwnedNode"sv || operation == "trackOwnedObserver"sv || operation == "untrackOwnedObserver"sv) {
             auto object_value = vm.argument(2);
             auto* object = object_value.is_object() ? &object_value.as_object() : nullptr;
-            auto* wrappable = object ? Bindings::wrappable_impl_from(object) : nullptr;
             if (operation == "trackOwnedNode"sv) {
-                auto* node = as_if<DOM::Node>(wrappable);
+                auto* node = object ? Bindings::impl_from<DOM::Node>(object) : nullptr;
                 if (!node || node->owner_document().ptr() != world->m_document.ptr() || !world->m_document->is_fully_active())
                     return vm.throw_completion<JS::TypeError>("Cannot track a node outside the active userscript document"_utf16);
                 if (world->m_gm_api_revoked)
@@ -1605,7 +1595,7 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
                 world->m_gm_owned_nodes.append(*node);
                 return JS::js_undefined();
             }
-            auto* observer = as_if<DOM::MutationObserver>(wrappable);
+            auto* observer = Bindings::impl_from<DOM::MutationObserver>(object);
             if (!observer)
                 return vm.throw_completion<JS::TypeError>("Cannot track an invalid mutation observer"_utf16);
             if (world->m_gm_api_revoked && operation != "untrackOwnedObserver"sv)
@@ -1682,7 +1672,7 @@ void ScriptWorld::deliver_gm_message(StringView payload)
         return;
     auto& vm = m_realm->vm();
     JS::Value argument = JS::PrimitiveString::create(vm, Utf16String::from_utf8(payload));
-    (void)WebIDL::invoke_callback(*m_gm_dispatcher, {}, WebIDL::ExceptionBehavior::Report, { &argument, 1 });
+    WebIDL::web_webidl_invoke_callback_and_report(*m_gm_dispatcher, JS::Value {}, &argument, 1);
 }
 
 void ScriptWorld::clear_gm_owned_dom_state()

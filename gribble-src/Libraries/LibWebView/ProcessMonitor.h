@@ -9,6 +9,8 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/WeakPtr.h>
+#include <AK/Weakable.h>
 #include <LibCore/Forward.h>
 
 namespace WebView {
@@ -26,6 +28,7 @@ public:
     ~ProcessMonitor();
 
     void add_process(Core::Process const&);
+    bool add_auxiliary_process(Core::Process const&);
 
 private:
     enum class MonitoredProcessKind : u8 {
@@ -33,6 +36,7 @@ private:
         Auxiliary,
     };
 
+    bool watch_process(Core::Process const&, MonitoredProcessKind);
     void schedule_deferred_drain();
     void drain_waitable_statuses();
 

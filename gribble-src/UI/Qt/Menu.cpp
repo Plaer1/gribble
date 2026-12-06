@@ -5,7 +5,6 @@
  */
 
 #include <LibURL/Parser.h>
-#include <AK/ScopeGuard.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
 #include <UI/Qt/ChromeStyle.h>
@@ -58,6 +57,147 @@ QAction* add_menu_action(QMenu& menu, StringView text, Function<void()> callback
     return action;
 }
 
+static char const* radial_icon_resource(ActionID id)
+{
+    switch (id) {
+    case ActionID::NavigateBack: return "page-back";
+    case ActionID::NavigateForward: return "page-forward";
+    case ActionID::Reload: return "page-refresh";
+    case ActionID::ReloadBypassingCache: return "page-reload-bypass-cache";
+    case ActionID::ViewDownloads: return "open-downloads";
+    case ActionID::ViewHistory: return "open-history";
+    case ActionID::ClearBrowsingData: return "open-clear-browsing-data";
+    case ActionID::Undo: return "edit-undo";
+    case ActionID::Redo: return "edit-redo";
+    case ActionID::CopySelection: return "edit-copy";
+    case ActionID::CopyAllLinksFromSelection:
+    case ActionID::CopyAllMediaURLsFromSelection: return "edit-copy";
+    case ActionID::OpenAllLinksFromSelection: return "page-open-in-new-tab";
+    case ActionID::DownloadAllFilesFromSelection:
+    case ActionID::DownloadAllMediaFromSelection: return "open-downloads";
+    case ActionID::CutSelection: return "edit-cut";
+    case ActionID::Paste: return "edit-paste";
+    case ActionID::PasteAndMatchStyle: return "edit-paste-plain-text";
+    case ActionID::SelectAll: return "edit-select-all";
+    case ActionID::LookUpSelectedText:
+    case ActionID::SearchSelectedText: return "page-find";
+    case ActionID::SearchImage: return "image-search";
+    case ActionID::CopyLinkToHighlight: return "page-copy-link-to-highlight";
+    case ActionID::SpellingGuess: return "spelling-correct";
+    case ActionID::NoSpellingGuesses: return "spelling-disabled";
+    case ActionID::IgnoreSpelling: return "spelling-ignore";
+    case ActionID::LearnSpelling: return "spelling-learn";
+    case ActionID::TakeScreenshot: return "page-take-screenshot";
+    case ActionID::ReportWebsiteIssue: return "page-report-issue";
+    case ActionID::ToggleVerticalTabsExpanded: return "toggle-sidebar";
+    case ActionID::ToggleMenuBar: return "toggle-menu-bar";
+    case ActionID::ManageBookmarks:
+    case ActionID::BookmarkItem: return "open-bookmarks";
+    case ActionID::ToggleBookmark:
+    case ActionID::ToggleBookmarkViaToolbar: return "page-toggle-bookmark";
+    case ActionID::ToggleBookmarksBar: return "toggle-bookmarks-bar";
+    case ActionID::ShowBookmarksBar: return "show-bookmarks-bar";
+    case ActionID::OpenAllBookmarksInTabs: return "add-bookmark-all-tabs";
+    case ActionID::OpenBookmarkFolderAsStackForeground: return "stack-open-foreground-tab";
+    case ActionID::OpenBookmarkFolderAsStackBackground: return "stack-open-background-tab";
+    case ActionID::AddBookmark: return "add-bookmark";
+    case ActionID::AddBookmarkAllTabs: return "add-bookmark-all-tabs";
+    case ActionID::AddBookmarkFolder: return "add-bookmark-folder";
+    case ActionID::EmptyBookmarkFolder: return "";
+    case ActionID::DeleteBookmark: return "bookmark-delete";
+    case ActionID::DeleteBookmarkFolder: return "bookmark-delete-folder";
+    case ActionID::EditBookmark: return "bookmark-edit";
+    case ActionID::EditBookmarkFolder: return "bookmark-edit-folder";
+    case ActionID::OpenAboutPage: return "open-about";
+    case ActionID::OpenTaskManager: return "open-task-manager";
+    case ActionID::OpenSettingsPage: return "open-settings";
+    case ActionID::ToggleDevTools: return "toggle-devtools";
+    case ActionID::ViewSource: return "page-view-source";
+    case ActionID::ShowOriginal: return "page-show-original";
+    case ActionID::InspectElement: return "page-zap-element";
+    case ActionID::InspectPage: return "toggle-devtools";
+    case ActionID::OpenDevToolsInspector: return "page-zap-element";
+    case ActionID::OpenInNewTab: return "new-tab-link";
+    case ActionID::OpenInNewWindow: return "open-hovered-link-in-new-window";
+    case ActionID::OpenInNewPrivateWindow: return "open-hovered-link-in-private-window";
+    case ActionID::DownloadLinkedFile: return "download-hovered-link";
+    case ActionID::DownloadLinkedFileAs: return "save-hovered-link-as";
+    case ActionID::QueueLinkedFileInDownloadCenter: return "download-hovered-link";
+    case ActionID::CopyURL: return "copy-hovered-link-url";
+    case ActionID::CopyPageURL: return "page-copy-url";
+    case ActionID::OpenImage: return "image-open";
+    case ActionID::SaveImage: return "image-save";
+    case ActionID::CopyImage: return "image-copy";
+    case ActionID::OpenAudio: return "media-open-audio";
+    case ActionID::OpenVideo: return "media-open-video";
+    case ActionID::PlayMedia: return "media-play";
+    case ActionID::PauseMedia: return "media-pause";
+    case ActionID::MuteMedia: return "media-mute";
+    case ActionID::UnmuteMedia: return "media-unmute";
+    case ActionID::ShowControls: return "media-show-controls";
+    case ActionID::HideControls: return "media-hide-controls";
+    case ActionID::ToggleMediaLoopState: return "media-loop";
+    case ActionID::EnterFullscreen: return "media-enter-fullscreen";
+    case ActionID::ExitFullscreen: return "media-exit-fullscreen";
+    case ActionID::EnterPictureInPicture: return "media-enter-picture-in-picture";
+    case ActionID::ExitPictureInPicture: return "media-exit-picture-in-picture";
+    case ActionID::TranslatePage:
+    case ActionID::TranslateTo: return "page-translate";
+    case ActionID::DownloadTranslationLanguages: return "language-download";
+    case ActionID::PreferHigherQualityTranslation: return "translate-quality";
+    case ActionID::EditPreferredLanguages: return "open-language-settings";
+    case ActionID::ZoomIn: return "page-zoom-in";
+    case ActionID::ZoomOut: return "page-zoom-out";
+    case ActionID::ResetZoom:
+    case ActionID::ResetZoomViaToolbar: return "page-zoom-reset";
+    case ActionID::PreferredColorScheme: return "open-color-scheme-chooser";
+    case ActionID::ForceDark: return "page-toggle-force-dark";
+    case ActionID::PreferredContrast: return "open-contrast-chooser";
+    case ActionID::PreferredMotion: return "open-motion-chooser";
+    case ActionID::DumpSessionHistoryTree: return "debug-dump-session-history";
+    case ActionID::DumpDOMTree: return "debug-dump-dom";
+    case ActionID::DumpLayoutTree: return "debug-dump-layout";
+    case ActionID::DumpStackingContextTree: return "debug-dump-stacking-context";
+    case ActionID::DumpSiteIsolationProcessTree: return "debug-dump-site-isolation";
+    case ActionID::DumpDisplayList: return "debug-dump-display-list";
+    case ActionID::DumpStyleSheets: return "debug-dump-stylesheets";
+    case ActionID::DumpStyles: return "debug-dump-styles";
+    case ActionID::DumpCSSErrors: return "debug-dump-css-errors";
+    case ActionID::DumpCookies: return "debug-dump-cookies";
+    case ActionID::DumpLocalStorage: return "debug-dump-local-storage";
+    case ActionID::DumpSessionStorage: return "debug-dump-session-storage";
+    case ActionID::DumpGCGraph: return "debug-dump-gc-graph";
+    case ActionID::ReportLeakedDocuments: return "debug-report-leaked-documents";
+    case ActionID::ShowLineBoxBorders: return "toggle-line-box-borders";
+    case ActionID::ShowCaretHitTestDebugOverlay: return "toggle-caret-hit-test-overlay";
+    case ActionID::ShowTabPerformanceMonitor: return "toggle-tab-performance-monitor";
+    case ActionID::CollectGarbage: return "debug-collect-garbage";
+    case ActionID::CrashCurrentPage: return "browser-action";
+    case ActionID::CrashCompositorProcess: return "browser-action";
+    case ActionID::ShowCompositorLayers: return "browser-action";
+    case ActionID::SpoofUserAgent: return "open-user-agent-chooser";
+    case ActionID::NavigatorCompatibilityMode: return "open-navigator-mode-chooser";
+    case ActionID::EnableScripting: return "toggle-scripting";
+    case ActionID::BlockPopUps: return "toggle-popup-blocking";
+    case ActionID::BlockElement: return "page-block-element";
+    case ActionID::TemporarilyHideElement: return "page-zap-element";
+    }
+    return "";
+}
+
+void set_radial_action_id(QAction& action, ActionID id)
+{
+    action.setProperty(RADIAL_ACTION_ID_PROPERTY, static_cast<int>(id));
+    action.setProperty(RADIAL_ICON_RESOURCE_PROPERTY, QString::fromLatin1(radial_icon_resource(id)));
+}
+
+QAction* add_menu_action(QMenu& menu, StringView text, ActionID id, Function<void()> callback)
+{
+    auto* action = add_menu_action(menu, text, move(callback));
+    set_radial_action_id(*action, id);
+    return action;
+}
+
 QAction* add_checkable_menu_action(QMenu& menu, StringView text, Function<void(bool)> callback, QActionGroup* group)
 {
     auto* action = add_menu_action(menu, text);
@@ -74,84 +214,6 @@ void set_shortcut_hint(QAction& action, QAction const& shortcut_owner)
 {
     action.setShortcuts(shortcut_owner.shortcuts());
     action.setShortcutContext(Qt::WidgetShortcut);
-}
-
-static constexpr auto LAZY_BOOKMARK_MENU_POPULATED_PROPERTY = "LadybirdLazyBookmarkMenuPopulated";
-
-static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, Menu& source_menu);
-
-static void clear_lazy_bookmark_menu_contents(QMenu& menu)
-{
-    for (auto* action : menu.actions()) {
-        if (auto* submenu = action->menu()) {
-            submenu->close();
-            submenu->deleteLater();
-        }
-    }
-    menu.clear();
-}
-
-static void populate_lazy_bookmark_menu(QMenu& qmenu, QWidget& action_parent, Menu& source_menu)
-{
-    for (auto& item : source_menu.items()) {
-        item.visit(
-            [&](NonnullRefPtr<Action>& action) {
-                // Capture the actual originating widget before transferring QAction ownership to the submenu.
-                auto* native_action = new QAction(&action_parent);
-                initialize_native_control(*action, *native_action, action_parent.palette(), IncludeActionIcon::No, source_menu.make_weak_ptr());
-                native_action->setParent(&qmenu);
-                qmenu.addAction(native_action);
-            },
-            [&](NonnullRefPtr<Menu> const& submenu) {
-                auto* native_submenu = create_lazy_bookmark_menu_shell(qmenu, &action_parent, submenu);
-                if (submenu->render_group_icon())
-                    native_submenu->setIcon(create_chrome_icon(ChromeIcon::Folder, action_parent.palette()));
-                qmenu.addMenu(native_submenu);
-            },
-            [&](Separator) {
-                qmenu.addSeparator();
-            });
-    }
-
-#if defined(AK_OS_MACOS)
-    enable_menu_icons(qmenu);
-#endif
-}
-
-static QMenu* create_lazy_bookmark_menu_shell(QWidget& native_parent, QPointer<QWidget> action_parent, Menu& source_menu)
-{
-    auto* qmenu = new QMenu(qstring_from_ak_string(source_menu.title()), &native_parent);
-    auto weak_source_menu = source_menu.make_weak_ptr();
-    QPointer<QMenu> menu_guard(qmenu);
-    source_menu.add_observer(MenuObserver::create(source_menu, *qmenu));
-    add_properties(*qmenu, source_menu);
-
-    QObject::connect(qmenu, &QMenu::aboutToShow, qmenu, [menu_guard, action_parent, weak_source_menu] {
-        if (!menu_guard)
-            return;
-        auto source_menu = weak_source_menu.strong_ref();
-        auto* origin = action_parent ? browser_window_for_widget(action_parent) : nullptr;
-        if (!source_menu) {
-            clear_lazy_bookmark_menu_contents(*menu_guard);
-            menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, true);
-            return;
-        }
-        if (!action_parent || !origin) {
-            clear_lazy_bookmark_menu_contents(*menu_guard);
-            menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, false);
-            return;
-        }
-        if (menu_guard->property(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY).toBool())
-            return;
-        menu_guard->setProperty(LAZY_BOOKMARK_MENU_POPULATED_PROPERTY, true);
-        populate_lazy_bookmark_menu(*menu_guard, *action_parent, *source_menu);
-    });
-    return qmenu;
-}
-
-QMenu* create_lazy_bookmark_menu(QWidget& parent, Menu& menu)
-{
-    return create_lazy_bookmark_menu_shell(parent, &parent, menu);
 }
 
 static QAction* create_session_history_traversal_menu_action(QMenu& menu, RemoteView::SessionHistoryTraversalMenuItem const& item)

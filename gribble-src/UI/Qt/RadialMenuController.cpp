@@ -16,6 +16,7 @@
 
 #include <QApplication>
 #include <QEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QPointer>
@@ -172,11 +173,12 @@ public:
         clear_pending_press();
     }
 
-    bool take_context_menu(Menu& menu, WebView::ContextMenuRequest const& request)
+    bool take_context_menu(QMenu& menu, WebView::ContextMenuRequest const& request)
     {
         if (!m_press_active) {
             if (matches_discarded_request(request)) {
                 clear_discard_late_request();
+                menu.deleteLater();
                 return true;
             }
             return false;
@@ -203,12 +205,12 @@ public:
         m_quick_context_timer.stop();
         m_context_ready = true;
         m_shortcuts_only = false;
-        m_source_menu = RefPtr<Menu>(menu);
+        if (m_native_menu)
+            m_native_menu->deleteLater();
+        m_native_menu = &menu;
         m_request = request;
         if (m_radial_widget && m_radial_widget->is_open()) {
-            auto* native_menu = create_application_menu(*m_view, *m_source_menu);
-            m_native_menu = native_menu;
-            m_radial_widget->replace_native_menu(*native_menu);
+            m_radial_widget->replace_native_menu(menu);
         } else if (m_press_released && ((m_configuration.mode == Web::Interaction::MouseInteractionMode::Combined && m_hold_elapsed)
                                            || (m_configuration.mode != Web::Interaction::MouseInteractionMode::Combined
                                                && m_configuration.radial.quick_click == Web::Interaction::RadialQuickClick::Radial))) {
@@ -324,22 +326,18 @@ private:
                 show_native_fallback();
             return;
         }
-        auto* native_menu = create_application_menu(*m_view, *m_source_menu);
-        m_native_menu = native_menu;
-        show_widget(*native_menu);
+        show_widget(*m_native_menu);
     }
 
     void open_shortcuts_only_menu()
     {
         if (!m_press_active || !m_view || !can_dispatch())
             return;
-        m_source_menu = Menu::create("Shortcuts"sv);
-        auto* native_menu = create_application_menu(*m_view, *m_source_menu);
-        m_native_menu = native_menu;
+        m_native_menu = new QMenu(QStringLiteral("Shortcuts"), m_view);
         m_request = {};
         m_request.kind = WebView::ContextMenuKind::Page;
         m_shortcuts_only = true;
-        show_widget(*native_menu);
+        show_widget(*m_native_menu);
     }
 
     void show_widget(QMenu& native_menu)
@@ -376,10 +374,6 @@ private:
         };
         m_radial_widget = new RadialMenuWidget(*m_view, native_menu, m_configuration.radial,
             m_configuration.radial.entries, m_request, can_dispatch(), move(on_native_action), move(on_shortcut), move(on_cancel));
-        QObject::connect(m_radial_widget, &QObject::destroyed, this, [this] {
-            m_radial_widget = nullptr;
-            m_native_menu = nullptr;
-        });
         m_view->cancel_mouse_press();
         m_radial_widget->open_at(m_press_global);
         m_hold_timer.stop();
@@ -387,10 +381,11 @@ private:
 
     void show_native_fallback()
     {
-        if (!m_view || !m_source_menu || !m_context_ready)
+        if (!m_view || !m_native_menu || !m_context_ready)
             return;
         auto* view = m_view.data();
-        auto source_menu = m_source_menu;
+        auto* source_menu = m_native_menu.data();
+        m_native_menu = nullptr;
         auto widget_position = m_request.widget_position;
         cancel_popup_only();
         clear_pending_press();
@@ -424,7 +419,6 @@ private:
         m_hold_elapsed = false;
         m_context_ready = false;
         m_shortcuts_only = false;
-        m_source_menu = nullptr;
         m_logical_identity.clear();
         remove_event_filter_if_idle();
     }
@@ -433,7 +427,6 @@ private:
     Function<void(QMouseEvent const&)> m_send_page_press;
     std::unique_ptr<QMouseEvent> m_pending_press;
     Web::Interaction::MouseConfiguration m_configuration;
-    RefPtr<Menu> m_source_menu;
     WebView::ContextMenuRequest m_request;
     QPointer<QMenu> m_native_menu;
     QPointer<RadialMenuWidget> m_radial_widget;
@@ -490,7 +483,7 @@ void RadialMenuController::handle_native_mouse_release(QMouseEvent const& event)
     m_impl->handle_native_mouse_release(event);
 }
 
-bool RadialMenuController::take_context_menu(Menu& menu, WebView::ContextMenuRequest const& request)
+bool RadialMenuController::take_context_menu(QMenu& menu, WebView::ContextMenuRequest const& request)
 {
     return m_impl->take_context_menu(menu, request);
 }

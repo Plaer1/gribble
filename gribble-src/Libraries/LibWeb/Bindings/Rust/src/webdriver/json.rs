@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 use ak::Span;
 use libjs_rust::api::{
     Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Object, PrimitiveString, PropertyKey, Realm,
-    Root, ShouldThrowExceptions, Trace, Utf16View, Value, Vm, call, wrappable_of,
+    Root, Trace, Utf16View, Value, Vm, call, wrappable_of,
 };
 use libweb_rust::dom::node_class::NodeClassId;
 
@@ -445,9 +445,10 @@ impl<'a> Session<'a> {
             // 4. If cloned property result is a success, set a property of result with name name and value equal to
             //    cloned property result's data.
             // 5. Otherwise, return cloned property result.
-            let _ = result
+            result
                 .value()
-                .set(vm, &name, cloned_property_result, ShouldThrowExceptions::No);
+                .create_data_property_or_throw(vm, &name, cloned_property_result)
+                .map_err(|_| session.script_returned_an_error())?;
             Ok(())
         })?;
 

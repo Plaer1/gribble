@@ -7,6 +7,7 @@
 #include <AK/Format.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
+#include <LibCore/System.h>
 #include <LibWebView/ProcessMonitor.h>
 
 namespace WebView {
@@ -54,9 +55,20 @@ ProcessMonitor::~ProcessMonitor()
 
 void ProcessMonitor::add_process(Core::Process const& process)
 {
+    (void)watch_process(process, MonitoredProcessKind::Managed);
+}
+
+bool ProcessMonitor::add_auxiliary_process(Core::Process const& process)
+{
+    return watch_process(process, MonitoredProcessKind::Auxiliary);
+}
+
+bool ProcessMonitor::watch_process(Core::Process const& process, MonitoredProcessKind kind)
+{
     auto pid = process.pid();
-    if (m_monitored_processes.set(pid, AK::HashSetExistingEntryBehavior::Keep) != AK::HashSetResult::InsertedNewEntry)
-        return;
+    if (pid <= 0 || pid == Core::System::getpid() || m_monitored_processes.contains(pid))
+        return false;
+    m_monitored_processes.set(pid, kind);
 
 #if defined(AK_OS_WINDOWS)
     auto result = Core::EventLoop::register_process(process, [this](pid_t pid, Optional<int> exit_code) {
@@ -66,26 +78,8 @@ void ProcessMonitor::add_process(Core::Process const& process)
     if (result.is_error()) {
         warnln("Could not watch process {} for its exit: {}", pid, result.error());
         m_monitored_processes.remove(pid);
-    }
-#endif
-    return true;
-}
-
-bool ProcessMonitor::add_auxiliary_process(pid_t pid)
-{
-    if (pid <= 0 || pid == Core::System::getpid() || m_monitored_processes.contains(pid))
         return false;
-    VERIFY(m_monitored_processes.set(pid, MonitoredProcessKind::Auxiliary) == AK::HashSetResult::InsertedNewEntry);
-
-#if defined(AK_OS_WINDOWS)
-    Core::EventLoop::register_process(pid, [this](pid_t exited_pid) {
-        if (m_monitored_processes.remove(exited_pid)) {
-            m_wait_ownership_lost.remove(exited_pid);
-            m_reported_wait_errors.remove(exited_pid);
-            m_reported_sequence_errors.remove(exited_pid);
-            m_on_process_exit(exited_pid, {});
-        }
-    });
+    }
 #elif defined(AK_OS_LINUX)
     schedule_deferred_drain();
 #endif

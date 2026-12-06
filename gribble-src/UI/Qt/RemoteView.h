@@ -286,6 +286,7 @@ public:
     void update_bookmark_action();
     QAction& reset_zoom_action() { return *m_reset_zoom_action; }
     QAction& copy_link_to_highlight_action() { return *m_copy_link_to_highlight_action; }
+    bool is_translated() const { return m_state.is_translated; }
     QAction& translate_action() { return *m_translate_action; }
     void populate_translation_menu(QMenu&) const;
     void update_action_icons();
@@ -361,6 +362,7 @@ private:
     bool open_view(Hub::View::InitialState);
     void retry_opening_view();
 
+    void fail_closed_identity_binding(String message);
     void update_view_actions();
     void create_translation_actions();
     void update_translation_actions();

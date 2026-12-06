@@ -5582,10 +5582,10 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     return true;
 }
 
-void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
+void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin, bool document_coordinates)
 {
     // A screenshot that a lost Compositor process didn't take is taken once more, from the relaunched one.
-    render_screenshot_once(target, paint_config, origin, [weak_this = GC::Weak { *this }, target, paint_config, origin, callback = move(callback)](auto result) mutable {
+    render_screenshot_once(target, paint_config, origin, document_coordinates, [weak_this = GC::Weak { *this }, target, paint_config, origin, document_coordinates, callback = move(callback)](auto result) mutable {
         if (!weak_this || weak_this->has_been_destroyed()) {
             callback(result == Compositor::ScreenshotResult::Taken ? result : Compositor::ScreenshotResult::Failed);
             return;
@@ -5598,19 +5598,44 @@ void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintC
             callback(result);
             return;
         }
-        weak_this->page().when_compositor_reconnects([weak_this, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
+        weak_this->page().when_compositor_reconnects([weak_this, target = move(target), paint_config, origin, document_coordinates, callback = move(callback)]() mutable {
             if (!weak_this || weak_this->has_been_destroyed()) {
                 callback(Compositor::ScreenshotResult::Failed);
                 return;
             }
-            weak_this->render_screenshot_once(move(target), paint_config, origin, [callback = move(callback)](auto result) {
+            weak_this->render_screenshot_once(move(target), paint_config, origin, document_coordinates, [callback = move(callback)](auto result) {
                 callback(result == Compositor::ScreenshotResult::CompositorLost ? Compositor::ScreenshotResult::Failed : result);
             });
         });
     });
 }
 
-void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
+void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, bool document_coordinates, Function<void(Compositor::ScreenshotResult)>&& callback)
+{
+    paint_config.records_whole_document = true;
+    prepare_and_commit_subtree_for_screenshot(paint_config, [target = move(target), origin, document_coordinates, callback = move(callback)](LocalNavigable* navigable) mutable {
+        if (!navigable) {
+            callback(Compositor::ScreenshotResult::Failed);
+            return;
+        }
+        navigable->compositor_context().request_screenshot(move(target), origin, document_coordinates, move(callback));
+    });
+}
+
+void LocalNavigable::prepare_svg_screenshot(PaintConfig paint_config, Function<void(bool)>&& callback)
+{
+    prepare_and_commit_subtree_for_screenshot(paint_config, [callback = move(callback)](LocalNavigable* navigable) mutable {
+        if (!navigable) {
+            callback(false);
+            return;
+        }
+        // Security: Only flush a data-free ordering fence to Compositor; the trusted browser presentation client
+        // captures the SVG directly from Compositor so WebContent never receives rendered cross-origin content.
+        navigable->compositor_context().flush_screenshot_frame(move(callback));
+    });
+}
+
+void LocalNavigable::prepare_and_commit_subtree_for_screenshot(PaintConfig paint_config, Function<void(LocalNavigable*)>&& on_committed)
 {
     if (!has_compositor_context()) {
         on_committed(nullptr);
@@ -5652,42 +5677,12 @@ void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, P
         return is<RemoteNavigable>(*navigable);
     });
     if (!has_remote_descendant) {
-        render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
+        commit_and_notify(this);
         return;
     }
-    compositor_context().prepare_remote_descendants_for_screenshot([weak_this = GC::Weak { *this }, target = move(target), paint_config, origin, callback = move(callback)]() mutable {
-        if (!weak_this || weak_this->has_been_destroyed() || !weak_this->has_compositor_context()) {
-            callback(Compositor::ScreenshotResult::Failed);
-            return;
-        }
-        weak_this->render_screenshot_of_painted_subtree(move(target), paint_config, origin, move(callback));
+    compositor_context().prepare_remote_descendants_for_screenshot([weak_this = GC::Weak { *this }, commit_and_notify = move(commit_and_notify)]() mutable {
+        commit_and_notify(weak_this ? weak_this.ptr().ptr() : nullptr);
     });
-}
-
-void LocalNavigable::render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback)
-{
-    // The compositor composes the display lists this process last published for the navigables of the subtree. A
-    // descendant that has not painted since it changed, such as one whose document has just loaded, would be missing
-    // from the screenshot, so paint it first as the rendering update would, after preparing the canvases.
-    // NB: The wait for the remote descendants lets tasks run, and one can change the document after the layout that
-    //     the screenshot was asked for with, so it's laid out again before it's painted.
-    if (auto document = active_document())
-        document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
-    page().prepare_canvas_contexts_for_compositing();
-    auto navigables = hosted_inclusive_descendant_navigables();
-    for (auto& navigable : navigables.in_reverse()) {
-        if (navigable.ptr() != this)
-            navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
-    }
-
-    paint_config.records_whole_document = true;
-    if (!commit_frame(paint_config)) {
-        callback(Compositor::ScreenshotResult::Failed);
-        return;
-    }
-    // The screenshot is of what the compositor composes, so every frame committed before it is presented first.
-    main_thread_event_loop().take_committed_frames_in();
-    compositor_context().request_screenshot(move(target), origin, move(callback));
 }
 
 void LocalNavigable::abort_in_flight_smooth_scrolls(Web::AsyncScrollNodeStableID stable_node_id)

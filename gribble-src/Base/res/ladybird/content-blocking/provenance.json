@@ -5,15 +5,15 @@
     {
       "file": "brave-catalog.json",
       "repository": "https://github.com/brave/adblock-resources.git",
-      "revision": "6da9b247c3368baa8b4f24cd02046e18702a6527",
+      "revision": "8e4c556900a2d847f178bd7d0c4d5f31745a603b",
       "upstream_path": "filter_lists/list_catalog.json",
-      "sha256": "d822848060307363bc3e517d690e961f8c9e393e58e5a2989ecca39aee274fd0",
+      "sha256": "2468cfb8cbca1b7e316fec8f0b8f98909e961b5b36b5a9d273908e564e1c0188",
       "license_file": "brave-adblock-resources-LICENSE.txt"
     },
     {
       "file": "ublock-assets.json",
       "repository": "https://github.com/gorhill/uBlock.git",
-      "revision": "aaefbdb76ed367da08d8aec193d6e8fa1b84485d",
+      "revision": "0052d715d79a3f11371dcb1834f6cb7ce457f9f4",
       "upstream_path": "assets/assets.json",
       "sha256": "e994253fe9987f987149bec99bf366e1e3636f166e6acf444bfe0702fc15cfcc",
       "license_file": "ublock-origin-LICENSE.txt"

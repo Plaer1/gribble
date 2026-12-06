@@ -3224,7 +3224,7 @@ mod tests {
         ]);
         let data = compile_data(files).expect("pinned complete Dark Reader corpus must parse");
         cache().lock().unwrap().push_front(data.clone());
-        assert_eq!(data.dark_sites.len(), 1315);
+        assert_eq!(data.dark_sites.len(), 1318);
         assert!(data.detector.len() > 100);
         assert!(data.dynamic.len() > 1000);
         assert!(data.inversion.len() > 100);

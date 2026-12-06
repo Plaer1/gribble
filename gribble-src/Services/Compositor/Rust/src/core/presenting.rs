@@ -1313,10 +1313,10 @@ impl CompositorCore {
         context_id: CompositorContextId,
         target: &Rc<PaintingSurface>,
         origin: IntPoint,
+        document_coordinates: bool,
         now: MonotonicTime,
-        capture_viewport_device_offset: Option<libgfx_rust::FloatPoint>,
     ) -> bool {
-        self.paint_screenshot_with_target(context_id, Some(target), now, false, capture_viewport_device_offset)
+        self.paint_screenshot_with_target(context_id, Some(target), origin, now, document_coordinates)
     }
 
     pub(super) fn paint_svg_screenshot_inner(
@@ -1325,16 +1325,16 @@ impl CompositorCore {
         now: MonotonicTime,
         full_page: bool,
     ) -> bool {
-        self.paint_screenshot_with_target(context_id, None, now, full_page, None)
+        self.paint_screenshot_with_target(context_id, None, IntPoint::default(), now, full_page)
     }
 
     fn paint_screenshot_with_target(
         &self,
         context_id: CompositorContextId,
         target: Option<&Rc<PaintingSurface>>,
+        origin: IntPoint,
         now: MonotonicTime,
-        svg_full_page: bool,
-        capture_viewport_device_offset: Option<libgfx_rust::FloatPoint>,
+        document_coordinates: bool,
     ) -> bool {
         let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
         else {
@@ -1344,24 +1344,12 @@ impl CompositorCore {
             return false;
         };
         let mut screenshot_inputs = context.borrow_mut().frame_inputs_for_screenshot(now);
-        if let Some(offset) = capture_viewport_device_offset {
-            if !offset.x.is_finite() || !offset.y.is_finite() {
-                return false;
-            }
-            let Some(viewport_scroll_node_index) = screenshot_inputs.frame_inputs.viewport_scroll_node_index else {
-                return false;
-            };
-            screenshot_inputs
-                .frame_inputs
-                .presented_scroll_state_snapshot
-                .set_device_offset_for_index(viewport_scroll_node_index, offset);
-            if screenshot_inputs
-                .frame_inputs
-                .presented_scroll_state_snapshot
-                .device_offset_for_index(viewport_scroll_node_index)
-                != offset
-            {
-                return false;
+        // A document or node capture uses a document-relative origin. Leave live scrolling and WebDriver's
+        // viewport-relative captures alone, and retain the scroll offsets of nested overflow containers.
+        if document_coordinates {
+            let frame = &mut screenshot_inputs.frame_inputs;
+            for node in frame.visual_context_tree.compositor_scroll_table().nodes.iter().filter(|node| node.is_viewport) {
+                frame.presented_scroll_state_snapshot.set_device_offset_for_index(node.scroll_node_index, Default::default());
             }
         }
         let nested_contexts = ContextsNestedIn {
@@ -1371,13 +1359,23 @@ impl CompositorCore {
             replay_into_svg_painter: target.is_none(),
         };
         let environment = self.environment(context_id, now, &nested_contexts);
-        presenting.borrow_mut().paint_screenshot(
-            &environment,
-            target,
-            origin,
-            &display_list,
-            &screenshot_inputs.frame_inputs,
-        );
+        if let Some(target) = target {
+            presenting.borrow_mut().paint_screenshot(
+                &environment,
+                target,
+                origin,
+                &display_list,
+                &screenshot_inputs.frame_inputs,
+            );
+        } else {
+            presenting.borrow_mut().paint_svg_screenshot(
+                &environment,
+                &display_list,
+                &screenshot_inputs.frame_inputs,
+                None,
+                document_coordinates,
+            );
+        }
         if screenshot_inputs.scrollbar_fades_changed {
             let viewport_rect = presenting.borrow().viewport_rect_of_current_frame();
             if let Some(viewport_rect) = viewport_rect {

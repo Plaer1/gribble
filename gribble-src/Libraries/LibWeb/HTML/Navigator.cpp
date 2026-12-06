@@ -18,6 +18,8 @@
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Geolocation/Geolocation.h>
 #include <LibWeb/HTML/Navigator.h>
+#include <LibWeb/HTML/NavigatorUAData.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -66,6 +68,8 @@ void web_html_navigator_set_battery_promise(JSObject* navigator_wrapper, WebIDL:
 bool web_html_navigator_send_beacon(DOM::RustFFI::HookException*, JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result);
 
 // Called by Bindings/Rust/src/html/navigator_mixins.rs.
+bool web_html_navigator_scalar_override(EnvironmentSettingsObject*, Identity::NavigatorScalarProperty, void* context, void (*on_value)(void*, ReadonlyBytes));
+u8 web_html_navigator_compatibility_mode(EnvironmentSettingsObject*);
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject*, void* context, void (*on_value)(void*, ReadonlyBytes));
 void web_html_default_platform(void* context, void (*on_value)(void*, ReadonlyBytes));
 void web_html_preferred_languages(void* context, void (*on_language)(void*, ReadonlyBytes));
@@ -159,7 +163,7 @@ GC::Ref<Geolocation::Geolocation> Navigator::geolocation()
 GC::Ref<NavigatorUAData> Navigator::user_agent_data()
 {
     if (!m_user_agent_data)
-        m_user_agent_data = NavigatorUAData::create(navigator_id_settings_object());
+        m_user_agent_data = NavigatorUAData::create(m_window->relevant_settings_object());
     return *m_user_agent_data;
 }
 
@@ -327,9 +331,31 @@ bool web_html_navigator_send_beacon(DOM::RustFFI::HookException* exception, JSOb
     return true;
 }
 
+bool web_html_navigator_scalar_override(EnvironmentSettingsObject* settings, Identity::NavigatorScalarProperty property, void* context, void (*on_value)(void*, ReadonlyBytes))
+{
+    auto identity = Identity::identity_for_environment(*settings);
+    if (!identity)
+        return false;
+    if (identity->identity.deletes_navigator_property(property))
+        return true;
+    if (auto value = identity->identity.navigator_override(property); value.has_value()) {
+        on_value(context, value->bytes());
+        return true;
+    }
+    return false;
+}
+
+u8 web_html_navigator_compatibility_mode(EnvironmentSettingsObject* settings)
+{
+    return to_underlying(Identity::navigator_compatibility_mode(Identity::identity_for_environment(*settings).ptr()));
+}
+
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))
 {
-    auto user_agent = Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, *settings);
+    auto identity = Identity::identity_for_environment(*settings);
+    auto user_agent = identity && identity->identity.user_agent.has_value()
+        ? *identity->identity.user_agent
+        : Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, *settings);
     on_value(context, user_agent.bytes());
 }
 

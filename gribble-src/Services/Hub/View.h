@@ -33,7 +33,6 @@ public:
         bool requires_logical_tab_identity_binding { false };
         WebView::TabRestoreDisposition tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
         String restore_failure_message;
-        Optional<NonnullOwnPtr<WebView::StorageJar>> initial_session_storage;
         bool scales_frames_to_fit { false };
     };
 

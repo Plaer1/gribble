@@ -111,7 +111,6 @@ View::View(InitialState initial_state)
     , m_requires_logical_tab_identity_binding(initial_state.requires_logical_tab_identity_binding)
     , m_tab_restore_disposition(initial_state.tab_restore_disposition)
     , m_restore_failure_message(move(initial_state.restore_failure_message))
-    , m_initial_session_storage(move(initial_state.initial_session_storage))
     , m_is_tab(initial_state.is_tab)
 {
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
@@ -131,7 +130,7 @@ View::View(InitialState initial_state)
 
 ErrorOr<void> View::initialize(Optional<WebView::CanonicalTraversable&> traversable)
 {
-    return initialize_tab(Web::HTML::VisibilityState::Hidden, traversable);
+    return initialize_tab(Web::HTML::VisibilityState::Hidden, traversable, move(m_initial_session_storage));
 }
 
 View::InitialState View::initial_state_for_related_view() const
@@ -150,7 +149,6 @@ View::InitialState View::initial_state_for_related_view() const
         .logical_tab_identity = {},
         .logical_window_id = {},
         .restore_failure_message = {},
-        .initial_session_storage = {},
     };
 }
 

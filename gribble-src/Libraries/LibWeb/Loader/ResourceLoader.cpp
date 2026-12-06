@@ -353,7 +353,7 @@ static bool should_block_request(Fetch::Engine::NetworkLoadRequest const& reques
         return true;
     }
 
-    if (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
+    if (!url.scheme().is_one_of("http"sv, "https"sv) && (!page || page->content_blocking_enabled_for_url(request.content_blocking_site_url()))) {
         auto source_url = request.source_url().value_or(url);
         if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode(), request.method().view())) {
             log_filtered_request();
@@ -466,7 +466,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 }
 
 template<typename ResourceHandler, typename ErrorHandler>
-void ResourceLoader::handle_about_load_request(Fetch::Engine::NetworkLoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error)
+void ResourceLoader::handle_about_load_request(Fetch::Engine::NetworkLoadRequest const& request, GC::Ptr<Page> requesting_page, ResourceHandler on_resource, ErrorHandler on_error)
 {
     auto const& url = request.url().value();
 
@@ -475,7 +475,12 @@ void ResourceLoader::handle_about_load_request(Fetch::Engine::NetworkLoadRequest
     // FIXME: Implement timing info for about requests.
     Requests::RequestTimingInfo timing_info {};
 
-    auto page = load_about_page(url);
+    auto* presentation = requesting_page && request.destination() == Fetch::Infrastructure::Request::Destination::Document
+        ? requesting_page->client().browser_ui_presentation()
+        : nullptr;
+    auto page = presentation
+        ? load_about_page(url, presentation->font_family, presentation->font_size)
+        : load_about_page(url);
     if (page.is_error()) {
         on_error(page.release_error());
         return;
@@ -516,7 +521,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
     if (url.scheme() == "about"sv) {
         auto callbacks = make_ref_counted<LocalLoadCallbacks>(move(on_headers_received), move(on_data_received), move(on_complete));
         handle_about_load_request(
-            request,
+            request, page,
             [callbacks, request](ReadonlyBytes data, Requests::RequestTimingInfo const& timing_info, HTTP::HeaderList const& response_headers) {
                 log_success(request);
                 callbacks->on_headers_received(nullptr, response_headers, {}, {}, Requests::CacheState::NotCached);
@@ -585,7 +590,6 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
     }
 
     Optional<ContentBlocker::NetworkDecision> content_blocker_decision;
-    auto page = request.page();
     auto resource_type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
     bool content_blocking_applies = !page || page->content_blocking_enabled_for_url(request.content_blocking_site_url());
     if (content_blocking_applies) {
@@ -666,9 +670,9 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
                             for (auto const& policy : policies)
                                 response_headers->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, policy.bytes()));
                         }
-                        on_headers_received->function()(nullptr, response_headers, 200u, "OK"_string, Requests::CacheState::NotCached);
-                        on_data_received->function()(nullptr, Requests::ResponseData::from_bytes(data_url.value().body.bytes()));
-                        on_complete->function()(true, {}, {}, {});
+                        on_headers_received(nullptr, response_headers, 200u, "OK"_string, Requests::CacheState::NotCached);
+                        on_data_received(nullptr, Requests::ResponseData::from_bytes(data_url.value().body.bytes()));
+                        on_complete(true, {}, {}, {});
                         return nullptr;
                     }
                 }
@@ -677,7 +681,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
 
             log_decision(WebCommon::ContentBlockingLogAction::Block, static_attribution);
 
-            on_complete->function()(false, {}, "Request was blocked"sv, {});
+            on_complete(false, {}, "Request was blocked"sv, {});
             return nullptr;
         }
 
@@ -686,9 +690,9 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
                 log_decision(WebCommon::ContentBlockingLogAction::Rewrite, static_attribution);
                 auto response_headers = HTTP::HeaderList::create();
                 response_headers->append(HTTP::Header::isomorphic_encode("Location"sv, rewritten_url->serialize().bytes()));
-                on_headers_received->function()(nullptr, response_headers, 307u, "Temporary Redirect"_string, Requests::CacheState::NotCached);
-                on_data_received->function()(nullptr, Requests::ResponseData::from_bytes({}));
-                on_complete->function()(true, {}, {}, {});
+                on_headers_received(nullptr, response_headers, 307u, "Temporary Redirect"_string, Requests::CacheState::NotCached);
+                on_data_received(nullptr, Requests::ResponseData::from_bytes({}));
+                on_complete(true, {}, {}, {});
                 return nullptr;
             }
             warnln("Ignoring unsafe content-blocker URL rewrite for {}", sanitized_url_for_logging(*request.url()));
@@ -704,7 +708,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
     }
 
     Vector<String> document_csp_policies;
-    if ((!page || page->content_blocking_enabled_for_url(request.content_blocking_site_url()))
+    if (content_blocking_applies
         && (!content_blocker_decision.has_value() || content_blocker_decision->dynamic_action != DynamicBlockingAction::Allow)
         && (resource_type == ContentBlocker::ResourceType::Document || resource_type == ContentBlocker::ResourceType::Subdocument)) {
         auto source_url = request.source_url().value_or(url);
@@ -719,8 +723,17 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
 
     auto network_transport = Fetch::Engine::NetworkTransportHandle::create(*protocol_request);
 
-    auto protocol_headers_received = [on_headers_received = move(on_headers_received), network_transport](auto const& response_headers, auto status_code, auto const& reason_phrase, auto cache_state) {
-        on_headers_received(network_transport.ptr(), response_headers, move(status_code), reason_phrase, cache_state);
+    auto protocol_headers_received = [on_headers_received = move(on_headers_received), document_csp_policies = move(document_csp_policies), network_transport](auto const& response_headers, auto status_code, auto const& reason_phrase, auto cache_state) {
+        if (document_csp_policies.is_empty()) {
+            on_headers_received(network_transport.ptr(), response_headers, move(status_code), reason_phrase, cache_state);
+            return;
+        }
+        auto headers = HTTP::HeaderList::create();
+        for (auto const& header : response_headers->headers())
+            headers->append_with_normalized_name(header);
+        for (auto const& policy : document_csp_policies)
+            headers->append(HTTP::Header::isomorphic_encode("Content-Security-Policy"sv, policy.bytes()));
+        on_headers_received(network_transport.ptr(), headers, move(status_code), reason_phrase, cache_state);
     };
 
     auto protocol_data_received = [on_data_received = move(on_data_received), network_transport](auto data) {
@@ -759,6 +772,13 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
 
 RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::NetworkLoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
 {
+    // FIXME: We could put this request in a queue until the client connection is re-established.
+    auto request_client = request_client_for(request.network_isolation_key());
+    if (!request_client) {
+        log_failure(request, "RequestServer is currently unavailable"sv);
+        return nullptr;
+    }
+
     auto cache_miss_notification = request.destination() == Fetch::Infrastructure::Request::Destination::Font
         ? Requests::RequestClient::CacheMissNotification::Yes
         : Requests::RequestClient::CacheMissNotification::No;

@@ -28,7 +28,7 @@ dictionary UALowEntropyJSON {
 };
 
 // https://wicg.github.io/ua-client-hints/#navigatoruadata
-[Exposed=(Window,Worker), SecureContext]
+[Exposed=(Window,Worker), SecureContext, RustBindings]
 interface NavigatorUAData {
     readonly attribute FrozenArray<NavigatorUABrandVersion> brands;
     readonly attribute boolean mobile;

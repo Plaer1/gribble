@@ -742,6 +742,7 @@ QToolButton#LadybirdLocationIcon[notSecure="true"][panelOpen="true"] {{
     background: {10};
 }}
 
+QToolButton#LadybirdLocationZoomIndicator,
 QToolButton#LadybirdInUseChip {{
     color: {11};
     background: {12};
@@ -751,10 +752,12 @@ QToolButton#LadybirdInUseChip {{
     font-size: 12px;
 }}
 
+QToolButton#LadybirdLocationZoomIndicator:hover,
 QToolButton#LadybirdInUseChip:hover {{
     background: {13};
 }}
 
+QToolButton#LadybirdLocationZoomIndicator:pressed,
 QToolButton#LadybirdInUseChip:pressed {{
     background: {14};
 }}

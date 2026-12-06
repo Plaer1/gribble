@@ -33,6 +33,7 @@ public:
     virtual void for_each_typeface_with_family_name(Utf16FlyString const& family_name, Function<void(Typeface const&)>) override;
 
 private:
+    void ensure_bundled_family(Utf16FlyString const&);
     HashMap<Utf16FlyString, Vector<NonnullRefPtr<Typeface>>, AK::ASCIICaseInsensitiveUtf16FlyStringTraits> m_typeface_by_family;
 
     // Tracks files we've already loaded, to avoid mmap'ing the same .ttf/.otf/.ttc

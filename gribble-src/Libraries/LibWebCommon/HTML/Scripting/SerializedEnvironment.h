@@ -23,6 +23,8 @@ struct SerializedEnvironment {
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-top-level-origin
     Optional<URL::Origin> top_level_origin;
+
+    Optional<URL::URL> content_blocking_site_url {};
 };
 
 }

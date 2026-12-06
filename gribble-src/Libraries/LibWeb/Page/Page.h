@@ -75,6 +75,8 @@
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
 #include <LibWebCommon/ContentBlockingLogTransport.h>
+#include <LibWebCommon/WebView/BrowserUIPresentation.h>
+#include <LibWebCommon/WebView/ContentBlockerPreferences.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
@@ -260,7 +262,7 @@ public:
     EventResult handle_mousecancel();
     void set_mouse_event_tracking_navigable(Badge<EventHandler>, HTML::LocalNavigable&);
     bool select_word_for_dictionary_lookup(DevicePixelPoint);
-    UniqueNodeID node_id_at_position(DevicePixelPoint);
+    UniqueNodeID node_id_at_position(DevicePixelPoint, Optional<Gfx::IntRect>* bounds = nullptr);
     EventResult handle_mousewheel(DevicePixelPoint, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision = Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase = Web::ScrollGesturePhase::None, bool async_scroll_performed_default_action = false, Optional<AsyncScrollOperation>* async_scroll_operation = nullptr);
 
     EventResult handle_drag_and_drop_event(DragEvent::Type, DevicePixelPoint, DevicePixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Vector<HTML::SelectedFile> files);
@@ -904,6 +906,7 @@ public:
     virtual Page& page() = 0;
     virtual Page const& page() const = 0;
     virtual bool is_connection_open() const = 0;
+    virtual WebView::BrowserUIPresentation const* browser_ui_presentation() const { return nullptr; }
     virtual bool has_focus() const { return true; }
     virtual void set_has_focus([[maybe_unused]] bool has_focus) { }
     virtual bool has_active_devtools_client() const { return false; }

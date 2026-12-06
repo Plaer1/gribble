@@ -62,6 +62,11 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
         auto view = WebView::ViewImplementation::find_view_by_id(*view_id);
         VERIFY(view.has_value());
         m_view = static_cast<Hub::View*>(&view.value());
+        if (initial_state.is_tab) {
+            auto bound = initial_state.logical_tab_identity.has_value() && initial_state.logical_window_id.has_value()
+                && Hub::Application::the().bind_view_logical_tab_identity(*view_id, *initial_state.logical_tab_identity, *initial_state.logical_window_id);
+            identity_binding_failed = !bound;
+        }
         m_view_id = m_view->view_id();
         m_state = m_view->current_state();
     } else if (!open_view(initial_state)) {
@@ -89,6 +94,8 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
     create_translation_actions();
     update_translation_icon();
 
+    if (identity_binding_failed)
+        fail_closed_identity_binding("This tab could not be attached to its native session identity."_string);
     update_view_actions();
     update_bookmark_action();
 
@@ -110,6 +117,9 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
         .owner_view_id = initial_state.owner_view_id,
         .websites_prefer_dark = initial_state.websites_prefer_dark,
         .is_tab = initial_state.is_tab,
+        .logical_tab_identity = initial_state.logical_tab_identity,
+        .logical_window_id = initial_state.logical_window_id,
+        .requires_logical_tab_identity_binding = initial_state.requires_logical_tab_identity_binding,
     });
     m_view_id = view.view_id();
     m_state = view.take_state();
@@ -1106,6 +1116,9 @@ void RemoteView::set_state(Hub::ViewState state)
     if (m_translate_action && m_state.is_translated != previous_state.is_translated)
         update_translation_icon();
     update_view_actions();
+    if (m_state.uses_window_backdrop != previous_state.uses_window_backdrop || m_state.is_loading != previous_state.is_loading
+        || m_state.hibernation_status != previous_state.hibernation_status || m_state.url != previous_state.url)
+        window_backdrop_changed();
     if (on_state_change)
         on_state_change(previous_state);
 }

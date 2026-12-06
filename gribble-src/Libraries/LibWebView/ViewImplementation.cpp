@@ -1124,7 +1124,7 @@ void ViewImplementation::load_impl(Web::HTML::PreparedNavigationDescriptor navig
         m_browser_ui_load = BrowserUILoad { navigation.navigation_id, navigation.url };
     }
     auto source_page = navigation.source_page_id.has_value() ? WebContentPage::page_with_id(*navigation.source_page_id) : nullptr;
-    traversable().begin_navigation(move(navigation), move(source_page));
+    traversable().begin_navigation(move(navigation), move(source_page), is_native_url_navigation ? CanonicalNavigable::NativeURLNavigation::Yes : CanonicalNavigable::NativeURLNavigation::No);
     if (traversable().has_uncommitted_navigation())
         set_loading_state(true);
     dump_session_history("load"sv);
@@ -4108,10 +4108,10 @@ void ViewImplementation::handle_resize()
     }
 }
 
-ErrorOr<void> ViewImplementation::initialize_tab(Web::HTML::VisibilityState system_visibility_state, Optional<CanonicalTraversable&> traversable)
+ErrorOr<void> ViewImplementation::initialize_tab(Web::HTML::VisibilityState system_visibility_state, Optional<CanonicalTraversable&> traversable, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage)
 {
     if (!traversable.has_value()) {
-        auto page = TRY(Application::the().open_page_for_new_tab(m_is_private));
+        auto page = TRY(Application::the().open_page_for_new_tab(m_is_private, move(initial_session_storage)));
         traversable = page->traversable();
     }
     display_traversable(*traversable, system_visibility_state);
@@ -5471,7 +5471,7 @@ bool ViewImplementation::respawn_web_content_process_after_crash()
 {
     // Partial teardown: no traversable to host a replacement page, and no point launching one for a dying view.
     if (is_tearing_down() || !m_top_level_traversable)
-        return;
+        return false;
 
     // Nothing answers the crashed page's requests.
     fail_pending_debugger_requests();

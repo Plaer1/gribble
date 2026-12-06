@@ -93,6 +93,10 @@ public:
 
     // Wait until everything posted so far has been handed to the kernel.
     void flush();
+#if defined(AK_OS_LINUX)
+    // False when the deadline passes with messages pending or the connection closes.
+    bool flush_until(MonotonicTime deadline);
+#endif
 
     // Wait until everything the peer has already sent has been taken into the incoming queue.
     void wait_until_incoming_is_current();

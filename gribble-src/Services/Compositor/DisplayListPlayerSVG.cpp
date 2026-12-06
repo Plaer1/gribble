@@ -1036,10 +1036,8 @@ struct DisplayListPlayerSVG::PainterCallbacks {
     {
         return {
             .context = &player,
-            .canvas_matrix = [](void* context) -> Gfx::FloatMatrix4x4 { return PainterCallbacks::player(context).canvas_matrix(); },
+            .start = { .matrix = player.canvas_matrix(), .clip_bounds = player.device_clip_bounds() },
             .set_matrix = [](void* context, Gfx::FloatMatrix4x4 const* matrix) { PainterCallbacks::player(context).set_matrix(*matrix); },
-            .would_be_fully_clipped_by_painter = [](void* context, Gfx::IntRect rect) -> bool { return PainterCallbacks::player(context).would_be_fully_clipped_by_painter(rect); },
-            .device_clip_bounds = [](void* context) -> Gfx::IntRect { return PainterCallbacks::player(context).device_clip_bounds(); },
             .push_clip = [](void* context, ReplayClip const* clip) { PainterCallbacks::player(context).push_clip(*clip); },
             .push_clip_path = [](void* context, Gfx::FFI::PathGeometryData const* path, u64 path_identity, Gfx::WindingRule winding_rule) { PainterCallbacks::player(context).push_clip_path(Gfx::PathData::from_ffi(*path), path_identity, winding_rule); },
             .push_layer = [](void* context, ReplayLayer const* layer) { PainterCallbacks::player(context).push_layer(*layer); },
@@ -2948,14 +2946,6 @@ void DisplayListPlayerSVG::set_matrix(Gfx::FloatMatrix4x4 const& matrix)
 Gfx::FloatMatrix4x4 DisplayListPlayerSVG::canvas_matrix() const
 {
     return current_state().ctm;
-}
-
-bool DisplayListPlayerSVG::would_be_fully_clipped_by_painter(Gfx::IntRect rect) const
-{
-    if (rect.is_empty())
-        return true;
-    auto mapped = map_rect_through_matrix(current_state().ctm, rect.to_type<float>());
-    return !mapped.intersects(current_state().device_clip_bounds);
 }
 
 Gfx::IntRect DisplayListPlayerSVG::device_clip_bounds() const

@@ -684,6 +684,19 @@ pub(crate) fn realm_is_window(realm: Gc<Realm>) -> bool {
     global_object_is_window(realm.global_object())
 }
 
+// The discriminants match Web::Identity::NavigatorScalarProperty.
+#[repr(u8)]
+pub(crate) enum NavigatorScalarProperty {
+    AppVersion,
+    Platform,
+    Vendor,
+    Product,
+    Oscpu,
+    ProductSub,
+    BuildID,
+    UserAgent,
+}
+
 /// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -695,6 +708,10 @@ pub(crate) enum NavigatorCompatibilityMode {
 
 unsafe extern "C" {
     safe fn web_navigator_compatibility_mode() -> NavigatorCompatibilityMode;
+    fn web_navigator_realm_compatibility_mode(realm: *mut c_void) -> NavigatorCompatibilityMode;
+    fn web_navigator_realm_exposes_scalar(realm: *mut c_void, property: NavigatorScalarProperty) -> bool;
+    fn web_navigator_realm_has_explicit_scalar(realm: *mut c_void, property: NavigatorScalarProperty) -> bool;
+    fn web_navigator_realm_exposes_client_hints(realm: *mut c_void) -> bool;
 }
 
 /// The navigator compatibility mode of the user agent.
@@ -704,8 +721,24 @@ pub(crate) fn navigator_compatibility_mode() -> NavigatorCompatibilityMode {
 
 /// Whether the user agent is in the navigator compatibility mode, which the [NavigatorCompatibilityMode] members are
 /// defined in.
-pub(crate) fn navigator_compatibility_mode_is(mode: NavigatorCompatibilityMode) -> bool {
-    navigator_compatibility_mode() == mode
+pub(crate) fn navigator_compatibility_mode_is(realm: Gc<Realm>, mode: NavigatorCompatibilityMode) -> bool {
+    // SAFETY: The realm is live.
+    unsafe { web_navigator_realm_compatibility_mode(realm.as_ptr().cast()) == mode }
+}
+
+pub(crate) fn navigator_realm_exposes_scalar(realm: Gc<Realm>, property: NavigatorScalarProperty) -> bool {
+    // SAFETY: The realm is live.
+    unsafe { web_navigator_realm_exposes_scalar(realm.as_ptr().cast(), property) }
+}
+
+pub(crate) fn navigator_realm_has_explicit_scalar(realm: Gc<Realm>, property: NavigatorScalarProperty) -> bool {
+    // SAFETY: The realm is live.
+    unsafe { web_navigator_realm_has_explicit_scalar(realm.as_ptr().cast(), property) }
+}
+
+pub(crate) fn navigator_realm_exposes_client_hints(realm: Gc<Realm>) -> bool {
+    // SAFETY: The realm is live.
+    unsafe { web_navigator_realm_exposes_client_hints(realm.as_ptr().cast()) }
 }
 
 /// Whether the realm is a secure context, which the [SecureContext] members are defined for.

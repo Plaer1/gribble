@@ -5,7 +5,10 @@
  */
 
 #include <AK/Array.h>
+#include <AK/StringBuilder.h>
 #include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/CspPolicyDecoder.h>
+#include <LibWebCommon/Loader/ContentBlockingSourceBundle.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>

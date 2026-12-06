@@ -54,7 +54,7 @@
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -68,6 +68,7 @@
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/FormStateObservation.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/TagNames.h>
@@ -105,7 +106,13 @@
 
 namespace WebContent {
 
+static constexpr auto s_content_blocking_log_flush_delay = AK::Duration::from_milliseconds(50);
+static constexpr auto s_reported_content_blocking_count_delay = AK::Duration::from_milliseconds(500);
+
 static bool s_is_headless { false };
+
+static constexpr size_t s_max_encoded_document_script_snapshot_bytes = 32 * MiB;
+static constexpr size_t s_max_combined_document_script_payload_bytes = 60 * MiB;
 
 GC_DEFINE_ALLOCATOR(PageClient);
 
@@ -460,6 +467,7 @@ void PageClient::changing_navigable_history_job_reached_population(Web::HTML::Cr
 
 void PageClient::navigation_population_failed(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::ResponseBodyAdopted response_body_adopted)
 {
+    remove_pending_document_script_snapshots_for_navigation(navigable_id, navigation_id);
     client().async_did_fail_navigation_population(m_id, navigable_id, navigation_id, response_body_adopted);
 }
 
@@ -468,14 +476,319 @@ void PageClient::navigation_stopped(Web::HTML::CrossProcessId navigable_id, Utf1
     client().async_did_stop_navigation(m_id, navigable_id, navigation_id);
 }
 
-void PageClient::populate_navigation(Web::HTML::NavigationPopulation population)
+void PageClient::populate_navigation(Web::HTML::NavigationPopulation population, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto* navigable = as_if<Web::HTML::LocalNavigable>(page().navigable_with_id(population.navigable_id).ptr());
     if (!navigable) {
         navigation_population_failed(population.navigable_id, population.navigation_id.value(), Web::HTML::ResponseBodyAdopted::No);
         return;
     }
+    if (population.document.has_value())
+        admit_document_script_snapshot(population.navigable_id, population.navigation_id.value_or({}), population.document->initialization.document_id, move(document_script_snapshot), move(document_script_values));
     navigable->continue_navigation_at_population(move(population));
+}
+
+void PageClient::admit_document_script_snapshot(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String encoded_snapshot, ByteBuffer encoded_values)
+{
+    auto report_issues_now = [&](ReadonlySpan<Web::Customization::WireDocumentScriptSnapshotIssue> issues) {
+        report_document_script_snapshot_issues(navigable_id, navigation_id, document_id, issues, true);
+    };
+    // History traversals without a finalized Navigation API entry legitimately carry
+    // an empty navigation ID. The UI-issued document and navigable IDs remain required.
+    if (navigable_id.namespace_id == 0 || navigable_id.local_id == 0 || document_id.namespace_id == 0 || document_id.local_id == 0) {
+        warnln("Rejecting document script snapshot with invalid navigation identity");
+        return;
+    }
+    if (auto previous = m_pending_document_script_snapshots.discard_and_take(document_id); previous.has_value()) {
+        warnln("Rejecting duplicate document script snapshot for document {}", document_id);
+        report_document_script_snapshot_issues(previous->navigable_id, previous->navigation_id, previous->document_id, previous->issues, true);
+        report_issues_now({});
+        return;
+    }
+    if (encoded_snapshot.is_empty()) {
+        if (!encoded_values.is_empty())
+            warnln("Rejecting orphaned document script value sidecar");
+        report_issues_now({});
+        return;
+    }
+
+    auto descriptor_bytes = encoded_snapshot.bytes_as_string_view().bytes().size();
+    auto value_bytes = encoded_values.size();
+    if (value_bytes > NumericLimits<size_t>::max() - descriptor_bytes) {
+        warnln("Rejecting document script snapshot with overflowing encoded size");
+        report_issues_now({});
+        return;
+    }
+    auto encoded_bytes = descriptor_bytes + value_bytes;
+    if (descriptor_bytes > s_max_encoded_document_script_snapshot_bytes
+        || value_bytes > Web::Customization::maximum_document_script_value_blob_bytes
+        || encoded_bytes > s_max_combined_document_script_payload_bytes) {
+        warnln("Rejecting oversized document script snapshot");
+        report_issues_now({});
+        return;
+    }
+    auto parsed = Web::Customization::parse_wire_document_script_descriptors(encoded_snapshot.bytes_as_string_view());
+    if (parsed.is_error()) {
+        warnln("Rejecting malformed document script snapshot");
+        report_issues_now({});
+        return;
+    }
+    auto descriptors = parsed.release_value();
+    Vector<Web::Customization::WireDocumentScriptSnapshotIssue> issues;
+    auto value_parse = Web::Customization::parse_wire_document_script_values(encoded_values.bytes(), descriptors);
+    if (value_parse.is_error()) {
+        for (auto const& descriptor : descriptors) {
+            if (descriptor.needs_values)
+                issues.append({ descriptor.installation_id, descriptor.revision, "value-sidecar-invalid"_string });
+        }
+        descriptors.remove_all_matching([](auto const& descriptor) { return descriptor.needs_values; });
+        encoded_values = {};
+    } else {
+        auto parsed_values = value_parse.release_value();
+        for (auto const& rejected_id : parsed_values.rejected_installation_ids) {
+            auto descriptor = descriptors.find_if([&](auto const& entry) { return entry.needs_values && entry.installation_id == rejected_id; });
+            if (descriptor != descriptors.end())
+                issues.append({ descriptor->installation_id, descriptor->revision, "value-record-invalid-or-missing"_string });
+            descriptors.remove_all_matching([&](auto const& entry) { return entry.needs_values && entry.installation_id == rejected_id; });
+        }
+        for (auto const& descriptor : descriptors) {
+            if (!descriptor.needs_values)
+                continue;
+            if (!parsed_values.value_sets.contains([&](auto const& set) { return set.installation_id == descriptor.installation_id && set.revision == descriptor.revision; }))
+                issues.append({ descriptor.installation_id, descriptor.revision, "value-record-missing"_string });
+        }
+        descriptors.remove_all_matching([&](auto const& descriptor) {
+            return descriptor.needs_values && issues.contains([&](auto const& issue) { return issue.installation_id == descriptor.installation_id && issue.revision == descriptor.revision; });
+        });
+        parsed_values.value_sets.remove_all_matching([&](auto const& set) {
+            return !descriptors.contains([&](auto const& descriptor) { return descriptor.needs_values && descriptor.installation_id == set.installation_id && descriptor.revision == set.revision; });
+        });
+
+        auto admission = m_pending_document_script_snapshots.admit(document_id, navigable_id, navigation_id, move(descriptors), move(parsed_values.value_sets), move(issues), descriptor_bytes, value_bytes);
+        if (admission.result == Web::Customization::PendingDocumentScriptSnapshotAdmission::Result::DuplicateDocumentId) {
+            warnln("Rejecting duplicate document script snapshot for document {}", document_id);
+            report_issues_now(admission.issues_to_report);
+            return;
+        }
+        if (admission.result == Web::Customization::PendingDocumentScriptSnapshotAdmission::Result::RejectedCapacity) {
+            warnln("Dropping document script snapshot because pending snapshot limits are full");
+            report_issues_now(admission.issues_to_report);
+        }
+        return;
+    }
+    // Malformed sidecar: scripts without a value API can still run, with per-install issues retained.
+    auto admission = m_pending_document_script_snapshots.admit(document_id, navigable_id, navigation_id, move(descriptors), {}, move(issues), descriptor_bytes, 0);
+    if (admission.result == Web::Customization::PendingDocumentScriptSnapshotAdmission::Result::DuplicateDocumentId) {
+        warnln("Rejecting duplicate document script snapshot for document {}", document_id);
+        report_issues_now(admission.issues_to_report);
+        return;
+    }
+    if (admission.result == Web::Customization::PendingDocumentScriptSnapshotAdmission::Result::RejectedCapacity) {
+        warnln("Dropping document script snapshot because pending snapshot limits are full");
+        report_issues_now(admission.issues_to_report);
+    }
+}
+
+void PageClient::remove_pending_document_script_snapshot(Web::HTML::CrossProcessId document_id)
+{
+    auto pending = m_pending_document_script_snapshots.discard_and_take(document_id);
+    if (pending.has_value())
+        report_document_script_snapshot_issues(pending->navigable_id, pending->navigation_id, pending->document_id, pending->issues, true);
+}
+
+void PageClient::discard_document_script_descriptors_for_document(Web::HTML::CrossProcessId document_id)
+{
+    remove_pending_document_script_snapshot(document_id);
+}
+
+void PageClient::remove_pending_document_script_snapshots_for_navigation(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id)
+{
+    auto snapshots = m_pending_document_script_snapshots.take_for_navigation(navigable_id, navigation_id);
+    for (auto const& snapshot : snapshots)
+        report_document_script_snapshot_issues(snapshot.navigable_id, snapshot.navigation_id, snapshot.document_id, snapshot.issues, true);
+}
+
+void PageClient::customization_send_gm_request(String const& token, u64 request_id, String const& operation, String const& payload)
+{
+    client().async_customization_gm_request(m_id, token, request_id, operation, payload);
+}
+
+void PageClient::customization_gm_dispatch(String const& token, String const& installation_id, String const& payload)
+{
+    // Installation barriers are browser-issued and delivered on the same ordered page
+    // channel as navigation snapshots. They invalidate both active documents and any
+    // not-yet-consumed descriptors in this page's bounded cache.
+    if (token.is_empty()) {
+        auto parsed = JsonParser::parse(payload.bytes_as_string_view());
+        if (!parsed.is_error() && parsed.value().is_object()) {
+            auto const& message = parsed.value().as_object();
+            auto type = message.get_string("type"sv);
+            if (type.has_value() && *type == "revoke"sv) {
+                auto expected_incarnation = message.get_string("installationIncarnation"sv);
+                if (!expected_incarnation.has_value() || expected_incarnation->is_empty())
+                    return;
+                auto current_incarnation = message.get_string("currentInstallationIncarnation"sv).value_or(String {});
+                if (!m_pending_document_script_snapshots.set_installation_incarnation(installation_id, current_incarnation))
+                    warnln("Customization incarnation gate is full; unknown installations will fail closed");
+                auto documents = Web::HTML::main_thread_event_loop().documents_in_this_event_loop_matching([&](auto& document) {
+                    return &document.page() == &page();
+                });
+                for (auto& document : documents)
+                    document->revoke_customization_installation(installation_id, *expected_incarnation);
+                Web::Customization::ScriptWorld::dispatch_gm_message(page(), token, installation_id, payload);
+                return;
+            }
+            if (type.has_value() && *type == "installation-incarnation"sv) {
+                auto current_incarnation = message.get_string("currentInstallationIncarnation"sv);
+                if (!current_incarnation.has_value())
+                    return;
+                if (!m_pending_document_script_snapshots.set_installation_incarnation(installation_id, *current_incarnation))
+                    warnln("Customization incarnation gate is full; unknown installations will fail closed");
+                return;
+            }
+        }
+    }
+    Web::Customization::ScriptWorld::dispatch_gm_message(page(), token, installation_id, payload);
+}
+
+void PageClient::set_customization_user_styles(String const& encoded_styles)
+{
+    // Browser sends the current set before each document population. Reuse only an exact
+    // wire match. A policy, binding or source edit replaces the entire prepared snapshot.
+    if (!m_customization_user_styles_wire.has_value() || *m_customization_user_styles_wire != encoded_styles) {
+        auto records = Web::Customization::parse_user_style_set(encoded_styles);
+        if (records.is_error()) {
+            warnln("Rejecting malformed customization user style set: {}", records.error());
+            return;
+        }
+        auto prepared = Web::Customization::PreparedUserStyleSet::create(records.release_value());
+        if (prepared.is_error()) {
+            // This snapshot superseded the old policy. Preserve the sheets already installed,
+            // but do not apply an old grant to the next document or a pending update.
+            m_customization_user_styles.clear();
+            m_customization_user_styles_wire.clear();
+            warnln("Rejecting malformed customization user style snapshot: {}", prepared.error());
+            return;
+        }
+        m_customization_user_styles = prepared.release_value();
+        if (encoded_styles.bytes().size() <= 512 * KiB)
+            m_customization_user_styles_wire = encoded_styles;
+        else
+            m_customization_user_styles_wire.clear();
+    }
+    if (m_is_closed || m_customization_user_styles_update_pending)
+        return;
+    m_customization_user_styles_update_pending = true;
+    Web::HTML::queue_a_task(Web::HTML::Task::Source::DOMManipulation, &Web::HTML::main_thread_event_loop(), {},
+        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& page_client) {
+            page_client->m_customization_user_styles_update_pending = false;
+            if (page_client->m_is_closed)
+                return;
+
+            // Read the current snapshot at execution time so multiple browser updates coalesce
+            // into this task instead of scheduling one application pass per snapshot.
+            auto snapshot = page_client->m_customization_user_styles;
+            if (!snapshot)
+                return;
+            snapshot->apply_to_page(page_client->page(),
+                [&](Web::DOM::Document& document, Vector<Web::Customization::AppliedUserStyle> applied) {
+                    page_client->report_document_user_style_activity(document, move(applied));
+                });
+        }));
+}
+
+void PageClient::customization_apply_user_styles(Web::DOM::Document& document)
+{
+    if (m_is_closed)
+        return;
+    auto snapshot = m_customization_user_styles;
+    if (!snapshot)
+        return;
+    snapshot->apply_to_document(document, [&](Vector<Web::Customization::AppliedUserStyle> applied) {
+        report_document_user_style_activity(document, move(applied));
+    });
+}
+
+void PageClient::report_document_user_style_activity(Web::DOM::Document& document, Vector<Web::Customization::AppliedUserStyle> applied)
+{
+    if (m_is_closed || !document.is_fully_active() || document.has_been_destroyed())
+        return;
+    auto navigable = document.navigable();
+    if (!navigable || navigable->active_document().ptr() != &document)
+        return;
+    JsonArray styles;
+    for (auto const& style : applied) {
+        JsonObject record;
+        record.set("id"sv, style.installation_id);
+        record.set("incarnation"sv, style.installation_incarnation);
+        record.set("revision"sv, style.revision);
+        styles.must_append(move(record));
+    }
+    JsonObject root;
+    root.set("version"sv, 1);
+    root.set("styles"sv, move(styles));
+    auto encoded = root.serialized();
+    if (encoded.bytes().size() > 64 * 1024)
+        return;
+    client().async_report_document_user_style_activity(m_id, navigable->id(), document.customization_navigation_id(), document.id(), move(encoded));
+}
+
+Vector<Web::Customization::WireDocumentScriptDescriptor> PageClient::document_script_descriptors_for_document(Web::DOM::Document& document)
+{
+    auto pending = m_pending_document_script_snapshots.take(document.id());
+    if (!pending.has_value())
+        return {};
+    auto navigable = document.navigable();
+    if (!navigable || navigable->id() != pending->navigable_id) {
+        warnln("Discarding document script snapshot with mismatched navigable identity");
+        report_document_script_snapshot_issues(pending->navigable_id, pending->navigation_id, pending->document_id, pending->issues, true);
+        return {};
+    }
+    document.set_customization_navigation_id(pending->navigation_id);
+    for (auto& descriptor : pending->descriptors) {
+        if (!descriptor.needs_values)
+            continue;
+        auto value_set = pending->value_sets.find_if([&](auto const& set) {
+            return set.installation_id == descriptor.installation_id && set.revision == descriptor.revision;
+        });
+        if (value_set == pending->value_sets.end()) {
+            pending->issues.append({ descriptor.installation_id, descriptor.revision, "value-record-missing-at-consumption"_string });
+            descriptor.needs_values = false;
+            continue;
+        }
+        descriptor.values = move(value_set->values);
+        descriptor.values_snapshot_present = true;
+    }
+    pending->descriptors.remove_all_matching([](auto const& descriptor) { return descriptor.needs_values && !descriptor.values_snapshot_present; });
+    report_document_script_snapshot_issues(pending->navigable_id, pending->navigation_id, document.id(), pending->issues);
+    return move(pending->descriptors);
+}
+
+void PageClient::report_document_script_snapshot_issues(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, ReadonlySpan<Web::Customization::WireDocumentScriptSnapshotIssue> issues, bool snapshot_was_discarded)
+{
+    JsonArray issue_records;
+    for (auto const& issue : issues.slice(0, min(issues.size(), 256))) {
+        JsonObject record;
+        record.set("id"sv, issue.installation_id);
+        record.set("revision"sv, issue.revision);
+        record.set("code"sv, issue.code);
+        issue_records.must_append(move(record));
+    }
+    JsonObject root;
+    root.set("version"sv, 1);
+    root.set("discarded"sv, snapshot_was_discarded);
+    root.set("issues"sv, move(issue_records));
+    auto encoded = root.serialized();
+    if (encoded.bytes().size() > 128 * 1024)
+        return;
+    client().async_report_document_script_snapshot_issues(m_id, navigable_id, navigation_id, document_id, move(encoded));
+}
+
+void PageClient::report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json)
+{
+    if (diagnostics_json.bytes().size() > 64 * 1024)
+        return;
+    client().async_report_document_script_execution_diagnostics(m_id, navigable_id, navigation_id, document_id, move(diagnostics_json));
 }
 
 void PageClient::navigation_ended(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id)
@@ -3126,8 +3439,7 @@ ErrorOr<void> PageClient::start_content_blocker_element_picker(u8 picker_mode)
             page_client->client().async_did_create_site_element_style(page_client->id(), static_cast<u8>(mode), value);
         return true;
     });
-    auto browser_ui_presentation = this->browser_ui_presentation();
-    return Web::ContentBlocking::DocumentCosmeticRuntime::start_element_picker(*document, mode, browser_ui_presentation.font_family, browser_ui_presentation.font_size, move(on_picked));
+    return Web::ContentBlocking::DocumentCosmeticRuntime::start_element_picker(*document, mode, m_browser_ui_presentation.font_family, m_browser_ui_presentation.font_size, move(on_picked));
 }
 
 void PageClient::set_site_element_styles(String css)

@@ -73,6 +73,7 @@ class QCursor;
 namespace Ladybird {
 
 class WaylandPageSurface;
+class WindowBackdrop;
 enum class LayerUpdateStage : u8;
 
 }
@@ -169,7 +170,7 @@ public:
     void clear_box_selection();
     bool has_box_selection() const { return !m_box_select_active && !m_box_select_rect.isEmpty(); }
     QRect box_selection_rect() const { return m_box_select_rect; }
-    void show_conventional_context_menu(Menu&, Gfx::IntPoint);
+    void show_conventional_context_menu(QMenu&, Gfx::IntPoint);
     virtual bool event(QEvent*) override;
 
     void set_viewport_rect(Gfx::IntRect);
@@ -261,6 +262,21 @@ private:
     void update_viewport_size();
     void update_cursor(Gfx::Cursor cursor);
     void schedule_repaint();
+    virtual void window_backdrop_changed() override;
+    bool shows_loading_wallpaper() const;
+    void update_window_backdrop_interest();
+    bool m_waiting_for_restored_document { false };
+    bool m_window_backdrop_signal_connected { false };
+    QPointer<WindowBackdrop> m_window_backdrop;
+    void apply_box_selection_in_page(QRect const& local_rect);
+    void box_select_scroll_tick();
+    void clear_page_text_selection();
+    bool m_box_select_active { false };
+    QPointF m_box_select_origin;
+    QPointF m_box_select_pointer;
+    QRect m_box_select_rect;
+    QPointer<QRubberBand> m_box_select_band;
+    QTimer m_box_select_scroll_timer;
     Web::DevicePixelPoint node_picker_position_for(QSinglePointEvent const&) const;
 
     // The platform may report a phase of a wheel event's gesture that Qt does not pass on.

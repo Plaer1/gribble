@@ -247,6 +247,15 @@ fn shape_into_buffer(
     //         every call below takes too.
     let buffer = ShapingBuffer(unsafe { harfbuzz::hb_buffer_create() });
 
+    let length = match text {
+        ShapingText::Ascii(bytes) | ShapingText::Latin1(bytes) => bytes.len(),
+        ShapingText::Utf16(units) => units.len(),
+    };
+    // A negative length asks HarfBuzz to scan for NUL beyond the borrowed slice.
+    let Ok(text_length) = c_int::try_from(length) else {
+        return (buffer, Vec::new());
+    };
+
     // A zero width joiner as context before or after the text gives the letters at its edges the forms that join them
     // to letters outside it.
     if joining_context.joins_before {
@@ -270,13 +279,13 @@ fn shape_into_buffer(
                 });
             }
             ShapingText::Ascii(text) => {
-                harfbuzz::hb_buffer_add_utf8(buffer.0, text.as_ptr(), text.len() as c_int, 0, -1);
+                harfbuzz::hb_buffer_add_utf8(buffer.0, text.as_ptr(), text_length, 0, -1);
             }
             ShapingText::Latin1(text) => {
-                harfbuzz::hb_buffer_add_latin1(buffer.0, text.as_ptr(), text.len() as c_int, 0, -1);
+                harfbuzz::hb_buffer_add_latin1(buffer.0, text.as_ptr(), text_length, 0, -1);
             }
             ShapingText::Utf16(text) => {
-                harfbuzz::hb_buffer_add_utf16(buffer.0, text.as_ptr(), text.len() as c_int, 0, -1);
+                harfbuzz::hb_buffer_add_utf16(buffer.0, text.as_ptr(), text_length, 0, -1);
             }
         }
         if let ShapingText::Ascii(_) = text {
@@ -490,6 +499,7 @@ pub(crate) fn shape_text(
     joining_context: JoiningContext,
     vertical_forms: bool,
 ) -> Shape {
+    let text = if c_int::try_from(text.len()).is_ok() { text } else { &[] };
     let ascent = font.facts().ascent;
     let (buffer, case_mapped_text_offsets) = shape_into_buffer(
         ShapingFont::from(font),
@@ -685,7 +695,7 @@ pub(crate) fn measure_utf16_text_width(font: &FontHandle, text: &[u16]) -> f32 {
 /// # Safety
 ///
 /// `font` must be what a live `Gfx::Font` lends, and `code_units` must point to `length_in_code_units` code units in
-/// the storage `storage` names, or may be null if there are none.
+/// the storage `storage` names. A zero or unrepresentable length does not access `code_units`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ladybird_gfx_font_measure_text_width(
     font: FfiShapingFont,
@@ -693,6 +703,9 @@ pub unsafe extern "C" fn ladybird_gfx_font_measure_text_width(
     code_units: *const c_void,
     length_in_code_units: usize,
 ) -> f32 {
+    if c_int::try_from(length_in_code_units).is_err() {
+        return 0.0;
+    }
     assert!(!font.harfbuzz_font.is_null(), "a Gfx::Font always has a HarfBuzz font");
     // SAFETY: Guaranteed by the caller, for the duration of the call.
     let (features, text) = unsafe {

@@ -13,7 +13,6 @@
 #include <LibMain/Main.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/TabModelSnapshot.h>
-#include <UI/Qt/Actions.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BookmarksBar.h>
@@ -26,6 +25,7 @@
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/TabBar.h>
 #include <UI/Qt/TabStripView.h>
+#include <UI/Qt/TabStackStrip.h>
 
 #include <QAction>
 #include <QApplication>
@@ -33,6 +33,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QTimer>
 #include <QWheelEvent>
 #include <QScrollBar>
@@ -52,31 +53,8 @@ static void log_fixture_phase(QElapsedTimer const& clock, StringView phase)
     fflush(stderr);
 }
 
-static bool source_menu_has_stack_action(Menu const& menu, ActionID id, StringView label)
+static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, BookmarkItem const& folder, QString const& label, QElapsedTimer const& phase_clock)
 {
-    for (auto const& item : menu.items()) {
-        bool matches = false;
-        item.visit(
-            [&](NonnullRefPtr<Action> const& action) {
-                matches = action->id() == id && action->text() == label;
-            },
-            [](NonnullRefPtr<Menu> const&) { },
-            [](Separator) { });
-        if (matches)
-            return true;
-    }
-    return false;
-}
-
-static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, BookmarkItem const& folder, ActionID id, QString const& label, QElapsedTimer const& phase_clock)
-{
-    auto& source_menu = Application::bookmarks().bookmark_folder_context_menu();
-    auto foreground_label = "Open Folder as Tab Stack"sv;
-    auto background_label = "Open Folder as Background Tab Stack"sv;
-    if (!source_menu_has_stack_action(source_menu, ActionID::OpenBookmarkFolderAsStackForeground, foreground_label)
-        || !source_menu_has_stack_action(source_menu, ActionID::OpenBookmarkFolderAsStackBackground, background_label))
-        return false;
-
     QEventLoop action_loop;
     bool triggered = false;
     Optional<BookmarkItem const&> selected_folder { folder };
@@ -114,7 +92,7 @@ static bool invoke_bookmark_folder_stack_context_action(BrowserWindow& window, B
             return;
         }
 
-        auto* selected_action = id == ActionID::OpenBookmarkFolderAsStackForeground ? foreground_action : background_action;
+        auto* selected_action = foreground_action->text() == label ? foreground_action : background_action;
         if (selected_action->text() != label) {
             native_menu->close();
             action_loop.exit(1);
@@ -391,6 +369,109 @@ static bool measure_visible_native_stack_interactions(BrowserWindow& window, Web
     return true;
 }
 
+static ErrorOr<int> exercise_window_recovery(Application& application, bool restore, StringView base_url)
+{
+    Application::settings().set_restore_previous_session(true);
+    WebView::StackId outer { 401 };
+    WebView::StackId inner { 402 };
+    BrowserWindow* tiled = nullptr;
+    BrowserWindow* second = nullptr;
+    if (restore) {
+        if (!application.restore_previous_session(application.configuration_for_new_window()))
+            return Error::from_string_literal("The copied session restored no windows");
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            auto* window = as_if<BrowserWindow>(widget);
+            if (!window)
+                continue;
+            if (window->tab_count() == 3 && !tiled)
+                tiled = window;
+            else if (window->tab_count() == 1 && !second)
+                second = window;
+            else
+                return Error::from_string_literal("Unexpected restored window or tab count");
+        }
+    } else {
+        Vector<URL::URL> urls;
+        for (size_t i = 0; i < 3; ++i)
+            urls.append(parse_url(MUST(String::formatted("{}/window-tile/{}", base_url, i))));
+        tiled = &application.new_window(urls, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::Yes);
+        Vector<URL::URL> other_urls;
+        other_urls.append(parse_url(MUST(String::formatted("{}/ordinary-background", base_url))));
+        second = &application.new_window(other_urls, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::Yes);
+    }
+    if (!tiled || !second || tiled->tab_count() != 3 || second->tab_count() != 1)
+        return Error::from_string_literal("Expected two windows containing three tabs and one tab");
+
+    auto& model = tiled->session().tab_model();
+    auto window_id = tiled->session_window_id().value();
+    Vector<WebView::SessionTabId> ids;
+    tiled->for_each_tab([&](Tab& tab) { ids.append(tab.logical_tab_id()); });
+    if (!restore) {
+        tiled->raise();
+        tiled->activateWindow();
+        QCoreApplication::processEvents();
+        auto& stack_strip = tiled->tab_widget().tab_strip();
+        auto& strip = stack_strip.primary_strip();
+        for (auto id : ids) {
+            if (stack_strip.selected_tab_ids().contains_slow(id))
+                continue;
+            auto rect = strip.item_rect_global(WebView::ModelItemId::tab(id));
+            if (!rect.has_value())
+                return Error::from_string_literal("A tab row was absent from the native strip");
+            QPointF global = rect->center();
+            QPointF local = strip.mapFromGlobal(global.toPoint());
+            QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+            QApplication::sendEvent(&strip, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
+            QApplication::sendEvent(&strip, &release);
+        }
+        auto selected = stack_strip.selected_tab_ids();
+        if (selected.size() != 3)
+            return Error::from_string_literal("Ctrl-click did not select all three native tabs");
+        TRY(model.create_stack({ .id = outer, .window_id = window_id, .name = "Outer"_string }));
+        TRY(model.create_stack_with_tabs({ .id = inner, .window_id = window_id, .parent_stack = outer, .name = "Inner"_string }, { ids[0], ids[1] }));
+        if (!tiled->tab_widget().tile_tabs_evenly(selected, ids[0]))
+            return Error::from_string_literal("Failed to tile the three selected tab IDs");
+    }
+    auto const* nested = model.stack(inner);
+    auto visible = tiled->tab_widget().visible_tile_tab_ids();
+    if (!nested || nested->parent_stack != outer || model.children(window_id, inner).size() != 2 || visible.size() != 3)
+        return Error::from_string_literal("Missing nested stack or tiled hosts");
+    for (auto id : ids) {
+        if (!visible.contains_slow(id))
+            return Error::from_string_literal("A restored tile references a different tab");
+    }
+    if (restore && tiled->session().consecutive_unclean_exits() == 0)
+        return Error::from_string_literal("The copied session was not processed as an unclean exit");
+    QTimer poll;
+    QElapsedTimer deadline;
+    deadline.start();
+    QObject::connect(&poll, &QTimer::timeout, [&] {
+        if (deadline.elapsed() > 30000) {
+            warnln("Timed out loading the four fixture documents");
+            QCoreApplication::exit(1);
+            return;
+        }
+        QStringList titles;
+        tiled->for_each_tab([&](Tab& tab) {
+            if (tab.is_loaded())
+                titles.append(tab.title());
+        });
+        for (int i = 0; i < 3; ++i) {
+            if (!titles.contains(QStringLiteral("Window tile %1").arg(i)))
+                return;
+        }
+        if (second->current_tab()->title() != QStringLiteral("Ordinary background tab"))
+            return;
+        poll.stop();
+        tiled->session().flush_dirty_state();
+        outln("PASS: {} two windows, a nested stack and three tiled tabs.", restore ? "restored"sv : "created"sv);
+        application.quit();
+    });
+    poll.start(50);
+    return application.execute();
+}
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
@@ -402,6 +483,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         return Error::from_string_literal("NATIVE_TAB_FIXTURE_BASE is required");
 
     auto fixture_mode = qEnvironmentVariable("NATIVE_TAB_FIXTURE_MODE", "baseline");
+    if (fixture_mode == QStringLiteral("window-seed") || fixture_mode == QStringLiteral("window-restore"))
+        return exercise_window_recovery(*application, fixture_mode == QStringLiteral("window-restore"), base_url.bytes_as_string_view());
     bool nested_seed = fixture_mode == QStringLiteral("nested-seed");
     bool nested_restore = fixture_mode == QStringLiteral("nested-restore");
     bool nested_mode = nested_seed || nested_restore;
@@ -727,7 +810,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 poll_timer->stop();
                 log_fixture_phase(phase_clock, "background-context-dispatch-begin"sv);
                 bool dispatched = folder.has_value() && folder->is_folder()
-                    && invoke_bookmark_folder_stack_context_action(window, *folder, ActionID::OpenBookmarkFolderAsStackBackground, QStringLiteral("Open Folder as Background Tab Stack"), phase_clock);
+                    && invoke_bookmark_folder_stack_context_action(window, *folder, QStringLiteral("Open Folder as Background Tab Stack"), phase_clock);
                 log_fixture_phase(phase_clock, "background-context-dispatch-returned"sv);
                 poll_timer->start();
                 if (!dispatched) {

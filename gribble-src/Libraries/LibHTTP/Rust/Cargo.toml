@@ -7,6 +7,7 @@ edition = "2024"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+memchr = { version = "2", optional = true }
 ak = { path = "../../../AK/Rust" }
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
 libc = { version = "0.2", optional = true }
@@ -17,7 +18,7 @@ rustc-demangle = { version = "0.1", optional = true }
 default = []
 allocator = ["dep:ladybird_allocator"]
 # The extern "C" interface of the crate, for LibHTTP's copy of it alone.
-cpp = ["dep:rustc-demangle", "disk-cache-keys"]
+cpp = ["dep:memchr", "dep:rustc-demangle", "disk-cache-keys"]
 # The digests that key the disk cache. They call OpenSSL through libcrypto_rust, which leaves linking it to its users.
 disk-cache-keys = ["dep:libcrypto_rust"]
 # The disk cache. It calls SQLite, and leaves linking it to its users. The unit tests link it themselves; see the build

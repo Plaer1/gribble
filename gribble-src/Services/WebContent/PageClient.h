@@ -18,6 +18,7 @@
 #include <LibGfx/Rect.h>
 #include <LibJS/Forward.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
+#include <LibWeb/Customization/DocumentUserStyles.h>
 #include <LibWeb/DOM/AccessibilityChangeTracker.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/SameDocumentNavigationEntry.h>
@@ -26,6 +27,7 @@
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
+#include <LibWebCommon/Customization/PendingDocumentScriptSnapshotCache.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FileFilter.h>
@@ -80,7 +82,7 @@ public:
     ErrorOr<void> hold_content_blocker_validation_for_testing();
     ErrorOr<bool> content_blocker_validation_was_held_for_testing() const;
     ErrorOr<void> connect_to_web_ui(IPC::TransportHandle);
-    WebView::BrowserUIPresentation const& browser_ui_presentation() const { return m_browser_ui_presentation; }
+    virtual WebView::BrowserUIPresentation const* browser_ui_presentation() const override { return &m_browser_ui_presentation; }
     void set_browser_ui_document_presentation(Web::HTML::CrossProcessId, bool);
     void update_browser_ui_document_presentation(Web::DOM::Document&);
     void set_window_backdrop_supported(bool);
@@ -193,7 +195,16 @@ public:
     void navigation_ended(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
     void navigation_params_creation_started(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
     void clear_pending_resource_timing_start_time_of_container(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id);
-    void populate_navigation(Web::HTML::NavigationPopulation);
+    void populate_navigation(Web::HTML::NavigationPopulation, String document_script_snapshot, ByteBuffer document_script_values);
+    void admit_document_script_snapshot(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::CrossProcessId document_id, String encoded_snapshot, ByteBuffer encoded_values);
+    virtual void discard_document_script_descriptors_for_document(Web::HTML::CrossProcessId document_id) override;
+    void customization_gm_dispatch(String const& token, String const& installation_id, String const& payload);
+    void set_customization_user_styles(String const& encoded_styles);
+    void set_site_element_styles(String css);
+    virtual void customization_send_gm_request(String const& token, u64 request_id, String const& operation, String const& payload) override;
+    virtual void customization_apply_user_styles(Web::DOM::Document&) override;
+    virtual Vector<Web::Customization::WireDocumentScriptDescriptor> document_script_descriptors_for_document(Web::DOM::Document&) override;
+    virtual void report_document_script_execution_diagnostics(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Web::HTML::CrossProcessId document_id, String diagnostics_json) override;
     void clear_pending_dom_mutations();
     void did_delete_all_cookies(u64 request_id);
     void set_content_blocking_log_capture(bool enabled, u64 epoch);
@@ -492,6 +503,7 @@ private:
     virtual void flush_pending_dom_mutations() override;
     virtual void page_did_change_accessibility_tree() override;
     virtual void page_did_take_screenshot(Gfx::ShareableBitmap const& screenshot) override;
+    virtual void page_did_prepare_svg_screenshot(Optional<Gfx::IntRect> const&, Optional<Core::AnonymousBuffer>) override;
     virtual void received_message_from_web_ui(Utf16String const& name, JsonValue data) override;
     virtual void page_did_block_resource(URL::URL const&, StringView kind) override;
     virtual void page_did_capture_content_blocking_decision(WebCommon::ContentBlockingLogAction action, WebCommon::ContentBlockingLogRequestType request_type, u64 generation, URL::URL const& destination, URL::URL const& source, Optional<StringView> attribution) override;

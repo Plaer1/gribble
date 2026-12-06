@@ -386,9 +386,29 @@ impl TestService {
             })
             .await;
 
-        let transport = Transport::from_handle(response.handle.0).expect("a transport for the client");
+        Self::data_client(response.handle, response.client_id)
+    }
+
+    pub async fn connect_browser_client(&mut self) -> TestClient {
+        self.post(request_server_control::messages::ConnectBrowserClient {
+            is_private: RequestServer_IsPrivate::No,
+        });
+        let response = self
+            .connection
+            .wait_for(|received| match received {
+                Received::Response(request_server_control::Message::ConnectBrowserClientResponse(response)) => {
+                    Some(response)
+                }
+                _ => None,
+            })
+            .await;
+        Self::data_client(response.handle, response.client_id)
+    }
+
+    fn data_client(handle: crate::ipc_types::IPC_TransportHandle, client_id: i32) -> TestClient {
+        let transport = Transport::from_handle(handle.0).expect("a transport for the client");
         TestClient {
-            id: response.client_id,
+            id: client_id,
             requests: RequestBookkeeping::default(),
             connection: Connection::new(
                 transport,

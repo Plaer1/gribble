@@ -12,6 +12,8 @@
 #include <LibURL/URL.h>
 #include <LibWebView/HistoryStore.h>
 
+#include <UI/Qt/RadialActionID.h>
+
 #include <QPointer>
 #include <QWidgetAction>
 
@@ -28,6 +30,11 @@ namespace Ladybird {
 
 class PlaybackSpeedRowWidget;
 class WebContentView;
+
+static constexpr auto RADIAL_ICON_RESOURCE_PROPERTY = "LadybirdRadialIconResource";
+static constexpr auto RADIAL_ACTION_ID_PROPERTY = "LadybirdRadialActionID";
+void set_radial_action_id(QAction&, ActionID);
+QAction* add_menu_action(QMenu&, StringView, ActionID, Function<void()> = {});
 
 QAction* create_action(QObject& parent, StringView text, Function<void()> = {});
 QAction* add_menu_action(QMenu&, StringView text, Function<void()> = {});

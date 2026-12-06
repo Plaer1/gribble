@@ -11,7 +11,6 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/AttributeNames.h>
-#include <LibWeb/HTML/AutocompleteElement.h>
 #include <LibWeb/HTML/FormStateObservation.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
@@ -141,9 +140,8 @@ static bool attribute_fits_remaining_budget(DOM::Element const& element, Utf16Fl
     return *length <= remaining;
 }
 
-static AutocompleteSafety check_autocomplete_tokens(AutocompleteElement const& element, size_t maximum_code_units)
+static AutocompleteSafety check_autocomplete_tokens(DOM::Element const& html_element, size_t maximum_code_units)
 {
-    auto& html_element = element.autocomplete_element_to_html_element();
     if (!attribute_fits_remaining_budget(html_element, AttributeNames::autocomplete, 0, maximum_code_units))
         return AutocompleteSafety::TooLarge;
     auto value = html_element.get_attribute(AttributeNames::autocomplete);
@@ -370,9 +368,9 @@ FormStateObservation FormStateObservation::observe_impl(DOM::Document const& doc
                     }
                     auto& select_node = *select_node_root;
                     if (auto* option = as_if<HTMLOptionElement>(&select_node)) {
-                        if (option->dirty_selectedness())
+                        if (option->class_state() & DOM::RustFFI::OPTION_DIRTINESS)
                             selection_is_dirty = true;
-                        if (!activity_only && option->selected())
+                        if (!activity_only && option_selectedness(*option))
                             selected_option_indexes.append(option_index);
                         ++option_index;
                     }
@@ -611,6 +609,14 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
             Optional<StructuralControl> structural_control;
             Optional<Web::HTML::FormStructureObservation::CapturedFieldState> pending_state;
             if (auto* input = as_if<HTMLInputElement>(element)) {
+                if (input->password_value_was_dirty()) {
+                    clear_and_fail(Status::Unsupported, UnsupportedReason::PasswordChanged);
+                    return result;
+                }
+                if (input->has_selected_files()) {
+                    clear_and_fail(Status::Unsupported, UnsupportedReason::FileSelection);
+                    return result;
+                }
                 auto remaining_structural_code_units = limits.max_total_structural_code_units - min(total_structural_code_units, limits.max_total_structural_code_units);
                 auto autocomplete_safety = check_autocomplete_tokens(*input, remaining_structural_code_units);
                 if (autocomplete_safety == AutocompleteSafety::Sensitive) {
@@ -661,7 +667,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                     structural_control = StructuralControl { .kind = FormControlKind::TextInput };
                     if (captured_controls && input->dirty_value_flag()) {
                         auto remaining_value_budget = limits.max_value_code_units - min(total_captured_value_code_units, limits.max_value_code_units);
-                        auto preflight_value_length = input->value_length_without_allocation();
+                        auto preflight_value_length = input->current_value_length();
                         if (preflight_value_length > remaining_value_budget) {
                             clear_and_fail(Status::LimitExceeded);
                             return result;
@@ -816,7 +822,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
 
             if (auto* option = as_if<HTMLOptionElement>(element); option && nearest_select_control != SIZE_MAX) {
                 auto select_slot = control_select_slots[nearest_select_control];
-                if (select_slot == SIZE_MAX || option->nearest_select_element() != select_elements[select_slot]) {
+                if (select_slot == SIZE_MAX || option_cached_nearest_ancestor_select(*option) != select_elements[select_slot].ptr()) {
                     clear_and_fail(Status::Unsupported, UnsupportedReason::UnsupportedFormControl);
                     return result;
                 }
@@ -831,9 +837,9 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
                 }
                 if (captured_controls) {
                     auto option_index = select_control.options.size();
-                    if (option->selected())
+                    if (option_selectedness(*option))
                         selected_indexes_by_control[nearest_select_control].append(option_index);
-                    if (option->dirty_selectedness())
+                    if (option->class_state() & DOM::RustFFI::OPTION_DIRTINESS)
                         select_has_dirty_option[nearest_select_control] = 1;
                 }
                 auto option_path = path_for(current_path_index);

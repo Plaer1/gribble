@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/StringBuilder.h>
 #include <LibCore/Resource.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibFetch/Loader/LocalResources.h>
@@ -21,7 +22,7 @@ static ErrorOr<ByteBuffer, ByteString> copy_bytes(ReadonlyBytes bytes)
     return buffer.release_value();
 }
 
-ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url)
+ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url, Optional<String> const& settings_font_family, Optional<u8> settings_font_size)
 {
     auto serialized_path = URL::percent_decode(url.serialize_path());
     auto target_file = ByteString::formatted("{}.html", serialized_path);
@@ -30,7 +31,23 @@ ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url)
     if (about_directory->children().contains_slow(target_file.view())) {
         auto resource = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/about-pages/{}", target_file));
         if (!resource.is_error()) {
-            auto data = TRY(copy_bytes(resource.value()->data()));
+            auto bytes = resource.value()->data();
+            ByteString settings_html;
+            if (serialized_path == "settings"sv && (settings_font_family.has_value() || settings_font_size.has_value())) {
+                StringBuilder css;
+                if (settings_font_family.has_value()) {
+                    css.append("--browser-ui-font-family: \""sv);
+                    // Escape every code point for both the CSS string and the surrounding HTML raw text.
+                    for (auto code_point : settings_font_family->code_points())
+                        css.appendff("\\{:x} ", code_point);
+                    css.append("\";"sv);
+                }
+                if (settings_font_size.has_value())
+                    css.appendff("--browser-ui-font-size: {}px;", *settings_font_size);
+                settings_html = StringView(bytes).replace("/* GRIBBLE_INITIAL_FONT */"sv, css.string_view(), ReplaceMode::FirstOnly);
+                bytes = settings_html.bytes();
+            }
+            auto data = TRY(copy_bytes(bytes));
             return LocalResource {
                 .data = move(data),
                 .response_headers = HTTP::HeaderList::create({ { "Content-Type"sv, "text/html; charset=UTF-8"sv } }),

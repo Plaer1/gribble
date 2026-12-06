@@ -703,16 +703,51 @@ static constexpr auto SCREENSHOT_VIDEO_SINK_LIMIT = AK::Duration::from_seconds(2
 static constexpr int MAXIMUM_SVG_CAPTURE_DIMENSION = 65536;
 static constexpr size_t MAXIMUM_PENDING_SVG_SCREENSHOTS = 8;
 
-void CompositorState::request_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin)
+void CompositorState::request_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin, bool document_coordinates)
 {
     VERIFY(presented_context_if_present(context_id));
     enqueue_pending_screenshot({
         .context_id = context_id,
-        .target = RasterTarget { requester.web_content_client_id(), request_id, move(target_bitmap), has_capture_viewport_device_offset, capture_viewport_device_offset },
+        .target = RasterTarget { requester.web_content_client_id(), request_id, move(target_bitmap), origin, document_coordinates },
     });
 }
 
-    PendingScreenshot screenshot { requester.web_content_client_id(), context_id, request_id, move(target_bitmap), origin, {}, {} };
+void CompositorState::request_svg_screenshot(PresentationId presentation_id, Web::CompositorContextId context_id, u64 request_id, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page)
+{
+    auto fail = [&] {
+        if (auto presentation = m_presentations_by_id.get(presentation_id); presentation.has_value())
+            (*presentation)->async_did_take_svg_screenshot(request_id, {});
+    };
+
+    // Security: Reject invalid/extreme capture dimensions or non-finite DPR before replaying, and bound
+    // concurrent pending SVG captures to protect the shared Compositor process from CPU/memory DoS.
+    bool dpr_valid = isfinite(device_pixel_ratio) && device_pixel_ratio >= 0.1 && device_pixel_ratio <= 16.0;
+    bool rect_valid = !capture_rect.is_empty()
+        && capture_rect.width() <= MAXIMUM_SVG_CAPTURE_DIMENSION
+        && capture_rect.height() <= MAXIMUM_SVG_CAPTURE_DIMENSION;
+    if (!presented_context_if_present(context_id) || !dpr_valid || !rect_valid) {
+        fail();
+        return;
+    }
+
+    size_t pending_svg_count = 0;
+    for (auto const& [_, pending] : m_pending_screenshots) {
+        if (pending.target.has<PresentationSVGTarget>())
+            ++pending_svg_count;
+    }
+    if (pending_svg_count >= MAXIMUM_PENDING_SVG_SCREENSHOTS) {
+        fail();
+        return;
+    }
+
+    enqueue_pending_screenshot({
+        .context_id = context_id,
+        .target = PresentationSVGTarget { presentation_id, request_id, capture_rect, device_pixel_ratio, full_page },
+    });
+}
+
+void CompositorState::enqueue_pending_screenshot(PendingScreenshot screenshot)
+{
     catch_up_newly_drawn_screenshot_sinks(screenshot);
 
     auto screenshot_id = m_next_pending_screenshot_id++;
@@ -813,19 +848,38 @@ void CompositorState::paint_pending_screenshot(u64 screenshot_id)
         return;
     screenshot->deadline->stop();
 
-    auto painted = false;
-    if (presented_context_if_present(screenshot->context_id) && screenshot->target_bitmap.is_valid() && screenshot->target_bitmap.bitmap()) {
-        auto target_surface = Gfx::PaintingSurface::wrap_bitmap(*screenshot->target_bitmap.bitmap());
-        painted = RustFFI::compositor_core_paint_screenshot(m_core, screenshot->context_id.value(), target_surface.ptr(), screenshot->origin.x(), screenshot->origin.y(), now_nanoseconds());
-    }
+    screenshot->target.visit(
+        [&](PresentationSVGTarget const& svg) {
+            Optional<Core::AnonymousBuffer> svg_buffer;
+            auto* presentation = presentation_if_present(svg.presentation_id);
+            if (!presentation)
+                return;
+            if (presentation_for_context(screenshot->context_id) == presentation && presented_context_if_present(screenshot->context_id)) {
+                DisplayListPlayerSVG svg_player(svg.capture_rect, svg.device_pixel_ratio);
+                TemporaryChange active_player { m_active_svg_player, &svg_player };
+                if (RustFFI::compositor_core_paint_svg_screenshot(m_core, screenshot->context_id.value(), now_nanoseconds(), svg.full_page)) {
+                    if (auto buffer_or_error = svg_player.finish_svg_buffer(); !buffer_or_error.is_error())
+                        svg_buffer = buffer_or_error.release_value();
+                }
+            }
+            // Security: Deliver the SVG directly to the trusted presentation client; WebContent never sees it.
+            presentation->async_did_take_svg_screenshot(svg.request_id, move(svg_buffer));
+        },
+        [&](RasterTarget& raster) {
+            auto painted = false;
+            if (presented_context_if_present(screenshot->context_id) && raster.target_bitmap.is_valid() && raster.target_bitmap.bitmap()) {
+                auto target_surface = Gfx::PaintingSurface::wrap_bitmap(*raster.target_bitmap.bitmap());
+                painted = RustFFI::compositor_core_paint_screenshot(m_core, screenshot->context_id.value(), target_surface.ptr(), raster.origin.x(), raster.origin.y(), raster.document_coordinates, now_nanoseconds());
+            }
 
-    auto* requester = web_content_client_if_present(screenshot->requester);
-    if (!requester)
-        return;
-    if (painted)
-        requester->async_did_complete_screenshot(screenshot->request_id);
-    else
-        requester->async_did_fail_screenshot(screenshot->request_id);
+            auto* requester = web_content_client_if_present(raster.requester);
+            if (!requester)
+                return;
+            if (painted)
+                requester->async_did_complete_screenshot(raster.request_id);
+            else
+                requester->async_did_fail_screenshot(raster.request_id);
+        });
 }
 
 // How long a screenshot waits for the processes that paint its context's descendants. One whose script never yields
@@ -1625,6 +1679,8 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* host) { state_of(host).end_painting(); },
+        .begin_svg_painting = [](void* host, u64 context_id, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_svg_painting(Context { context_id }); },
+        .end_svg_painting = [](void* host) { state_of(host).end_svg_painting(); },
         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
         .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
         .retire_published_stores = [](void* host, u64 presentation_id, u64 context_id, ReadonlySpan<i32> bitmap_ids) { state_of(host).retire_published_stores(PresentationId { presentation_id }, Context { context_id }, bitmap_ids); },

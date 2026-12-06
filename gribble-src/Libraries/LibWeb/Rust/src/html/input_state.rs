@@ -49,6 +49,7 @@ use crate::html::radio_button_group;
 use crate::html::text_control::INPUT_CHECKED;
 use crate::html::text_control::INPUT_DIRTY_CHECKEDNESS;
 use crate::html::text_control::INPUT_INDETERMINATE;
+use crate::html::text_control::INPUT_PASSWORD_VALUE_WAS_DIRTY;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
 use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
@@ -437,6 +438,9 @@ pub(crate) fn set_value(
 
         // 3. Set the element's dirty value flag to true.
         core.set(TEXT_CONTROL_DIRTY_VALUE, true);
+        if type_state(input) == INPUT_TYPE_STATE_PASSWORD {
+            core.set(INPUT_PASSWORD_VALUE_WAS_DIRTY, true);
+        }
         set_value_was_last_changed_by_user_edit(main_thread, input, false);
 
         // 4. Invoke the value sanitization algorithm, if the element's type attribute's current state defines one.
@@ -629,7 +633,8 @@ pub(crate) fn cloning_steps(
     // The cloning steps for input elements given node, copy, and subtree are to propagate the value, dirty value flag,
     // checkedness, dirty checkedness flag, and indeterminateness from node to copy.
     // NB: Whether a user edit changed the value last goes along with the dirty value flag.
-    const PROPAGATED_FLAGS: u16 = TEXT_CONTROL_DIRTY_VALUE
+    const PROPAGATED_FLAGS: u16 = INPUT_PASSWORD_VALUE_WAS_DIRTY
+        | TEXT_CONTROL_DIRTY_VALUE
         | TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT
         | INPUT_CHECKED
         | INPUT_DIRTY_CHECKEDNESS

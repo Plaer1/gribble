@@ -248,6 +248,7 @@ private:
     virtual void view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_cancel(u64 view_id) override;
+    virtual void view_run_javascript(u64 view_id, String js_source) override;
     virtual void view_start_native_node_picker(u64 view_id, u64 generation) override;
     virtual void view_stop_native_node_picker(u64 view_id, u64 generation) override;
     virtual void view_cancel_native_node_capture(u64 view_id, u64 generation) override;

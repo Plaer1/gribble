@@ -20,7 +20,7 @@
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/HTMLScriptElement.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibWeb/Page/Page.h>
 
 namespace Web::ContentBlocking {

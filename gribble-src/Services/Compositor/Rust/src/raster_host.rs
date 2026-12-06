@@ -264,6 +264,8 @@ pub struct FfiRasterHost {
         *mut FfiRasterPainter,
     ),
     pub end_painting: unsafe extern "C" fn(*mut c_void),
+    pub begin_svg_painting: unsafe extern "C" fn(*mut c_void, u64, *mut FfiRasterPainter),
+    pub end_svg_painting: unsafe extern "C" fn(*mut c_void),
 
     /// Makes a store of the context, writing what it made. Answers false where none could be made.
     /// Arguments: the context, the kind and size of the store, and where the store is written.
@@ -997,6 +999,18 @@ impl RasterHost {
             )
         }
         .then_some(size)
+    }
+
+    pub fn paint_svg(&self, context_id: CompositorContextId, paint: impl FnOnce(&mut FfiRasterPainter)) {
+        let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
+        // SAFETY: The host outlives this and writes a valid SVG painter for the active capture.
+        let mut painter = unsafe {
+            (self.0.begin_svg_painting)(self.host(), context_id.0, painter.as_mut_ptr());
+            painter.assume_init()
+        };
+        paint(&mut painter);
+        // SAFETY: The host outlives this, and the SVG painting began above.
+        unsafe { (self.0.end_svg_painting)(self.host()) };
     }
 
     pub fn begin_canvas_2d_painting(&self, client: u64, canvas_id: CanvasId) -> Canvas2DPainting<'_> {

@@ -81,6 +81,8 @@ pub const INPUT_INDETERMINATE: u16 = 1 << 5;
 /// Whether the API value of a textarea element differs from its raw value, which it does where the raw value holds a
 /// CR.
 pub const TEXT_AREA_API_VALUE_DIFFERS: u16 = 1 << 6;
+/// On input elements this bit records that a password was edited. Textareas use it for their cached API value.
+pub const INPUT_PASSWORD_VALUE_WAS_DIRTY: u16 = 1 << 6;
 /// Whether the element keeps an inline coordinate for moves of the selection end to other lines.
 pub const TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE: u16 = 1 << 7;
 /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
@@ -720,6 +722,11 @@ pub(crate) fn set_range_text(
     // 2. Set this element's dirty value flag to true.
     let core = text_control_core(&text_control);
     core.set(TEXT_CONTROL_DIRTY_VALUE, true);
+    if text_control.class_id() == NodeClassId::HTMLInputElement
+        && input_state::type_state(text_control) == crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD
+    {
+        core.set(INPUT_PASSWORD_VALUE_WAS_DIRTY, true);
+    }
 
     // 3. If the method has only one argument, then let start and end have the values of the selectionStart attribute
     //    and the selectionEnd attribute respectively. Otherwise, let start, end have the values of the second and third

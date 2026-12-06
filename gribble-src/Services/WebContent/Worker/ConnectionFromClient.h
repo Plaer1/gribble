@@ -82,6 +82,7 @@ private:
     virtual void set_user_agent(String user_agent) override;
     virtual void set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode mode) override;
     virtual void set_identity(String identity) override;
+    virtual void set_content_blocking_policy(bool enabled, Vector<String> disabled_sites, u8 protections) override;
     virtual void set_preferred_languages(Vector<String> preferred_languages) override;
     virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
 

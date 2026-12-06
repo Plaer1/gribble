@@ -68,17 +68,6 @@ static ErrorOr<IPC::MessageDataType> encode_wake_snapshot(SessionHistorySnapshot
     return buffer.take_data();
 }
 
-static WebView::Customization::DocumentScriptSnapshotPayload serialized_document_script_snapshot(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Optional<Web::HTML::CrossProcessId> document_id, Optional<URL::URL> const& destination_url, bool destination_document_available, bool destination_is_browser_owned)
-{
-    auto& session = host.view().session();
-    auto manager = session.ensure_customization_manager(Application::profile().paths().data);
-    if (manager.is_error()) {
-        warnln("Unable to open customization store for history document snapshot: {}", manager.error());
-        return {};
-    }
-    auto& runtime = manager.value()->runtime(session);
-    return runtime.document_script_snapshot(host, navigable_id, navigation_id, document_id, destination_url, destination_document_available, destination_is_browser_owned);
-}
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#top-level-traversable-set
 static Vector<NonnullOwnPtr<CanonicalTraversable>>& user_agent_top_level_traversable_set()
@@ -853,7 +842,7 @@ void CanonicalTraversable::clear_session_storage_items_accessed_since(UnixDateTi
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id)
+CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id, Optional<NonnullOwnPtr<StorageJar>> initial_session_storage)
 {
     // 1. Let document be null.
     RefPtr<CanonicalDocument> document;
@@ -1716,7 +1705,7 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
                                         referrer_source = window.associated_document.url;
                                 },
                                 [&](Web::HTML::SerializedWorkerGlobalScope const&) {
-                                    referrer_source = client.creation_url;
+                                    referrer_source = client.environment.creation_url;
                                 });
                         },
                         [&](URL::URL const& url) { referrer_source = url; });
@@ -1728,6 +1717,9 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
                     auto request = Web::Loader::create_browser_navigation_request(target_entry.url, loader_config, same_site_context, source_snapshot.has_transient_activation,
                         identity.ptr(), reload_cache_mode, true, same_site_status, user_agent_initiated, move(request_origin), move(referrer_url));
                     if (!request.is_error()) {
+                        // Fetch partitions a reload using the saved initiator of the history entry.
+                        request.value().network_isolation_key.is_cross_site_main_frame_navigation = !document_state.initiator_origin.has_value()
+                            || !document_state.initiator_origin->is_same_site(target_entry.url.origin());
                         auto owner = BrowserOwnedNavigation::create(view->session(), request.release_value());
                         if (!owner.is_error()) {
                             auto navigation_id = finalized_navigation_id(*operation, navigable_id).value_or(Utf16String::from_utf8(AK::generate_random_uuid()));
@@ -1821,7 +1813,7 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     auto may_read_local_file = changing_navigable->target_entry->document_state->held_local_file_content || source_page.client().may_read_local_files()
         ? MayReadLocalFile::Yes
         : MayReadLocalFile::No;
-    auto loader = NavigationLoader::create(move(request));
+    auto loader = NavigationLoader::create(move(request), move(browser_owned_history_owner));
     changing_navigable->population = ChangingNavigable::Populating { loader };
 
     // AD-HOC: The redirects reach targetEntry when its document is activated.
@@ -1870,20 +1862,37 @@ void CanonicalTraversable::continue_history_navigation_population(Web::HTML::Cro
     }
     NonnullRefPtr loader = populating->loader;
 
+    auto document = loader->take_populated_document();
+    if (operation->browser_owned_history_on_response_ready) {
+        auto const* traversal = operation->parameters.get_pointer<HistoryOperation::BrowserTraversal>();
+        auto owner = loader->browser_owned_navigation();
+        if (!traversal || !document || !owner || document->browser_owned_navigation() != owner || owner != operation->browser_owned_history_owner
+            || !owner->has_successful_http_response() || owner->request_data().url != changing_navigable->target_entry->url
+            || traversal->target_step != changing_navigable->target_entry->step
+            || operation->browser_owned_history_entry_identity != changing_navigable->target_entry->identity()
+            || operation->browser_owned_history_on_response_ready().is_error()) {
+            did_fail_history_navigation_population(*operation, *changing_navigable);
+            return;
+        }
+        operation->browser_owned_history_on_response_ready = {};
+        operation->browser_owned_history_on_failure = {};
+    }
+
     add_history_operation_completion_endpoint(*operation, *host);
-    if (auto document = loader->take_populated_document())
+    if (document)
         changing_navigable->populated_document = move(document);
 
     auto population = loader->take_population();
+    auto snapshot = host->document_script_snapshot(population, *loader);
     host->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
     if (host == &job_page) {
-        host->async_continue_history_navigation_population(operation_id, move(population));
+        host->async_continue_history_navigation_population(operation_id, move(population), move(snapshot.descriptors_json), move(snapshot.stored_values));
         return;
     }
     // NB: The job's steps ran in the process displaying the navigable's document. Another process hosts the document
     //     the population creates, and creates it there.
     host->async_populate_history_entry_document(operation_id, changing_navigable->target_entry->descriptor(), operation->algorithm->navigation_type(),
-        changing_navigable->navigable().ongoing_navigation().has<OngoingTraversal>(), move(population));
+        changing_navigable->navigable().ongoing_navigation().has<OngoingTraversal>(), move(population), move(snapshot.descriptors_json), move(snapshot.stored_values));
 }
 
 bool CanonicalTraversable::run_changing_navigable_history_step_job(ApplyHistoryStep& run, ChangingNavigable& changing_navigable)
@@ -2078,7 +2087,6 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
         navigation_id = reload->value.id;
         reload->value.activated = true;
     }
-    auto const* replaced_document = &navigable.active_document();
     auto replaced_document_id = navigable.active_document().id();
     // NB: The page that activated the document hosts it: the job's, which hosts the document the job populated, or else
     //     the navigable's.
@@ -2086,7 +2094,8 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
 
     // NB: Another operation's job for the document this replaced cannot run: destroying the document drops its tasks.
     //     This operation's job has ended already.
-    if (&navigable.active_document() != replaced_document) {
+    bool document_was_replaced = navigable.active_document().id() != replaced_document_id;
+    if (document_was_replaced) {
         if (navigable.is_top_level_traversable())
             operation.has_unactivated_load = false;
         end_history_jobs(navigable);
@@ -3105,7 +3114,7 @@ void CanonicalTraversable::finish_history_operation(Web::HTML::CrossProcessId op
 
     if (operation->browser_owned_history_owner && operation->browser_owned_history_context.has_value()
         && operation->browser_owned_history_context->is_reload_navigation
-        && (!result.has_value() || *result != Web::HTML::HistoryStepResult::Applied || !operation->browser_owned_history_owner->has_owned_response()))
+        && (outcome.get_pointer<Web::HTML::HistoryStepResult>() == nullptr || outcome.get<Web::HTML::HistoryStepResult>() != Web::HTML::HistoryStepResult::Applied || !operation->browser_owned_history_owner->has_owned_response()))
         operation->browser_owned_history_owner->cancel();
 
     // A wake-owned history operation that ends without its exact pre-author response commit has failed. Retire

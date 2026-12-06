@@ -47,6 +47,7 @@ public:
     QMenu& create_context_menu(QWidget& parent, ContextMenuType, String const& id = {}, Optional<String> target_folder_id = {}, Optional<String> parent_folder_id = {});
 
     QAction* toggle_bookmark_bar_action() { return m_toggle_bookmark_bar_action; }
+    QAction* bookmark_all_tabs_action() { return m_bookmark_all_tabs_action; }
     void update_toggle_bookmark_action();
     void open_in_new_tab(String const& bookmark_id, Web::HTML::ActivateTab);
 

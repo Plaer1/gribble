@@ -6,9 +6,9 @@
   "sources": [
     {
       "repository": "https://github.com/gorhill/uBlock.git",
-      "revision": "aaefbdb76ed367da08d8aec193d6e8fa1b84485d",
+      "revision": "0052d715d79a3f11371dcb1834f6cb7ce457f9f4",
       "upstream_path": "src/js/redirect-resources.js",
-      "sha256": "870666664a8cc95a4d55566c440d71a5ee00e0f3f4326a15287aa55f138b547a",
+      "sha256": "644dacba72facd422c61173d08d2a91ab1b317195576e898f92c015d9e9ff3af",
       "license": "GPL-3.0-or-later",
       "license_file": "redirect-resources-ublock-origin-LICENSE.txt",
       "resources": [
@@ -140,7 +140,7 @@
   "excluded_sources": [
     {
       "repository": "https://github.com/brave/adblock-resources.git",
-      "revision": "6da9b247c3368baa8b4f24cd02046e18702a6527",
+      "revision": "8e4c556900a2d847f178bd7d0c4d5f31745a603b",
       "upstream_path": "dist/resources.json and resources/",
       "reason": "The pinned Brave pack contains only application/javascript resources; these are script resources and are outside the approved redirect-only inert payload set."
     }

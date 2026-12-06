@@ -50,6 +50,11 @@ public:
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-api-value-3
     Utf16String api_value() const;
+    size_t api_value_length_without_allocation() const
+    {
+        auto const& value = has_text_control_flag(DOM::RustFFI::TEXT_AREA_API_VALUE_DIFFERS) ? m_text_area_core.api_value : m_text_control_core.value;
+        return value.length_in_code_units();
+    }
 
     // NB: libweb_rust runs these for the element, see Rust/src/dom/hooks.rs.
     void run_text_area_step(DOM::RustFFI::TextAreaStep);

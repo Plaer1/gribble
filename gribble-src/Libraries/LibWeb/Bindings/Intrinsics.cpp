@@ -12,6 +12,7 @@
 #include <LibJS/Runtime/PrimitiveString.h>
 #include <LibWeb/Bindings/InterfaceObject.h>
 #include <LibWeb/Bindings/Intrinsics.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 
 namespace Web::Bindings {
 
@@ -66,6 +67,8 @@ void create_web_prototype_and_constructor(JS::Realm& realm, InterfaceObjectMetad
     remember_intrinsic(realm, IntrinsicKind::Prototype, Utf16FlyString::from_utf16(metadata.utf16_namespaced_name), prototype);
 
     create_web_constructor(realm, metadata, prototype);
+    if (metadata.namespaced_name == "Navigator"sv || metadata.namespaced_name == "WorkerNavigator"sv)
+        Identity::apply_custom_navigator_properties_to_realm_prototype(realm, prototype);
 }
 
 // https://webidl.spec.whatwg.org/#legacy-factory-functions

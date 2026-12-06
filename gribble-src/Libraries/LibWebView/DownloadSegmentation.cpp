@@ -5,6 +5,7 @@
  */
 
 #include <AK/StringView.h>
+#include <LibHTTP/HTTP.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
 #include <LibWebView/DownloadSegmentation.h>
@@ -126,11 +127,12 @@ Optional<AK::Duration> parse_retry_after(HTTP::HeaderList const& response_header
     if (!retry_after.has_value())
         return {};
 
-    auto seconds = retry_after->view().trim_whitespace().to_number<u32>();
-    if (!seconds.has_value())
-        return {};
-
-    return AK::Duration::from_seconds(*seconds);
+    auto value = retry_after->view().trim_whitespace();
+    if (auto seconds = value.to_number<u32>(); seconds.has_value())
+        return AK::Duration::from_seconds(*seconds);
+    if (auto date = HTTP::parse_http_date(value); date.has_value())
+        return max(*date - UnixDateTime::now(), AK::Duration::zero());
+    return {};
 }
 
 Vector<DownloadSegmentRange> plan_download_segments(u64 total_size, u64 first_segment_next_offset, DownloadSegmentationParameters const& parameters)

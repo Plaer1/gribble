@@ -112,6 +112,7 @@ static ErrorOr<Web::HTML::PreparedNavigationDescriptor> make_search_navigation(U
         .source_snapshot_params = Web::HTML::create_navigation_source_snapshot_without_a_source_document(),
         .initiator_origin_snapshot = URL::Origin::create_opaque(),
         .initiator_base_url_snapshot = URL::about_blank(),
+        .source_page_id = {},
     };
 }
 

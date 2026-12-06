@@ -23,10 +23,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rerun-if-changed=src/ffi.rs");
 
+    println!("cargo:rerun-if-changed=src/message.rs");
+
     let config = cbindgen::Config::from_file(manifest_dir.join("cbindgen.toml"))?;
     ladybird_build_support::generate_ffi_header_strict(
         config,
-        &[manifest_dir.join("src/ffi.rs")],
+        &[manifest_dir.join("src/ffi.rs"), manifest_dir.join("src/message.rs")],
         &out_dir,
         Path::new("RustFFI.h"),
     );

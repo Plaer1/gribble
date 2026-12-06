@@ -20,6 +20,7 @@ namespace Web::HTML {
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/running_scripts.rs.
 extern "C" {
 bool web_html_run_a_classic_script(ClassicScript&);
+JSCompletion web_html_run_and_rethrow_classic_script(ClassicScript&);
 bool web_html_run_a_classic_script_for_string_result(ClassicScript&, FlatPtr* result);
 JSCompletion web_html_run_a_classic_script_with_lexical_environment_override(ClassicScript&, JS::Environment&);
 }
@@ -184,6 +185,11 @@ GC::Ref<ClassicScript> ClassicScript::create_from_pre_compiled(ByteString filena
 bool ClassicScript::run()
 {
     return web_html_run_a_classic_script(*this);
+}
+
+JS::Completion ClassicScript::run_and_rethrow_errors()
+{
+    return JS::HostABI::completion_from_abi<JS::Value>(web_html_run_and_rethrow_classic_script(*this));
 }
 
 Optional<Utf16String> ClassicScript::run_for_string_result()

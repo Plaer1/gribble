@@ -10,6 +10,7 @@
 #include <AK/Array.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 
 namespace HTTP {
 
@@ -27,6 +28,7 @@ struct ResponseHeaderLine {
 };
 
 ResponseHeaderLine parse_response_header_line(StringView);
+Optional<UnixDateTime> parse_http_date(StringView);
 
 // https://fetch.spec.whatwg.org/#http-tab-or-space
 // An HTTP tab or space is U+0009 TAB or U+0020 SPACE.

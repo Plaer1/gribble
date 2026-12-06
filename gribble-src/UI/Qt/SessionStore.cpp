@@ -32,11 +32,21 @@ static constexpr u32 SESSIONS_SCHEMA_SESSION_LIFECYCLE_VERSION = 6u;
 static constexpr u32 SESSIONS_SCHEMA_LAUNCH_RESTORE_VERSION = 7u;
 static constexpr u32 SESSIONS_SCHEMA_WINDOW_GEOMETRY_VERSION = 8u;
 static constexpr u32 SESSIONS_SCHEMA_UPGRADE_INSECURE_REQUESTS_VERSION = 9u;
-static constexpr u32 SESSIONS_SCHEMA_RESTART_VERSION = 10u;
-static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_CONTENT_VERSION = 11u;
-static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_ROOTS_VERSION = 12u;
-static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_CONTENT_AGAIN_VERSION = 13u;
-static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_CONTENT_FROM_ORIGIN_VERSION = 14u;
+static constexpr u32 SESSIONS_SCHEMA_TAB_MODEL_AND_IDENTITY_VERSION = 10u;
+
+static String create_logical_tab_incarnation()
+{
+    auto random_bytes = MUST(ByteBuffer::create_uninitialized(16));
+    fill_with_random(random_bytes.bytes());
+    return MUST(String::from_byte_string(encode_hex(random_bytes.bytes())));
+}
+
+// NB: The fork's tab-model migration took version 10, so upstream's migrations follow it as 11-14.
+static constexpr u32 SESSIONS_SCHEMA_RESTART_VERSION = 11u;
+static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_CONTENT_VERSION = 12u;
+static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_ROOTS_VERSION = 13u;
+static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_CONTENT_AGAIN_VERSION = 14u;
+static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_CONTENT_FROM_ORIGIN_VERSION = 15u;
 
 // After this many unclean exits in a row, launch restore stops, so a session that crashes the browser doesn't restore
 // into the same crash every time.

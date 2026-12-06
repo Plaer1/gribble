@@ -8,6 +8,7 @@
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Realm.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibURL/RustIntegration.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -109,6 +110,10 @@ JS::Realm* web_bindings_callback_associated_realm(void* callback);
 bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObject*);
 HTML::CustomElementReactionsStack* web_bindings_push_element_queue();
 void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack*);
+u8 web_navigator_realm_compatibility_mode(JS::Realm* realm);
+bool web_navigator_realm_exposes_scalar(JS::Realm* realm, Identity::NavigatorScalarProperty property);
+bool web_navigator_realm_has_explicit_scalar(JS::Realm* realm, Identity::NavigatorScalarProperty property);
+bool web_navigator_realm_exposes_client_hints(JS::Realm* realm);
 u8 web_navigator_compatibility_mode();
 bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject*, ReadonlyBytes name);
 HTML::Window* web_bindings_wrappable_as_window(Wrappable*);
@@ -261,6 +266,26 @@ void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReac
 }
 
 // The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is: Chrome, Gecko, WebKit.
+u8 web_navigator_realm_compatibility_mode(JS::Realm* realm)
+{
+    return to_underlying(Identity::navigator_compatibility_mode_for_realm(*realm));
+}
+
+bool web_navigator_realm_exposes_scalar(JS::Realm* realm, Identity::NavigatorScalarProperty property)
+{
+    return Identity::exposes_navigator_scalar_for_realm(*realm, property);
+}
+
+bool web_navigator_realm_has_explicit_scalar(JS::Realm* realm, Identity::NavigatorScalarProperty property)
+{
+    return Identity::has_explicit_navigator_scalar_for_realm(*realm, property);
+}
+
+bool web_navigator_realm_exposes_client_hints(JS::Realm* realm)
+{
+    return Identity::exposes_user_agent_data_for_realm(*realm);
+}
+
 u8 web_navigator_compatibility_mode()
 {
     return to_underlying(ResourceLoader::navigator_compatibility_mode());

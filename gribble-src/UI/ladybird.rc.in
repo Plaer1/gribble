@@ -13,12 +13,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Ladybird Browser Initiative"
-            VALUE "FileDescription", "Ladybird"
+            VALUE "CompanyName", "Gribble"
+            VALUE "FileDescription", "Gribble"
             VALUE "FileVersion", "@LADYBIRD_BROWSER_VERSION@"
             VALUE "InternalName", "ladybird"
             VALUE "OriginalFilename", "ladybird.exe"
-            VALUE "ProductName", "Ladybird"
+            VALUE "ProductName", "Gribble"
             VALUE "ProductVersion", "@LADYBIRD_BROWSER_VERSION@"
         END
     END

@@ -71,6 +71,7 @@ private:
     };
 
     struct WEBVIEW_API PersistedStorage {
+        ErrorOr<void> synchronize(TransientStorage&);
         ErrorOr<void> insert_policy(String const& domain, StoredPolicy const& policy);
         TransientStorage::Policies select_all_policies();
 

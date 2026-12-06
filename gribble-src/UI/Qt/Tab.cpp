@@ -284,6 +284,71 @@ static constexpr int PRIVATE_SESSION_POPOVER_WIDTH = 320;
 static constexpr int LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS = 1000;
 
 // A small pill at the page's bottom-right corner that says the zoom level for a moment, like a volume HUD.
+// The page's zoom, with buttons to change it and a way back to the default.
+class ZoomPopover final : public Popover {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    ZoomPopover(QWidget* parent, QAction& zoom_level)
+        : Popover(parent)
+    {
+        setAccessibleName("Page zoom");
+        card().setObjectName("LadybirdZoomPopover");
+        card().setFixedWidth(148);
+
+        auto* layout = new QVBoxLayout(&card());
+        layout->setContentsMargins(10, 10, 10, 8);
+        layout->setSpacing(4);
+
+        auto* controls = new QHBoxLayout;
+        controls->setSpacing(6);
+        auto make_button = [&](ChromeIcon icon, QString const& name, auto callback) {
+            auto* button = new QPushButton(&card());
+            button->setObjectName("LadybirdZoomButton");
+            button->setIcon(create_chrome_icon(icon, Theme::panel().body));
+            button->setIconSize({ 16, 16 });
+            button->setFixedSize(26, 24);
+            button->setAccessibleName(name);
+            button->setToolTip(name);
+            QObject::connect(button, &QPushButton::clicked, this, [this, callback] {
+                callback(*this);
+            });
+            return button;
+        };
+        controls->addWidget(make_button(ChromeIcon::ZoomOut, "Zoom out", [](ZoomPopover& popover) { if (popover.on_zoom_out) popover.on_zoom_out(); }));
+
+        auto* level = new QLabel(&card());
+        level->setObjectName("LadybirdZoomLevel");
+        level->setAlignment(Qt::AlignCenter);
+        controls->addWidget(level, 1);
+        auto update_level = [&zoom_level, level]() {
+            level->setText(zoom_level.isVisible() && !zoom_level.text().isEmpty() ? zoom_level.text() : QStringLiteral("100%"));
+        };
+        QObject::connect(&zoom_level, &QAction::changed, level, update_level);
+        update_level();
+
+        controls->addWidget(make_button(ChromeIcon::NewTab, "Zoom in", [](ZoomPopover& popover) { if (popover.on_zoom_in) popover.on_zoom_in(); }));
+        layout->addLayout(controls);
+
+        auto* footer = new QHBoxLayout;
+        footer->addStretch(1);
+        auto* reset = new QPushButton("Reset", &card());
+        reset->setObjectName("LadybirdPopoverLink");
+        reset->setCursor(Qt::PointingHandCursor);
+        QObject::connect(reset, &QPushButton::clicked, this, [this] {
+            if (on_reset)
+                on_reset();
+        });
+        footer->addWidget(reset);
+        footer->addStretch(1);
+        layout->addLayout(footer);
+    }
+
+    Function<void()> on_zoom_in;
+    Function<void()> on_zoom_out;
+    Function<void()> on_reset;
+};
+
 class ZoomHud final : public QLabel {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -400,7 +465,7 @@ void Tab::create_tab_shell()
 
 void Tab::initialize(Optional<u64> hub_view_id)
 {
-    auto& application = ApplicationActions::the();
+    auto& application = Application::the();
     auto* tab_layout = static_cast<QBoxLayout*>(layout());
 
     auto view_initial_state = WebContentViewInitialState {
@@ -479,11 +544,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
     tab_layout->addWidget(m_view);
 
-    m_navigate_back_action = create_application_action(*this, view().navigate_back_action());
-    m_navigate_forward_action = create_application_action(*this, view().navigate_forward_action());
-    m_reload_action = create_application_action(*this, application.reload_action());
-    m_reload_bypassing_cache_action = create_application_action(*this, application.reload_bypassing_cache_action());
-    addAction(m_reload_bypassing_cache_action);
+    m_navigate_back_action = &view().navigate_back_action();
+    m_navigate_forward_action = &view().navigate_forward_action();
+    m_reload_action = application.reload_action();
+    m_reload_bypassing_cache_action = application.reload_bypassing_cache_action();
     m_stop_action = new QAction("Stop", this);
     m_stop_action->setToolTip("Stop loading this page");
     QObject::connect(m_stop_action, &QAction::triggered, this, [this] {
@@ -621,6 +685,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_location_edit->on_content_blocking_requested = [this] {
         show_content_blocking_popover();
     };
+    m_location_edit->on_zoom_requested = [this, zoom_level] { show_zoom_popover(*zoom_level); };
     m_location_edit->on_translate_requested = [this] {
         show_translation_menu();
     };
@@ -709,6 +774,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_top_level_navigation_commit = [this] {
+        if (view().url() != URL::about_blank())
+            m_initial_get_url.clear();
         if (m_site_customization_refresh_timer)
             m_site_customization_refresh_timer->stop();
         ++m_site_customization_request_id;
@@ -1691,7 +1758,18 @@ void Tab::set_pinned(bool pinned)
 
 void Tab::navigate(URL::URL const& url)
 {
+    m_initial_get_url.clear();
+    if (view().url() == URL::about_blank() && (url.scheme() == "http"sv || url.scheme() == "https"sv))
+        m_initial_get_url = url;
     view().load_from_user_input(url);
+}
+
+Optional<URL::URL> Tab::pending_initial_get_for_hibernation() const
+{
+    if (m_initial_get_url.has_value() && is_loading() && view().url() == URL::about_blank()
+        && view().displayed_url() == *m_initial_get_url)
+        return m_initial_get_url;
+    return {};
 }
 
 void Tab::load_html(StringView html)
@@ -1877,6 +1955,8 @@ void Tab::set_loading(bool is_loading)
         return;
 
     m_is_loading = is_loading;
+    if (!is_loading)
+        m_initial_get_url.clear();
     m_is_waiting_for_response = is_loading;
     if (is_loading) {
         m_load_started_clock.start();
@@ -2212,6 +2292,28 @@ void Tab::show_translation_menu()
     m_translation_menu->popup(button.mapToGlobal(QPoint { 0, button.height() }));
 }
 
+void Tab::show_zoom_popover(QAction& zoom_level)
+{
+    if (!m_zoom_popover) {
+        auto* popover = new ZoomPopover(this, zoom_level);
+        popover->on_zoom_in = [this] { view().zoom_in(); };
+        popover->on_zoom_out = [this] { view().zoom_out(); };
+        popover->on_reset = [this] {
+            view().reset_zoom();
+            m_zoom_popover->close();
+        };
+        m_zoom_popover = popover;
+    }
+
+    auto& popover = *m_zoom_popover;
+    popover.setStyleSheet(ChromeStyle::zoom_popover_style_sheet(Theme::chrome_palette(*this)));
+    popover.adjustSize();
+    // The panel hangs from the address field, lined up with its right edge.
+    move_popover_below(popover, *m_location_edit);
+    popover.show();
+    move_popover_below(popover, *m_location_edit);
+}
+
 void Tab::show_zoom_hud()
 {
     m_zoom_hud->show_level(view().zoom_level(), *m_view, ZOOM_HUD_INSET);
@@ -2326,7 +2428,7 @@ void Tab::close_popovers()
 {
     if (m_site_customization_refresh_timer)
         m_site_customization_refresh_timer->stop();
-    for (auto* popover : { static_cast<QWidget*>(m_private_session_popover), static_cast<QWidget*>(m_site_settings_popover), static_cast<QWidget*>(m_site_customizations_popover), static_cast<QWidget*>(m_bookmark_popover), static_cast<QWidget*>(m_force_dark_popover), static_cast<QWidget*>(m_content_blocking_popover) }) {
+    for (auto* popover : { static_cast<QWidget*>(m_private_session_popover), static_cast<QWidget*>(m_site_settings_popover), static_cast<QWidget*>(m_site_customizations_popover), static_cast<QWidget*>(m_zoom_popover), static_cast<QWidget*>(m_bookmark_popover), static_cast<QWidget*>(m_force_dark_popover), static_cast<QWidget*>(m_content_blocking_popover) }) {
         if (popover)
             popover->close();
     }

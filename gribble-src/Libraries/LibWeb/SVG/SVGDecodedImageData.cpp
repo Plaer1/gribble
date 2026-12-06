@@ -281,7 +281,9 @@ Layout::RustFFI::DocumentHost const* SVGDecodedImageData::render_at_scale(Painti
     navigable.set_viewport_size(key.css_size);
     Layout::ForcedReadScope read { *m_document };
     m_document->update_layout(DOM::UpdateLayoutReason::SVGDecodedImageDataRender);
-    if (!m_document->record_display_list(read, {}, Painting::PaintCommandCacheMode::ReadWrite))
+    // Native themes paint SVG colors by role. The threshold-only filter classifies authored pixels as a whole.
+    auto paint_config = key.paint_config.native_appearance_theme.has_value() ? key.paint_config : HTML::PaintConfig {};
+    if (!m_document->record_display_list(read, paint_config, Painting::PaintCommandCacheMode::ReadWrite))
         return nullptr;
 
     VERIFY(m_document->has_committed_viewport_box());

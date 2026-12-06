@@ -13,7 +13,6 @@ set(TEST_SOURCES
     TestDownloadFilename.cpp
     TestCSSPixels.cpp
     TestConsoleOutputBuffer.cpp
-    TestDownloadFilename.cpp
     TestGamepadSharedState.cpp
     TestGamepadStateBuffer.cpp
     TestInsecureRequestsPolicy.cpp

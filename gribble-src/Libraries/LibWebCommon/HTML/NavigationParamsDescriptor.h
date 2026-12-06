@@ -134,6 +134,7 @@ struct NewWindow {
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
 // The results of the steps that initialize the canonical document, used by the agent creating its DOM.
 struct DocumentInitialization {
+    Optional<String> document_identity {};
     CrossProcessId document_id;
     URL::URL creation_url;
     URL::Origin origin;

@@ -41,7 +41,6 @@ WEBVIEW_API DownloadRangeSupport evaluate_range_support(HTTP::HeaderList const&,
 
 WEBVIEW_API bool response_is_rate_limited(Optional<u32> response_code);
 
-// FIXME: Accept the HTTP-date form of Retry-After once we have a parser for it.
 WEBVIEW_API Optional<AK::Duration> parse_retry_after(HTTP::HeaderList const&);
 
 struct DownloadSegmentRange {

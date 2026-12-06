@@ -10,6 +10,7 @@
 #include <AK/Platform.h>
 #include <AK/kmalloc.h>
 #include <LibCore/Environment.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 
@@ -17,6 +18,8 @@
 #include <QAccessibilityHints>
 #include <QApplication>
 #include <QFont>
+#include <QPointer>
+#include <QSet>
 #include <QStyleHints>
 #include <QVector>
 #include <QWidget>
@@ -566,6 +569,8 @@ void SystemAppearance::observe_platform_changes()
 #    if defined(AK_OS_LINUX)
 bool SystemAppearance::prefers_reduced_motion()
 {
+    if (user_prefers_reduced_motion())
+        return true;
     if (s_portal_prefers_reduced_motion.has_value())
         return *s_portal_prefers_reduced_motion;
     if (s_portal_enables_animations == false)

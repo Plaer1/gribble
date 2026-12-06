@@ -475,6 +475,7 @@ HELPER_EXECUTABLE_NAMES = {
     "ProcessReaper": "ladybird-reaper",
     "RequestServer": "ladybird-net",
     "SystemProbe": "ladybird-probe",
+    "UserCSSCompiler": "ladybird-usercss",
     "VideoDecoderServer": "ladybird-video",
     "WebContent": "ladybird-render",
     "WebDriver": "ladybird-driver",

@@ -8,7 +8,7 @@
 
 #include <AK/Assertions.h>
 #include <LibAudio/Audibility.h>
-#include <LibWebView/BrowsingSession.h>
+#include <UI/Qt/SessionStore.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/Tab.h>
 
@@ -41,7 +41,7 @@ bool TabHibernationFacts::Observation::contains_unknowns() const
         || participant_inventory == State::Unknown;
 }
 
-TabHibernationFacts::Observation TabHibernationFacts::observe(WebView::BrowsingSession const& session, WebView::SessionTabId id)
+TabHibernationFacts::Observation TabHibernationFacts::observe(SessionStore const& session, WebView::SessionTabId id)
 {
     Observation result;
     result.tab_id = id;

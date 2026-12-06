@@ -121,6 +121,7 @@ pub struct Migration<'a> {
 
     /// May contain multiple statements.
     pub sql: &'a str,
+    pub after_sql: fn(&Database),
 }
 
 /// A value for a placeholder of a statement.
@@ -304,6 +305,7 @@ impl Database {
             if !migration.sql.is_empty() {
                 self.execute_raw(migration.sql)?;
             }
+            (migration.after_sql)(self);
         }
 
         let update_version = self.prepare_statement(

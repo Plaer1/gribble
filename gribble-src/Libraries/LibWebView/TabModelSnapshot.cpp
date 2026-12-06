@@ -852,6 +852,8 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
 {
     if (serialized.is_empty() || serialized.length() > maximum_serialized_bytes)
         return invalid_snapshot();
+    // A tile leaf sits inside the snapshot, the tiling object, and its own node.
+    constexpr auto maximum_json_depth = max(TabModelSnapshot::maximum_depth, TabModelStackSnapshotTiling::maximum_depth + 3);
     size_t depth = 0;
     bool in_string = false;
     bool escaped = false;
@@ -868,7 +870,7 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
         if (ch == '"')
             in_string = true;
         else if (ch == '{' || ch == '[') {
-            if (++depth > TabModelSnapshot::maximum_depth)
+            if (++depth > maximum_json_depth)
                 return invalid_snapshot();
         } else if ((ch == '}' || ch == ']') && depth > 0) {
             --depth;

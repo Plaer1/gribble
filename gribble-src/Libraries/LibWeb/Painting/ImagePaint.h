@@ -32,6 +32,7 @@ struct VectorImageKey {
     CSSPixelSize css_size;
     float raster_scale { 1 };
     CSS::PreferredColorScheme color_scheme;
+    HTML::PaintConfig paint_config {};
 };
 
 struct ImagePaint {

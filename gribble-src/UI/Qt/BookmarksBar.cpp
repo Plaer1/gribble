@@ -1381,7 +1381,10 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
     };
 
     if (is<BookmarksBar>(item)) {
-        replace_context_menu(m_context_menu, bookmarks.create_context_menu(*this, Bookmarks::ContextMenuType::Bar)).popup(position);
+        auto& context_menu = replace_context_menu(m_context_menu, bookmarks.create_context_menu(*this, Bookmarks::ContextMenuType::Bar));
+        auto* browser_window = as_if<BrowserWindow>(window());
+        if (!browser_window || !browser_window->try_execute_chrome_radial_context_menu(context_menu, position, this))
+            context_menu.popup(position);
     } else if (auto* button = as_if<QToolButton>(item)) {
         extract_item_properties(button->defaultAction());
         auto* menu = context_menu_for_selected_item(*this);

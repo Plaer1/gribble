@@ -143,6 +143,7 @@ ErrorOr<GC::Ref<NavigationParams>> create_navigation_params_from_document(JS::Re
         document.iframe_element_referrer_policy,
         navigation_timing_type,
         move(document.about_base_url));
+    navigation_params->document_identity = navigation_params->initialization.document_identity;
     navigation_params->window_to_reuse = window_to_reuse;
     if (auto const* new_window = navigation_params->initialization.window.get_pointer<NewWindow>(); new_window && new_window->has_reserved_environment)
         navigation_params->reserved_environment_target_browsing_context = navigable.active_browsing_context();

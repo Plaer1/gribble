@@ -75,7 +75,7 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
         return {};
     }
     auto identity = identity_snapshot.release_value();
-    request.outside_settings.content_blocking_site_url = outside_settings->content_blocking_site_url();
+    request.outside_settings.environment.content_blocking_site_url = outside_settings->content_blocking_site_url();
 
     // NB: A worker shares the ancestors of the environment that creates it.
     auto has_cross_site_ancestor = page_environment_has_cross_site_ancestor(owner_client, page_id, *outside_settings);
@@ -342,7 +342,7 @@ void WorkerAgentManager::start_worker(WebWorkerClient& client, Web::HTML::Worker
     // NB: As storage partitioning in other browsers does, a shared worker takes the top-level origin of the outside
     //     settings it is created for, too.
     auto content_blocking_site_url = outside_settings.content_blocking_site_url();
-    request.outside_settings.content_blocking_site_url = content_blocking_site_url;
+    request.outside_settings.environment.content_blocking_site_url = content_blocking_site_url;
     auto inside_settings = make<CanonicalWorkerEnvironmentSettingsObject>(move(origin), outside_settings.top_level_origin(), move(content_blocking_site_url), document_identity, has_cross_site_ancestor, Web::HTML::EnvironmentId::generate());
     auto environment_id = inside_settings->id();
     auto inside_origin = inside_settings->origin();

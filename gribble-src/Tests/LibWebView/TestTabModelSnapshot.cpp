@@ -292,15 +292,17 @@ TEST_CASE(tile_layout_round_trips_and_rejects_invalid_tree_metadata)
 {
     constexpr SessionWindowId window = 9'007'199'254'741'111;
     constexpr SessionTabId first_tab = 9'007'199'254'741'000;
+    constexpr auto pane_limit = TabModelStackSnapshotTiling::maximum_panes;
+    constexpr SessionTabId end_tab = first_tab + pane_limit + 1;
     TabModel model;
-    for (SessionTabId id = first_tab; id < first_tab + 4; ++id)
+    for (SessionTabId id = first_tab; id < end_tab; ++id)
         MUST(model.insert_tab({ .id = id, .window_id = window, .title = "Page"_string, .url = parse_url("https://example.test/"sv) }));
     MUST(model.select_tab(first_tab));
     MUST(model.activate_tab(first_tab + 3));
 
     auto native_snapshot = MUST(TabModelSnapshot::capture(model, window));
     Vector<LogicalTabIdentity> identities;
-    for (SessionTabId id = first_tab; id < first_tab + 4; ++id) {
+    for (SessionTabId id = first_tab; id < end_tab; ++id) {
         StringBuilder incarnation;
         incarnation.appendff("{:032x}", static_cast<u64>(id));
         identities.append({ .tab_id = id, .incarnation = MUST(incarnation.to_string()) });
@@ -340,18 +342,25 @@ TEST_CASE(tile_layout_round_trips_and_rejects_invalid_tree_metadata)
     duplicate_tab.tiling->nodes[4].tab = first_tab;
     EXPECT(duplicate_tab.encode().is_error());
 
-    auto too_deep = stack_snapshot;
-    auto& deep_tiling = too_deep.tiling.value();
-    deep_tiling.nodes.clear();
-    deep_tiling.root_node = 0;
-    deep_tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Horizontal, .first_child = 1, .second_child = 6 });
-    deep_tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Vertical, .first_child = 2, .second_child = 5 });
-    deep_tiling.nodes.append({ .axis = TabModelStackSnapshotTileAxis::Vertical, .first_child = 3, .second_child = 4 });
-    deep_tiling.nodes.append({ .tab = first_tab });
-    deep_tiling.nodes.append({ .tab = first_tab + 1 });
-    deep_tiling.nodes.append({ .tab = first_tab + 2 });
-    deep_tiling.nodes.append({ .tab = first_tab + 3 });
-    EXPECT(too_deep.encode().is_error());
+    // Repeatedly split the deepest leaf, up to and then past the host's pane limit.
+    auto skewed = stack_snapshot;
+    auto& layout = skewed.tiling.value();
+    layout.nodes.clear();
+    layout.focused_tab = first_tab;
+    layout.nodes.append({ .tab = first_tab });
+    for (u32 pane = 1; pane <= pane_limit; ++pane) {
+        auto leaf = static_cast<u32>(layout.nodes.size() - 1);
+        auto previous_tab = layout.nodes[leaf].tab;
+        layout.nodes[leaf] = { .axis = TabModelStackSnapshotTileAxis::Vertical, .first_child = leaf + 1, .second_child = leaf + 2 };
+        layout.nodes.append({ .tab = previous_tab });
+        layout.nodes.append({ .tab = first_tab + pane });
+        if (pane + 1 == pane_limit) {
+            auto deepest_supported = MUST(skewed.encode());
+            auto restored = MUST(TabModelStackSnapshot::decode(deepest_supported));
+            EXPECT_EQ(restored.tiling->nodes.size(), TabModelStackSnapshotTiling::maximum_nodes);
+        }
+    }
+    EXPECT(skewed.encode().is_error());
 
     auto invalid_axis = stack_snapshot;
     invalid_axis.tiling->nodes[0].axis = static_cast<TabModelStackSnapshotTileAxis>(0xff);

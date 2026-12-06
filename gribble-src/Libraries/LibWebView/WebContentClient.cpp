@@ -23,6 +23,7 @@
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/WebDriver/Error.h>
+#include <LibWebCommon/Loader/BrowserNavigationSeam.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/AudioServerControlClient.h>
 #include <LibWebView/AuthenticatorManager.h>
@@ -35,6 +36,8 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
@@ -56,6 +59,14 @@
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
+
+static void retire_customization_execution_owner(WebContentClient& client)
+{
+    if (auto* manager = client.session().customization_manager_if_initialized()) {
+        if (auto* runtime = manager->runtime_if_exists())
+            runtime->web_content_client_disconnected(client);
+    }
+}
 
 Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentClient::did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request)
 {
@@ -79,11 +90,10 @@ Messages::WebContentClient::DidAddBlobUrlEntryResponse WebContentClient::did_add
     return URL::BlobURLEntry::Token { 0 };
 }
 
-Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentClient::did_request_browser_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, String fingerprint)
+Messages::WebContentClient::DidRequestBrowserNavigationResponse WebContentClient::did_request_browser_navigation(Web::PageId, Web::HTML::CrossProcessId, Utf16String, String)
 {
-    if (auto* page = this->page(page_id); page && page->is_open())
-        return page->did_request_browser_navigation(navigable_id, move(navigation_id), move(fingerprint));
-    return { 2, -1, 0 };
+    // Only the UI fetch can attach its native request to a navigation.
+    return { static_cast<u8>(Web::Loader::BrowserNavigationDisposition::Failed), -1, 0 };
 }
 
 void WebContentClient::did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
@@ -588,7 +598,7 @@ WebContentPage& WebContentClient::open_initial_page_for_new_top_level_traversabl
 
     // A tab's first process creates its traversable, in the page that displays the tab.
     VERIFY(m_initial_top_level_history_entry.has_value());
-    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id, m_initial_top_level_environment_id.release_value());
+    auto& traversable = CanonicalTraversable::create_a_new_top_level_traversable(m_root_navigable_id, {}, m_initial_top_level_history_entry.release_value(), m_initial_top_level_document_id, m_initial_top_level_environment_id.release_value(), move(initial_session_storage));
     auto& page = open_page_for_new_top_level_traversable(initial_page_id, traversable);
     page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
     return page;
@@ -866,6 +876,7 @@ void WebContentClient::did_lose_process(bool expected_hibernation_release)
     Application::the().content_blocker_validator_did_lose(*this);
     // Removing pages can release the last reference to this client.
     RefPtr self = this;
+    retire_customization_execution_owner(*this);
     forget_webdriver_bidi_observed_fetches();
     // A close request the client made before the loss; one its lost pages' release makes now is not one.
     auto requested_close = m_requested_close;
@@ -1167,6 +1178,83 @@ Messages::WebContentClient::IndexedDbInspectResponse WebContentClient::indexed_d
 void WebContentClient::indexed_db_events(u64 client_id, ByteBuffer events)
 {
     async_indexed_db_events(client_id, events.bytes());
+}
+
+void WebContentClient::did_drain_storage_writes(u64 operation_nonce)
+{
+    if (operation_nonce == 0 || !on_storage_write_drain_acknowledged)
+        return;
+    on_storage_write_drain_acknowledged(*this, operation_nonce);
+}
+
+void WebContentClient::did_prepare_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity,
+    bool captured, Optional<Web::HTML::SessionHistoryEntryPersistedState> viewport_state,
+    Optional<Web::HTML::FormStructureObservation::ActivityPageReply> activity, Optional<Web::HTML::FormStructureObservation::FormStatePageReply> form_state)
+{
+    NonnullRefPtr protector { *this };
+    auto* pending = m_pending_hibernation_prepare.ptr();
+    if (!pending || pending->operation_nonce != operation_nonce || pending->prepare_reply_received)
+        return;
+
+    bool identity_matches = pending->page_id == page_id && pending->session_window_id == session_window_id
+        && pending->session_tab_id == session_tab_id && pending->host_generation == host_generation
+        && pending->traversable_id == traversable_id && pending->document_id == document_id && pending->entry_identity == entry_identity;
+    if (!identity_matches)
+        return;
+
+    bool proof_is_valid = captured && identity_matches && viewport_state.has_value() && viewport_state->entry_identity == entry_identity
+        && activity.has_value() && activity->session_window_id == session_window_id && activity->session_scope_id == operation_nonce
+        && activity->session_tab_id == session_tab_id && activity->host_generation == host_generation && activity->operation_nonce == operation_nonce
+        && activity->source_page_id == page_id && activity->frames.size() == 1
+        && !Web::HTML::FormStructureObservation::validate_activity_page_reply(*activity, {}).is_error()
+        && activity->frames[0].identity.page_id == page_id && activity->frames[0].identity.navigable_id == traversable_id
+        && activity->frames[0].identity.document_id == document_id && activity->frames[0].identity.history_entry_identity == entry_identity
+        && activity->frames[0].identity.traversal_ordinal == 0
+        && activity->frames[0].status == Web::HTML::FormStructureObservation::Status::Complete
+        && activity->frames[0].unsupported_reason == Web::HTML::FormStructureObservation::UnsupportedReason::None
+        && !activity->frames[0].has_dirty_fields
+        && form_state.has_value() && form_state->session_window_id == session_window_id && form_state->session_scope_id == operation_nonce
+        && form_state->session_tab_id == session_tab_id && form_state->host_generation == host_generation && form_state->operation_nonce == operation_nonce
+        && form_state->source_page_id == page_id && form_state->frames.size() == 1
+        && !Web::HTML::FormStructureObservation::validate_form_state_page_reply(*form_state, {}).is_error()
+        && form_state->frames[0].identity.page_id == page_id && form_state->frames[0].identity.navigable_id == traversable_id
+        && form_state->frames[0].identity.document_id == document_id && form_state->frames[0].identity.history_entry_identity == entry_identity
+        && form_state->frames[0].identity.traversal_ordinal == 0
+        && form_state->frames[0].status == Web::HTML::FormStructureObservation::Status::Complete
+        && form_state->frames[0].unsupported_reason == Web::HTML::FormStructureObservation::UnsupportedReason::None
+        && Web::HTML::FormStructureObservation::all_controls_are_default_state(form_state->frames[0].controls);
+
+    HibernationPrepareReply reply;
+    if (proof_is_valid) {
+        reply.captured = true;
+        reply.viewport_state = move(viewport_state);
+        reply.activity = activity.release_value();
+        reply.form_state = form_state.release_value();
+    }
+
+    auto callback = move(m_pending_hibernation_prepare->on_prepared);
+    m_pending_hibernation_prepare->prepare_reply_received = true;
+    if (callback)
+        callback(move(reply));
+}
+
+void WebContentClient::did_resume_hibernation(Web::PageId page_id, i64 session_window_id, i64 session_tab_id, u64 host_generation, u64 operation_nonce,
+    Web::HTML::CrossProcessId traversable_id, Web::HTML::CrossProcessId document_id, Web::HTML::SessionHistoryEntryIdentity entry_identity)
+{
+    NonnullRefPtr protector { *this };
+    auto* pending = m_pending_hibernation_prepare.ptr();
+    if (!pending || !pending->prepare_reply_received || pending->page_id != page_id
+        || pending->session_window_id != session_window_id || pending->session_tab_id != session_tab_id
+        || pending->host_generation != host_generation || pending->operation_nonce != operation_nonce
+        || pending->traversable_id != traversable_id || pending->document_id != document_id || pending->entry_identity != entry_identity)
+        return;
+
+    auto callback = move(m_pending_hibernation_prepare->on_resumed);
+    m_last_hibernation_resume_ack_nonce = operation_nonce;
+    m_pending_hibernation_prepare.clear();
+    if (callback)
+        callback();
 }
 
 static void split_items(Vector<StorageItem> const& items, Vector<Utf16String>& keys, Vector<Utf16String>& values)

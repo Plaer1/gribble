@@ -29,7 +29,7 @@ use layers::ContextLayers;
 use libcompositing_rust::display_list::commands::{ClipMode, CompositorContextId, ReplayClip};
 use libcompositing_rust::display_list::layers::SpaceToFrame;
 use libcompositing_rust::display_list::replay::{
-    CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayCanvas, ReplayFrame,
+    CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayCanvas, ReplayFrame, ReplayPainter,
     ReplaySelection, ResolvedCompositedContext, composite_inside_effects, replay_display_list,
 };
 use libcompositing_rust::host::FfiRasterPainter;
@@ -37,7 +37,7 @@ use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as C
 use libcompositing_rust::scrolling::DisplayList;
 use libcompositing_rust::time::{Duration, MonotonicTime};
 use libgfx_rust::{
-    AffineTransform, Color, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect, IntSize,
+    AffineTransform, Color, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect, IntSize,
     enclosing_int_rect,
 };
 use pacing::PacedTickRequest;
@@ -1105,6 +1105,76 @@ impl ContextPresenting {
         self.pending_present_frame = None;
         self.pending_present_frame_scheduled = false;
         self.presents_next_frame_in_full = false;
+    }
+
+    /// Replays the display list into the presentation client's SVG capture.
+    pub fn paint_svg_screenshot(
+        &mut self,
+        env: &PresentingEnvironment<'_>,
+        display_list: &Rc<DisplayList>,
+        frame_inputs: &FrameInputs,
+        nested_placement: Option<(FloatRect, FloatRect)>,
+        full_page: bool,
+    ) {
+        assert_eq!(
+            display_list.compatible_visual_context_tree_structural_epoch(),
+            frame_inputs.visual_context_tree.structural_epoch
+        );
+        let tree = &frame_inputs.visual_context_tree;
+        env.raster.paint_svg(env.context_id, |painter| {
+            let mut pushed_raster_to_frame = false;
+            let mut pushed_nested_transform = false;
+            if let Some((destination_rect, content_rect)) = nested_placement {
+                painter.push_clip(&ReplayClip {
+                    rect: destination_rect,
+                    corner_radii: CornerRadii::default(),
+                    mode: ClipMode::Intersect,
+                });
+                if !content_rect.is_empty() && !destination_rect.is_empty() {
+                    let sx = destination_rect.width / content_rect.width;
+                    let sy = destination_rect.height / content_rect.height;
+                    painter.push_transform(&AffineTransform::new(
+                        sx,
+                        0.0,
+                        0.0,
+                        sy,
+                        destination_rect.x - content_rect.x * sx,
+                        destination_rect.y - content_rect.y * sy,
+                    ));
+                    pushed_nested_transform = true;
+                }
+            } else if !full_page && let Some(raster_to_frame) = frame_inputs.raster_to_frame {
+                painter.push_transform(&raster_to_frame);
+                pushed_raster_to_frame = true;
+            }
+            let replay_frame = ReplayFrame {
+                scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
+                scrollbars: &frame_inputs.scrollbars,
+                time_ns: frame_inputs.painted_at.nanoseconds(),
+                composited_contexts: env.nested_contexts,
+            };
+            let storage = display_list.storage();
+            env.raster.paint_svg(env.context_id, |placed_painter| {
+                replay_display_list(
+                    tree,
+                    storage,
+                    display_list.root_group_color(),
+                    &replay_frame,
+                    ReplaySelection::default(),
+                    placed_painter.start,
+                    placed_painter,
+                );
+            });
+            if pushed_raster_to_frame {
+                painter.pop();
+            }
+            if pushed_nested_transform {
+                painter.pop();
+            }
+            if nested_placement.is_some() {
+                painter.pop();
+            }
+        });
     }
 
     /// Paints a screenshot into the target, without the overlays of the browser and at the raster's own scale: as the

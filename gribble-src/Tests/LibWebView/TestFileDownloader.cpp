@@ -54,14 +54,11 @@ struct RendererHeaderObservation : public RefCounted<RendererHeaderObservation> 
     bool seen { false };
 };
 
-class TestApplication : public WebView::Application {
+class TestApplication : public Test::HeadlessApplication {
     WEB_VIEW_APPLICATION(TestApplication)
 
 public:
-    explicit TestApplication(Optional<ByteString> ladybird_binary_path)
-        : WebView::Application(move(ladybird_binary_path))
-    {
-    }
+    using Test::HeadlessApplication::HeadlessApplication;
 
     virtual void create_platform_options(WebView::BrowserOptions& browser_options, WebView::RequestServerOptions& request_server_options, WebView::WebContentOptions& web_content_options) override
     {
@@ -72,7 +69,6 @@ public:
             request_server_options.http_disk_cache_mode = WebView::HTTPDiskCacheMode::Testing;
     }
 
-    virtual bool should_coordinate_browser_process() const override { return false; }
 };
 enum class RangeSupport {
     Yes,
@@ -81,6 +77,7 @@ enum class RangeSupport {
 
 enum class RangeRequestBehavior {
     Serve,
+    Ignore,
     Reject429,
     Reject403,
 };
@@ -252,6 +249,9 @@ private:
             return true;
         }
 
+        // Record the incoming Range above, then emulate a server returning the complete representation.
+        if (m_range_request_behavior == RangeRequestBehavior::Ignore)
+            range_header.clear();
         if (range_header.has_value() && m_range_request_behavior != RangeRequestBehavior::Serve) {
             {
                 MutexLocker locker { m_mutex };
@@ -469,57 +469,6 @@ private:
             .include_credentials = HTTP::Cookie::IncludeCredentials::No,
             .same_site_context = browser_owned_get_context(),
             .network_isolation_key = key,
-        };
-    }
-
-    Web::HTML::NavigationPopulationResult make_untrusted_navigation_result(int client_id, u64 request_id)
-    {
-        auto renderer_url = URL::Parser::basic_parse("http://untrusted.example/renderer"sv);
-        VERIFY(renderer_url.has_value());
-        Web::HTML::NavigationParamsDescriptor params {
-            .id = {},
-            .navigable_id = { .namespace_id = 1, .local_id = 1 },
-            .request = Web::HTML::NavigationRequestDescriptor {
-                .url_list = { *renderer_url },
-                .method = "POST"_string.to_byte_string(),
-                .referrer = Web::Fetch::Infrastructure::RequestReferrer::Client,
-                .policy_container = {},
-            },
-            .response = {},
-            .fetch_timing_info = {},
-            .coop_enforcement_result = { .url = *renderer_url, .origin = renderer_url->origin(), .opener_policy = {} },
-            .reserved_environment = {},
-            .origin = renderer_url->origin(),
-            .policy_container = {},
-            .final_sandboxing_flag_set = {},
-            .iframe_element_referrer_policy = {},
-            .opener_policy = {},
-            .navigation_timing_type = {},
-            .about_base_url = {},
-            .user_involvement = {},
-            .agent_cluster_id = {},
-            .agent_cluster_cross_origin_isolation_mode = {},
-            .new_browsing_context_group_id = {},
-            .permissions_policy = {},
-            .document_identity = {},
-        };
-        params.response.url_list.append(*renderer_url);
-        params.response.status = 599;
-        params.response.headers = { { "X-Renderer-Response"sv, "untrusted"sv } };
-        params.response.body = Web::HTML::NavigationResponseBodyHandle {
-            .request_server_client_id = client_id,
-            .request_server_request_id = request_id,
-            .request_server_top_level_site = {},
-        };
-        return {
-            .navigation_params = move(params),
-            .redirected_url = {},
-            .redirect_replaced_fragment = false,
-            .classic_history_api_state = {},
-            .replacement_document_state = {},
-            .resource_cleared = true,
-            .inline_content_origin = {},
-            .document_id = {},
         };
     }
 
@@ -1030,7 +979,7 @@ private:
             *instance, WebView::Application::default_session(), RequestServer::SiteBinding::Bound));
         auto ordinary = make_ref_counted<Requests::RequestClient>(MUST(ordinary_connection.handle.create_transport()), ordinary_connection.client_id);
         auto site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-            ordinary_connection.client_id, *site, Optional<Utf16String> { *site });
+            ordinary_connection.client_id, *site, Optional<Utf16String> { *site }, true, true);
         VERIFY(site_binding);
         auto& issuer = instance->ui_client();
         auto owner = MUST(WebView::BrowserOwnedNavigation::create(
@@ -1081,20 +1030,9 @@ private:
         };
         auto renderer_adoption = renderer_adopt_response(*original_request_id);
 
-        auto renderer_result = make_untrusted_navigation_result(
-            issuer.request_server_client_id(), *original_request_id + 1000);
-        MUST(owner->normalize_population_result(renderer_result));
-        auto* params = renderer_result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
-        VERIFY(params && params->request.has_value());
-        VERIFY(!renderer_result.resource_cleared);
-        VERIFY(params->request->method == "GET"sv);
-        VERIFY(params->request->url_list.size() == 1 && params->request->url_list[0] == *url);
-        VERIFY(params->response.status == 200);
-        VERIFY(params->response.url_list.size() == 1 && params->response.url_list[0] == *url);
-        auto* normalized_handle = params->response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
-        VERIFY(normalized_handle);
-        VERIFY(normalized_handle->request_server_client_id == issuer.request_server_client_id());
-        VERIFY(normalized_handle->request_server_request_id == *original_request_id);
+        MUST(owner->normalize_issued_response());
+        auto normalized = MUST(issuer.browser_navigation_metadata(*original_request_id));
+        VERIFY(normalized.has_value() && normalized->url == *url && normalized->method == "GET"sv && normalized->status_code == 200u);
 
         bool capture_finished = false;
         bool capture_succeeded = false;
@@ -1221,8 +1159,7 @@ private:
         });
         VERIFY(!timed_out);
         auto short_renderer_adoption = renderer_adopt_response(short_issued.request_server_request_id);
-        auto short_renderer_result = make_untrusted_navigation_result(issuer.request_server_client_id(), short_issued.request_server_request_id + 1);
-        MUST(short_owner->normalize_population_result(short_renderer_result));
+        MUST(short_owner->normalize_issued_response());
         size_t short_capture_completions = 0;
         bool short_capture_succeeded = false;
         short_owner->acquire_response_body([&](bool succeeded) {
@@ -1265,7 +1202,7 @@ private:
             auto site = URL::Site::serialize_for_partitioning(url->origin());
             VERIFY(site.has_value());
             auto site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-                permitted.client_id, *site, Optional<Utf16String> { *site });
+                permitted.client_id, *site, Optional<Utf16String> { *site }, true, true);
             VERIFY(site_binding);
             HTTP::NetworkIsolationKey key {
                 .top_level_site = *site,
@@ -1299,14 +1236,8 @@ private:
             // an actual redirect declines continuation even when its digest differs. A real
             // 421 is declined during normalization before renderer-supplied fields are used.
             if (expected_status == 421) {
-                auto renderer_result = make_untrusted_navigation_result(issuer.request_server_client_id(), issued.request_server_request_id + 7);
-                MUST(owner->normalize_population_result(renderer_result));
-                auto* params = renderer_result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
-                VERIFY(params);
-                VERIFY(params->response.status == 599);
-                VERIFY(params->response.url_list.size() == 1 && params->response.url_list[0] == *URL::Parser::basic_parse("http://untrusted.example/renderer"sv));
-                VERIFY(params->request.has_value() && params->request->method == "POST"sv);
-                VERIFY(renderer_result.resource_cleared);
+                MUST(owner->normalize_issued_response());
+                VERIFY(owner->is_declined());
             } else {
                 auto continuation = owner->request_network(*instance, permitted.client_id, Core::System::getpid(), 1,
                     "different-continuation-fingerprint"sv);
@@ -1355,7 +1286,7 @@ private:
         auto canceled_site = URL::Site::serialize_for_partitioning(canceled_url->origin());
         VERIFY(canceled_site.has_value());
         auto canceled_site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-            permitted.client_id, *canceled_site, Optional<Utf16String> { *canceled_site });
+            permitted.client_id, *canceled_site, Optional<Utf16String> { *canceled_site }, true, true);
         VERIFY(canceled_site_binding);
         HTTP::NetworkIsolationKey canceled_key {
             .top_level_site = *canceled_site,
@@ -1483,7 +1414,7 @@ private:
         auto permitted_consumer = MUST(WebView::RequestServerManager::the().connect_new_client(
             *instance, session, RequestServer::SiteBinding::Bound));
         auto site_binding = instance->control_client().send_sync_but_allow_failure<Messages::RequestServerControl::BindClientToSite>(
-            permitted_consumer.client_id, *site, Optional<Utf16String> { *site });
+            permitted_consumer.client_id, *site, Optional<Utf16String> { *site }, true, true);
         VERIFY(site_binding);
         auto& issuer = instance->ui_client();
         prime_test_disk_cache(issuer, server, *url, key, response_body.bytes());
@@ -1780,167 +1711,34 @@ ByteString run_adopted_cross_site_download(TestHttpServer& server, StringView de
         cookie_jar.set_cookie(*url, *cookie, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
     }
 
-    void expect_request_can_be_exported_from_headers_callback(TestHttpServer& server, size_t expected_body_size)
-    {
-        auto& request_client = *MUST(WebView::Application::request_server_client());
-        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
-        VERIFY(url.has_value());
+    HTTP::Cookie::SameSiteContext cross_site_navigation { .status = HTTP::Cookie::SameSiteStatus::CrossSite, .is_top_level_navigation = true, .is_safe_method = true };
+    auto request = request_client.start_request("GET"sv, *url, cross_site_navigation, {}, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::Yes);
+    VERIFY(request);
 
-        auto request = request_client.start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site(), {}, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::Yes);
-        VERIFY(request);
-
-        size_t delivered_size = 0;
-        bool finished = false;
-        request->set_body_delivery_paused(true);
-        request->set_unbuffered_request_callbacks(
-            [&](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
-                auto exported = MUST(request_client.export_request(*request));
-                request = request_client.import_request(move(exported));
-                VERIFY(request);
-                request->set_unbuffered_request_callbacks(
-                    [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
-                    },
-                    [&](Requests::ResponseData data) {
-                        delivered_size += data.bytes().size();
-                    },
-                    [](Core::ImmutableBytes) {
-                    },
-                    [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> error) {
-                        VERIFY(!error.has_value());
-                        finished = true;
-                    });
-            },
-            [](Requests::ResponseData) {
-                VERIFY_NOT_REACHED();
-            },
-            [](Core::ImmutableBytes) {
-                VERIFY_NOT_REACHED();
-            },
-            [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
-                VERIFY_NOT_REACHED();
-            });
-
-        bool timed_out = false;
-        auto timeout = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(10'000), [&] { timed_out = true; });
-        timeout->start();
-        Core::EventLoop::current().spin_until([&] { return finished || timed_out; });
-        VERIFY(!timed_out);
-        VERIFY(delivered_size == expected_body_size);
-    }
-
-    void expect_leased_request_is_torn_down_when_transferred_after_finishing(TestHttpServer& server, size_t expected_body_size, bool export_response = false)
-    {
-        auto& request_client = *MUST(WebView::Application::request_server_client());
-
-        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
-        VERIFY(url.has_value());
-
-        auto request = request_client.start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site(), {}, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::Yes);
-        VERIFY(request);
-
-        bool finished = false;
-        bool stopped = false;
-
-        request->set_body_delivery_paused(true);
-        request->set_unbuffered_request_callbacks(
-            [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
-            },
-            [](Requests::ResponseData) {
-            },
-            [](Core::ImmutableBytes) {
-            },
-            [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
-                finished = true;
-            });
-        request->set_stop_callback([&] {
-            stopped = true;
+    bool received_headers = false;
+    request->set_body_delivery_paused(true);
+    request->set_unbuffered_request_callbacks(
+        [&](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+            received_headers = true;
+        },
+        [](Requests::ResponseData) {
+        },
+        [](Core::ImmutableBytes) {
+        },
+        [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
         });
-
-        // Let RequestServer finish the request while its body stays paused. That's the state every navigation to a small or
-        // cached document is in by the time the UI process adopts its response.
-        Core::EventLoop::current().spin_until([&] { return request->is_finished(); });
-        VERIFY(!finished);
-
-        // The synchronous export/import control path does not synchronously dispatch
-        // the original client's transfer callback; the bounded assertion below
-        // waits for the adopted stream and eventual original-reference release.
-        auto adopted_request = [&] {
-            if (export_response) {
-                auto exported = MUST(request_client.export_request(*request));
-                return request_client.import_request(move(exported));
-            }
-            return request_client.adopt_request(request_client.request_server_client_id(), request->id(), Requests::RequestClient::TransferLease::No, request_client.request_server_client_id());
-        }();
-        VERIFY(adopted_request);
-
-        size_t delivered_size = 0;
-        bool adopted_request_finished = false;
-
-        adopted_request->set_unbuffered_request_callbacks(
-            [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
-            },
-            [&](Requests::ResponseData data) {
-                delivered_size += data.bytes().size();
-            },
-            [](Core::ImmutableBytes) {
-            },
-            [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
-                adopted_request_finished = true;
-            });
-
-        bool timed_out = false;
-        auto timeout = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(10'000), [&] {
-            timed_out = true;
-        });
-        timeout->start();
-
-        Core::EventLoop::current().spin_until([&] { return ((export_response || stopped) && adopted_request_finished && request->ref_count() == 1) || timed_out; });
-        VERIFY(!timed_out);
-        VERIFY(!finished);
-        VERIFY(delivered_size == expected_body_size);
-    }
-
-    ByteString run_adopted_cross_site_download(TestHttpServer& server, StringView destination_directory, ByteBuffer const& body)
-    {
-        auto& request_client = *MUST(WebView::Application::request_server_client());
-        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
-        VERIFY(url.has_value());
-
-        auto& cookie_jar = *WebView::Application::default_session().cookie_jar;
-        for (auto cookie_string : { "strict=1; SameSite=Strict"sv, "lax=1; SameSite=Lax"sv }) {
-            auto cookie = HTTP::Cookie::parse_cookie(*url, cookie_string);
-            VERIFY(cookie.has_value());
-            cookie_jar.set_cookie(*url, *cookie, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
-        }
-
-        HTTP::Cookie::SameSiteContext cross_site_navigation { .status = HTTP::Cookie::SameSiteStatus::CrossSite, .is_top_level_navigation = true, .is_safe_method = true };
-        auto request = request_client.start_request("GET"sv, *url, cross_site_navigation, {}, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::Yes);
-        VERIFY(request);
-
-        bool received_headers = false;
-        request->set_body_delivery_paused(true);
-        request->set_unbuffered_request_callbacks(
-            [&](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
-                received_headers = true;
-            },
-            [](Requests::ResponseData) {
-            },
-            [](Core::ImmutableBytes) {
-            },
-            [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
-            });
-        Core::EventLoop::current().spin_until([&] { return received_headers; });
+    Core::EventLoop::current().spin_until([&] { return received_headers; });
 
     DownloadWatcher watcher;
     auto destination = LexicalPath::join(destination_directory, destination_name);
     auto download_id = WebView::Application::the().file_downloader().adopt_download(WebView::IsPrivate::No, *url, destination, body.size(), cross_site_navigation, request_client.request_server_client_id(), request->id(), request_client.request_server_client_id(), may_issue_own_requests);
     watcher.watch(download_id);
 
-        Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
-        VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Completed);
+    Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
+    VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Completed);
 
-        return destination.string();
-    }
+    return destination.string();
+}
 
 }
 
@@ -1952,7 +1750,7 @@ TEST_CASE(file_downloader)
     VERIFY(setenv("XDG_DOWNLOAD_DIR", test_directory.characters(), 1) == 0);
     signal(SIGPIPE, SIG_IGN);
 
-    auto app = TRY_OR_FAIL(environment.create_application());
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
     if (auto* selected_case = getenv("LADYBIRD_FILE_DOWNLOADER_TEST_CASE")) {
         auto is_owned_context_case = StringView { selected_case, strlen(selected_case) } == "owned-context"sv;
@@ -2291,6 +2089,13 @@ TEST_CASE(file_downloader)
         VERIFY(server.refused_count() >= 1);
 
         VERIFY(server.refused_count() <= 4);
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::Yes, RangeRequestBehavior::Ignore };
+        auto path = run_download(server, test_directory, "ignored-range.bin"sv);
+        expect_file_matches(path, body.bytes());
+        VERIFY(!server.range_requests().is_empty());
     }
 
     {

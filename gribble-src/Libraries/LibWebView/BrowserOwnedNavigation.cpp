@@ -20,19 +20,6 @@ static bool is_redirect_status(u32 status)
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
-static Optional<Web::Fetch::Infrastructure::ResponseCacheState> response_cache_state(Requests::CacheState state)
-{
-    switch (state) {
-    case Requests::CacheState::NotCached:
-        return {};
-    case Requests::CacheState::Local:
-        return Web::Fetch::Infrastructure::ResponseCacheState::Local;
-    case Requests::CacheState::Validated:
-        return Web::Fetch::Infrastructure::ResponseCacheState::Validated;
-    }
-    VERIFY_NOT_REACHED();
-}
-
 static bool response_headers_match(HTTP::HeaderList const& headers, Vector<HTTP::Header> const& expected)
 {
     if (headers.headers().size() != expected.size())
@@ -41,36 +28,6 @@ static bool response_headers_match(HTTP::HeaderList const& headers, Vector<HTTP:
         if (headers.headers()[i].name != expected[i].name || headers.headers()[i].value != expected[i].value)
             return false;
     }
-    return true;
-}
-
-static void remove_renderer_navigation_mutations(Web::HTML::NavigationPopulationResult& result)
-{
-    result.redirected_url.clear();
-    result.redirect_replaced_fragment = false;
-    result.classic_history_api_state.clear();
-    result.replacement_document_state.clear();
-    result.resource_cleared = false;
-    if (auto* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>())
-        params->response.body = Empty {};
-}
-
-static bool preserve_renderer_network_error_as_inline_error(Web::HTML::NavigationPopulationResult& result)
-{
-    if (auto* error = result.navigation_params.get_pointer<Web::HTML::NavigationParamsNullOrError>()) {
-        auto message = move(*error);
-        remove_renderer_navigation_mutations(result);
-        result.navigation_params.set<Web::HTML::NavigationParamsNullOrError>(move(message));
-        return true;
-    }
-
-    auto* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
-    if (!params || !params->response.network_error_message.has_value())
-        return false;
-
-    Web::HTML::NavigationParamsNullOrError message { Utf16String::from_utf8(*params->response.network_error_message) };
-    remove_renderer_navigation_mutations(result);
-    result.navigation_params.set<Web::HTML::NavigationParamsNullOrError>(move(message));
     return true;
 }
 
@@ -92,7 +49,7 @@ ErrorOr<NonnullRefPtr<BrowserOwnedNavigation>> BrowserOwnedNavigation::create(Br
 
 BrowserOwnedNavigation::~BrowserOwnedNavigation()
 {
-    if (m_original_request_id.has_value() && m_request_server && m_state != State::Downloaded && m_state != State::Canceled && m_state != State::Failed && m_state != State::Declined)
+    if (!m_native_fetch && m_original_request_id.has_value() && m_request_server && m_state != State::Downloaded && m_state != State::Canceled && m_state != State::Failed && m_state != State::Declined)
         defer_cancel_from_destructor();
 }
 
@@ -202,38 +159,6 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
     return { NetworkDisposition::Failed };
 }
 
-bool BrowserOwnedNavigation::matches_issued_population_result(Web::HTML::NavigationPopulationResult const& result, BrowsingSession const& session, int permitted_consumer_client_id, i32 native_process_id, u64 native_page_id) const
-{
-    if (m_state != State::Issued || !m_request_server || m_request_server->is_retired() || !m_original_request_id.has_value()
-        || !m_permitted_consumer_client_id.has_value() || *m_permitted_consumer_client_id != permitted_consumer_client_id
-        || !m_native_process_id.has_value() || *m_native_process_id != native_process_id
-        || !m_native_page_id.has_value() || *m_native_page_id != native_page_id
-        || !m_source_session.ptr() || m_source_session.ptr() != &session || session.is_private() != IsPrivate::No
-        || &m_request_server->session() != &session || !m_request_server->has_client(permitted_consumer_client_id)
-        || m_request_data.url.includes_credentials() || !m_request_data.url.scheme().is_one_of("http"sv, "https"sv))
-        return false;
-
-    auto request_site = URL::Site::serialize_for_partitioning(m_request_data.url.origin());
-    if (!request_site.has_value() || m_request_data.network_isolation_key.top_level_site != request_site
-        || (m_request_server->site().has_value() && *m_request_server->site() != *request_site))
-        return false;
-
-    auto const* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
-    if (!params)
-        return false;
-    // The special wrapper is never accepted from a renderer. This exception is only for the exact ordinary transfer
-    // handle that the admitted browser-owned request issued through its RequestServer.
-    auto const* body_handle = params->response.body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
-    if (!body_handle)
-        return false;
-
-    return body_handle->request_server_client_id == m_request_server->ui_client().request_server_client_id()
-        && body_handle->request_server_request_id == *m_original_request_id
-        // The renderer's serialized native body envelope deliberately omits the site. The UI process supplies the
-        // retained RequestServer site's value when it normalizes the exact issued lease.
-        && !body_handle->request_server_top_level_site.has_value();
-}
-
 bool BrowserOwnedNavigation::decline_before_start()
 {
     if (m_state == State::Pending) {
@@ -248,7 +173,7 @@ bool BrowserOwnedNavigation::is_declined() const
     return m_state == State::Declined;
 }
 
-ErrorOr<void> BrowserOwnedNavigation::normalize_population_result(Web::HTML::NavigationPopulationResult& result)
+ErrorOr<void> BrowserOwnedNavigation::normalize_issued_response()
 {
     NonnullRefPtr protector { *this };
     if (m_state == State::Pending) {
@@ -275,89 +200,19 @@ ErrorOr<void> BrowserOwnedNavigation::normalize_population_result(Web::HTML::Nav
     }
 
     if (metadata.is_error() || !metadata.value().has_value()) {
-        if (preserve_renderer_network_error_as_inline_error(result)) {
-            m_state = State::Failed;
-            cancel_original_request();
-            return {};
-        }
         fail_capture();
         return metadata.is_error() ? metadata.release_error() : Error::from_string_literal("Browser-owned navigation response is no longer available");
     }
     auto const& response = *metadata.value();
     if (!response.headers_ready || response.method != "GET"sv || response.url != m_request_data.url || !response.status_code.has_value()) {
-        if (preserve_renderer_network_error_as_inline_error(result)) {
-            m_state = State::Failed;
-            cancel_original_request();
-            return {};
-        }
         fail_capture();
         return Error::from_string_literal("Browser-owned navigation response metadata does not match its captured request");
     }
 
-    if (preserve_renderer_network_error_as_inline_error(result)) {
-        m_state = State::Failed;
-        cancel_original_request();
-        return {};
-    }
-    auto* params = result.navigation_params.get_pointer<Web::HTML::NavigationParamsDescriptor>();
-    if (!params) {
+    if (*response.status_code == 204 || *response.status_code == 205 || *response.status_code < 100 || *response.status_code > NumericLimits<u16>::max()) {
         fail_capture();
-        return Error::from_string_literal("Browser-owned navigation returned a non-fetch response");
+        return Error::from_string_literal("Browser-owned navigation returned no usable document response");
     }
-    // BiDi response metadata on the renderer descriptor is untrusted on this browser-owned request path.
-    params->response.webdriver_bidi_network_response = JsonValue {};
-    // The admitted request is a fixed GET whose initial resource is empty. The navigation algorithm reports
-    // resource_cleared even when it clears that already-empty resource, so this signal is a no-op here.
-    result.resource_cleared = false;
-    if (result.redirected_url.has_value() || result.redirect_replaced_fragment || result.classic_history_api_state.has_value()
-        || result.replacement_document_state.has_value()) {
-        fail_capture();
-        return Error::from_string_literal("Browser-owned navigation cannot accept renderer redirect or history mutations");
-    }
-    if (!params->request.has_value()) {
-        fail_capture();
-        return Error::from_string_literal("Browser-owned navigation response has no request descriptor");
-    }
-    if (*response.status_code == 204 || *response.status_code == 205) {
-        params->request->url_list.clear();
-        params->request->url_list.append(m_request_data.url);
-        params->request->method = ByteString::copy(ReadonlyBytes { reinterpret_cast<u8 const*>("GET"), 3 });
-        params->request->cache_mode = m_request_data.cache_mode;
-        params->response.url_list.clear();
-        params->response.url_list.append(response.url);
-        params->response.status = static_cast<u16>(*response.status_code);
-        params->response.status_message = {};
-        params->response.headers = response.response_headers;
-        params->response.network_error_message.clear();
-        params->response.cache_state = response_cache_state(response.cache_state);
-        params->response.body = Empty {};
-        m_state = State::Failed;
-        cancel_original_request();
-        return {};
-    }
-    if (*response.status_code < 100 || *response.status_code > NumericLimits<u16>::max()) {
-        fail_capture();
-        return Error::from_string_literal("Browser-owned navigation response status is invalid");
-    }
-
-    params->request->url_list.clear();
-    params->request->url_list.append(m_request_data.url);
-    params->request->method = ByteString::copy(ReadonlyBytes { reinterpret_cast<u8 const*>("GET"), 3 });
-    params->request->cache_mode = m_request_data.cache_mode;
-
-    auto& native_response = params->response;
-    native_response.url_list.clear();
-    native_response.url_list.append(response.url);
-    native_response.status = static_cast<u16>(*response.status_code);
-    native_response.status_message = {};
-    native_response.headers = response.response_headers;
-    native_response.network_error_message.clear();
-    native_response.cache_state = response_cache_state(response.cache_state);
-    native_response.body = Web::HTML::NavigationResponseBodyHandle {
-        .request_server_client_id = m_request_server->ui_client().request_server_client_id(),
-        .request_server_request_id = *m_original_request_id,
-        .request_server_top_level_site = m_request_server->site(),
-    };
 
     m_response_url = response.url;
     m_response_status_code = *response.status_code;
@@ -365,6 +220,50 @@ ErrorOr<void> BrowserOwnedNavigation::normalize_population_result(Web::HTML::Nav
     m_response_cache_state = response.cache_state;
     m_state = State::Normalized;
     return {};
+}
+
+void BrowserOwnedNavigation::observe_native_request(RequestServerInstance& server, Requests::Request& request, Web::Loader::BrowserNavigationRequest const& data)
+{
+    // A redirect or transport retry is a new request, even when it returns to the same URL.
+    if (m_state != State::Pending || server.is_retired() || m_source_session.ptr() != &server.session() || !request.has_transfer_lease()) {
+        m_state = State::Declined;
+        return;
+    }
+    auto fingerprint = Web::Loader::browser_navigation_request_fingerprint(data);
+    if (fingerprint.is_error() || fingerprint.value() != m_request_fingerprint) {
+        m_state = State::Declined;
+        return;
+    }
+    m_native_fetch = true;
+    m_request_server = server;
+    m_original_request_id = request.id();
+    m_response_request = request;
+    m_state = State::Issued;
+}
+
+bool BrowserOwnedNavigation::confirm_native_response(Requests::Request const& request, URL::URL const& response_url, u16 response_status)
+{
+    if (!m_native_fetch || m_state != State::Issued || m_response_request.ptr() != &request
+        || !m_request_server || m_request_server->is_retired() || !request.has_transfer_lease()
+        || response_url != m_request_data.url || request.server_response_request_url() != response_url
+        || request.server_response_status_code() != response_status || response_status == 204 || response_status == 205
+        || response_status == 421 || is_redirect_status(response_status))
+        return false;
+    m_response_status_code = response_status;
+    m_response_url = response_url;
+    m_state = State::Ready;
+    return true;
+}
+
+void BrowserOwnedNavigation::record_native_prefix(ReadonlyBytes prefix)
+{
+    VERIFY(prefix.size() <= Web::Fetch::Infrastructure::MAX_SNIFF_BYTES);
+    if (!m_native_fetch || m_state != State::Ready || !m_response_request)
+        return;
+    m_is_file_backed = m_response_request->has_file_backed_response_body();
+    m_native_prefix.clear();
+    if (!m_is_file_backed)
+        m_native_prefix.append(prefix.data(), prefix.size());
 }
 
 void BrowserOwnedNavigation::acquire_response_body(Function<void(bool)> completion)
@@ -551,7 +450,7 @@ void BrowserOwnedNavigation::complete_capture(u64 generation, bool succeeded)
 ErrorOr<bool> BrowserOwnedNavigation::seal_for_final_consumer(RequestServerInstance& server, int final_client_id)
 {
     NonnullRefPtr protector { *this };
-    if (m_state != State::Ready || !m_request_server || m_request_server.ptr() != &server || server.is_retired()
+    if (m_native_fetch || m_state != State::Ready || !m_request_server || m_request_server.ptr() != &server || server.is_retired()
         || !m_original_request_id.has_value() || final_client_id < 0 || !server.has_client(final_client_id))
         return false;
     m_state = State::Sealing;
@@ -576,7 +475,7 @@ ErrorOr<bool> BrowserOwnedNavigation::seal_for_final_consumer(RequestServerInsta
 ErrorOr<u64> BrowserOwnedNavigation::adopt_as_download(LexicalPath destination, FileDownloader::ResponseFinished on_finished)
 {
     NonnullRefPtr protector { *this };
-    if ((m_state != State::Ready && m_state != State::Sealed) || !m_request_server || !m_original_request_id.has_value())
+    if (m_native_fetch || (m_state != State::Ready && m_state != State::Sealed) || !m_request_server || !m_original_request_id.has_value())
         return Error::from_string_literal("The browser-owned response is not ready for download");
     m_state = State::Downloading;
     DownloadRequestContext context {
@@ -614,7 +513,7 @@ bool BrowserOwnedNavigation::has_successful_http_response() const
 
 void BrowserOwnedNavigation::cancel_original_request()
 {
-    if (!m_request_server || !m_original_request_id.has_value())
+    if (m_native_fetch || !m_request_server || !m_original_request_id.has_value())
         return;
     (void)m_request_server->ui_client().cancel_browser_navigation(*m_original_request_id);
 }
@@ -632,7 +531,7 @@ void BrowserOwnedNavigation::cancel()
     ++m_completion_generation;
     m_completion = nullptr;
     m_completion_scheduled = false;
-    if (m_response_request) {
+    if (!m_native_fetch && m_response_request) {
         m_response_request->set_body_delivery_paused(true);
         m_response_request->stop();
     }

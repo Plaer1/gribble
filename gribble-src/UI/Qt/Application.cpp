@@ -7,7 +7,6 @@
 #include <AK/Hex.h>
 #include <AK/Vector.h>
 #include <AK/Utf16String.h>
-#include <LibCore/BrowserVersion.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/Environment.h>
@@ -141,6 +140,7 @@
 #include <QScreen>
 #include <QShortcut>
 #include <QStandardPaths>
+#include <QStatusBar>
 #include <QStringDecoder>
 #include <QTimer>
 
@@ -921,6 +921,11 @@ private:
         m_application.update_vertical_tabs_action();
     }
 
+    virtual void content_settings_changed() override
+    {
+        m_application.update_actions_for_active_view();
+    }
+
     virtual void config_variable_changed(WebView::ConfigVariableID variable) override
     {
         auto& settings = Application::settings();
@@ -1161,10 +1166,10 @@ void Application::initialize_platform_actions(PageOptions const& options)
     m_bookmarks = make<Bookmarks>(*m_bookmark_store);
 
     m_web_ui_pages = make<WebUIPages>();
-    m_web_ui_pages->register_page("bookmarks"_string, "Bookmarks"_string, [](u64 web_ui_id, WebView::IsPrivate) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("bookmarks"_string, "Bookmarks"_string, [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<BookmarksPage>(web_ui_id);
     });
-    m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<HistoryPage>(web_ui_id, is_private);
     });
     m_web_ui_pages->register_page("downloads"_string, "Downloads"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
@@ -1209,7 +1214,10 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     m_application = make<LadybirdQApplication>(arguments);
     // NB: Qt names the application after its executable by default, but accessibility tools and window managers know
     //     it by this name.
-    QCoreApplication::setApplicationName(QStringLiteral("Ladybird"));
+    QCoreApplication::setApplicationName(QStringLiteral("Gribble"));
+    m_application->setApplicationDisplayName(QStringLiteral("Gribble"));
+    m_application->setWindowIcon(QIcon(QStringLiteral(":/Icons/gribble.png")));
+    m_platform_ui_font = QGuiApplication::font();
     auto qt_version = WebView::version_number_from(StringView { qVersion(), strlen(qVersion()) });
     auto ui_toolkit = qt_version.is_empty() ? "Qt"_string : MUST(String::formatted("Qt {}", qt_version));
     WebView::set_ui_toolkit_for_reports(move(ui_toolkit), ak_string_from_qstring(QGuiApplication::platformName()));
@@ -1674,9 +1682,6 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
 // After Ladybird quit unexpectedly, a card over the top of the page offers to restore the tabs that were open.
 void Application::offer_to_restore_unexpectedly_closed_tabs()
 {
-    if (window.is_private() == WebView::IsPrivate::Yes)
-        return;
-
     auto& store = session_store(WebView::IsPrivate::No);
     if (store.consecutive_unclean_exits() == 0 && launch_restore_policy() != SessionLaunchPolicy::Everything)
         return;
@@ -1708,7 +1713,7 @@ void Application::offer_to_restore_unexpectedly_closed_tabs()
         QPointer<Tab> new_tab_page;
         if (window && window->tab_count() == 1) {
             auto* tab = window->tab_at(0);
-            if (tab->view().url() == Application::settings().new_tab_page_url() && !tab->view().can_navigate_back())
+            if (tab && tab->is_loaded() && tab->view().url() == Application::settings().new_tab_page_url() && !tab->view().can_navigate_back())
                 new_tab_page = tab;
         }
 
@@ -3278,6 +3283,63 @@ void Application::release_external_url_handler(u64 handler_id)
     m_external_url_handlers.remove(handler_id);
 }
 
+Vector<WebView::ProcessSnapshot> Application::process_snapshots_for_dashboard()
+{
+#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
+    return process_snapshots();
+#else
+    return WebView::process_snapshots(WebView::Application::process_manager());
+#endif
+}
+
+void Application::open_bookmark_folder_as_stack(String const& folder_id, BookmarkStackPlan::OpenMode mode) const
+{
+    auto* origin = m_bookmark_folder_action_origin.data();
+    if (!origin)
+        return;
+    bool has_open_origin_scope = false;
+    for (auto const& scope : m_bookmark_folder_action_scopes) {
+        if (scope.menu && scope.origin == origin) {
+            has_open_origin_scope = true;
+            break;
+        }
+    }
+    if (!has_open_origin_scope)
+        return;
+    origin->open_bookmark_folder_as_stack(folder_id, mode);
+}
+
+Application::BookmarkFolderActionScopeToken Application::begin_bookmark_folder_action_scope(QObject* menu_scope, BrowserWindow* origin, Optional<String> context_item)
+{
+    if (!menu_scope)
+        return 0;
+    VERIFY(m_next_bookmark_folder_action_scope_token != 0);
+    VERIFY(m_next_bookmark_folder_action_scope_token < NumericLimits<BookmarkFolderActionScopeToken>::max());
+    auto token = m_next_bookmark_folder_action_scope_token++;
+    m_bookmark_folder_action_scopes.remove_all_matching([&](auto const& scope) {
+        return !scope.menu || scope.menu == menu_scope;
+    });
+    m_bookmark_folder_action_scopes.append({ .token = token, .menu = menu_scope, .origin = origin, .context_item = move(context_item) });
+    m_bookmark_folder_action_origin = origin;
+    return token;
+}
+
+void Application::end_bookmark_folder_action_scope(BookmarkFolderActionScopeToken token)
+{
+    if (token == 0)
+        return;
+    m_bookmark_folder_action_scopes.remove_all_matching([&](auto const& scope) {
+        return !scope.menu || scope.token == token;
+    });
+    m_bookmark_folder_action_origin = {};
+    for (auto it = m_bookmark_folder_action_scopes.rbegin(); it != m_bookmark_folder_action_scopes.rend(); ++it) {
+        if (!it->menu)
+            continue;
+        m_bookmark_folder_action_origin = it->origin;
+        break;
+    }
+}
+
 void Application::report_active_view() const
 {
     if (m_bookmarks)
@@ -3336,10 +3398,20 @@ static void hook_panel_tab_for_auto_disable(Tab* panel_tab)
 void Application::did_enable_devtools(u16 port)
 {
     m_devtools_port = port;
+    s_devtools_enabled = true;
     update_devtools_action(true);
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
-            window->on_devtools_enabled();
+    if (!m_active_window)
+        return;
+
+    // An existing panel is reused rather than opening a second one.
+    Tab* existing_panel = nullptr;
+    m_active_window->for_each_tab([&](Tab& tab) {
+        if (!existing_panel && is_devtools_panel_tab(tab))
+            existing_panel = &tab;
+    });
+    if (existing_panel) {
+        hook_panel_tab_for_auto_disable(existing_panel);
+        return;
     }
 
     // The panel opens as a new tab tiled to the right of the tab it will inspect.
@@ -3376,8 +3448,16 @@ void Application::did_disable_devtools()
     m_devtools_port = {};
     update_devtools_action(false);
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
-            window->on_devtools_disabled();
+        auto* window = as_if<BrowserWindow>(widget);
+        if (!window)
+            continue;
+        Vector<int> panel_indexes;
+        window->for_each_tab([&](Tab& tab) {
+            if (is_devtools_panel_tab(tab))
+                panel_indexes.append(window->tab_index(&tab));
+        });
+        for (auto index : panel_indexes.in_reverse())
+            window->close_tab_without_keeping_it(index);
     }
 }
 

@@ -10,6 +10,8 @@
 #include <AK/ByteString.h>
 #include <AK/Error.h>
 #include <AK/NonnullRefPtr.h>
+#include <AK/Optional.h>
+#include <AK/String.h>
 #include <LibFetch/Export.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibURL/Forward.h>
@@ -23,7 +25,7 @@ struct LocalResource {
 };
 
 // The page an about: URL other than about:blank names.
-FETCH_API ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const&);
+FETCH_API ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const&, Optional<String> const& settings_font_family = {}, Optional<u8> settings_font_size = {});
 
 // The resource a resource: URL names, or a listing of the directory it names.
 FETCH_API ErrorOr<LocalResource, ByteString> load_resource(URL::URL const&);

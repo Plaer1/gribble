@@ -69,7 +69,7 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
@@ -88,12 +88,12 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/HTML/PolicyContainers.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/HTML/SourceSet.h>
 #include <LibWeb/HTML/Storage.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
@@ -112,7 +112,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
-#include <LibWeb/ReferrerPolicy/AbstractOperations.h>
+#include <LibFetch/ReferrerPolicy/AbstractOperations.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
@@ -240,8 +240,7 @@ void ConnectionFromClient::prepare_hibernation(Web::PageId page_id, i64 session_
 
     // This proves only that the prepared message left this connection's local queue. The browser must also receive the
     // tagged reply and observe this exact child's SIGSTOP before it may commit anything.
-    auto flush_result = transport().flush_until(MonotonicTime::now() + AK::Duration::from_seconds(2));
-    if (flush_result != IPC::TransportSocket::FlushResult::Drained)
+    if (!transport().flush_until(MonotonicTime::now() + AK::Duration::from_seconds(2)))
         dbgln("Unable to flush tagged hibernation prepare reply before self-stop; stopping conservatively for abort");
 
     // Deliberately stop before returning to the WebContent dispatch loop. If the browser aborts, SIGCONT resumes this
@@ -257,7 +256,7 @@ void ConnectionFromClient::prepare_hibernation(Web::PageId page_id, i64 session_
     auto binding = m_hibernation_preparation.release_value();
     async_did_resume_hibernation(binding.page_id, binding.session_window_id, binding.session_tab_id, binding.host_generation,
         binding.operation_nonce, binding.traversable_id, binding.document_id, move(binding.entry_identity));
-    if (transport().flush_until(MonotonicTime::now() + AK::Duration::from_seconds(2)) != IPC::TransportSocket::FlushResult::Drained) {
+    if (!transport().flush_until(MonotonicTime::now() + AK::Duration::from_seconds(2))) {
         dbgln("Unable to flush tagged hibernation resume acknowledgement; terminating exact WebContent child");
         Core::Process::terminate_immediately(1);
     }
@@ -804,7 +803,7 @@ void ConnectionFromClient::update_screen_rects(Web::PageId page_id, Vector<Web::
         page->set_screen_rects(rects, available_rects, main_screen);
 }
 
-void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation population)
+void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation population, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -812,7 +811,25 @@ void ConnectionFromClient::populate_navigation(Web::PageId page_id, Web::HTML::N
         return;
     }
 
-    page->populate_navigation(move(population));
+    page->populate_navigation(move(population), move(document_script_snapshot), move(document_script_values));
+}
+
+void ConnectionFromClient::customization_gm_dispatch(Web::PageId page_id, String token, String installation_id, String payload)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->customization_gm_dispatch(token, installation_id, payload);
+}
+
+void ConnectionFromClient::set_site_element_styles(Web::PageId page_id, String css)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_site_element_styles(move(css));
+}
+
+void ConnectionFromClient::set_customization_user_styles(Web::PageId page_id, String encoded_styles)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_customization_user_styles(encoded_styles);
 }
 
 void ConnectionFromClient::stop_loading(Web::PageId page_id)
@@ -877,15 +894,24 @@ void ConnectionFromClient::queue_navigation_api_state_clear_task(Web::PageId pag
     navigable->queue_navigation_api_state_clear_task();
 }
 
-void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulation population)
+void ConnectionFromClient::continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulation population, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto navigable_id = population.navigable_id;
-    if (auto page = this->page(page_id); page.has_value() && page->page().history_executor().resume_history_navigation_population(operation_id, move(population)))
-        return;
+    if (auto page = this->page(page_id); page.has_value()) {
+        Optional<Web::HTML::CrossProcessId> document_id;
+        if (population.document.has_value()) {
+            document_id = population.document->initialization.document_id;
+            page->admit_document_script_snapshot(navigable_id, population.navigation_id.value_or({}), *document_id, move(document_script_snapshot), move(document_script_values));
+        }
+        if (page->page().history_executor().resume_history_navigation_population(operation_id, move(population)))
+            return;
+        if (document_id.has_value())
+            page->discard_document_script_descriptors_for_document(*document_id);
+    }
     async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false);
 }
 
-void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::NavigationPopulation population)
+void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::NavigationPopulation population, String document_script_snapshot, ByteBuffer document_script_values)
 {
     auto navigable_id = population.navigable_id;
     auto page = this->page(page_id);
@@ -893,9 +919,11 @@ void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, 
         async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition::Skipped, false);
         return;
     }
-    if (population.result.document_id.has_value())
-        page->admit_document_script_snapshot(navigable_id, population.request.navigation_id, *population.result.document_id, move(document_script_snapshot), move(document_script_values));
-    auto document_id = population.result.document_id;
+    Optional<Web::HTML::CrossProcessId> document_id;
+    if (population.document.has_value()) {
+        document_id = population.document->initialization.document_id;
+        page->admit_document_script_snapshot(navigable_id, population.navigation_id.value_or({}), *document_id, move(document_script_snapshot), move(document_script_values));
+    }
     page->page().history_executor().populate_ui_history_entry_document(operation_id, move(target_entry), navigation_type, ongoing_navigation_is_traversal, move(population),
         GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id, document_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, auto& document_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) {
             if (!connection)
@@ -2394,7 +2422,7 @@ void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64
     }
 }
 
-void ConnectionFromClient::get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position)
+void ConnectionFromClient::get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position, bool include_bounds)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -3389,9 +3417,8 @@ static void append_srcset_candidates(Web::DOM::Element& element, StringView srcs
         ++skipped;
         return;
     }
-    auto source_set = Web::HTML::parse_a_srcset_attribute(srcset_view);
-    for (auto const& source : source_set.m_sources) {
-        auto url_view = source.url.utf16_view();
+    for (auto const& source : Web::HTML::collect_srcset_urls(*raw_srcset)) {
+        auto url_view = source.utf16_view();
         if (auto url = checked_url_value(url_view, 8192, skipped); url.has_value())
             append_source(move(*url));
     }
@@ -4710,7 +4737,6 @@ void ConnectionFromClient::set_browser_ui_presentation(Optional<String> font_fam
     if (chrome_roundness > 100)
         chrome_roundness = 50;
 
-    Web::set_initial_settings_font(font_family, font_size);
     m_browser_ui_presentation = {
         .font_family = move(font_family),
         .font_size = font_size,

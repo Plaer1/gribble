@@ -21,6 +21,8 @@ pub mod cookie;
 pub mod disk_cache;
 #[cfg(feature = "cpp")]
 pub mod ffi;
+#[cfg(feature = "cpp")]
+mod message;
 pub mod header;
 pub mod header_list;
 pub mod hsts;

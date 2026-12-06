@@ -22,7 +22,6 @@
 #include <LibMain/Main.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
-#include <LibURL/Parser.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
@@ -93,31 +92,32 @@ NonnullRefPtr<Requests::RequestClient> connect_renderer_client(WebView::Headless
     return client;
 }
 
-static Web::HTML::NavigationParamsVariantDescriptor navigation_params_with_response_handle(URL::URL const& url, int client_id, u64 request_id = 0xdeadbeef)
+static NonnullRefPtr<WebView::NavigationLoader> navigation_loader_with_response(URL::URL const& request_url, URL::URL const& response_url, int client_id, u64 request_id)
 {
-    Web::HTML::NavigationParamsDescriptor params {
-        .id = {},
-        .navigable_id = {},
+    Web::HTML::NavigationPopulationRequest request {};
+    request.history_entry.url = request_url;
+    auto loader = WebView::NavigationLoader::create(move(request));
+    auto response = Web::Fetch::Infrastructure::Response::create();
+    response->url_list().append(response_url);
+    WebView::NavigationParams params {
         .request = {},
-        .response = {},
+        .response = move(response),
+        .response_body = Web::HTML::NavigationResponseBodyHandle {
+            .request_server_client_id = client_id,
+            .request_server_request_id = request_id,
+            .request_server_top_level_site = {},
+            .devtools_request_id = {},
+        },
         .fetch_timing_info = {},
-        .coop_enforcement_result = { .url = url, .origin = url.origin(), .opener_policy = {} },
+        .coop_enforcement_result = { .url = response_url, .origin = response_url.origin(), .opener_policy = {} },
         .reserved_environment = {},
-        .origin = url.origin(),
-        .policy_container = {},
+        .origin = response_url.origin(),
+        .policy_container = Web::HTML::PolicyContainer::create(),
         .opener_policy = {},
         .about_base_url = {},
-        .agent_cluster_id = {},
-        .new_browsing_context_group_id = {},
     };
-    params.response.url_list.append(url);
-    params.response.body = Web::HTML::NavigationResponseBodyHandle {
-        .request_server_client_id = client_id,
-        // The rejection is expected before attempting to adopt a request. This synthetic ID is not a live lease.
-        .request_server_request_id = request_id,
-        .request_server_top_level_site = {},
-    };
-    return Web::HTML::NavigationParamsVariantDescriptor { move(params) };
+    loader->did_finish_navigation_params_creation({ .navigation_params = move(params) }, {});
+    return loader;
 }
 
 }
@@ -191,42 +191,11 @@ TEST_CASE(request_server_client_sessions)
     VERIFY(app->session_for_request_server_client(second_private_client) == second_private_session);
     VERIFY(app->session_for_request_server_client(first_private_renderer_client->request_server_client_id()) == first_private_session);
     VERIFY(app->session_for_request_server_client(second_private_renderer_client->request_server_client_id()) == second_private_session);
-    VERIFY(first_private_worker.request_server_site_bindings().has_connected_client(first_private_renderer_client->request_server_client_id()));
-    VERIFY(second_private_worker.request_server_site_bindings().has_connected_client(second_private_renderer_client->request_server_client_id()));
+    VERIFY(first_private_worker.request_server_site_bindings().has_client(first_private_renderer_client->request_server_client_id()));
+    VERIFY(second_private_worker.request_server_site_bindings().has_client(second_private_renderer_client->request_server_client_id()));
 
-    // NavigationLoader must bind response-body client IDs to the exact source session. These two private
-    // sessions have the same privacy mode but different identities; a handle from the replacement session
-    // cannot be adopted by a loader created for the still-live previous session.
-    auto reject_foreign_navigation_handle = [&](WebView::BrowsingSession& source_session, WebView::WebContentClient const& population_worker, int foreign_client_id) {
-        auto url = URL::Parser::basic_parse("https://ladybird.org/navigation-lease-test"sv).release_value();
-        Web::HTML::NavigationPopulationRequest request {};
-        request.history_entry.url = url;
-        auto loader = WebView::NavigationLoader::create(source_session, move(request), {});
-        MUST(loader->did_finish_navigation_params_creation({
-            .navigation_params = navigation_params_with_response_handle(url, foreign_client_id),
-            .redirected_url = {},
-            .classic_history_api_state = {},
-            .replacement_document_state = {},
-        }));
-
-        bool completion_called = false;
-        Optional<bool> acquisition_succeeded;
-        loader->acquire_response_body(population_worker, [&](bool succeeded) {
-            completion_called = true;
-            acquisition_succeeded = succeeded;
-        });
-        VERIFY(completion_called);
-        VERIFY(acquisition_succeeded.has_value());
-        VERIFY(!*acquisition_succeeded);
-        // The client remains registered to its real owner after the rejected cross-session handle.
-        VERIFY(app->session_for_request_server_client(foreign_client_id));
-    };
-    reject_foreign_navigation_handle(*first_private_session, second_private_worker, second_private_renderer_client->request_server_client_id());
-    reject_foreign_navigation_handle(*second_private_session, first_private_worker, first_private_renderer_client->request_server_client_id());
-    reject_foreign_navigation_handle(WebView::Application::default_session(), first_private_worker, first_private_renderer_client->request_server_client_id());
-
-    // Keep a real RequestServer transfer lease alive behind a held loopback response. Rejecting that
-    // cross-session handle must leave the original owner able to adopt and complete the exact request.
+    auto owner_partition = WebView::PartitionedRequestServerClient::create_for_testing(second_private_renderer_client, second_private_renderer_client->request_server_client_id(), {});
+    auto foreign_partition = WebView::PartitionedRequestServerClient::create_for_testing(first_private_renderer_client, first_private_renderer_client->request_server_client_id(), {});
     ReportServerTest::ReportServer lease_server;
     lease_server.respond_with({ 200, ByteString { "lease-survived-rejection"sv }, {} });
     auto& lease_owner = *second_private_renderer_client;
@@ -264,26 +233,10 @@ TEST_CASE(request_server_client_sessions)
     loopback_wait_timeout->stop();
     VERIFY(request_reached_loopback);
 
-    auto url_for_navigation = lease_url;
-    Web::HTML::NavigationPopulationRequest foreign_request {};
-    foreign_request.history_entry.url = url_for_navigation;
-    auto foreign_loader = WebView::NavigationLoader::create(*first_private_session, move(foreign_request), {});
-    MUST(foreign_loader->did_finish_navigation_params_creation({
-        .navigation_params = navigation_params_with_response_handle(url_for_navigation, second_private_renderer_client->request_server_client_id(), original_request->id()),
-        .redirected_url = {},
-        .classic_history_api_state = {},
-        .replacement_document_state = {},
-    }));
-    bool foreign_completion_called = false;
-    Optional<bool> foreign_acquisition_succeeded;
-    foreign_loader->acquire_response_body(second_private_worker, [&](bool succeeded) {
-        foreign_completion_called = true;
-        foreign_acquisition_succeeded = succeeded;
-    });
-    VERIFY(foreign_completion_called);
-    VERIFY(foreign_acquisition_succeeded.has_value());
-    VERIFY(!*foreign_acquisition_succeeded);
-
+    auto loader = navigation_loader_with_response(lease_url, lease_url, owner_partition->client_id(), original_request->id());
+    VERIFY(!loader->acquire_response_body_fetched_through(foreign_partition, original_request, {}));
+    auto wrong_lease = navigation_loader_with_response(lease_url, lease_url, owner_partition->client_id(), original_request->id() + 1);
+    VERIFY(!wrong_lease->acquire_response_body_fetched_through(owner_partition, original_request, {}));
     // The rejected foreign claim must not consume or cancel the original owner's request or transfer lease.
     VERIFY(original_request);
     VERIFY(original_request->has_transfer_lease());
@@ -333,35 +286,16 @@ TEST_CASE(request_server_client_sessions)
         VERIFY(!headers_timed_out);
         VERIFY(header_observation->status.has_value());
 
-        Web::HTML::NavigationPopulationRequest navigation_request {};
-        navigation_request.history_entry.url = actual_request_url;
-        auto loader = WebView::NavigationLoader::create(*second_private_session, move(navigation_request), {});
-        MUST(loader->did_finish_navigation_params_creation({
-            .navigation_params = navigation_params_with_response_handle(claimed_response_url, second_private_renderer_client->request_server_client_id(), request_with_lease->id()),
-            .redirected_url = {},
-            .classic_history_api_state = {},
-            .replacement_document_state = {},
-        }));
-
-        Optional<bool> acquisition_succeeded;
-        bool acquisition_timed_out = false;
-        auto acquisition_timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [&] { acquisition_timed_out = true; });
-        acquisition_timeout->start();
-        loader->acquire_response_body(second_private_worker, [&](bool succeeded) { acquisition_succeeded = succeeded; });
-        Core::EventLoop::current().spin_until([&] { return acquisition_succeeded.has_value() || acquisition_timed_out; });
-        acquisition_timeout->stop();
-        VERIFY(acquisition_succeeded.has_value());
-        if (!acquisition_succeeded.has_value())
-            return;
-        VERIFY(*acquisition_succeeded);
-
-        auto response_document = loader->response_document();
-        VERIFY(response_document.has_value());
-        if (response_document.has_value())
-            VERIFY(response_document->response_url == claimed_response_url);
-
-        (void)loader->take_result();
-        loader->reclaim_response_body_after_failed_handoff();
+        auto loader = navigation_loader_with_response(actual_request_url, claimed_response_url, owner_partition->client_id(), request_with_lease->id());
+        VERIFY(loader->acquire_response_body_fetched_through(owner_partition, request_with_lease, {}));
+        Optional<bool> moved;
+        loader->move_response_body_to(first_private_worker.request_server_site_bindings(), [&](bool succeeded) { moved = succeeded; });
+        VERIFY(moved.has_value() && !*moved);
+        moved.clear();
+        loader->move_response_body_to(second_private_worker.request_server_site_bindings(), [&](bool succeeded) { moved = succeeded; });
+        VERIFY(moved.has_value() && *moved);
+        auto const& response = loader->result().navigation_params.get<WebView::NavigationParams>().response;
+        VERIFY(response->url_list().last() == claimed_response_url);
         VERIFY(response_server.requests.size() == 1u);
     };
 

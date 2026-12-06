@@ -121,7 +121,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
         // The menu stops the load of the tab it was opened over, so it's only enabled while that tab is loading.
         QObject::connect(view_menu, &QMenu::aboutToShow, view_menu, [this]() {
             auto* tab = Application::the().active_tab();
-            m_stop_action->setEnabled(tab && tab->view().is_loading());
+            m_stop_action->setEnabled(tab && tab->is_loaded() && tab->view().is_loading());
         });
         view_menu->addSeparator();
 
@@ -132,13 +132,14 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
         zoom_menu->addAction(m_zoom_in_action);
         zoom_menu->addAction(m_zoom_out_action);
         zoom_menu->addAction(m_reset_zoom_action);
+        view_menu->addAction(m_force_dark_action);
 
         // The translation menu is the active tab's, so it's filled in as it opens.
         if (Application::the().has_translator()) {
             auto* translation_menu = view_menu->addMenu("&Translation");
 
             QObject::connect(translation_menu, &QMenu::aboutToShow, translation_menu, [this, translation_menu]() {
-                if (auto* tab = active_tab())
+                if (auto* tab = active_tab(); tab && tab->is_loaded())
                     tab->view().populate_translation_menu(*translation_menu);
                 else
                     translation_menu->clear();
@@ -325,7 +326,7 @@ void Application::create_application_actions(PageOptions const& options)
     // Esc only labels the item. The page view stops a load on Esc itself, after the node picker has had its chance at
     // the key, so it isn't a window-wide shortcut that would take Esc from every widget.
     m_stop_action = make_action("&Stop"sv, [this]() {
-        if (auto* tab = active_tab(); tab && tab->view().is_loading())
+        if (auto* tab = active_tab(); tab && tab->is_loaded() && tab->view().is_loading())
             tab->view().stop_loading();
     });
     m_stop_action->setShortcut(QKeySequence(Qt::Key_Escape));
@@ -395,6 +396,14 @@ void Application::create_application_actions(PageOptions const& options)
     m_reset_zoom_action = make_action("Reset Zoom"sv, on_active_view([](auto& view) { view.reset_zoom(); }));
     m_reset_zoom_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
 
+    m_force_dark_action = make_action("Force Dark Mode"sv, on_active_view([](auto& view) {
+        auto host = view.current_host_for_settings();
+        if (view.is_private() == WebView::IsPrivate::No && !host.is_empty()) {
+            auto& settings = Application::settings();
+            settings.set_force_dark_for_host(host, !settings.force_dark_for_host(host));
+        }
+    }));
+    m_force_dark_action->setCheckable(true);
     m_undo_action = make_action("Undo"sv,
         on_focused_text_field_or_active_view(
             [](auto& text_field) { text_field.undo(); },
@@ -533,6 +542,7 @@ void Application::create_view_actions()
 void Application::create_history_actions()
 {
     auto* history_action = add_menu_action(*m_history_menu, "View History"sv, [this]() { activate_or_open_tab_with_url(URL::about_history()); });
+    history_action->setObjectName("COMMAND_OPEN_HISTORY");
 #if defined(AK_OS_MACOS)
     history_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Y));
 #else
@@ -544,6 +554,7 @@ void Application::create_history_actions()
         url.set_fragment("clearBrowsingData"sv);
         activate_or_open_tab_with_url(url);
     });
+    clear_data_action->setObjectName("COMMAND_OPEN_CLEAR_BROWSING_DATA");
 #if defined(AK_OS_MACOS)
     clear_data_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backspace));
 #else
@@ -570,21 +581,21 @@ void Application::create_debug_actions(PageOptions const& options)
     };
 
     auto* dump_menu = m_debug_menu->addMenu("Dump");
-    add_menu_action(*dump_menu, "Session History Tree"sv, debug_request("dump-session-history"sv));
-    add_menu_action(*dump_menu, "DOM Tree"sv, debug_request("dump-dom-tree"sv));
-    add_menu_action(*dump_menu, "Layout Tree"sv, debug_request("dump-layout-tree"sv));
-    add_menu_action(*dump_menu, "Stacking Context Tree"sv, debug_request("dump-stacking-context-tree"sv));
-    add_menu_action(*dump_menu, "Site Isolation Process Tree"sv, debug_request("dump-site-isolation-process-tree"sv));
-    add_menu_action(*dump_menu, "Display List"sv, debug_request("dump-display-list"sv));
-    add_menu_action(*dump_menu, "Style Sheets"sv, debug_request("dump-style-sheets"sv));
-    add_menu_action(*dump_menu, "All Resolved Styles"sv, debug_request("dump-all-resolved-styles"sv));
-    add_menu_action(*dump_menu, "CSS Errors"sv, debug_request("dump-all-css-errors"sv));
-    add_menu_action(*dump_menu, "Cookies"sv, []() { HubConnection::the().async_dump_cookies(); });
-    add_menu_action(*dump_menu, "Local Storage"sv, debug_request("dump-local-storage"sv));
-    add_menu_action(*dump_menu, "Session Storage"sv, debug_request("dump-session-storage"sv));
+    add_menu_action(*dump_menu, "Session History Tree"sv, debug_request("dump-session-history"sv))->setObjectName("COMMAND_DEBUG_DUMP_SESSION_HISTORY");
+    add_menu_action(*dump_menu, "DOM Tree"sv, debug_request("dump-dom-tree"sv))->setObjectName("COMMAND_DEBUG_DUMP_DOM");
+    add_menu_action(*dump_menu, "Layout Tree"sv, debug_request("dump-layout-tree"sv))->setObjectName("COMMAND_DEBUG_DUMP_LAYOUT");
+    add_menu_action(*dump_menu, "Stacking Context Tree"sv, debug_request("dump-stacking-context-tree"sv))->setObjectName("COMMAND_DEBUG_DUMP_STACKING_CONTEXT");
+    add_menu_action(*dump_menu, "Site Isolation Process Tree"sv, debug_request("dump-site-isolation-process-tree"sv))->setObjectName("COMMAND_DEBUG_DUMP_SITE_ISOLATION");
+    add_menu_action(*dump_menu, "Display List"sv, debug_request("dump-display-list"sv))->setObjectName("COMMAND_DEBUG_DUMP_DISPLAY_LIST");
+    add_menu_action(*dump_menu, "Style Sheets"sv, debug_request("dump-style-sheets"sv))->setObjectName("COMMAND_DEBUG_DUMP_STYLESHEETS");
+    add_menu_action(*dump_menu, "All Resolved Styles"sv, debug_request("dump-all-resolved-styles"sv))->setObjectName("COMMAND_DEBUG_DUMP_STYLES");
+    add_menu_action(*dump_menu, "CSS Errors"sv, debug_request("dump-all-css-errors"sv))->setObjectName("COMMAND_DEBUG_DUMP_CSS_ERRORS");
+    add_menu_action(*dump_menu, "Cookies"sv, []() { HubConnection::the().async_dump_cookies(); })->setObjectName("COMMAND_DEBUG_DUMP_COOKIES");
+    add_menu_action(*dump_menu, "Local Storage"sv, debug_request("dump-local-storage"sv))->setObjectName("COMMAND_DEBUG_DUMP_LOCAL_STORAGE");
+    add_menu_action(*dump_menu, "Session Storage"sv, debug_request("dump-session-storage"sv))->setObjectName("COMMAND_DEBUG_DUMP_SESSION_STORAGE");
     add_menu_action(*dump_menu, "GC Graph"sv, on_active_view([](auto& view) {
         HubConnection::the().async_view_dump_gc_graph(view.view_id());
-    }));
+    }))->setObjectName("COMMAND_DEBUG_DUMP_GC_GRAPH");
     m_debug_menu->addSeparator();
 
     auto add_switch = [&](StringView name, bool checked, Function<void(bool)> callback) {
@@ -595,10 +606,10 @@ void Application::create_debug_actions(PageOptions const& options)
 
     add_switch("Show Line Box Borders"sv, false, [](bool shows) {
         HubConnection::the().async_set_shows_line_box_borders(shows);
-    });
+    })->setObjectName("COMMAND_TOGGLE_LINE_BOX_BORDERS");
     add_switch("Show Caret Hit Test Debug Overlay"sv, false, [](bool shows) {
         HubConnection::the().async_set_shows_caret_hit_test_debug_overlay(shows);
-    });
+    })->setObjectName("COMMAND_TOGGLE_CARET_HIT_TEST_OVERLAY");
 
     auto shows_compositor_layers = Core::Environment::has("LADYBIRD_SHOW_COMPOSITOR_LAYERS"sv);
     m_show_compositor_layers_action = add_switch("Show Compositor Layers and Tiles"sv, shows_compositor_layers, [this](bool shows) {
@@ -612,15 +623,17 @@ void Application::create_debug_actions(PageOptions const& options)
     m_show_tab_performance_monitor_action = add_switch("Show Tab Performance Monitor"sv, settings.config_variable_as_bool(WebView::ConfigVariableID::ShowTabPerformanceMonitor), [](bool checked) {
         Application::settings().set_config_variable(WebView::ConfigVariableID::ShowTabPerformanceMonitor, checked);
     });
+    m_show_tab_performance_monitor_action->setObjectName("COMMAND_TOGGLE_TAB_PERFORMANCE_MONITOR");
     m_debug_menu->addSeparator();
 
-    add_menu_action(*m_debug_menu, "Report Leaked Documents"sv, debug_request("report-leaked-documents"sv));
-    add_menu_action(*m_debug_menu, "Collect Garbage"sv, debug_request("collect-garbage"sv));
+    add_menu_action(*m_debug_menu, "Report Leaked Documents"sv, debug_request("report-leaked-documents"sv))->setObjectName("COMMAND_DEBUG_REPORT_LEAKED_DOCUMENTS");
+    add_menu_action(*m_debug_menu, "Collect Garbage"sv, debug_request("collect-garbage"sv))->setObjectName("COMMAND_DEBUG_COLLECT_GARBAGE");
     add_menu_action(*m_debug_menu, "Crash Current Page"sv, debug_request("crash-current-page"sv));
     add_menu_action(*m_debug_menu, "Crash Compositor Process"sv, []() { HubConnection::the().async_crash_compositor_process(); });
     m_debug_menu->addSeparator();
 
     auto* spoof_user_agent_menu = m_debug_menu->addMenu("Spoof User Agent");
+    spoof_user_agent_menu->setObjectName("COMMAND_OPEN_USER_AGENT_CHOOSER");
     auto* user_agent_group = new QActionGroup(spoof_user_agent_menu);
 
     auto add_user_agent = [&](StringView name, StringView user_agent) {
@@ -639,6 +652,7 @@ void Application::create_debug_actions(PageOptions const& options)
         add_user_agent(user_agent.key, user_agent.value);
 
     auto* navigator_compatibility_mode_menu = m_debug_menu->addMenu("Navigator Compatibility Mode");
+    navigator_compatibility_mode_menu->setObjectName("COMMAND_OPEN_NAVIGATOR_MODE_CHOOSER");
     auto* navigator_group = new QActionGroup(navigator_compatibility_mode_menu);
 
     auto add_navigator_compatibility_mode = [&](StringView name, Web::NavigatorCompatibilityMode mode) {
@@ -659,10 +673,10 @@ void Application::create_debug_actions(PageOptions const& options)
 
     add_switch("Enable Scripting"sv, options.scripting_enabled, [](bool enabled) {
         HubConnection::the().async_set_scripting_enabled(enabled);
-    });
+    })->setObjectName("COMMAND_TOGGLE_SCRIPTING");
     add_switch("Block Pop-ups"sv, options.blocks_pop_ups, [](bool blocks) {
         HubConnection::the().async_set_blocks_pop_ups(blocks);
-    });
+    })->setObjectName("COMMAND_TOGGLE_POPUP_BLOCKING");
 
 #if defined(LADYBIRD_HAS_UPDATE_CHECK) || defined(AK_OS_LINUX)
     m_debug_menu->addSeparator();
@@ -707,7 +721,7 @@ void Application::create_help_actions()
 
     add_menu_action(*m_help_menu, "About Ladybird"sv, [this]() {
         activate_or_open_tab_with_url(URL::about_version());
-    });
+    })->setObjectName("COMMAND_OPEN_ABOUT");
 
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     auto* check_for_updates_action = add_menu_action(*m_help_menu, "Check for Updates…"sv, []() {
@@ -753,6 +767,8 @@ void Application::update_actions_for_active_view() const
 
     m_navigate_back_action->setEnabled(view && view->can_navigate_back());
     m_navigate_forward_action->setEnabled(view && view->can_navigate_forward());
+    m_force_dark_action->setEnabled(view && view->is_private() == WebView::IsPrivate::No && !view->current_host_for_settings().is_empty());
+    m_force_dark_action->setChecked(view && Application::settings().force_dark_for_host(view->current_host_for_settings()));
     m_undo_action->setEnabled(text_field_has_focus || (view && view->can_undo()));
     m_redo_action->setEnabled(text_field_has_focus || (view && view->can_redo()));
     m_view_source_action->setEnabled(!view || view->can_view_source());

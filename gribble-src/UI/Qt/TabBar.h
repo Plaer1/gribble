@@ -67,6 +67,8 @@ class ChromeHeaderButton;
 class LadybirdButton;
 
 class TabBarButton;
+class TabPreviewPopup;
+class TileHost;
 class TabCaptureIndicator;
 class TabWidget;
 class WindowControlsReveal;
@@ -124,6 +126,8 @@ public:
 
     void update_loading_ring_animation();
     void update_capture_indicators();
+    void set_load_progress_mode(WebView::TabLoadProgressMode);
+    void finish_deferred_tab_insert_batch();
     int horizontal_pinned_tabs_width() const;
     // How far the end of the horizontal tabs is from where it settles, while tabs open and close.
     int horizontal_tabs_end_offset() const;
@@ -250,7 +254,8 @@ private:
         TabBarButton* audio { nullptr };
     };
     void set_tab_button(int index, TabBarButton* TabButtons::*, TabBarButton*);
-    void update_tab_button_geometry();
+    void update_tab_button_geometry(int first = 0, int end = -1);
+    void update_after_tab_layout_change();
     TabCaptureIndicator* microphone_indicator(int index) const;
     TabCaptureIndicator* camera_indicator(int index) const;
     int capture_indicator_count(int index) const;

@@ -34,9 +34,6 @@ pub struct FrameInputs {
     /// The scrollbars of the page as the frame presents them, which replace the geometry the display list recorded for
     /// them.
     pub scrollbars: Vec<ScrollbarShownByFrame>,
-    /// The viewport scroll node of the presented tree, when it has one. Capture-viewport-offset applies its device
-    /// offset to this node.
-    pub viewport_scroll_node_index: Option<SpatialNodeIndex>,
     /// When the frame is painted, which is the time a blinking caret shows as of.
     pub painted_at: MonotonicTime,
     /// What the compositor draws over the page in the frame.

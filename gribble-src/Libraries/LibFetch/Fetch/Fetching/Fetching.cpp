@@ -43,6 +43,7 @@
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFetch/MixedContent/AbstractOperations.h>
 #include <LibFetch/ReferrerPolicy/AbstractOperations.h>
+#include <LibWebCommon/Loader/IdentityClientHints.h>
 #include <LibFetch/SRI/IntegrityPolicy.h>
 #include <LibFetch/SRI/SRI.h>
 #include <LibFetch/UpgradeInsecureRequests/AbstractOperations.h>
@@ -1893,6 +1894,7 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
         //         resolved non-native identities bypass both lookup and storage. This applies before the request
         //         reaches the memory or RequestServer cache and therefore covers redirects and identity-derived
         //         Client Hints as well.
+        auto request_identity = http_request->document_identity();
         if (request_identity && request_identity->identity.mode == Identity::DocumentIdentityMode::Resolved)
             http_request->set_cache_mode(HTTP::CacheMode::NoStore);
 
@@ -2297,10 +2299,14 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
         load_request.set_requesting_document_url(client->requesting_document_url);
     load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
 
+    auto set_environment = [&](HTML::SerializedEnvironment const& environment) {
+        load_request.set_top_level_creation_url(environment.top_level_creation_url);
+        load_request.set_content_blocking_site_url(environment.content_blocking_site_url.has_value() ? environment.content_blocking_site_url : environment.top_level_creation_url);
+    };
     if (auto const& reserved_client = request->reserved_client_snapshot())
-        load_request.set_top_level_creation_url(reserved_client->environment.top_level_creation_url);
+        set_environment(reserved_client->environment);
     else if (auto const& client = request->client_snapshot())
-        load_request.set_top_level_creation_url(client->environment.top_level_creation_url);
+        set_environment(client->environment);
 
     if (auto const* body = request->body().get_pointer<Infrastructure::FetchBody>()) {
         if (auto const& source = body->source(); source.has_value())

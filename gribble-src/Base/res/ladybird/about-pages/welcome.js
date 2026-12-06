@@ -14,6 +14,7 @@ const searchSuggestionsDescription = document.querySelector("#search-suggestions
 const tabLayoutInputs = document.querySelectorAll('input[name="tab-layout"]');
 const colorThemeInputs = document.querySelectorAll('input[name="color-theme"]');
 const enableContentBlocking = document.querySelector("#enable-content-blocking");
+const enableUpdateChecks = document.querySelector("#enable-update-checks");
 const enableForceDark = document.querySelector("#enable-force-dark");
 const edgeHardness = document.querySelector("#edge-hardness");
 const mouseMode = document.querySelector("#mouse-mode");
@@ -125,6 +126,12 @@ function updateDefaultBrowser() {
     else defaultBrowserLabel.removeAttribute("for");
 }
 
+function updateUpdateChecks() {
+    const networkFeatures = settings.backgroundNetworking.features;
+    if (Object.hasOwn(networkFeatures, "updateChecks")) enableUpdateChecks.checked = networkFeatures.updateChecks;
+    else enableUpdateChecks.closest(".switch-row").remove();
+}
+
 function updateForceDark() {
     enableForceDark.checked = !!settings.content?.enableForceDark;
 }
@@ -153,6 +160,7 @@ function initialize() {
     updateSearchSuggestions();
 
     enableContentBlocking.checked = settings.contentBlockers.enabled;
+    updateUpdateChecks();
     updateForceDark();
     updateEdgeHardness();
     updateMouseMode();
@@ -199,6 +207,11 @@ enableContentBlocking.addEventListener("change", () => {
 
     ladybird.sendMessage("setContentBlockerEnabled", enableContentBlocking.checked);
     ladybird.sendMessage("setFilterListUpdatesEnabled", enableContentBlocking.checked);
+});
+
+enableUpdateChecks.addEventListener("change", () => {
+    if (!initialized) return;
+    ladybird.sendMessage("setUpdateChecksEnabled", enableUpdateChecks.checked);
 });
 
 enableForceDark.addEventListener("change", () => {
@@ -269,6 +282,7 @@ document.addEventListener("WebUIMessage", event => {
             }
             if (Object.hasOwn(data, "contentBlockers"))
                 enableContentBlocking.checked = settings.contentBlockers.enabled;
+            if (Object.hasOwn(data, "backgroundNetworking")) updateUpdateChecks();
             if (Object.hasOwn(data, "content")) updateForceDark();
             if (Object.hasOwn(data, "mouse")) updateMouseMode();
             if (Object.hasOwn(data, "defaultBrowser")) {

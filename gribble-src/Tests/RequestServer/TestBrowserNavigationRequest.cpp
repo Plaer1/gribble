@@ -5,10 +5,8 @@
  */
 
 #include <AK/LexicalPath.h>
-#include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Vector.h>
-#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
 #include <LibCore/Socket.h>
@@ -65,9 +63,9 @@ static ByteString request_server_path()
 {
     auto directory = LexicalPath::dirname(MUST(Core::System::current_executable_path()));
 #if defined(AK_OS_WINDOWS)
-    return LexicalPath::join(directory, "RequestServer.exe"sv).string();
+    return LexicalPath::join(directory, "ladybird-net.exe"sv).string();
 #else
-    return LexicalPath::join(directory, "../libexec/RequestServer"sv).string();
+    return LexicalPath::join(directory, "../libexec/ladybird-net"sv).string();
 #endif
 }
 
@@ -75,20 +73,7 @@ class RequestServerProcess {
 public:
     RequestServerProcess()
     {
-        int sockets[2] {};
-        MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets));
-        ArmedScopeGuard close_parent_socket = [&] { (void)Core::System::close(sockets[0]); };
-        ArmedScopeGuard close_child_socket = [&] { (void)Core::System::close(sockets[1]); };
-
-        Vector<ByteString> environment;
-        for (auto** variable = Core::Environment::raw_environ(); *variable; ++variable) {
-            auto entry = Core::Environment::Entry::from_chars(*variable);
-            if (entry.name == "SOCKET_TAKEOVER"sv)
-                continue;
-            environment.append(ByteString(entry.full_entry));
-        }
-        environment.append(ByteString::formatted("SOCKET_TAKEOVER=ipc:{}", sockets[1]));
-
+        auto sockets = MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
         Vector<ByteString> arguments {
             "--http-disk-cache-mode=disabled"sv,
             "--test-mode"sv,
@@ -98,17 +83,11 @@ public:
             .executable = path,
             .die_with_parent = true,
             .arguments = arguments,
-            .environment = move(environment),
-            .file_actions = { Core::FileAction::DupFd { .write_fd = sockets[1], .fd = sockets[1] }, Core::FileAction::CloseFile { .fd = sockets[0] } },
+            .inherited_handles = { { "ipc"sv, sockets[1] } },
         }));
         m_process = move(process);
 
-        MUST(Core::System::close(sockets[1]));
-        close_child_socket.disarm();
-        auto socket = MUST(Core::LocalSocket::adopt_fd(sockets[0]));
-        close_parent_socket.disarm();
-        MUST(socket->set_blocking(false));
-        auto transport = make<IPC::Transport>(move(socket));
+        auto transport = MUST(IPC::Transport::adopt_socket(move(sockets[0])));
         m_control = make_ref_counted<Requests::RequestControlClient>(move(transport));
     }
 

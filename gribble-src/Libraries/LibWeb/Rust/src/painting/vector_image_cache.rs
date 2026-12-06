@@ -23,6 +23,19 @@ pub struct FfiVectorImageKey {
     pub css_height: CssPixels,
     pub raster_scale: f32,
     pub color_scheme: u8,
+    pub force_dark_enabled: bool,
+    pub force_dark_foreground_threshold: i32,
+    pub force_dark_background_threshold: i32,
+    pub appearance_theme_enabled: bool,
+    pub appearance_mode: u8,
+    pub appearance_brightness: f32,
+    pub appearance_contrast: f32,
+    pub appearance_grayscale: f32,
+    pub appearance_sepia: f32,
+    pub appearance_dark_background: libgfx_rust::Color,
+    pub appearance_dark_text: libgfx_rust::Color,
+    pub appearance_light_background: libgfx_rust::Color,
+    pub appearance_light_text: libgfx_rust::Color,
 }
 
 /// What an SVG image is rendered for: two renderings for one key show the same.
@@ -32,6 +45,10 @@ pub(crate) struct VectorImageKey {
     css_height_raw: i32,
     raster_scale_bits: u32,
     color_scheme: u8,
+    force_dark_enabled: bool,
+    force_dark_foreground_threshold: i32,
+    force_dark_background_threshold: i32,
+    appearance_theme: Option<NativeAppearanceTheme>,
 }
 
 impl VectorImageKey {
@@ -41,6 +58,19 @@ impl VectorImageKey {
             css_height: request.css_height,
             raster_scale: request.raster_scale,
             color_scheme: request.color_scheme,
+            force_dark_enabled: request.force_dark_enabled,
+            force_dark_foreground_threshold: request.force_dark_foreground_threshold,
+            force_dark_background_threshold: request.force_dark_background_threshold,
+            appearance_theme_enabled: request.appearance_theme_enabled,
+            appearance_mode: request.appearance_mode,
+            appearance_brightness: request.appearance_brightness,
+            appearance_contrast: request.appearance_contrast,
+            appearance_grayscale: request.appearance_grayscale,
+            appearance_sepia: request.appearance_sepia,
+            appearance_dark_background: request.appearance_dark_background,
+            appearance_dark_text: request.appearance_dark_text,
+            appearance_light_background: request.appearance_light_background,
+            appearance_light_text: request.appearance_light_text,
         })
     }
 
@@ -50,6 +80,20 @@ impl VectorImageKey {
             css_height_raw: key.css_height.raw_value(),
             raster_scale_bits: key.raster_scale.to_bits(),
             color_scheme: key.color_scheme,
+            force_dark_enabled: key.force_dark_enabled,
+            force_dark_foreground_threshold: key.force_dark_foreground_threshold,
+            force_dark_background_threshold: key.force_dark_background_threshold,
+            appearance_theme: key.appearance_theme_enabled.then_some(NativeAppearanceTheme {
+                mode: key.appearance_mode,
+                brightness_bits: key.appearance_brightness.to_bits(),
+                contrast_bits: key.appearance_contrast.to_bits(),
+                grayscale_bits: key.appearance_grayscale.to_bits(),
+                sepia_bits: key.appearance_sepia.to_bits(),
+                dark_background: key.appearance_dark_background,
+                dark_text: key.appearance_dark_text,
+                light_background: key.appearance_light_background,
+                light_text: key.appearance_light_text,
+            }),
         }
     }
 }
@@ -166,4 +210,60 @@ pub extern "C" fn render_state_set_vector_image_force_dark(
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_forget_vector_images(host: &DocumentHost) {
     host.vector_images().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::node_data::NodeSlotId;
+    use crate::painting::force_dark::ForceDarkSettings;
+    use crate::painting::record::vector_images::{VectorImageRenderRequest, VectorImageSource};
+
+    #[test]
+    fn svg_recordings_are_cached_per_appearance() {
+        let request = |settings| {
+            VectorImageRenderRequest::new(
+                VectorImageSource::ReplacedContent {
+                    owner: NodeSlotId::new(1, 1),
+                },
+                CssPixels::from_integer(32),
+                CssPixels::from_integer(32),
+                2.0,
+                1,
+                0,
+                settings,
+            )
+        };
+        let theme = NativeAppearanceTheme::default();
+        let themed = |theme| {
+            Some(ForceDarkSettings {
+                appearance_theme: Some(theme),
+                ..Default::default()
+            })
+        };
+        let original = request(themed(theme));
+        let key = |request: VectorImageRenderRequest| VectorImageKey::of_request(&request.to_ffi());
+        let mut cache = VectorImageCache::default();
+        let records = VectorImageRecords::empty();
+        cache.keep(key(original), records.clone());
+        for other in [
+            None,
+            Some(ForceDarkSettings::default()),
+            themed(NativeAppearanceTheme { mode: 0, ..theme }),
+            themed(NativeAppearanceTheme {
+                dark_background: libgfx_rust::Color::from_rgb(4, 16, 32),
+                ..theme
+            }),
+            themed(NativeAppearanceTheme {
+                contrast_bits: 120f32.to_bits(),
+                ..theme
+            }),
+        ] {
+            let other = request(other);
+            assert_ne!(original, other);
+            assert!(cache.get(&key(other)).is_none());
+            cache.keep(key(other), VectorImageRecords::empty());
+        }
+        assert!(Arc::ptr_eq(&cache.get(&key(original)).unwrap(), &records));
+    }
 }

@@ -275,6 +275,14 @@ pub extern "C" fn ipc_transport_flush(transport: &RustTransport) {
     transport.0.flush();
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn ipc_transport_flush_until(transport: &RustTransport, deadline_in_monotonic_nanoseconds: i64) -> bool {
+    transport.0.flush_until(Some(MonotonicDeadline::from_nanoseconds(
+        deadline_in_monotonic_nanoseconds,
+    )))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_transport_wait_until_incoming_is_current(transport: &RustTransport) {
     transport.0.wait_until_incoming_is_current();

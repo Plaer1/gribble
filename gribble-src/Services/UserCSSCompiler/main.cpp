@@ -31,11 +31,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     StringView mach_server_name;
     StringView compiler_kind_name = "less"sv;
     bool wait_for_debugger = false;
+    bool disable_sandbox = false;
     Core::ArgsParser args_parser;
     args_parser.add_option(crash_report_fd, "Descriptor for anonymous crash diagnostics", "crash-report-fd", 0, "fd");
     args_parser.add_option(mach_server_name, "Mach server name", "mach-server-name", 0, "mach_server_name");
     args_parser.add_option(compiler_kind_name, "Pinned compiler kind selected by the browser", "compiler-kind", 0, "kind");
     args_parser.add_option(wait_for_debugger, "Wait for debugger", "wait-for-debugger");
+    args_parser.add_option(disable_sandbox, "Disable the launch sandbox (compiler restrictions always apply)", "disable-sandbox");
     args_parser.parse(arguments);
     auto compiler_kind = UserCSSCompiler::compiler_kind_from_name(compiler_kind_name);
     if (!compiler_kind.has_value())

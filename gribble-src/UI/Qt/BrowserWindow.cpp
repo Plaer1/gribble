@@ -34,7 +34,6 @@
 #    include <Hub/Application.h>
 #endif
 #include <UI/Qt/Application.h>
-#include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/BookmarkDialog.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/BrowserCommandDispatcher.h>
@@ -84,6 +83,7 @@
 #include <QHash>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
@@ -1051,7 +1051,7 @@ void BrowserWindow::initialize_application_actions()
 
 void BrowserWindow::initialize_application_menu()
 {
-    m_application_menu_bar = Application::the().create_application_menu_bar(Application::ForBrowserWindow::Yes, this);
+    m_application_menu_bar = Application::the().create_application_menu_bar(Application::ForBrowserWindow::Yes);
     m_application_menu_bar->setObjectName("LadybirdMenuBar");
     if constexpr (show_menu_bar_option_available())
         m_application_menu_bar->setNativeMenuBar(false);
@@ -2863,7 +2863,7 @@ void BrowserWindow::initialize_tab(Tab* tab)
         m_current_tab = nullptr;
         m_tabs_container->set_current_index(-1);
         (void)m_session->tab_model().restore_window_state(m_logical_window_id, {}, {});
-        ApplicationActions::the().update_for_active_view();
+        Application::the().update_actions_for_active_view();
     });
     QObject::connect(tab, &Tab::title_changed, this, &BrowserWindow::tab_title_changed);
     QObject::connect(tab, &Tab::favicon_changed, this, &BrowserWindow::tab_favicon_changed);
@@ -5200,48 +5200,6 @@ void BrowserWindow::uninitialize_tab(Tab* tab)
     QObject::disconnect(tab, nullptr, this, nullptr);
     if (tab->is_loaded())
         QObject::disconnect(&tab->view(), nullptr, this, nullptr);
-}
-
-void BrowserWindow::adopt_tab(Tab& tab, int index)
-{
-    cancel_window_close_preflight();
-
-    // A tab keeps its pin in its new window, inside that window's matching group.
-    index = constrain_insertion_index(index, tab.is_pinned());
-
-    tab.set_window(*this);
-    m_tabs_container->insert_tab(index, &tab, "New Tab");
-    if (tab.is_loaded())
-        tab.view().finish_window_move();
-    if (!m_session_window_id.has_value())
-        register_window_with_session_store();
-    auto moved_tab_id = tab.session_tab_id();
-    initialize_tab(&tab);
-    tab_title_changed(index, tab.title());
-
-    if (moved_tab_id.has_value()) {
-        if (m_session_window_id.has_value()) {
-            SessionStore::TabMoved moved {
-                .tab_id = *moved_tab_id,
-                .new_window_id = *m_session_window_id,
-                .ordinal = index,
-            };
-            session().tab_moved(AK::move(moved));
-            sync_session_tab_order();
-        } else {
-            // The source window's reported order no longer includes this tab; it must leave
-            // tracking rather than stay mapped there.
-            session().tab_detached(*moved_tab_id);
-            tab.clear_session_tab_id();
-        }
-    }
-
-    if (tab.is_loaded()) {
-        tab.view().set_device_pixel_ratio(m_screen_observer->device_pixel_ratio());
-        tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->high_dynamic_range_headroom());
-    }
-
-    m_tabs_container->set_current_tab(&tab);
 }
 
 void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, int target_index)
@@ -8513,13 +8471,23 @@ void BrowserWindow::changeEvent(QEvent* event)
 void BrowserWindow::appearance_changed()
 {
     auto const& appearance = Application::settings().appearance();
+    Theme::set_chrome_roundness(appearance.chrome_roundness);
+    SystemAppearance::set_user_prefers_reduced_motion(appearance.low_motion);
     SystemAppearance::the().apply_interface_theme(appearance.interface_theme);
     SystemAppearance::the().apply_color_theme(appearance.color_theme);
-
     update_menu_bar_visibility();
+    update_chrome_style();
+    auto application_font = QApplication::font();
+    m_tabs_container->setFont(application_font);
+    statusBar()->setFont(application_font);
+    auto has_browser_font_override = appearance.browser_font_family.has_value() || appearance.browser_font_size.has_value();
+    statusBar()->setMinimumHeight(has_browser_font_override ? QFontMetrics(statusBar()->font()).height() + 8 : 0);
+    statusBar()->updateGeometry();
+
     m_tabs_container->update_toolbar_button_visibility();
     m_tabs_container->update_bookmarks_bar_visibility();
-
+    apply_tab_presentation_settings();
+    m_tabs_container->set_brand_band_below_tabs(appearance.brand_band_below_tabs);
     for_each_tab([](Tab& tab) {
         tab.view().update_palette();
     });
@@ -8911,7 +8879,8 @@ void BrowserWindow::begin_window_close_preflight(Function<void(bool approved)> o
                 return;
             }
 
-            if (tab_index(tab) < 0) {
+            auto index = tab_index(tab);
+            if (index < 0) {
                 on_complete(true);
                 return;
             }
@@ -9324,7 +9293,7 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::hibernation_eligibility(Web
     return evaluate_hibernation(id, request);
 }
 
-WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebView::SessionTabId id, HibernationRequest request, bool revalidate_current_operation, Optional<WebView::SessionHistorySnapshot>* snapshot_out) const
+WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebView::SessionTabId id, HibernationRequest request, bool revalidate_current_operation, Optional<WebView::SessionHistorySnapshot>* snapshot_out, URL::URL* restore_url) const
 {
     using Reason = WebView::TabHibernationPolicy::Reason;
     if (m_window_close_coordinator.is_running() || m_window_close_approved)
@@ -9386,8 +9355,24 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
 
     auto snapshot = tab->view().session_history_snapshot();
     auto snapshot_result = WebView::TabHibernationPolicy::validate_snapshot_for_native_restore(snapshot);
+    if (request == HibernationRequest::Manual) {
+        auto initial_url = tab->pending_initial_get_for_hibernation();
+        // Before the first response the history is empty or still points to about:blank.
+        // Saving that history would reopen a blank page instead of retrying the requested GET.
+        if (initial_url.has_value() && (snapshot.entries.is_empty()
+                || (snapshot_result.eligible() && snapshot.entries.size() == 1 && snapshot.entries[0].url == URL::about_blank()
+                    && snapshot.entries[0].document_state.nested_histories.is_empty()))) {
+            if (snapshot_out)
+                snapshot_out->clear();
+            if (restore_url)
+                *restore_url = initial_url.release_value();
+            return Reason::Eligible;
+        }
+    }
     if (!snapshot_result.eligible())
         return snapshot_result.reason;
+    if (restore_url)
+        *restore_url = tab->view().url();
     if (snapshot_out)
         *snapshot_out = AK::move(snapshot);
 
@@ -9483,7 +9468,8 @@ bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, Hibern
             return;
         }
         Optional<WebView::SessionHistorySnapshot> history;
-        auto current_reason = window->evaluate_hibernation(id, request, true, &history);
+        URL::URL url;
+        auto current_reason = window->evaluate_hibernation(id, request, true, &history, &url);
         if (current_reason != WebView::TabHibernationPolicy::Reason::Eligible) {
             source_tab->cancel_window_close_preflight();
             complete(TabReleaseOutcome::Refused, MUST(String::formatted("The page remains loaded: {}", hibernation_reason_for_user(current_reason))));
@@ -9498,7 +9484,6 @@ bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, Hibern
         }
 
         source_tab->set_hibernation_fenced(true);
-        auto url = source_tab->view().url();
         auto title = source_tab->document_title();
         if (title.isEmpty())
             title = qstring_from_ak_string(url.serialize());

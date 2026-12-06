@@ -252,11 +252,6 @@ impl<O: Observer> PaintRecorder<'_, O> {
             .unwrap_or(self.inputs.image_fallback_color_scheme)
     }
 
-    /// Whether the SVG images the recording draws are classified for force dark: in a mask, force dark is suspended.
-    pub(crate) fn vector_image_classifies_for_force_dark(&self) -> bool {
-        self.recorder.force_dark_settings().is_some()
-    }
-
     /// The placeholder a command that paints the SVG image of `request` names until publication patches in the id of
     /// the records the host rendered the image as.
     pub(crate) fn vector_image_placeholder(
@@ -300,7 +295,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             geometry.raster_scale,
             content_identity,
             self.vector_image_color_scheme(source.owner()),
-            self.vector_image_classifies_for_force_dark(),
+            self.recorder.force_dark_settings(),
         ));
         if compositing_and_blending_operator != CompositingAndBlendingOperator::Normal {
             let dest_device_rect = libgfx_rust::enclosing_int_rect(dest_rect);

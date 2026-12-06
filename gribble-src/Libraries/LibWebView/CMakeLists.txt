@@ -12,6 +12,7 @@ set(SOURCES
     AutocompleteRanker.cpp
     AutocompleteService.cpp
     BlobURLStore.cpp
+    BrowserOwnedNavigation.cpp
     BrowsingSession.cpp
     CameraServerControlClient.cpp
     CanonicalBrowsingContext.cpp
@@ -46,6 +47,8 @@ set(SOURCES
     Customization/NetworkFetch.cpp
     Customization/Runtime.cpp
     Customization/Store.cpp
+    HibernationProcessHandle.cpp
+    LayoutVector.cpp
     Customization/UserCSSCompilerDispatcher.cpp
     Customization/ValueBroker.cpp
     DashboardStore.cpp
@@ -250,8 +253,8 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
     target_compile_definitions(LibWebView PUBLIC LADYBIRD_HAS_UPDATE_CHECK)
 endif()
 
-target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
+target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibRegex LibSandbox LibWebCommon)
+target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibUserCSSCompilerClient LibWakeLock)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
 # The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.

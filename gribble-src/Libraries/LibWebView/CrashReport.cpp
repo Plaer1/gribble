@@ -33,8 +33,6 @@ namespace WebView {
 
 using namespace Core::CrashReportData;
 
-#if !defined(AK_OS_WINDOWS)
-
 static DisableSandbox s_disable_sandbox { DisableSandbox::No };
 
 void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)

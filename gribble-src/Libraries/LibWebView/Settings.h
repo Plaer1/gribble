@@ -521,6 +521,7 @@ public:
     virtual void config_variable_changed(ConfigVariableID) { }
     virtual void background_networking_settings_changed() { }
     virtual void content_blocker_settings_changed() { }
+    virtual void customization_site_settings_changed() { }
     virtual void save_failure_changed() { }
 
 private:
@@ -785,6 +786,10 @@ private:
     friend class SettingsTestAccess;
 
     explicit Settings(ByteString settings_path);
+
+    Vector<SearchEngine> effective_builtin_search_engines() const;
+    Optional<SearchEngine> first_enabled_builtin_search_engine() const;
+    ErrorOr<void> set_hibernation_site_excluded_impl(URL::URL const&, bool excluded, Function<ErrorOr<void>()> before_replace);
 
     void reset_to_defaults();
     void load_from_json(JsonValue const&);

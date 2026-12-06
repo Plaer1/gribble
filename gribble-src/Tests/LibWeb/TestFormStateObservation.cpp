@@ -138,7 +138,7 @@ TEST_CASE(dirty_and_reverted_text_and_checkedness_are_observed_without_serializi
 
     auto textarea_node = MUST(DOM::create_element(document, "textarea"_utf16_fly_string, Namespace::HTML));
     auto& textarea = as<HTMLTextAreaElement>(*textarea_node);
-    textarea.set_value("draft"_utf16);
+    MUST(textarea.set_range_text("draft"_utf16, 0, 0));
     MUST(document.body()->append_child(textarea_node));
 
     auto observation = FormStateObservation::observe(document, document.id());
@@ -173,25 +173,25 @@ TEST_CASE(single_pass_form_candidate_captures_dirty_text_radio_group_and_select_
     auto radio_a_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& radio_a = as<HTMLInputElement>(*radio_a_node);
     radio_a.set_type("radio"_utf16);
-    radio_a.set_attribute("name"_fly_string, "choice"_utf16);
+    radio_a.set_attribute_value("name"_utf16_fly_string, "choice"_utf16);
     radio_a.set_checked(true);
     MUST(document.body()->append_child(radio_a_node));
     auto radio_b_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& radio_b = as<HTMLInputElement>(*radio_b_node);
     radio_b.set_type("radio"_utf16);
-    radio_b.set_attribute("name"_fly_string, "choice"_utf16);
+    radio_b.set_attribute_value("name"_utf16_fly_string, "choice"_utf16);
     MUST(document.body()->append_child(radio_b_node));
 
     auto select_node = MUST(DOM::create_element(document, "select"_utf16_fly_string, Namespace::HTML));
     auto& select = as<HTMLSelectElement>(*select_node);
-    select.set_attribute("multiple"_fly_string, ""_utf16);
+    select.set_attribute_value("multiple"_utf16_fly_string, ""_utf16);
     for (size_t index = 0; index < 3; ++index) {
         auto option_node = MUST(DOM::create_element(document, "option"_utf16_fly_string, Namespace::HTML));
         auto& option = as<HTMLOptionElement>(*option_node);
         MUST(option.set_text_content("label"_utf16));
         MUST(select.append_child(option_node));
         if (index == 2)
-            option.set_selected(true);
+            option_set_selected(option, true);
     }
     MUST(document.body()->append_child(select_node));
 
@@ -221,7 +221,7 @@ TEST_CASE(structural_roster_ignores_stateless_form_associated_images_but_rejects
     auto& document = *fixture.document;
     auto form = MUST(DOM::create_element(document, "form"_utf16_fly_string, Namespace::HTML));
     auto image = MUST(DOM::create_element(document, "img"_utf16_fly_string, Namespace::HTML));
-    image->set_attribute("name"_fly_string, "legacyImage"_utf16);
+    image->set_attribute_value("name"_utf16_fly_string, "legacyImage"_utf16);
     MUST(form->append_child(image));
     MUST(document.body()->append_child(form));
 
@@ -261,7 +261,7 @@ TEST_CASE(form_candidate_preflights_value_length_and_textarea_newline_normalizat
     auto& document = *fixture.document;
     auto textarea_node = MUST(DOM::create_element(document, "textarea"_utf16_fly_string, Namespace::HTML));
     auto& textarea = as<HTMLTextAreaElement>(*textarea_node);
-    textarea.set_value("a\r\nb"_utf16);
+    MUST(textarea.set_range_text("a\r\nb"_utf16, 0, 0));
     MUST(document.body()->append_child(textarea_node));
     auto preflight_length = textarea.api_value_length_without_allocation();
     EXPECT_EQ(preflight_length, textarea.value().length_in_code_units());
@@ -319,7 +319,7 @@ TEST_CASE(select_selection_is_reported_by_option_index)
         auto& option = as<HTMLOptionElement>(*option_node);
         MUST(option.set_text_content(index == 1 ? "secret-label"_utf16 : "label"_utf16));
         if (index == 1)
-            option.set_selected(true);
+            option_set_selected(option, true);
         MUST(select.append_child(option_node));
     }
     MUST(document.body()->append_child(select_node));
@@ -365,7 +365,7 @@ TEST_CASE(password_file_and_contenteditable_state_fail_closed_without_values)
 
     auto editable_fixture = make_fixture();
     auto editable = MUST(DOM::create_element(*editable_fixture.document, "div"_utf16_fly_string, Namespace::HTML));
-    editable->set_attribute("contenteditable"_fly_string, "true"_utf16);
+    editable->set_attribute_value("contenteditable"_utf16_fly_string, "true"_utf16);
     MUST(editable_fixture.document->body()->append_child(editable));
     auto editable_observation = FormStateObservation::observe(*editable_fixture.document, editable_fixture.document->id());
     EXPECT_EQ(editable_observation.status, FormStateObservation::Status::Unsupported);
@@ -384,10 +384,10 @@ TEST_CASE(password_and_file_sensitivity_survive_type_changes_cloning_and_reset)
     MUST(password.set_value("sensitive-value"_utf16));
     password.set_type("text"_utf16);
 
-    auto password_clone_node = MUST(password.clone_node(false));
+    auto password_clone_node = MUST(password.clone_node());
     auto& password_clone = as<HTMLInputElement>(*password_clone_node);
     password_clone.set_type("text"_utf16);
-    password_clone.reset_algorithm();
+    DOM::RustFFI::rust_html_run_reset_algorithm(&password_clone);
     MUST(password_fixture.document->body()->append_child(password_clone_node));
     auto password_observation = FormStateObservation::observe(*password_fixture.document, password_fixture.document->id());
     EXPECT_EQ(password_observation.status, FormStateObservation::Status::Unsupported);
@@ -484,8 +484,8 @@ TEST_CASE(structural_roster_radio_groups_respect_actual_form_owners)
         auto radio = MUST(DOM::create_element(*fixture.document, "input"_utf16_fly_string, Namespace::HTML));
         auto& input = as<HTMLInputElement>(*radio);
         input.set_type("radio"_utf16);
-        input.set_attribute("name"_fly_string, "choice"_utf16);
-        input.set_attribute("id"_fly_string, id);
+        input.set_attribute_value("name"_utf16_fly_string, "choice"_utf16);
+        input.set_attribute_value("id"_utf16_fly_string, id);
         MUST(form.append_child(radio));
     };
     auto first_form = MUST(DOM::create_element(*fixture.document, "form"_utf16_fly_string, Namespace::HTML));
@@ -519,19 +519,19 @@ TEST_CASE(structural_roster_contains_supported_controls_and_option_witnesses_wit
     auto& input = as<HTMLInputElement>(*input_node);
     input.set_default_value("private-current-value"_utf16);
     MUST(input.set_value("private-current-value"_utf16));
-    input.set_attribute("name"_fly_string, "query"_utf16);
+    input.set_attribute_value("name"_utf16_fly_string, "query"_utf16);
     MUST(document.body()->append_child(input_node));
 
     auto select_node = MUST(DOM::create_element(document, "select"_utf16_fly_string, Namespace::HTML));
     auto& select = as<HTMLSelectElement>(*select_node);
-    select.set_attribute("multiple"_fly_string, ""_utf16);
+    select.set_attribute_value("multiple"_utf16_fly_string, ""_utf16);
     auto option_node = MUST(DOM::create_element(document, "option"_utf16_fly_string, Namespace::HTML));
     auto& option = as<HTMLOptionElement>(*option_node);
-    option.set_attribute("value"_fly_string, "static-option-value"_utf16);
-    option.set_attribute("label"_fly_string, "static-label"_utf16);
+    option.set_attribute_value("value"_utf16_fly_string, "static-option-value"_utf16);
+    option.set_attribute_value("label"_utf16_fly_string, "static-label"_utf16);
     MUST(select.append_child(option_node));
     auto empty_value_option = MUST(DOM::create_element(document, "option"_utf16_fly_string, Namespace::HTML));
-    as<HTMLOptionElement>(*empty_value_option).set_attribute("value"_fly_string, ""_utf16);
+    as<HTMLOptionElement>(*empty_value_option).set_attribute_value("value"_utf16_fly_string, ""_utf16);
     MUST(select.append_child(empty_value_option));
     MUST(document.body()->append_child(select_node));
 
@@ -569,7 +569,7 @@ TEST_CASE(structural_witness_preserves_utf16_code_units_and_absent_autocomplete)
     auto node = MUST(DOM::create_element(*fixture.document, "input"_utf16_fly_string, Namespace::HTML));
     auto& input = as<HTMLInputElement>(*node);
     char16_t lone_surrogate[] { 0xd800 };
-    input.set_attribute("id"_fly_string, Utf16String::from_utf16({ lone_surrogate, 1 }));
+    input.set_attribute_value("id"_utf16_fly_string, Utf16String::from_utf16({ lone_surrogate, 1 }));
     MUST(fixture.document->body()->append_child(node));
 
     auto roster = FormStateObservation::observe_structure(*fixture.document, expected_document(*fixture.document));
@@ -736,7 +736,7 @@ TEST_CASE(sensitive_autocomplete_tokens_are_rejected_before_values_are_collected
 
         auto sensitive_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
         auto& sensitive = as<HTMLInputElement>(*sensitive_node);
-        sensitive.set_attribute("autocomplete"_fly_string, Utf16String::from_utf16(autocomplete));
+        sensitive.set_attribute_value("autocomplete"_utf16_fly_string, Utf16String::from_utf16(autocomplete));
         MUST(sensitive.set_value("do-not-return-this"_utf16));
         MUST(document.body()->append_child(sensitive_node));
 
@@ -761,8 +761,8 @@ TEST_CASE(sensitive_autocomplete_is_checked_for_textarea_and_select)
     auto textarea_fixture = make_fixture();
     auto textarea_node = MUST(DOM::create_element(*textarea_fixture.document, "textarea"_utf16_fly_string, Namespace::HTML));
     auto& textarea = as<HTMLTextAreaElement>(*textarea_node);
-    textarea.set_attribute("autocomplete"_fly_string, "section-a CC-HONORIFIC-PREFIX"_utf16);
-    textarea.set_value("private-textarea-value"_utf16);
+    textarea.set_attribute_value("autocomplete"_utf16_fly_string, "section-a CC-HONORIFIC-PREFIX"_utf16);
+    MUST(textarea.set_range_text("private-textarea-value"_utf16, 0, 0));
     MUST(textarea_fixture.document->body()->append_child(textarea_node));
     auto textarea_observation = FormStateObservation::observe(*textarea_fixture.document, textarea_fixture.document->id());
     EXPECT_EQ(textarea_observation.status, FormStateObservation::Status::Unsupported);
@@ -778,9 +778,9 @@ TEST_CASE(sensitive_autocomplete_is_checked_for_textarea_and_select)
     auto select_fixture = make_fixture();
     auto select_node = MUST(DOM::create_element(*select_fixture.document, "select"_utf16_fly_string, Namespace::HTML));
     auto& select = as<HTMLSelectElement>(*select_node);
-    select.set_attribute("autocomplete"_fly_string, "billing cc-HONORIFIC-SUFFIX"_utf16);
+    select.set_attribute_value("autocomplete"_utf16_fly_string, "billing cc-HONORIFIC-SUFFIX"_utf16);
     auto option_node = MUST(DOM::create_element(*select_fixture.document, "option"_utf16_fly_string, Namespace::HTML));
-    as<HTMLOptionElement>(*option_node).set_selected(true);
+    option_set_selected(as<HTMLOptionElement>(*option_node), true);
     MUST(select.append_child(option_node));
     MUST(select_fixture.document->body()->append_child(select_node));
     auto select_observation = FormStateObservation::observe(*select_fixture.document, select_fixture.document->id());
@@ -803,7 +803,7 @@ TEST_CASE(autocomplete_token_scanning_obeys_limits_and_clears_prior_output)
     MUST(as<HTMLInputElement>(*ordinary_node).set_value("draft"_utf16));
     MUST(document.body()->append_child(ordinary_node));
     auto long_attribute_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
-    as<HTMLInputElement>(*long_attribute_node).set_attribute("autocomplete"_fly_string, Utf16String::repeated('x', 64));
+    as<HTMLInputElement>(*long_attribute_node).set_attribute_value("autocomplete"_utf16_fly_string, Utf16String::repeated('x', 64));
     MUST(document.body()->append_child(long_attribute_node));
 
     auto value_limited = FormStateObservation::observe(document, document.id(), { .max_value_code_units = 32 });
@@ -824,7 +824,7 @@ TEST_CASE(structural_roster_preflights_large_dom_attributes_before_copy)
     auto first_node = MUST(DOM::create_element(*id_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
     MUST(id_fixture.document->body()->append_child(first_node));
     auto oversized_id_node = MUST(DOM::create_element(*id_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
-    as<HTMLInputElement>(*oversized_id_node).set_attribute("id"_fly_string, large_value);
+    as<HTMLInputElement>(*oversized_id_node).set_attribute_value("id"_utf16_fly_string, large_value);
     MUST(id_fixture.document->body()->append_child(oversized_id_node));
     auto id_result = FormStateObservation::observe_structure(*id_fixture.document, expected_document(*id_fixture.document), { .max_total_structural_code_units = budget });
     EXPECT_EQ(id_result.status, FormStateObservation::Status::LimitExceeded);
@@ -832,7 +832,7 @@ TEST_CASE(structural_roster_preflights_large_dom_attributes_before_copy)
 
     auto autocomplete_fixture = make_fixture();
     auto oversized_autocomplete_node = MUST(DOM::create_element(*autocomplete_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
-    as<HTMLInputElement>(*oversized_autocomplete_node).set_attribute("autocomplete"_fly_string, large_value);
+    as<HTMLInputElement>(*oversized_autocomplete_node).set_attribute_value("autocomplete"_utf16_fly_string, large_value);
     MUST(autocomplete_fixture.document->body()->append_child(oversized_autocomplete_node));
     auto autocomplete_result = FormStateObservation::observe_structure(*autocomplete_fixture.document, expected_document(*autocomplete_fixture.document), { .max_total_structural_code_units = budget });
     EXPECT_EQ(autocomplete_result.status, FormStateObservation::Status::LimitExceeded);
@@ -841,7 +841,7 @@ TEST_CASE(structural_roster_preflights_large_dom_attributes_before_copy)
     auto option_fixture = make_fixture();
     auto select_node = MUST(DOM::create_element(*option_fixture.document, "select"_utf16_fly_string, Namespace::HTML));
     auto option_node = MUST(DOM::create_element(*option_fixture.document, "option"_utf16_fly_string, Namespace::HTML));
-    as<HTMLOptionElement>(*option_node).set_attribute("label"_fly_string, large_value);
+    as<HTMLOptionElement>(*option_node).set_attribute_value("label"_utf16_fly_string, large_value);
     MUST(as<HTMLSelectElement>(*select_node).append_child(option_node));
     MUST(option_fixture.document->body()->append_child(select_node));
     auto option_result = FormStateObservation::observe_structure(*option_fixture.document, expected_document(*option_fixture.document), { .max_total_structural_code_units = budget });
@@ -856,7 +856,7 @@ TEST_CASE(structural_roster_enforces_an_aggregate_option_cap_across_selects)
     for (size_t index = 0; index < 2; ++index) {
         auto select_node = MUST(DOM::create_element(document, "select"_utf16_fly_string, Namespace::HTML));
         auto option_node = MUST(DOM::create_element(document, "option"_utf16_fly_string, Namespace::HTML));
-        as<HTMLOptionElement>(*option_node).set_attribute("value"_fly_string, Utf16String::from_utf8("option"sv));
+        as<HTMLOptionElement>(*option_node).set_attribute_value("value"_utf16_fly_string, Utf16String::from_utf8("option"sv));
         MUST(as<HTMLSelectElement>(*select_node).append_child(option_node));
         MUST(document.body()->append_child(select_node));
     }

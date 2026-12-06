@@ -15,11 +15,16 @@
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
+#include <AK/String.h>
+#include <AK/StringView.h>
 #include <AK/Time.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibRequests/CertificateError.h>
+#include <LibWebCommon/Loader/DynamicContentBlockingRules.h>
+#include <LibWebView/ContentBlockingLog.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 

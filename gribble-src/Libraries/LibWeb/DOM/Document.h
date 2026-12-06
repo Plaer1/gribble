@@ -88,6 +88,7 @@
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
+#include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 
 namespace Web {
@@ -466,8 +467,6 @@ public:
 
     void set_url(URL::URL const& url);
     URL::URL const& url() const { return m_url; }
-    bool is_pdf_viewer_document() const { return m_is_pdf_viewer_document; }
-    void set_is_pdf_viewer_document(bool value) { m_is_pdf_viewer_document = value; }
     void set_native_appearance_svg_filters(Vector<NativeAppearanceSvgFilter> filters) { m_native_appearance_svg_filters = move(filters); }
     Optional<bool> applied_light_skin() const { return m_applied_light_skin; }
     void set_applied_light_skin(Optional<bool> light) { m_applied_light_skin = light; }
@@ -1117,6 +1116,14 @@ public:
     void detach_parser();
     GC::Ptr<HTML::HTMLParser> parser() const { return m_parser; }
     u64 parser_generation() const { return m_parser_generation; }
+
+    // Called by the HTML parser lifecycle. The client callback only supplies an already admitted,
+    // trusted in-memory snapshot; this Document owns and tears down its runtime.
+    void start_customization_scripts();
+    void run_customization_scripts(Web::Customization::DocumentScriptRunStage);
+    void queue_customization_idle_stage();
+    void detach_customization_scripts();
+    void revoke_customization_installation(StringView installation_id, StringView installation_incarnation);
 
     [[nodiscard]] bool is_temporary_document_for_fragment_parsing() const { return m_temporary_document_for_fragment_parsing; }
 
@@ -2304,6 +2311,13 @@ private:
 
     bool m_is_decoded_svg { false };
     bool m_is_pdf_viewer { false };
+    Vector<NativeAppearanceSvgFilter> m_native_appearance_svg_filters;
+    Optional<bool> m_applied_light_skin;
+    Utf16String m_native_appearance_user_style_sheet_text;
+    Optional<bool> m_native_appearance_detected_dark_theme;
+    bool m_native_appearance_detector_pending { false };
+    bool m_native_appearance_detector_snapshot_in_progress { false };
+    u8 m_native_appearance_detector_attempt_count { 0 };
 
     bool m_needs_animated_style_update { false };
     bool m_cursor_may_be_stale { false };

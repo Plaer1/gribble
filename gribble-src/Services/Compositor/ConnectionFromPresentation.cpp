@@ -59,9 +59,5 @@ void ConnectionFromPresentation::take_svg_screenshot(Web::CompositorContextId co
     m_compositor_state->request_svg_screenshot(m_presentation_id, context_id, request_id, capture_rect, device_pixel_ratio, full_page);
 }
 
-void ConnectionFromPresentation::did_take_svg_screenshot(u64 request_id, Optional<Core::AnonymousBuffer> svg_data)
-{
-    async_did_take_svg_screenshot(request_id, move(svg_data));
-}
 
 }

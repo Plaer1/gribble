@@ -35,6 +35,7 @@
 #include <LibWebCommon/HighResolutionTime/Clocks.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/FetchController.h>
@@ -194,6 +195,20 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
         return nullptr;
     }
 
+    if (m_browser_owned_navigation) {
+        auto server = RequestServerManager::the().instance_for_client(client->client_id());
+        if (server && request.method() == "GET"sv && request.body().is_empty() && request.is_navigation_request()
+            && request.destination() == Web::Fetch::Infrastructure::Request::Destination::Document && request.network_isolation_key().has_value()) {
+            m_browser_owned_navigation->observe_native_request(*server, *protocol_request, {
+                .url = *request.url(), .headers = headers->headers(), .cache_mode = request.cache_mode(),
+                .reload_navigation = request.reload_navigation(), .reloaded_document_same_site_status = request.reloaded_document_same_site_status(),
+                .include_credentials = request.include_credentials(), .same_site_context = request.same_site_context(), .network_isolation_key = *request.network_isolation_key(),
+            });
+        } else {
+            m_browser_owned_navigation->cancel();
+        }
+    }
+
     auto network_transport = Web::Fetch::Engine::NetworkTransportHandle::create(*protocol_request);
 
     // NB: The request's callbacks keep its client, which its RequestServer counts while they live.
@@ -229,7 +244,15 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
 void NetworkLoader::load_local_resource(Web::Fetch::Engine::NetworkLoadRequest& request, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnComplete on_complete)
 {
     auto const& url = request.url().value();
-    auto resource = url.scheme() == "about"sv ? Web::load_about_page(url) : Web::load_resource(url);
+    auto resource = [&] {
+        if (url.scheme() != "about"sv)
+            return Web::load_resource(url);
+        if (Application::is_initialized() && request.destination() == Web::Fetch::Infrastructure::Request::Destination::Document) {
+            auto const& appearance = Application::settings().appearance();
+            return Web::load_about_page(url, appearance.browser_font_family, appearance.browser_font_size);
+        }
+        return Web::load_about_page(url);
+    }();
     Core::deferred_invoke([resource = move(resource), on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)] mutable {
         if (resource.is_error()) {
             on_complete(false, {}, resource.error(), {});

@@ -454,7 +454,7 @@ ErrorOr<NonnullRefPtr<UserCSSCompiler::Client>> launch_user_css_compiler_process
     Vector<ByteString> arguments;
     if (kind != UserCSSCompiler::CompilerKind::Less)
         arguments.append(ByteString::formatted("--compiler-kind={}"sv, UserCSSCompiler::compiler_kind_name(kind)));
-    return launch_server_process<UserCSSCompiler::Client>("UserCSSCompiler"sv, move(arguments), IsPrivate::No, kind);
+    return launch_server_process<UserCSSCompiler::Client>("ladybird-usercss"sv, move(arguments), Sandbox::Policy { .name = "usercss"sv }, IsPrivate::No, kind);
 #endif
 }
 

@@ -205,7 +205,7 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
     // AD-HOC: Step 8 continues these steps given navigable's active window, which no page holds while the navigable is
     //         handed to another page. They continue against the document activated next.
     if (m_handoff.has_value()) {
-        m_handoff->waiting_navigations.append({ move(navigation), move(source_page) });
+        m_handoff->waiting_navigations.append({ move(navigation), move(source_page), native_url_navigation });
         return;
     }
 
@@ -348,10 +348,10 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
         .navigation_id = navigation_id,
     };
     worker->async_set_ongoing_navigation(id(), navigation_id);
-    admit_navigation(move(start_request), move(source), *worker);
+    admit_navigation(move(start_request), move(source), *worker, native_url_navigation);
 }
 
-void CanonicalNavigable::admit_navigation(Web::HTML::NavigationStartRequest start_request, Optional<WebContentPage::SourceOfNavigation> source, WebContentPage& worker)
+void CanonicalNavigable::admit_navigation(Web::HTML::NavigationStartRequest start_request, Optional<WebContentPage::SourceOfNavigation> source, WebContentPage& worker, NativeURLNavigation native_url_navigation)
 {
     auto retry = prepare_navigation_to_retry(start_request);
     if (source.has_value())
@@ -363,6 +363,7 @@ void CanonicalNavigable::admit_navigation(Web::HTML::NavigationStartRequest star
         .navigation_id = navigation_id,
         .retry = move(retry),
         .sequence_number = top_level_traversable().next_sequence_number(),
+        .is_native_url_navigation = native_url_navigation == NativeURLNavigation::Yes,
         .state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(start_request), move(source) },
         .page = worker,
     });
@@ -532,6 +533,7 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
         redirect_count = request->redirect_count();
 
     Web::HTML::DocumentInitialization initialization {
+        .document_identity = navigation_params.document_identity,
         .document_id = document_id,
         .creation_url = *creation_url,
         .origin = navigation_params.origin,
@@ -560,7 +562,7 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
     //    opener policy: navigationParams's cross-origin opener policy
     //    URL: creationURL
     // NB: The Hub holds the policy container's embedder policy. The document's agent initializes the remaining fields.
-    auto document = CanonicalDocument::create(initialization.document_id, initialization.creation_url, initialization.origin, browsing_context, window.release_nonnull(), initialization.sandboxing_flags, CanonicalDocument::IsInitialAboutBlank::No);
+    auto document = CanonicalDocument::create(initialization.document_id, initialization.creation_url, initialization.origin, browsing_context, window.release_nonnull(), initialization.sandboxing_flags, CanonicalDocument::IsInitialAboutBlank::No, initialization.document_identity);
     document->set_opener_policy(initialization.opener_policy);
     document->set_embedder_policy(navigation_params.policy_container->embedder_policy);
     document->set_permissions_policy(initialization.permissions_policy);
@@ -1940,7 +1942,7 @@ void CanonicalNavigable::end_handoff(Web::HTML::CrossProcessId operation_id)
         for (auto& waiting : handoff.waiting_navigations) {
             if (!weak_this)
                 return;
-            weak_this->begin_navigation(move(waiting.navigation), move(waiting.source_page));
+            weak_this->begin_navigation(move(waiting.navigation), move(waiting.source_page), waiting.native_url_navigation);
         }
         if (weak_this)
             weak_this->top_level_traversable().run_webdriver_commands_waiting_for_a_document();

@@ -47,6 +47,7 @@ PageClient& PageHost::create_page(Web::PageId page_id, Optional<Web::HTML::Cross
     VERIFY(!m_pages.contains(page_id));
     m_pages.set(page_id, PageClient::create(*this, page_id, pending_root_navigable_id));
     auto& page = *m_pages.get(page_id).value();
+    page.set_browser_ui_presentation(m_client.browser_ui_presentation());
     // A page created while the Compositor process is lost waits for the relaunched one like the others.
     if (m_compositor_lost)
         page.page().did_lose_compositor();

@@ -31,6 +31,10 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
+#include <LibWebView/Customization/Runtime.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -39,6 +43,10 @@
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/Customization/DocumentScriptSnapshot.h>
+#include <LibWebView/Customization/Manager.h>
+#include <LibWebView/Customization/Runtime.h>
+#include <LibWebView/Identity/Service.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/IndexedDBRegistry.h>
@@ -57,6 +65,7 @@
 #include <LibWebView/Utilities.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
+#include <LibWebView/ContentBlocking/PickedFilter.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebContentTestClient.h>
 #include <LibWebView/WebDriverBiDi.h>
@@ -149,16 +158,28 @@ static Optional<JsonObject> parse_optional_json_object(StringView json, StringVi
     return move(parsed_tree.release_value().as_object());
 }
 
-static WebView::Customization::DocumentScriptSnapshotPayload serialized_document_script_snapshot(WebContentPage& host, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, Optional<Web::HTML::CrossProcessId> document_id, Optional<URL::URL> const& destination_url, bool destination_document_available, bool destination_is_browser_owned)
+Customization::DocumentScriptSnapshotPayload WebContentPage::document_script_snapshot(Web::HTML::NavigationPopulation const& population, NavigationLoader const& loader)
 {
-    auto& session = host.view().session();
+    auto& session = view().session();
     auto manager = session.ensure_customization_manager(Application::profile().paths().data);
     if (manager.is_error()) {
         warnln("Unable to open customization store for document snapshot: {}", manager.error());
         return {};
     }
-    auto& runtime = manager.value()->runtime(session);
-    return runtime.document_script_snapshot(host, navigable_id, navigation_id, document_id, destination_url, destination_document_available, destination_is_browser_owned);
+    Optional<Web::HTML::CrossProcessId> document_id;
+    Optional<URL::URL> destination_url;
+    bool browser_owned = false;
+    if (auto const& document = population.document; document.has_value()) {
+        document_id = document->initialization.document_id;
+        if (document->content.has<Web::HTML::NavigationResponseLoadsADocument>()) {
+            if (auto url = document->response.url(); url.has_value())
+                destination_url = *url;
+            auto owner = loader.browser_owned_navigation();
+            browser_owned = loader.response_is_browser_owned() && destination_url.has_value()
+                && *destination_url == document->initialization.creation_url && *destination_url == owner->request_data().url;
+        }
+    }
+    return manager.value()->runtime(session).document_script_snapshot(*this, population.navigable_id, population.navigation_id.value_or({}), document_id, destination_url, destination_url.has_value(), browser_owned);
 }
 
 static ErrorOr<Vector<DevTools::DevToolsDelegate::StorageItem>> parse_storage_items(String const& storage_items)
@@ -249,7 +270,7 @@ static bool handle_as_a_download(IsPrivate is_private, URL::URL const& response_
         return false;
     }
     auto const& lease = body.get<NavigationLoader::ResponseBodyForDownload>();
-    auto download_id = file_downloader.adopt_download(is_private, response_url, destination.release_value(), Web::response_content_length(header_list), lease.same_site_context, lease.transfer_lease.source_client_id, lease.transfer_lease.source_request_id, lease.owner_client_id, may_issue_own_requests, move(report_download_finished));
+    auto download_id = file_downloader.adopt_download(is_private, response_url, destination.release_value(), Web::response_content_length(header_list), lease.same_site_context, lease.transfer_lease.source_client_id, lease.transfer_lease.source_request_id, lease.owner_client_id, may_issue_own_requests, move(report_download_finished), lease.request_context);
     return is_download_in_progress(file_downloader, download_id);
 }
 
@@ -1254,7 +1275,7 @@ void WebContentPage::did_accessibility_focus_change(i64 focused_node_id)
     }
 }
 
-void WebContentPage::did_get_node_id_at_position(u64 request_id, Web::UniqueNodeID node_id)
+void WebContentPage::did_get_node_id_at_position(u64 request_id, Web::UniqueNodeID node_id, Optional<Gfx::IntRect> bounds)
 {
     if (displays_tab()) {
         view().did_receive_node_hit_test(request_id, node_id, bounds);
@@ -3557,13 +3578,14 @@ NonnullRefPtr<NetworkLoader> WebContentPage::create_network_loader(MayReadLocalF
     return network_loader;
 }
 
-RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, NavigationParamsCreation::CompletionSteps completion_steps)
+RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, NavigationParamsCreation::CompletionSteps completion_steps, RefPtr<BrowserOwnedNavigation> owner)
 {
     auto const& fetch_client = request.source_snapshot_params.fetch_client;
     auto source = fetch_client.has_value() ? given_source : Optional<SourceOfNavigation> {};
 
     auto& session = client().session();
     auto network_loader = create_network_loader(may_read_local_file);
+    network_loader->set_browser_owned_navigation(move(owner));
     NavigationParamsCreation::OtherProcessSteps other_process_steps;
     if (source.has_value()) {
         other_process_steps.report_source_violation = [source_page = source->page, environment_id = fetch_client->id](auto directive, u64 policy_index, URL::URL const& url) {
@@ -3657,7 +3679,6 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
         && client().session().is_private() == IsPrivate::No
         && population_request.history_entry.url.scheme().is_one_of("http"sv, "https"sv)
         && !population_request.history_entry.url.includes_credentials()
-        && is_empty_document_resource
         && population_request.history_entry.document_state.resource.has<Empty>()
         && !population_request.history_entry.document_state.reload_pending
         && !population_request.history_entry.document_state.ever_populated
@@ -3696,7 +3717,7 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
         .history_handling = population_request.history_handling,
         .user_involvement = population_request.user_involvement,
     };
-    NonnullRefPtr loader = NavigationLoader::create(move(population_request));
+    NonnullRefPtr loader = NavigationLoader::create(move(population_request), move(browser_owned_navigation));
     ongoing_navigation->state = CanonicalNavigation::Populating { loader };
     // NB: Starting the navigation refused a file: URL to a process that may not navigate to local files.
     auto started = loader->attempt_to_populate_the_history_entrys_document(*ongoing_navigation->history_entry, *navigable, *this, source, AllowPOST::Yes, MayReadLocalFile::Yes,
@@ -3736,7 +3757,9 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
             // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to
             //    run these steps:
             // NB: The UI process ran the task's checks, and the page to host the document runs the rest.
-            host->async_populate_navigation(weak_loader->take_population());
+            auto population = weak_loader->take_population();
+            auto snapshot = host->document_script_snapshot(population, *weak_loader);
+            host->async_populate_navigation(move(population), move(snapshot.descriptors_json), move(snapshot.stored_values));
         });
 
     // A navigation that fetches with a source document the UI process found no record of ends without its navigation
@@ -4654,6 +4677,11 @@ void WebContentPage::request_unload_check(Web::HTML::CrossProcessId navigable_id
         [page = NonnullRefPtr<WebContentPage>(*this), check_id](Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown) {
             page->async_unload_check_result(check_id, result);
         });
+}
+
+void WebContentPage::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)
+{
+    client().close_worker_agent(m_id, agent_id, owner_token);
 }
 
 Messages::WebContentClient::StartWorkerAgentResponse WebContentPage::start_worker_agent(Web::HTML::WorkerAgentStartRequest request)

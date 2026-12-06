@@ -43,6 +43,14 @@ struct NavigationStartRequest {
     Utf16String navigation_id;
 };
 
+// The UI issues this identity snapshot for one browser-owned history operation.
+struct BrowserOwnedHistoryNavigationContext {
+    Utf16String navigation_id;
+    String document_identity;
+    bool browser_owned_get_network_seam { true };
+    bool is_reload_navigation { false };
+};
+
 // The inputs to attempting to populate the history entry's document in the UI process.
 struct NavigationPopulationRequest {
     CrossProcessId navigable_id;
@@ -53,6 +61,8 @@ struct NavigationPopulationRequest {
     HistoryHandlingBehavior history_handling;
     UserNavigationInvolvement user_involvement;
     Optional<Utf16String> navigation_id;
+    Optional<String> document_identity {};
+    bool browser_owned_get_network_seam { false };
     // navTimingType: "navigate" for a navigation, and what step 12.8.1 of apply the history step chose for a traversal.
     Bindings::NavigationTimingType navigation_timing_type;
 };
@@ -114,6 +124,12 @@ WEBCOMMON_API NavigationPopulationRequest create_navigation_population_request(N
 }
 
 namespace IPC {
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::BrowserOwnedHistoryNavigationContext const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::BrowserOwnedHistoryNavigationContext> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationStartRequest const&);

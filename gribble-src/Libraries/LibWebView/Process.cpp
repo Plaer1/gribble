@@ -36,24 +36,22 @@
 
 namespace WebView {
 
-#if defined(AK_OS_LINUX)
-static void terminate_and_reap_unregistered_child(pid_t pid)
+static void terminate_unregistered_child(Core::Process const& process)
 {
-    (void)Core::Process::terminate_process(pid, Core::Process::TerminationMode::Forceful);
-
-    // This path is used only while this Process still owns an unregistered Core::Process. Registered children are
-    // reaped by ProcessMonitor and must never also be waited here.
+    (void)process.terminate(Core::Process::TerminationMode::Forceful);
+#if defined(AK_OS_LINUX)
+    // ProcessMonitor only reaps registered children.
     for (;;) {
-        auto result = Core::System::waitpid(pid, 0);
+        auto result = process.wait_for_termination();
         if (!result.is_error())
             return;
         if (result.error().is_errno() && result.error().code() == EINTR)
             continue;
-        warnln("Could not reap unregistered helper process after termination: {}", result.error());
+        warnln("Could not reap unregistered helper process: {}", result.error());
         return;
     }
-}
 #endif
+}
 
 Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, Core::Process process)
     : m_pid(process.pid())
@@ -102,7 +100,7 @@ Process::~Process()
 {
     // NB: A helper that never made it into the ProcessManager would run on untracked, so it is ended instead.
     if (m_process.has_value() && m_child_id == 0) {
-        (void)m_process->terminate(Core::Process::TerminationMode::Forceful);
+        terminate_unregistered_child(*m_process);
 #if defined(AK_OS_MACOS)
         Application::transport_bootstrap_server().unregister_child_transport(m_pid);
 #endif
@@ -411,7 +409,7 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     ArmedScopeGuard terminate_process_on_failure { [&] {
         if (!process.has_value())
             return;
-        (void)process->terminate(Core::Process::TerminationMode::Forceful);
+        terminate_unregistered_child(*process);
 #if defined(AK_OS_MACOS)
         Application::transport_bootstrap_server().unregister_child_transport(process->pid());
 #endif

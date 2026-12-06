@@ -869,6 +869,56 @@ impl Request {
         request
     }
 
+    pub fn pending_navigation(
+        server: &Rc<Server>,
+        client: &Rc<Client>,
+        parameters: FetchParameters,
+        origin: (i32, u64),
+    ) -> RequestRef {
+        let request = Self::new(server, client, RequestType::Fetch, parameters);
+        request.borrow_mut().performance_origin = Some(origin);
+        request
+    }
+
+    pub fn begin_navigation(&mut self) {
+        self.process();
+    }
+
+    pub fn navigation_metadata(&self) -> crate::ipc_types::request_server::messages::BrowserNavigationMetadataResponse {
+        let ready = self.sent_response_headers_to_client;
+        let headers = self.response_headers.headers();
+        let available = !ready
+            || (headers.len() <= 256
+                && headers
+                    .iter()
+                    .map(|header| header.name.len() + header.value.len())
+                    .sum::<usize>()
+                    <= 64 * 1024);
+        crate::ipc_types::request_server::messages::BrowserNavigationMetadataResponse {
+            found: true,
+            metadata_available: available,
+            url: available.then(|| self.wire_url.clone()),
+            method: available.then(|| ByteString(self.method.clone())),
+            status_code: self.status_code,
+            response_headers: if available && ready {
+                to_wire_headers(&self.response_headers)
+            } else {
+                Vec::new()
+            },
+            cache_state: self.response_cache_state(),
+            headers_ready: ready,
+            complete: self.is_complete(),
+        }
+    }
+
+    fn response_cache_state(&self) -> Requests_CacheState {
+        match (self.cache_status, self.cache_entry_was_revalidated) {
+            (CacheStatus::ReadFromCache, true) => Requests_CacheState::Validated,
+            (CacheStatus::ReadFromCache, false) => Requests_CacheState::Local,
+            _ => Requests_CacheState::NotCached,
+        }
+    }
+
     /// Starts a request that refreshes a stored response in the background. No client is told about it.
     pub fn revalidate(server: &Rc<Server>, client: &Rc<Client>, parameters: FetchParameters) -> RequestRef {
         let request = Self::new(server, client, RequestType::BackgroundRevalidation, parameters);
@@ -3235,15 +3285,11 @@ impl Request {
 
         self.client.post(request_client::messages::HeadersBecameAvailable {
             request_id: self.request_id,
-            url: self.wire_url.clone(),
+            server_request_url: self.wire_url.clone(),
             response_headers: to_wire_headers(&self.response_headers),
             status_code: self.status_code,
             reason_phrase: self.reason_phrase.clone().map(Utf8String::from),
-            cache_state: match (self.cache_status, self.cache_entry_was_revalidated) {
-                (CacheStatus::ReadFromCache, true) => Requests_CacheState::Validated,
-                (CacheStatus::ReadFromCache, false) => Requests_CacheState::Local,
-                _ => Requests_CacheState::NotCached,
-            },
+            cache_state: self.response_cache_state(),
             http_version: ByteString(self.http_version.clone()),
         });
     }

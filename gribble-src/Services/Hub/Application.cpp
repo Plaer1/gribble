@@ -407,6 +407,19 @@ void Application::set_ui_info(Hub::UIInfo info)
 
 View& Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable& traversable)
 {
+    // A view attached to an existing traversable opens no new renderer.
+    auto* view = create_view_with_session_state(move(initial_state), traversable);
+    VERIFY(view);
+    return *view;
+}
+
+View* Application::create_view_for_new_tab(View::InitialState initial_state)
+{
+    return create_view_with_session_state(move(initial_state), {});
+}
+
+View* Application::create_view_with_session_state(View::InitialState initial_state, Optional<WebView::CanonicalTraversable&> traversable)
+{
     bool candidate_wake = false;
     Optional<WebView::BrowsingSession&> wake_session;
     if (initial_state.logical_tab_identity.has_value() != initial_state.logical_window_id.has_value()
@@ -445,22 +458,174 @@ View& Application::create_view(View::InitialState initial_state, WebView::Canoni
     auto view = make<View>(move(initial_state));
     auto& view_reference = *view;
     m_views.set(view->view_id(), move(view));
-    // Only opening a page can fail, and a view of an existing traversable opens none.
-    MUST(view_reference.initialize(traversable));
-    return view_reference;
-}
 
-View* Application::create_view_for_new_tab(View::InitialState initial_state)
-{
-    auto view = make<View>(move(initial_state));
-    auto& view_reference = *view;
-    m_views.set(view->view_id(), move(view));
-    if (auto result = view_reference.initialize({}); result.is_error()) {
+    Optional<u64> wake_nonce;
+    bool candidate_wake_failed_before_operation = false;
+    auto candidate_wake_identity = candidate_wake ? view_reference.logical_tab_identity() : Optional<WebView::LogicalTabIdentity> {};
+    auto candidate_wake_window_id = candidate_wake ? view_reference.logical_window_id() : Optional<WebView::SessionWindowId> {};
+    if (candidate_wake && wake_session.has_value()) {
+        if (!candidate_wake_identity.has_value() || !candidate_wake_identity->is_valid() || !candidate_wake_window_id.has_value()) {
+            view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
+                "This tab could not be attached to its native session identity."_string);
+        } else {
+            auto prepared = hibernation_coordinator().prepare_wake(*wake_session, *candidate_wake_identity, *candidate_wake_window_id, view_reference.view_id());
+            if (prepared.is_error() || !prepared.value().has_value()) {
+                view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
+                    "This tab's saved recovery state could not be restored safely; it was not loaded as an ordinary tab."_string);
+                candidate_wake_failed_before_operation = true;
+            } else {
+                auto wake = prepared.release_value().release_value();
+                wake_nonce = wake.operation_nonce;
+                view_reference.set_initial_session_storage(move(wake.session_storage));
+                view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::HubCandidateWake, {});
+                view_reference.set_hibernation_status(wake_nonce, HibernationStatus::Waking, {});
+            }
+        }
+    }
+    if (auto result = view_reference.initialize(traversable); result.is_error()) {
         warnln("Failed to open a page for a new tab: {}", result.error());
+        if (wake_nonce.has_value()) {
+            if (auto cleanup = hibernation_coordinator().abort_wake_bootstrap(view_reference.view_id(), *wake_nonce); cleanup.is_error())
+                warnln("Unable to release the saved tab wake request: {}", cleanup.error());
+        }
         m_views.remove(view_reference.view_id());
         return nullptr;
     }
+    if (candidate_wake_failed_before_operation
+        && view_reference.logical_tab_identity() == candidate_wake_identity
+        && view_reference.logical_window_id() == candidate_wake_window_id) {
+        auto const state = view_reference.current_state();
+        if (state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed
+            && state.hibernation_status == HibernationStatus::Idle
+            && !state.hibernation_operation_nonce.has_value()
+            && !hibernation_coordinator().has_active_operation_for_view(view_reference.view_id()))
+            view_reference.set_candidate_wake_retry_ready(true);
+    }
+    if (wake_nonce.has_value()) {
+        if (auto result = hibernation_coordinator().finish_wake_bootstrap(view_reference.view_id(), *wake_nonce); result.is_error()) {
+            auto cleanup = hibernation_coordinator().abort_wake_bootstrap(view_reference.view_id(), *wake_nonce);
+            view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
+                "This tab's saved recovery state could not be restored safely; no ordinary navigation was started."_string);
+            if (cleanup.is_error()) {
+                view_reference.set_hibernation_status(wake_nonce, HibernationStatus::RecoveryRequired,
+                    MUST(String::formatted("{}; exact wake cleanup remains pending: {}", result.error(), cleanup.error())));
+            } else {
+                view_reference.set_hibernation_status({}, HibernationStatus::Idle, {});
+            }
+        }
+    }
     return &view_reference;
+}
+
+ErrorOr<NonnullRefPtr<HibernationJournal>> Application::hibernation_journal_for_session(WebView::BrowsingSession& session)
+{
+    auto key = &session;
+    if (auto it = m_hibernation_journals.find(key); it != m_hibernation_journals.end()) {
+        auto live_session = it->value.session.strong_ref();
+        if (live_session && live_session.ptr() == key)
+            return it->value.journal;
+        m_hibernation_journals.remove(key);
+    }
+
+    auto journal = TRY(HibernationJournal::create(WebView::Application::profile().paths().data, session.is_private() == WebView::IsPrivate::Yes));
+    m_hibernation_journals.set(key, { session.make_weak_ptr(), journal });
+    session.on_destroy = [this](WebView::BrowsingSession& destroyed_session) {
+        m_hibernation_journals.remove(&destroyed_session);
+    };
+    return journal;
+}
+
+ErrorOr<void> Application::clear_hibernated_session_storage_accessed_since(WebView::BrowsingSession& session, UnixDateTime since)
+{
+    auto journal = TRY(hibernation_journal_for_session(session));
+    return journal->clear_session_storage_accessed_since(Badge<Hub::Application> {}, since);
+}
+
+ErrorOr<void> Application::ensure_devtools_session_storage_mutation_allowed(WebView::ViewImplementation const& view) const
+{
+    auto* hub_view = find_view(view.view_id());
+    if (!hub_view || !hub_view->allows_session_storage_mutation())
+        return Error::from_string_literal("Session storage cannot be edited while this tab's recovery state is pending");
+    if (m_hibernation_coordinator && m_hibernation_coordinator->has_active_operation_for_view(view.view_id()))
+        return Error::from_string_literal("Session storage cannot be edited while this tab's recovery state is pending");
+    return {};
+}
+
+bool Application::logical_tab_identity_is_bound(WebView::LogicalTabIdentity const& identity, WebView::BrowsingSession const& session, Optional<u64> except_view_id) const
+{
+    if (!identity.is_valid())
+        return false;
+
+    for (auto const& [view_id, view] : m_views) {
+        if (except_view_id.has_value() && view_id == *except_view_id)
+            continue;
+        if (&view->session() != &session)
+            continue;
+        if (view->logical_tab_identity().has_value() && *view->logical_tab_identity() == identity)
+            return true;
+    }
+    return false;
+}
+
+bool Application::bind_view_logical_tab_identity(u64 view_id, WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId window_id)
+{
+    if (!identity.is_valid() || window_id <= 0)
+        return false;
+    auto view_it = m_views.find(view_id);
+    if (view_it == m_views.end())
+        return false;
+    auto& view = *view_it->value;
+    if (logical_tab_identity_is_bound(identity, view.session(), view_id))
+        return false;
+
+    auto disposition = WebView::TabRestoreDisposition::NativeSessionRestore;
+    String failure_message;
+    auto journal = hibernation_journal_for_session(view.session());
+    if (journal.is_error()) {
+        disposition = WebView::TabRestoreDisposition::FailedClosed;
+        failure_message = "This tab's saved recovery state could not be checked safely."_string;
+    } else {
+        auto candidate = journal.value()->load(identity);
+        if (candidate.is_error()) {
+            disposition = WebView::TabRestoreDisposition::FailedClosed;
+            failure_message = "This tab's saved recovery state is damaged or does not match its native identity."_string;
+        } else if (candidate.value().has_value()) {
+            disposition = WebView::TabRestoreDisposition::FailedClosed;
+            failure_message = "This tab has a saved recovery candidate that requires Hub recovery before it can be loaded."_string;
+        }
+    }
+    return view.bind_logical_tab_identity(identity, window_id, disposition, move(failure_message));
+}
+
+bool Application::update_view_logical_tab_window(u64 view_id, WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId expected_window_id, WebView::SessionWindowId new_window_id)
+{
+    if (!identity.is_valid() || expected_window_id <= 0 || new_window_id <= 0)
+        return false;
+    auto view_it = m_views.find(view_id);
+    if (view_it == m_views.end())
+        return false;
+    return view_it->value->update_logical_tab_window(identity, expected_window_id, new_window_id);
+}
+
+bool Application::forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity const& identity)
+{
+    if (!identity.is_valid())
+        return false;
+
+    auto session = WebView::Application::existing_session(is_private);
+    if (session) {
+        auto journal = hibernation_journal_for_session(*session);
+        if (journal.is_error() || journal.value()->forget(Badge<Application> {}, identity).is_error())
+            return false;
+        if (auto* identity_service = session->identity_service_if_initialized()) {
+            Vector<WebView::LogicalTabIdentity> identities;
+            identities.append(identity);
+            identity_service->forget_logical_tabs(identities);
+        }
+        if (auto* manager = session->customization_manager_if_initialized())
+            manager->runtime(*session).forget_logical_tab_identity(identity);
+    }
+    return true;
 }
 
 void Application::notify_webdriver_window_created(String const& handle)
@@ -626,7 +791,7 @@ bool Application::enqueue_managed_download(u64 source_view_id, URL::URL const& u
         relative_path = user_chosen_destination->basename();
     } else {
         directory = Core::StandardPaths::downloads_directory();
-        relative_path = Web::sanitize_suggested_download_filename(suggested_filename);
+        relative_path = Web::sanitize_suggested_download_filename(suggested_filename).to_byte_string();
     }
     if (directory.is_empty() || relative_path.is_empty())
         return false;

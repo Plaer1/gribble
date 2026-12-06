@@ -7,6 +7,9 @@
 //! The service itself: the connection to the UI process that controls it, and the connections to the processes that
 //! make requests through it.
 
+#[path = "browser_navigation.rs"]
+mod browser_navigation;
+
 use core::ffi::{c_int, c_long};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -149,6 +152,7 @@ fn decode_message<Message>(
 
 /// Keeps a request around after it finishes, so that another client can adopt it.
 struct TransferLease {
+    navigation: Option<browser_navigation::Navigation>,
     /// The client that has the request now, and what it calls the request.
     owner: Rc<Client>,
     request_id: u64,
@@ -426,6 +430,62 @@ impl Server {
         self.control.close();
     }
 
+    fn connect_client(
+        self: &Rc<Self>,
+        privacy: RequestServer_IsPrivate,
+        binding: RequestServer_SiteBinding,
+        is_browser: bool,
+    ) -> Option<(IPC_TransportHandle, i32)> {
+        let (transport, handle) = match Transport::create_paired() {
+            Ok(pair) => pair,
+            Err(error) => {
+                ak::warnln!("RequestServer: Failed to create client socket: {error}");
+                // NB: The UI process is blocked on the response and there is no handle to send, so close the
+                //     connection to unblock it.
+                self.control.close();
+                return None;
+            }
+        };
+        let make_multi = |maximum_connections_per_host| {
+            let multi = Multi::new(maximum_connections_per_host, Some(self.event_loop_watch.clone()))?;
+            let weak_server = self.this.clone();
+            multi.set_on_done(move |done| {
+                if let Some(server) = weak_server.upgrade() {
+                    server.transfers_done(done);
+                }
+            });
+            Some(multi)
+        };
+        // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
+        let (Some(multi), Some(websocket_multi)) = (make_multi(MAXIMUM_CONNECTIONS_PER_HOST), make_multi(0)) else {
+            ak::warnln!("RequestServer: Failed to create the multi handles of a client");
+            // NB: As above, close the connection to unblock the UI process.
+            self.control.close();
+            return None;
+        };
+        let client_id = self.allocate_client_id();
+
+        let is_private = privacy == RequestServer_IsPrivate::Yes;
+        if is_private {
+            self.private_client_count.set(self.private_client_count.get() + 1);
+        }
+        let client = Client::new(
+            client_id,
+            transport,
+            binding,
+            is_private,
+            multi,
+            websocket_multi,
+            self.resolver_for(is_private),
+            self.this.clone(),
+        );
+        client.is_browser.set(is_browser);
+        listen_for_arrivals(&client.transport, self.arrivals.clone(), Some(client_id));
+        self.clients.borrow_mut().insert(client_id, client);
+
+        Some((IPC_TransportHandle(handle), client_id))
+    }
+
     fn handle_control_message(self: &Rc<Self>, message: request_server_control::Message) {
         use request_server_control::Message;
         use request_server_control::messages::{
@@ -445,57 +505,21 @@ impl Server {
                 *self.process_top_level_site.borrow_mut() = Some(message.top_level_site);
             }
             Message::ConnectNewClient(new_client) => {
-                let (transport, handle) = match Transport::create_paired() {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        ak::warnln!("RequestServer: Failed to create client socket: {error}");
-                        // NB: The UI process is blocked on the response and there is no handle to send, so close the
-                        //     connection to unblock it.
-                        self.control.close();
-                        return;
-                    }
-                };
-                let make_multi = |maximum_connections_per_host| {
-                    let multi = Multi::new(maximum_connections_per_host, Some(self.event_loop_watch.clone()))?;
-                    let weak_server = self.this.clone();
-                    multi.set_on_done(move |done| {
-                        if let Some(server) = weak_server.upgrade() {
-                            server.transfers_done(done);
-                        }
-                    });
-                    Some(multi)
-                };
-                // NB: Every WebSocket needs a connection of its own, so their multi handle has no per-host limit.
-                let (Some(multi), Some(websocket_multi)) = (make_multi(MAXIMUM_CONNECTIONS_PER_HOST), make_multi(0))
-                else {
-                    ak::warnln!("RequestServer: Failed to create the multi handles of a client");
-                    // NB: As above, close the connection to unblock the UI process.
-                    self.control.close();
-                    return;
-                };
-                let client_id = self.allocate_client_id();
-
-                let is_private = new_client.is_private == RequestServer_IsPrivate::Yes;
-                if is_private {
-                    self.private_client_count.set(self.private_client_count.get() + 1);
+                if let Some((handle, client_id)) =
+                    self.connect_client(new_client.is_private, new_client.site_binding, false)
+                {
+                    self.post_to_control(ConnectNewClientResponse { handle, client_id });
                 }
-                let client = Client::new(
-                    client_id,
-                    transport,
-                    new_client.site_binding,
-                    is_private,
-                    multi,
-                    websocket_multi,
-                    self.resolver_for(is_private),
-                    self.this.clone(),
-                );
-                listen_for_arrivals(&client.transport, self.arrivals.clone(), Some(client_id));
-                self.clients.borrow_mut().insert(client_id, client);
-
-                self.post_to_control(ConnectNewClientResponse {
-                    handle: IPC_TransportHandle(handle),
-                    client_id,
-                });
+            }
+            Message::ConnectBrowserClient(message) => {
+                if let Some((handle, client_id)) =
+                    self.connect_client(message.is_private, RequestServer_SiteBinding::Unrestricted, true)
+                {
+                    self.post_to_control(request_server_control::messages::ConnectBrowserClientResponse {
+                        handle,
+                        client_id,
+                    });
+                }
             }
             Message::BindClientToSite(binding) => {
                 // A client that has disconnected meanwhile needs no binding.
@@ -522,6 +546,7 @@ impl Server {
             Message::DesignateRequestAdopter(designation) => {
                 let key = (designation.source_client_id, designation.source_request_id);
                 if let Some(lease) = self.transfer_leases.borrow_mut().get_mut(&key)
+                    && lease.navigation.is_none()
                     && self.clients.borrow().contains_key(&designation.adopter_client_id)
                 {
                     lease.adopter_client_id = Some(designation.adopter_client_id);
@@ -741,6 +766,7 @@ impl Server {
             Message::SetPerformanceMonitorEnabled(message) => self.set_performance_monitor_enabled(message.enabled),
             // Only this side answers.
             Message::ConnectNewClientResponse(_)
+            | Message::ConnectBrowserClientResponse(_)
             | Message::BindClientToSiteResponse(_)
             | Message::TrustCertificateResponse(_) => self.control_did_misbehave("Unexpected response"),
         }
@@ -754,6 +780,7 @@ impl Server {
                 owner: client.clone(),
                 request_id,
                 adopter_client_id: None,
+                navigation: None,
             },
         );
         key
@@ -771,12 +798,36 @@ impl Server {
 
         match message {
             Message::GetClientId(_) => client.post(GetClientIdResponse { client_id: client.id }),
+            Message::StartBrowserNavigation(request) => self.start_browser_navigation(&client, request),
+            Message::BrowserNavigationMetadata(query) => {
+                client.post(self.navigation_metadata(client.id, query.original_request_id))
+            }
+            Message::SealBrowserNavigation(query) => {
+                let sealed = self.seal_navigation(&client, query.original_request_id, query.final_client_id);
+                client.post(request_server::messages::SealBrowserNavigationResponse { sealed });
+            }
+            Message::CancelBrowserNavigation(query) => {
+                let canceled = self.cancel_navigation((client.id, query.original_request_id));
+                client.post(request_server::messages::CancelBrowserNavigationResponse { canceled });
+            }
+            Message::FinishBrowserNavigationAsDownload(query) => {
+                let finished = self.finish_navigation_download(&client, query.original_request_id);
+                client.post(request_server::messages::FinishBrowserNavigationAsDownloadResponse { finished });
+            }
             Message::StartRequest(request) => self.start_request(&client, request),
             Message::AdoptRequest(request) => self.adopt_request(&client, &request),
             Message::ReleaseRequestTransferLease(request) => {
                 let key = (request.source_client_id, request.source_request_id);
                 let request_id = match self.transfer_leases.borrow().get(&key) {
-                    Some(lease) if Rc::ptr_eq(&lease.owner, &client) => lease.request_id,
+                    Some(lease)
+                        if Rc::ptr_eq(&lease.owner, &client)
+                            && lease
+                                .navigation
+                                .as_ref()
+                                .is_none_or(|nav| nav.final_adopted && nav.final_client == Some(client.id)) =>
+                    {
+                        lease.request_id
+                    }
                     _ => return,
                 };
                 self.transfer_leases.borrow_mut().remove(&key);
@@ -793,7 +844,7 @@ impl Server {
             Message::StopRequest(request) => {
                 let request = client.requests.borrow_mut().remove(&request.request_id);
                 if let Some(transfer_lease) = request.as_ref().and_then(|request| request.borrow().transfer_lease()) {
-                    self.transfer_leases.borrow_mut().remove(&transfer_lease);
+                    self.stop_navigation(transfer_lease, &client, &request.as_ref().unwrap().borrow());
                 }
                 client.post(StopRequestResponse {
                     success: request.is_some(),
@@ -949,7 +1000,14 @@ impl Server {
                 }
             }
             // Only this side answers.
-            Message::GetClientIdResponse(_) | Message::StopRequestResponse(_) | Message::ExportRequestResponse(_) => {
+            Message::BrowserNavigationMetadataResponse(_)
+            | Message::StartBrowserNavigationResponse(_)
+            | Message::SealBrowserNavigationResponse(_)
+            | Message::CancelBrowserNavigationResponse(_)
+            | Message::FinishBrowserNavigationAsDownloadResponse(_)
+            | Message::GetClientIdResponse(_)
+            | Message::StopRequestResponse(_)
+            | Message::ExportRequestResponse(_) => {
                 client.did_misbehave("unexpected response");
             }
         }
@@ -1091,6 +1149,14 @@ impl Server {
         let mut request = request.borrow_mut();
 
         let transfer_lease = request.transfer_lease();
+        if transfer_lease.is_some_and(|key| {
+            self.transfer_leases
+                .borrow()
+                .get(&key)
+                .is_some_and(|lease| lease.navigation.is_some())
+        }) {
+            return None;
+        }
         let exported = request
             .export_response()
             .inspect_err(|error| ak::warnln!("RequestServer: Failed to export request {request_id}: {error}"))
@@ -1201,10 +1267,27 @@ impl Server {
         let key = (request.source_client_id, request.source_request_id);
 
         let adopt = || {
-            let (owner, current_request_id, adopter_client_id) = {
+            let (owner, current_request_id, adopter_client_id, broker_authorized) = {
                 let leases = self.transfer_leases.borrow();
                 let lease = leases.get(&key)?;
-                (lease.owner.clone(), lease.request_id, lease.adopter_client_id)
+                if let Some(nav) = &lease.navigation {
+                    if !request.preserve_transfer_lease
+                        || nav.redirect.is_some()
+                        || client.is_private
+                        || (client.id != key.0 && lease.adopter_client_id != Some(client.id))
+                        || !(client.id == key.0
+                            || (Some(client.id) == nav.final_client && !nav.final_adopted)
+                            || (nav.final_client.is_none() && client.id == nav.consumer))
+                    {
+                        return None;
+                    }
+                }
+                (
+                    lease.owner.clone(),
+                    lease.request_id,
+                    lease.adopter_client_id,
+                    lease.navigation.is_some() && (client.id == key.0 || lease.adopter_client_id == Some(client.id)),
+                )
             };
 
             // The UI process adopts from the owner it names, or from the lease's owner when it names the client it
@@ -1216,7 +1299,7 @@ impl Server {
             } else {
                 adopter_client_id == Some(client.id)
             };
-            if !may_adopt {
+            if !may_adopt && !broker_authorized {
                 return None;
             }
 
@@ -1249,6 +1332,11 @@ impl Server {
                 let mut leases = self.transfer_leases.borrow_mut();
                 if request.preserve_transfer_lease {
                     if let Some(lease) = leases.get_mut(&key) {
+                        if let Some(nav) = &mut lease.navigation
+                            && nav.final_client == Some(client.id)
+                        {
+                            nav.did_adopt_final();
+                        }
                         lease.owner = client.clone();
                         lease.request_id = target_request_id;
                         lease.adopter_client_id = None;
@@ -1266,6 +1354,11 @@ impl Server {
 
         if adopt().is_none() {
             client.post(failed_request(target_request_id, Requests_NetworkError::Unknown));
+            if request.preserve_transfer_lease {
+                client.post(request_client::messages::RequestTransferred {
+                    request_id: target_request_id,
+                });
+            }
         }
     }
 
@@ -1289,6 +1382,25 @@ impl Server {
             return;
         };
 
+        let retire: Vec<_> = self
+            .transfer_leases
+            .borrow()
+            .iter()
+            .filter_map(|(key, lease)| {
+                lease
+                    .navigation
+                    .as_ref()
+                    .filter(|nav| {
+                        key.0 == client_id
+                            || lease.owner.id == client_id
+                            || nav.final_client.unwrap_or(nav.consumer) == client_id
+                    })
+                    .map(|_| *key)
+            })
+            .collect();
+        for key in retire {
+            self.cancel_navigation(key);
+        }
         self.transfer_leases.borrow_mut().retain(|_, lease| {
             // A designation ends with the client it names.
             if lease.adopter_client_id == Some(client_id) {

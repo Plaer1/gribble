@@ -50,12 +50,14 @@ class WEBVIEW_API NavigationLoader final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static NonnullRefPtr<NavigationLoader> create(Web::HTML::NavigationPopulationRequest request)
+    static NonnullRefPtr<NavigationLoader> create(Web::HTML::NavigationPopulationRequest request, RefPtr<BrowserOwnedNavigation> owner = {})
     {
-        return adopt_ref(*new NavigationLoader(move(request)));
+        return adopt_ref(*new NavigationLoader(move(request), move(owner)));
     }
 
     ~NavigationLoader();
+    RefPtr<BrowserOwnedNavigation> browser_owned_navigation() const { return m_browser_owned_navigation; }
+    bool response_is_browser_owned() const { return m_browser_owned_navigation && m_browser_owned_navigation->has_owned_response(); }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
     // The document the response creates: the params to create it from, and the origins its placement depends on.
@@ -97,6 +99,7 @@ public:
         Requests::RequestTransferLeaseKey transfer_lease;
         int owner_client_id { -1 };
         HTTP::Cookie::SameSiteContext same_site_context;
+        Optional<DownloadRequestContext> request_context {};
     };
     Optional<ResponseBodyForDownload> response_body_for_a_download() const;
     // The end of the response's WebDriver BiDi events, which the caller takes over reporting.
@@ -125,7 +128,7 @@ public:
     void reclaim_response_body_after_failed_handoff();
 
 private:
-    explicit NavigationLoader(Web::HTML::NavigationPopulationRequest);
+    explicit NavigationLoader(Web::HTML::NavigationPopulationRequest, RefPtr<BrowserOwnedNavigation>);
 
     struct ResponseBodyBytesToRead {
         u32 byte_count { 0 };
@@ -133,6 +136,7 @@ private:
     Variant<Web::HTML::NavigationResponseHandling, ResponseBodyBytesToRead> document_loading_result(Optional<ReadonlyBytes> resource_header) const;
     void load_document();
     void populate_document(Web::HTML::NavigationDocumentContent, IsNavigationFailure);
+    void did_fail_to_read_response_body_prefix();
     void end_population_before_deciding_response_handling();
     void did_decide_response_handling(Web::HTML::NavigationResponseHandling, Requests::RequestTimingInfo const* = nullptr);
     NavigationParams create_navigation_params_for_inline_content(URL::URL const&, Web::HTML::SandboxingFlagSet) const;
@@ -153,6 +157,7 @@ private:
     void complete_population(RefPtr<WebContentPage>);
     void abandon_populated_document();
 
+    RefPtr<BrowserOwnedNavigation> m_browser_owned_navigation;
     WeakPtr<BrowsingSession> m_source_session;
     Web::HTML::NavigationPopulationRequest m_request;
     Optional<NavigationPopulationResult> m_result;

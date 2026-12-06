@@ -99,6 +99,8 @@ public:
     ByteString const& http_version() const { return m_http_version; }
     // The URL that RequestServer requested, which is the response's URL, as RequestServer follows no redirects. It is
     // known once the response's headers have been received.
+    Optional<URL::URL> const& server_response_request_url() const { return m_server_response_request_url; }
+    Optional<u32> const& server_response_status_code() const { return m_server_response_status_code; }
     Optional<URL::URL> const& response_url() const { return m_response_url; }
     bool stop();
     void set_body_delivery_paused(bool);
@@ -215,6 +217,8 @@ private:
     bool m_body_delivery_paused { false };
     bool m_finished { false };
     ByteString m_http_version;
+    Optional<URL::URL> m_server_response_request_url;
+    Optional<u32> m_server_response_status_code;
     Optional<URL::URL> m_response_url;
 };
 

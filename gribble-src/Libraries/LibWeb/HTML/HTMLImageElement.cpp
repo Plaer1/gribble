@@ -58,6 +58,16 @@
 
 namespace Web::HTML {
 
+Vector<Utf16String> collect_srcset_urls(Utf16String const& srcset)
+{
+    Vector<Utf16String> urls;
+    DOM::RustFFI::rust_html_collect_srcset_urls(srcset.raw_identity(), &urls, [](void* context, size_t url) {
+        static_cast<Vector<Utf16String>*>(context)->append(Utf16String::adopt_raw(url));
+    });
+    return urls;
+}
+
+
 #if defined(AK_OS_LINUX)
 static_assert(sizeof(HTMLImageElement) == 464);
 #endif

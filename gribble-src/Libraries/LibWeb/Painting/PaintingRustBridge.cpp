@@ -435,9 +435,26 @@ static Layout::RustFFI::FfiRecordingPublishCallbacks recording_publish_callbacks
             auto const* svg_image_data = as_if<SVG::SVGDecodedImageData>(decoded_image_data.ptr());
             if (!svg_image_data)
                 return nullptr;
-            VectorImageKey key { { request->css_width, request->css_height }, request->raster_scale, static_cast<CSS::PreferredColorScheme>(request->color_scheme) };
+            HTML::PaintConfig paint_config;
+            paint_config.force_dark_enabled = request->force_dark_enabled;
+            paint_config.force_dark_foreground_threshold = request->force_dark_foreground_threshold;
+            paint_config.force_dark_background_threshold = request->force_dark_background_threshold;
+            if (request->appearance_theme_enabled) {
+                paint_config.native_appearance_theme = HTML::NativeAppearancePaintTheme {
+                    .mode = request->appearance_mode,
+                    .brightness = request->appearance_brightness,
+                    .contrast = request->appearance_contrast,
+                    .grayscale = request->appearance_grayscale,
+                    .sepia = request->appearance_sepia,
+                    .dark_background = request->appearance_dark_background,
+                    .dark_text = request->appearance_dark_text,
+                    .light_background = request->appearance_light_background,
+                    .light_text = request->appearance_light_text,
+                };
+            }
+            VectorImageKey key { { request->css_width, request->css_height }, request->raster_scale, static_cast<CSS::PreferredColorScheme>(request->color_scheme), paint_config };
             auto const* host = svg_image_data->render_at_scale(key);
-            if (host && request->classifies_for_force_dark)
+            if (host && request->force_dark_enabled && !request->appearance_theme_enabled)
                 svg_image_data->classify_for_force_dark(key);
             return host;
         },
@@ -799,6 +816,19 @@ Layout::RustFFI::FfiVectorImageKey vector_image_key_to_ffi(VectorImageKey const&
         .css_height = key.css_size.height(),
         .raster_scale = key.raster_scale,
         .color_scheme = static_cast<u8>(key.color_scheme),
+        .force_dark_enabled = key.paint_config.force_dark_enabled,
+        .force_dark_foreground_threshold = key.paint_config.force_dark_foreground_threshold,
+        .force_dark_background_threshold = key.paint_config.force_dark_background_threshold,
+        .appearance_theme_enabled = key.paint_config.native_appearance_theme.has_value(),
+        .appearance_mode = appearance_theme.mode,
+        .appearance_brightness = appearance_theme.brightness,
+        .appearance_contrast = appearance_theme.contrast,
+        .appearance_grayscale = appearance_theme.grayscale,
+        .appearance_sepia = appearance_theme.sepia,
+        .appearance_dark_background = appearance_theme.dark_background,
+        .appearance_dark_text = appearance_theme.dark_text,
+        .appearance_light_background = appearance_theme.light_background,
+        .appearance_light_text = appearance_theme.light_text,
     };
 }
 

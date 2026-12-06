@@ -27,6 +27,12 @@ const clearBrowsingDataStatus = document.querySelector("#clear-browsing-data-sta
 
 const globalPrivacyControlToggle = document.querySelector("#global-privacy-control-toggle");
 
+const MiB = 1024 * 1024;
+const GiB = MiB * 1024;
+
+let BROWSING_DATA = {};
+let clearBrowsingDataPending = false;
+
 const passkeysDescription = document.querySelector("#passkeys-description");
 const passkeysList = document.querySelector("#passkeys-list");
 const passkeysShow = document.querySelector("#passkeys-show");
@@ -281,6 +287,11 @@ document.addEventListener("WebUIMessage", event => {
         setRemoveDataEnabledState();
         browsingDataSettingsDialog.close();
         estimateBrowsingDataSizes();
+    } else if (event.detail.name === "clearBrowsingDataFailed") {
+        clearBrowsingDataPending = false;
+        clearBrowsingDataStatus.textContent = "Some data may already have been removed. The selected data could not all be cleared. You can retry.";
+        clearBrowsingDataStatus.hidden = false;
+        setRemoveDataEnabledState();
     } else if (event.detail.name === "loadPasskeys") {
         updatePasskeys(event.detail.data);
     } else if (event.detail.name === "passkeyRemovalFailed") {

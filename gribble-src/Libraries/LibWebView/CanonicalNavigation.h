@@ -72,6 +72,7 @@ public:
         Utf16String navigation_id;
         Optional<Web::HTML::PreparedNavigationDescriptor> retry {};
         u64 sequence_number { 0 };
+        bool is_native_url_navigation { false };
         State state;
         RefPtr<WebContentPage> page {};
         RefPtr<CanonicalSessionHistoryEntry> history_entry {};
@@ -87,6 +88,7 @@ public:
     // request, which population uses up. A javascript: URL has none.
     Optional<Web::HTML::PreparedNavigationDescriptor> retry {};
     u64 sequence_number { 0 };
+    bool is_native_url_navigation { false };
     State state;
     // The page running the navigation's steps.
     RefPtr<WebContentPage> page {};
@@ -117,6 +119,7 @@ private:
         , navigation_id(move(start.navigation_id))
         , retry(move(start.retry))
         , sequence_number(start.sequence_number)
+        , is_native_url_navigation(start.is_native_url_navigation)
         , state(move(start.state))
         , page(move(start.page))
         , history_entry(move(start.history_entry))

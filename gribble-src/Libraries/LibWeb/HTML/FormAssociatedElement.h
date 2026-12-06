@@ -163,6 +163,7 @@ public:
     WebIDL::ExceptionOr<void> set_selection_range(Optional<WebIDL::UnsignedLong> start, Optional<WebIDL::UnsignedLong> end, Optional<Utf16String> const& direction);
 
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
+    bool dirty_value_flag() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE); }
     bool has_scheduled_selectionchange_event() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_SCHEDULED_SELECTIONCHANGE_EVENT); }
     void set_scheduled_selectionchange_event(bool value) { set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_SCHEDULED_SELECTIONCHANGE_EVENT, value); }
 

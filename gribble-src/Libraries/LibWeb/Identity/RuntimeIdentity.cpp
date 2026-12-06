@@ -14,13 +14,12 @@
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/FetchClient.h>
 #include <LibWeb/Identity/RuntimeIdentity.h>
-#include <LibWeb/Loader/LoaderConfig.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/Loader/UserAgent.h>
@@ -138,7 +137,7 @@ RefPtr<SharedDocumentIdentity const> identity_for_request(JS::Realm& realm, Fetc
 
     // A client another process hosts is known by its snapshot.
     if (auto const& snapshot = request.client_snapshot()) {
-        auto const& top_level_url = snapshot->top_level_creation_url.has_value() ? *snapshot->top_level_creation_url : snapshot->creation_url;
+        auto const& top_level_url = snapshot->environment.top_level_creation_url.has_value() ? *snapshot->environment.top_level_creation_url : snapshot->environment.creation_url;
         return identity_for_top_level_url(Bindings::principal_host_defined_page(realm), top_level_url);
     }
     return nullptr;
@@ -174,12 +173,12 @@ bool exposes_user_agent_data_for_realm(JS::Realm& realm)
     auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(const_cast<JS::Realm const&>(realm)));
     auto identity = identity_for_environment(settings);
     if (!identity)
-        return user_agent_client_hints(nullptr, Fetch::Infrastructure::environment_default_user_agent_value(current_loader_config()->config, settings)).has_value();
+        return user_agent_client_hints(nullptr, Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, settings)).has_value();
     if (identity->identity.client_hints.mode == ClientHintsMode::Omit)
         return false;
     if (identity->identity.client_hints.mode == ClientHintsMode::Explicit)
         return true;
-    auto user_agent = identity->identity.user_agent.value_or(Fetch::Infrastructure::environment_default_user_agent_value(current_loader_config()->config, settings));
+    auto user_agent = identity->identity.user_agent.value_or(Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, settings));
     return user_agent_client_hints(identity.ptr(), user_agent).has_value();
 }
 

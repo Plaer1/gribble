@@ -558,7 +558,9 @@ impl ForceDarkResolver {
         if role == ForceDarkRole::None || color.alpha() == 0 {
             return color;
         }
-        let resolved = if should_invert(color, role, &self.settings) {
+        let resolved = if let Some(theme) = self.settings.appearance_theme {
+            self.appearance_color(color, role, &theme)
+        } else if should_invert(color, role, &self.settings) {
             self.invert_memoized(color)
         } else {
             color
@@ -575,7 +577,15 @@ impl ForceDarkResolver {
     }
 
     fn resolve_backdrop(&mut self, backdrop: Option<Color>) -> Color {
-        let Some(backdrop) = backdrop.filter(|color| color.alpha() == 255) else {
+        let backdrop = backdrop.filter(|color| color.alpha() == 255);
+        if let Some(theme) = self.settings.appearance_theme {
+            return match backdrop {
+                Some(color) => self.appearance_color(color, ForceDarkRole::Background, &theme),
+                None if theme.mode == 1 => theme.dark_background,
+                None => theme.light_background,
+            };
+        }
+        let Some(backdrop) = backdrop else {
             return DARK_SURFACE;
         };
         if should_invert(backdrop, ForceDarkRole::Background, &self.settings) {
@@ -918,6 +928,32 @@ mod tests {
             resolve(BLACK, ForceDarkRole::Foreground, &settings),
             NativeAppearanceTheme::default().dark_text
         );
+    }
+
+    #[test]
+    fn dynamic_backdrops_follow_the_selected_palette() {
+        for mode in [0, 1] {
+            let theme = NativeAppearanceTheme {
+                mode,
+                ..Default::default()
+            };
+            let mut resolver = ForceDarkResolver::new(ForceDarkSettings {
+                appearance_theme: Some(theme),
+                ..Default::default()
+            });
+            let pole = if mode == 1 {
+                theme.dark_background
+            } else {
+                theme.light_background
+            };
+            assert_eq!(resolver.resolve_backdrop(None), pole);
+            assert_eq!(resolver.resolve_backdrop(Some(Color::from_rgba(14, 22, 30, 127))), pole);
+            let opaque = Color::from_rgb(14, 22, 30);
+            assert_eq!(
+                resolver.resolve_backdrop(Some(opaque)),
+                resolve_appearance_theme_color(opaque, ForceDarkRole::Background, &theme)
+            );
+        }
     }
 
     #[test]

@@ -434,7 +434,7 @@ private:
     void persist_tab_model_snapshot();
     void flush_tab_model_snapshot();
     ErrorOr<void> flush_live_tab_model_snapshot();
-    WebView::TabHibernationPolicy::Reason evaluate_hibernation(WebView::SessionTabId, HibernationRequest, bool revalidate_current_operation = false, Optional<WebView::SessionHistorySnapshot>* snapshot_out = nullptr) const;
+    WebView::TabHibernationPolicy::Reason evaluate_hibernation(WebView::SessionTabId, HibernationRequest, bool revalidate_current_operation = false, Optional<WebView::SessionHistorySnapshot>* snapshot_out = nullptr, URL::URL* restore_url = nullptr) const;
     bool begin_hibernation_operation(WebView::SessionTabId, HibernationRequest, Function<void(TabReleaseOutcome, String)> on_complete = {}, String* start_error = nullptr);
     bool hibernation_tab_is_blocked(WebView::SessionTabId) const;
     void continue_hibernation_batch();
@@ -520,6 +520,8 @@ private:
     int constrain_insertion_index(int index, bool pinned) const;
     void pinned_state_changed(Tab&);
 
+    QIcon icon_for_page_mute_state(Tab&) const;
+    QString tool_tip_for_page_mute_state(Tab&) const;
     void initialize_tab_buttons(Tab*);
     TabBarButton* create_tab_close_button(Tab&);
     void update_tab_close_button(Tab&);
@@ -546,7 +548,47 @@ private:
 
     SessionStore* m_session { nullptr };
     TabWidget* m_tabs_container { nullptr };
-    Tab* m_current_tab { nullptr };
+    RadialHoldTimer* m_chrome_radial_hold_timer { nullptr };
+    QPointer<QWidget> m_chrome_radial_press_source;
+    QPoint m_chrome_radial_press_position;
+    QPoint m_suppressed_context_position;
+    bool m_chrome_radial_hold_fired { false };
+    bool m_chrome_radial_gesture_cancelled { false };
+    bool m_force_chrome_radial_menu { false };
+    QEvent* m_replayed_chrome_context_event { nullptr };
+    QPointer<RadialMenuWidget> m_active_chrome_radial_popup;
+    QPointer<QWidget> m_suppressed_context_source;
+
+    bool handle_chrome_radial_input(QObject*, QEvent*);
+    void dispatch_chrome_radial_press(bool radial);
+    bool is_chrome_context_source(QWidget const&) const;
+    HashMap<Tab*, WebView::SessionTabId> m_logical_id_by_tab;
+    QPointer<Tab> m_current_tab;
+    QPointer<TabStripAddressEditor> m_inline_tab_address_editor;
+    QPointer<QLineEdit> m_stack_name_editor;
+    Optional<WebView::StackId> m_stack_name_edit_target;
+    Optional<WebView::SessionTabId> m_inline_tab_address_target;
+    Optional<WebView::LogicalTabIdentity> m_inline_tab_address_identity;
+    Optional<WebView::StackId> m_inline_tab_address_parent_stack;
+    u64 m_inline_tab_address_generation { 0 };
+    bool m_tab_cycler_active { false };
+    Qt::KeyboardModifier m_tab_cycler_modifier { Qt::ControlModifier };
+    Vector<WebView::SessionTabId> m_tab_cycler_snapshot;
+    Vector<WebView::SessionTabId> m_tab_cycler_all_tabs;
+    HashMap<WebView::SessionTabId, int> m_tab_cycler_row_by_id;
+    Optional<WebView::SessionTabId> m_tab_cycler_current;
+    QPointer<QFrame> m_tab_cycler_popup;
+    QPointer<QToolButton> m_tab_cycler_only_inactive;
+    QPointer<QListWidget> m_tab_cycler_list;
+    QPointer<QLabel> m_tab_cycler_status;
+    QPointer<QLabel> m_tab_cycler_preview;
+    bool m_tab_cycler_inactive_only { false };
+    Vector<QPointer<Tab>> m_background_tabs_from_current_tab;
+    HashMap<WebView::SessionTabId, Vector<WebView::SessionTabId>> m_background_tabs_from_related_tab;
+    Vector<WebView::SessionTabId> m_recently_used_tab_ids;
+    HashMap<WebView::SessionTabId, WebView::SessionTabId> m_opener_by_tab;
+
+    QMenuBar* m_application_menu_bar { nullptr };
 
     struct SidebarLayout {
         bool vertical_tabs_enabled { false };

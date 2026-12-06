@@ -8,16 +8,11 @@
 
 #include <AK/Optional.h>
 #include <LibWebCommon/HTML/FormStructureObservation.h>
-#include <LibWebView/SessionStore.h>
 #include <LibWebView/TabModel.h>
 
-namespace WebView {
-
-class BrowsingSession;
-
-}
-
 namespace Ladybird {
+
+class SessionStore;
 
 // A read-only inventory of browser-owned facts. This deliberately cannot
 // produce a hibernation-policy input or authorize a page to be disposed.
@@ -55,7 +50,7 @@ public:
         bool may_dispose_page() const { return false; }
     };
 
-    static Observation observe(WebView::BrowsingSession const&, WebView::SessionTabId);
+    static Observation observe(SessionStore const&, WebView::SessionTabId);
     static State form_activity_state(Optional<Web::HTML::FormStructureObservation::ActivityAggregate> const&);
     static void update_form_activity(Observation&, Optional<Web::HTML::FormStructureObservation::ActivityAggregate> const&);
 };

@@ -6,7 +6,7 @@
 
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 
 namespace Web {
 

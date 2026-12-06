@@ -386,6 +386,8 @@ set(SOURCES
     HTML/NavigationParams.cpp
     HTML/NavigationParamsDescriptor.cpp
     HTML/Navigator.cpp
+    HTML/NavigatorUAData.cpp
+    Identity/RuntimeIdentity.cpp
     HTML/NavigatorBeacon.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp

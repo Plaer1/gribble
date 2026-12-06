@@ -57,6 +57,7 @@ TEST_CASE(browser_owned_navigation_body_round_trips_in_response_descriptor)
     handle.request_server_client_id = 0;
     handle.request_server_request_id = 0;
     handle.request_server_top_level_site = "example.test"_utf16;
+    handle.devtools_request_id = 42;
     BrowserOwnedNavigationResponseBodyHandle owned_body { .handle = move(handle), .prefix = move(prefix) };
     auto response = response_with_body(move(owned_body));
 
@@ -66,6 +67,7 @@ TEST_CASE(browser_owned_navigation_body_round_trips_in_response_descriptor)
     EXPECT_EQ(body.handle.request_server_client_id, 0);
     EXPECT_EQ(body.handle.request_server_request_id, 0u);
     EXPECT_EQ(body.handle.request_server_top_level_site, Optional<Utf16String> { "example.test"_utf16 });
+    EXPECT_EQ(body.handle.devtools_request_id, Optional<u64> { 42 });
     EXPECT_EQ(body.prefix.size(), Web::Fetch::Infrastructure::MAX_SNIFF_BYTES);
     EXPECT_EQ(body.prefix.bytes()[0], 0x5a);
     EXPECT_EQ(body.prefix.bytes().last(), 0x5a);
@@ -148,6 +150,7 @@ TEST_CASE(browser_owned_navigation_body_decoder_rejects_oversized_announced_valu
             MUST(encoder.encode(true));
             MUST(encoder.encode_size(16 * 1024 + 1));
         } else {
+            MUST(encoder.encode(false)); // No DevTools request ID.
             MUST(encoder.encode_size(Web::Fetch::Infrastructure::MAX_SNIFF_BYTES + 1));
         }
         return message;

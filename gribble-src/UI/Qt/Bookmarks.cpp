@@ -10,6 +10,7 @@
 #include <LibWebView/URL.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
+#include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
@@ -219,9 +220,18 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
         break;
     }
 
-    case ContextMenuType::Folder:
+    case ContextMenuType::Folder: {
         menu->setTitle("Bookmark Folder Context Menu");
-        add_menu_action(*menu, "Open All in Tabs"sv, [this, id]() { open_folder_in_new_tabs(id); });
+        add_menu_action(*menu, "Open All in Tabs"sv, ActionID::OpenAllBookmarksInTabs, [this, id]() { open_folder_in_new_tabs(id); });
+        QPointer<BrowserWindow> origin;
+        for (auto* widget = &parent; widget && !origin; widget = widget->parentWidget())
+            origin = qobject_cast<BrowserWindow*>(widget);
+        auto open_as_stack = [origin, id](BookmarkStackPlan::OpenMode mode) {
+            if (origin)
+                origin->open_bookmark_folder_as_stack(id, mode);
+        };
+        add_menu_action(*menu, "Open Folder as Tab Stack"sv, ActionID::OpenBookmarkFolderAsStackForeground, [open_as_stack] { open_as_stack(BookmarkStackPlan::OpenMode::Foreground); });
+        add_menu_action(*menu, "Open Folder as Background Tab Stack"sv, ActionID::OpenBookmarkFolderAsStackBackground, [open_as_stack] { open_as_stack(BookmarkStackPlan::OpenMode::Background); });
         menu->addSeparator();
         add_menu_action(*menu, "Edit Folder…"sv, [this, id, parent_folder_id]() {
             auto current_folder = m_store.find_item_by_id(id);
@@ -239,6 +249,7 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
         add_menu_action(*menu, "Add Bookmark…"sv, move(add_bookmark));
         add_menu_action(*menu, "New Folder…"sv, move(add_folder));
         break;
+    }
     }
 
     menu->addSeparator();
@@ -276,26 +287,34 @@ QMenu& Bookmarks::create_folder_menu(QWidget& parent, BookmarkItem const& item, 
     auto const& folder = item.folder();
 
     auto* menu = new QMenu(folder.title.has_value() ? qstring_from_ak_string(*folder.title) : QStringLiteral("(no title)"), &parent);
-    size_t bookmark_count = 0;
+    QObject::connect(menu, &QMenu::aboutToShow, menu, [this, menu, id = item.id] {
+        auto current = m_store.find_item_by_id(id);
+        if (!current.has_value() || !current->is_folder())
+            return;
+        size_t bookmark_count = 0;
 
-    for (auto const& child : folder.children) {
-        if (child.is_bookmark()) {
-            menu->addAction(&create_bookmark_action(*menu, child, item.id));
-            ++bookmark_count;
-        } else {
-            menu->addMenu(&create_folder_menu(*menu, child, item.id));
+        for (auto const& child : current->folder().children) {
+            if (child.is_bookmark()) {
+                menu->addAction(&create_bookmark_action(*menu, child, id));
+                ++bookmark_count;
+            } else {
+                menu->addMenu(&create_folder_menu(*menu, child, id));
+            }
         }
-    }
 
-    if (folder.children.is_empty())
-        add_menu_action(*menu, "(Empty)"sv)->setEnabled(false);
+        if (current->folder().children.is_empty())
+            add_menu_action(*menu, "(Empty)"sv)->setEnabled(false);
 
-    if (bookmark_count > 0) {
-        menu->addSeparator();
-        add_menu_action(*menu, MUST(String::formatted("Open All in Tabs ({})", bookmark_count)), [this, folder_id = item.id] {
-            open_folder_in_new_tabs(folder_id);
-        });
-    }
+        if (bookmark_count > 0) {
+            menu->addSeparator();
+            add_menu_action(*menu, MUST(String::formatted("Open All in Tabs ({})", bookmark_count)), [this, id] {
+                open_folder_in_new_tabs(id);
+            });
+        }
+#if defined(AK_OS_MACOS)
+        enable_menu_icons(*menu);
+#endif
+    }, Qt::SingleShotConnection);
 
     auto folder_id = qstring_from_ak_string(item.id);
     menu->setProperty("id", folder_id);
@@ -304,10 +323,6 @@ QMenu& Bookmarks::create_folder_menu(QWidget& parent, BookmarkItem const& item, 
     if (parent_folder_id.has_value())
         menu->setProperty("parent_folder_id", qstring_from_ak_string(*parent_folder_id));
     menu->setIcon(create_chrome_icon(ChromeIcon::Folder, parent.palette()));
-
-#if defined(AK_OS_MACOS)
-    enable_menu_icons(*menu);
-#endif
 
     return *menu;
 }

@@ -20,11 +20,20 @@ use core::ffi::c_void;
 use ak::Utf16String;
 
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{NavigatorCompatibilityMode, Ref, cell_from_abi, navigator_compatibility_mode};
+use crate::bindings::interface::{
+    NavigatorCompatibilityMode, NavigatorScalarProperty, Ref, cell_from_abi, navigator_compatibility_mode,
+};
 use crate::storage_api::storage_manager::StorageManager;
 use crate::web_locks::lock_manager::LockManager;
 
 unsafe extern "C" {
+    fn web_html_navigator_scalar_override(
+        settings: *mut c_void,
+        property: NavigatorScalarProperty,
+        context: *mut c_void,
+        on_value: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
+    ) -> bool;
+    fn web_html_navigator_compatibility_mode(settings: *mut c_void) -> NavigatorCompatibilityMode;
     /// The environment default `User-Agent` value of the settings object, as the UTF-8 bytes that LibWeb lends for the
     /// call.
     fn web_html_environment_default_user_agent_value(
@@ -57,6 +66,19 @@ unsafe extern "C" fn on_language(languages: *mut c_void, language: ak::Span<'_, 
 }
 
 /// The environment default `User-Agent` value of the settings object, as UTF-8 bytes.
+fn scalar_override(settings: &CppEnvironmentSettingsObject, property: NavigatorScalarProperty) -> Option<Utf16String> {
+    let mut bytes = Vec::new();
+    // SAFETY: The settings and the destination live through the synchronous call.
+    let present =
+        unsafe { web_html_navigator_scalar_override(settings.as_ptr(), property, (&raw mut bytes).cast(), on_bytes) };
+    present.then(|| Utf16String::from_utf8(&String::from_utf8_lossy(&bytes)))
+}
+
+fn compatibility_mode(settings: &CppEnvironmentSettingsObject) -> NavigatorCompatibilityMode {
+    // SAFETY: The settings object lives through the call.
+    unsafe { web_html_navigator_compatibility_mode(settings.as_ptr()) }
+}
+
 fn environment_default_user_agent_value(settings: &CppEnvironmentSettingsObject) -> Vec<u8> {
     let mut value = Vec::new();
     // SAFETY: The settings object is live, and the value outlives the call.
@@ -76,6 +98,9 @@ pub(crate) fn app_name() -> Utf16String {
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-appversion
 pub(crate) fn app_version(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::AppVersion) {
+        return value;
+    }
     // 1. Let userAgent be this's relevant settings object's environment default `User-Agent` value.
     let user_agent = environment_default_user_agent_value(settings);
 
@@ -88,7 +113,7 @@ pub(crate) fn app_version(settings: &CppEnvironmentSettingsObject) -> Utf16Strin
     let trail = &user_agent[b"Mozilla/".len()..];
 
     // 4. -> If the navigator compatibility mode is Chrome or WebKit
-    match navigator_compatibility_mode() {
+    match compatibility_mode(settings) {
         NavigatorCompatibilityMode::Chrome | NavigatorCompatibilityMode::WebKit => {
             // Return trail.
             Utf16String::from_latin1(trail)
@@ -114,7 +139,10 @@ pub(crate) fn app_version(settings: &CppEnvironmentSettingsObject) -> Utf16Strin
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-platform
-pub(crate) fn platform() -> Utf16String {
+pub(crate) fn platform(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::Platform) {
+        return value;
+    }
     // Must return a string representing the platform on which the browser is executing (e.g. "MacIntel", "Win32",
     // "Linux x86_64", "Linux armv81") or, for privacy and compatibility, a string that is commonly returned on another
     // platform.
@@ -127,14 +155,20 @@ pub(crate) fn platform() -> Utf16String {
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-product
-pub(crate) fn product() -> Utf16String {
+pub(crate) fn product(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::Product) {
+        return value;
+    }
     Utf16String::from_ascii(b"Gecko")
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-productsub
-pub(crate) fn product_sub() -> Utf16String {
+pub(crate) fn product_sub(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::ProductSub) {
+        return value;
+    }
     // Must return the appropriate string from the following list:
-    match navigator_compatibility_mode() {
+    match compatibility_mode(settings) {
         // If the navigator compatibility mode is Chrome or WebKit
         NavigatorCompatibilityMode::Chrome | NavigatorCompatibilityMode::WebKit => {
             // The string "20030107".
@@ -150,14 +184,20 @@ pub(crate) fn product_sub() -> Utf16String {
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-useragent
 pub(crate) fn user_agent(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::UserAgent) {
+        return value;
+    }
     // Must return the default `User-Agent` value.
     Utf16String::from_latin1(&environment_default_user_agent_value(settings))
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-vendor
-pub(crate) fn vendor() -> Utf16String {
+pub(crate) fn vendor(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::Vendor) {
+        return value;
+    }
     // Must return the appropriate string from the following list:
-    match navigator_compatibility_mode() {
+    match compatibility_mode(settings) {
         // If the navigator compatibility mode is Chrome
         NavigatorCompatibilityMode::Chrome => {
             // The string "Google Inc.".
@@ -189,6 +229,9 @@ pub(crate) fn taint_enabled() -> bool {
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-oscpu
 pub(crate) fn oscpu(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::Oscpu) {
+        return value;
+    }
     // The oscpu attribute's getter must return either the empty string or a string representing the platform on which
     // the browser is executing, e.g. "Windows NT 10.0; Win64; x64", "Linux x86_64".
     // NB: The platform tokens of the User-Agent string say what it claims to run on: the parenthesized list without the
@@ -217,7 +260,10 @@ pub(crate) fn oscpu(settings: &CppEnvironmentSettingsObject) -> Utf16String {
 }
 
 // NB: The build date every Gecko release reports since its build identifier was frozen.
-pub(crate) fn build_id() -> Utf16String {
+pub(crate) fn build_id(settings: &CppEnvironmentSettingsObject) -> Utf16String {
+    if let Some(value) = scalar_override(settings, NavigatorScalarProperty::BuildID) {
+        return value;
+    }
     Utf16String::from_ascii(b"20181001000000")
 }
 

@@ -79,7 +79,7 @@ impl MonotonicDeadline {
         Self { nanoseconds }
     }
 
-    fn remaining(self) -> Option<Duration> {
+    pub(crate) fn remaining(self) -> Option<Duration> {
         let now = clock_monotonic_nanoseconds();
         (now < self.nanoseconds).then(|| Duration::from_nanos(self.nanoseconds.abs_diff(now)))
     }

@@ -221,6 +221,7 @@ pub unsafe extern "C" fn compositor_core_paint_screenshot(
     surface: *const PaintingSurface,
     origin_x: i32,
     origin_y: i32,
+    document_coordinates: bool,
     now_nanoseconds: i64,
 ) -> bool {
     // SAFETY: The caller lends a live surface, which the painting holds while it lasts.
@@ -229,7 +230,17 @@ pub unsafe extern "C" fn compositor_core_paint_screenshot(
         x: origin_x,
         y: origin_y,
     };
-    core.paint_screenshot(CompositorContextId(context_id), &surface, origin, time(now_nanoseconds))
+    core.paint_screenshot(CompositorContextId(context_id), &surface, origin, document_coordinates, time(now_nanoseconds))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_paint_svg_screenshot(
+    core: &CompositorCore,
+    context_id: u64,
+    now_nanoseconds: i64,
+    full_page: bool,
+) -> bool {
+    core.paint_svg_screenshot(CompositorContextId(context_id), time(now_nanoseconds), full_page)
 }
 
 /// The surface that holds the frame on screen as a whole, with one reference that the caller takes over, and the size

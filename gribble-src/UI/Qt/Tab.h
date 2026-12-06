@@ -49,6 +49,7 @@ class QVariantAnimation;
 
 namespace Ladybird {
 
+class ZoomHud;
 class BookmarkPopover;
 class BrowserWindow;
 class BrowserCommandDispatcher;
@@ -126,6 +127,7 @@ public:
     void did_get_real_size() { m_has_had_real_size = true; }
 
     void navigate(URL::URL const&);
+    Optional<URL::URL> pending_initial_get_for_hibernation() const;
     void load_html(StringView);
 
     void open_file();
@@ -244,6 +246,7 @@ private:
 
     void show_content_blocking_popover();
     void show_force_dark_popover();
+    void show_zoom_popover(QAction& zoom_level);
     void show_zoom_hud();
 
     void update_chrome_style();
@@ -298,6 +301,7 @@ private:
     bool m_hover_text_is_over_page { false };
     QIcon m_favicon;
     bool m_is_loading { false };
+    Optional<URL::URL> m_initial_get_url;
     bool m_needs_attention { false };
     bool m_is_waiting_for_response { false };
     // A tab that was not loaded keeps its favicon shrunk until its first load ends, as the loading ring takes the place
@@ -316,6 +320,12 @@ private:
     QAction* m_reload_action { nullptr };
     QAction* m_reload_bypassing_cache_action { nullptr };
     QAction* m_stop_action { nullptr };
+    void update_gesture_input_filter();
+    void connect_radial_tab_change();
+    QPointer<class ContentBlockingPopover> m_content_blocking_popover;
+    QPointer<class ForceDarkPopover> m_force_dark_popover;
+    QTimer* m_site_customization_refresh_timer { nullptr };
+    ZoomHud* m_zoom_hud { nullptr };
     GestureInputFilter* m_gesture_input_filter { nullptr };
     QMetaObject::Connection m_radial_tab_change_connection;
     Optional<URL::URL> m_gesture_hovered_link;

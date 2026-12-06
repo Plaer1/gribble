@@ -25,6 +25,7 @@
 #include <LibWebCommon/Fetch/Engine/Ids.h>
 #include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
+#include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/PartitionedRequestServerClient.h>
@@ -55,6 +56,7 @@ public:
 
     static ClientProvider client_provider_for(BrowsingSession&, Optional<u64> performance_owner);
 
+    void set_browser_owned_navigation(RefPtr<BrowserOwnedNavigation> owner) { m_browser_owned_navigation = move(owner); }
     void set_disk_cache_enabled_for_testing() { m_disk_cache_enabled_for_testing = true; }
 
     void set_uses_proxy_autoconfig() { m_uses_proxy_autoconfig = true; }
@@ -80,6 +82,7 @@ private:
     void load_local_file(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);
     void load_local_resource(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);
 
+    RefPtr<BrowserOwnedNavigation> m_browser_owned_navigation;
     ClientProvider m_client_provider;
     ContentBlocking m_content_blocking { ContentBlocking::Disabled };
     MayReadLocalFile m_may_read_local_file { MayReadLocalFile::No };

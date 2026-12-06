@@ -485,6 +485,18 @@ fn identity_hash(cell: Gc<CellHeader>) -> u32 {
     hasher.0
 }
 
+/// Releases all preserved wrappers when a customization realm detaches.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_clear_world_wrappers(realm: *mut c_void) {
+    // SAFETY: The owning wrapper world passes its live realm.
+    let (vm, realm) = unsafe { crate::bindings::interface::realm_argument(realm) };
+    let data = realm_data(vm, realm);
+    let wrappers = &data.world_wrappers;
+    wrappers.entries.borrow_mut().clear();
+    wrappers.entry_count.set(0);
+    wrappers.preserved.borrow_mut().clear();
+}
+
 impl WorldWrappers {
     const MINIMUM_ENTRY_COUNT_TO_PRUNE_AT: usize = 64;
 
