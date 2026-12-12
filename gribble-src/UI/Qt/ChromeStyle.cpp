@@ -5,6 +5,7 @@
  */
 
 #include <AK/Platform.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/StringUtils.h>
@@ -16,6 +17,8 @@
 #include <QCursor>
 #include <QElapsedTimer>
 #include <QFont>
+#include <QFontMetrics>
+#include <QGuiApplication>
 #include <QImage>
 #include <QMenu>
 #include <QPainter>
@@ -2429,11 +2432,12 @@ static bool menu_item_has_leading_column(QStyleOptionMenuItem const& item)
 
 QRect menu_item_text_rect(QStyleOptionMenuItem const& item)
 {
-    auto content = item.rect.adjusted(MENU_ROW_INSET, 0, -MENU_ROW_INSET, 0);
+    auto row_inset = density_metric(MENU_ROW_INSET, 7);
+    auto content = item.rect.adjusted(row_inset, 0, -row_inset, 0);
     if (menu_item_has_leading_column(item))
-        content.setLeft(content.left() + MENU_ICON_SIZE + MENU_ICON_GAP);
+        content.setLeft(content.left() + density_metric(MENU_ICON_SIZE, 14) + density_metric(MENU_ICON_GAP, 4));
     if (item.menuItemType == QStyleOptionMenuItem::SubMenu)
-        content.setRight(content.right() + 1 - MENU_CHEVRON_SIZE - MENU_SHORTCUT_GAP);
+        content.setRight(content.right() + 1 - density_metric(MENU_CHEVRON_SIZE, 10) - density_metric(MENU_SHORTCUT_GAP, 18));
     return content;
 }
 
@@ -2462,11 +2466,13 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
     auto text_color = !enabled ? Theme::chrome().disabled : (selected ? QColor(Qt::white) : panel.text);
     auto secondary_color = !enabled ? Theme::chrome().disabled : (selected ? QColor(Qt::white) : panel.shortcut);
 
-    auto row_content = rect.adjusted(MENU_ROW_INSET, 0, -MENU_ROW_INSET, 0);
+    auto row_inset = density_metric(MENU_ROW_INSET, 7);
+    auto row_content = rect.adjusted(row_inset, 0, -row_inset, 0);
 
     // A check mark or an icon leads the row, in a column the rows of the menu share.
     if (menu_item_has_leading_column(item)) {
-        QRect leading { row_content.left(), row_content.top() + ((row_content.height() - MENU_ICON_SIZE) / 2), MENU_ICON_SIZE, MENU_ICON_SIZE };
+        auto icon_size = density_metric(MENU_ICON_SIZE, 14);
+        QRect leading { row_content.left(), row_content.top() + ((row_content.height() - icon_size) / 2), icon_size, icon_size };
         if (item.checkType != QStyleOptionMenuItem::NotCheckable && item.checked) {
             QPainterPath check;
             check.moveTo(3.5, 8.5);
@@ -2474,6 +2480,7 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
             check.lineTo(12.5, 4.5);
             painter.save();
             painter.translate(leading.topLeft());
+            painter.scale(icon_size / 16.0, icon_size / 16.0);
             painter.setPen(QPen(text_color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter.setBrush(Qt::NoBrush);
             painter.drawPath(check);
@@ -2484,7 +2491,8 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
     }
 
     if (item.menuItemType == QStyleOptionMenuItem::SubMenu) {
-        QRect chevron { row_content.right() + 1 - MENU_CHEVRON_SIZE, row_content.top() + ((row_content.height() - MENU_CHEVRON_SIZE) / 2), MENU_CHEVRON_SIZE, MENU_CHEVRON_SIZE };
+        auto chevron_size = density_metric(MENU_CHEVRON_SIZE, 10);
+        QRect chevron { row_content.right() + 1 - chevron_size, row_content.top() + ((row_content.height() - chevron_size) / 2), chevron_size, chevron_size };
         QPainterPath path;
         path.moveTo(6, 3.5);
         path.lineTo(10.5, 8);

@@ -867,7 +867,10 @@ mod tests {
             urls.push(unsafe { ak::Utf16String::from_raw_owned(url) });
         }
 
-        let srcset = ak::Utf16String::from_utf8("first.png 1x, invalid.png 1x 2x, 雪.png 2x, data:image/png,abc 3x");
+        let units: Vec<_> = "first.png 1x, invalid.png 1x 2x, 雪.png 2x, data:image/png,abc 3x"
+            .encode_utf16()
+            .collect();
+        let srcset = ak::Utf16String::from_utf16(&units);
         let mut urls = Vec::<ak::Utf16String>::new();
         // SAFETY: Both the attribute string and the vector outlive the synchronous callback.
         unsafe { rust_html_collect_srcset_urls(srcset.raw_identity(), (&raw mut urls).cast(), append) };

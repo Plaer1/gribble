@@ -32,6 +32,11 @@ bool web_bindings_wrapper_world_is_detached(WrapperWorld* world)
     return world->is_detached();
 }
 
+void WrapperWorld::set_realm(JS::Realm& realm)
+{
+    m_realm = realm;
+}
+
 void WrapperWorld::detach()
 {
     VERIFY(!is_main_world());

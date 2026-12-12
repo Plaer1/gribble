@@ -39,7 +39,7 @@ public:
     bool register_mutation_observer(DOM::MutationObserver&);
     void unregister_mutation_observer(DOM::MutationObserver&);
     void disconnect_mutation_observers();
-    void set_realm(JS::Realm& realm) { m_realm = realm; }
+    void set_realm(JS::Realm&);
 
     [[nodiscard]] Type type() const { return m_type; }
     [[nodiscard]] bool is_main_world() const { return m_type == Type::Main; }

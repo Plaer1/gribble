@@ -79,8 +79,9 @@ void Process::did_register(Badge<ProcessManager>, u64 child_id)
 
 void Process::save_crash_report(Optional<int> exit_status)
 {
-    auto keeps_reports = Application::settings().crash_report_sending() != CrashReportSending::NeverSend;
-    if (m_crash_report && exit_status.has_value() && keeps_reports) {
+    if (!m_crash_report)
+        return;
+    if (exit_status.has_value() && Application::settings().crash_report_sending() != CrashReportSending::NeverSend) {
         if (auto result = m_crash_report->save(*exit_status); result.is_error())
             warnln("Could not save {} crash report: {}", process_name_from_type(m_type), result.error());
         else

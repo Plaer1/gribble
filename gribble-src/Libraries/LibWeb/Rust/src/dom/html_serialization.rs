@@ -7,6 +7,8 @@
 //! The HTML fragment serialization algorithm.
 //! https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
 
+use std::ffi::c_void;
+
 use ak::Utf16StringUnits;
 
 use super::attributes::HTML_NAMESPACE;
@@ -102,9 +104,23 @@ fn serializes_as_void(element: NodeRef) -> bool {
     .any(|void_name| units_equal_ascii(name.local_name().units(), void_name))
 }
 
+type CollectArchiveAttributes =
+    extern "C" fn(*const c_void, &NodeCell, *mut c_void, extern "C" fn(*mut c_void, usize, usize));
+type ArchiveAttributes = Vec<(ak::Utf16FlyString, Option<ak::Utf16String>)>;
+
+extern "C" fn add_archive_attribute(context: *mut c_void, name: usize, value: usize) {
+    // SAFETY: The synchronous visitor receives the vector below and transfers one reference per string.
+    let attributes = unsafe { &mut *context.cast::<ArchiveAttributes>() };
+    let name = unsafe { ak::Utf16FlyString::from_raw_owned(name) };
+    let value = (value != 0).then(|| unsafe { ak::Utf16String::from_raw_owned(value) });
+    attributes.push((name, value));
+}
+
 /// The state that the HTML fragment serialization algorithm passes along as it recurses.
 struct Serializer<'a, 'm> {
     main_thread: &'a mut MainThread<'m>,
+    collect_archive_attributes: CollectArchiveAttributes,
+    archive_context: *const c_void,
     /// serializableShadowRoots.
     serializable_shadow_roots: bool,
     /// shadowRoots.
@@ -153,11 +169,32 @@ impl Serializer<'_, '_> {
         // NB: The element's inline style is written to its style attribute first, which adds the attribute if the
         //     element has none yet.
         synchronize_attribute(self.main_thread, element, || true);
+        let mut overrides = ArchiveAttributes::new();
+        if !self.archive_context.is_null() {
+            (self.collect_archive_attributes)(
+                self.archive_context,
+                element.cell(),
+                std::ptr::from_mut(&mut overrides).cast(),
+                add_archive_attribute,
+            );
+            for (name, value) in &overrides {
+                if let Some(value) = value {
+                    append_ascii(self.markup, " ");
+                    append(self.markup, name.as_units());
+                    append_ascii(self.markup, "=\"");
+                    append_escaped(self.markup, value.as_units(), AttributeMode::Yes);
+                    append_ascii(self.markup, "\"");
+                }
+            }
+        }
         let core = element.element_core().expect("the node is an element");
         for attribute in core.attributes() {
             let name = attribute.name().parts();
             let attribute_namespace = name.namespace().map(|namespace| namespace.units());
             let local_name = name.local_name().to_fly_string();
+            if attribute_namespace.is_none() && overrides.iter().any(|(name, _)| *name == local_name) {
+                continue;
+            }
 
             append_ascii(self.markup, " ");
 
@@ -446,6 +483,8 @@ pub unsafe extern "C" fn rust_dom_html_fragment_serialization(
     shadow_roots: *const RawNodeRef,
     shadow_root_count: usize,
     outer: bool,
+    archive_context: *const c_void,
+    collect_archive_attributes: CollectArchiveAttributes,
 ) -> usize {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
@@ -458,6 +497,8 @@ pub unsafe extern "C" fn rust_dom_html_fragment_serialization(
         main_thread: &mut main_thread,
         serializable_shadow_roots,
         shadow_roots,
+        archive_context,
+        collect_archive_attributes,
         markup: &mut markup,
     };
     // NB: Element.outerHTML serializes the element itself, not just its children.

@@ -32,6 +32,7 @@
 #include <core/SkMatrix.h>
 #include <core/SkPaint.h>
 #include <core/SkPath.h>
+#include <utils/SkParsePath.h>
 #include <core/SkRRect.h>
 #include <core/SkRect.h>
 #include <core/SkTextBlob.h>
@@ -1634,14 +1635,17 @@ Optional<String> DisplayListPlayerSVG::ensure_glyph_path_def(Gfx::Font const& gf
     if (auto cached = m_glyph_defs.get(key); cached.has_value())
         return *cached;
 
-    StringBuilder path_d;
-    if (!gfx_font.append_glyph_svg_path(glyph_id, scale, path_d) || path_d.is_empty()) {
+    auto sk_font = Compositor::skia_font(gfx_font, scale, false);
+    auto outline = sk_font.has_value() && glyph_id <= NumericLimits<SkGlyphID>::max()
+        ? sk_font->getPath(static_cast<SkGlyphID>(glyph_id))
+        : std::nullopt;
+    if (!outline || outline->isEmpty()) {
         m_glyph_defs.set(key, Optional<String> {});
         return {};
     }
-
+    auto path_d = SkParsePath::ToSVGString(*outline);
     auto id = next_id("g"sv);
-    m_defs.appendff("<path id=\"{}\" d=\"{}\"/>", id, path_d.string_view());
+    m_defs.appendff("<path id=\"{}\" d=\"{}\"/>", id, StringView { path_d.c_str(), path_d.size() });
     m_glyph_defs.set(key, id);
     return id;
 }
@@ -2390,7 +2394,7 @@ void DisplayListPlayerSVG::play_command(PaintTextShadow const& command)
         return;
 
     auto const* gfx_font_ptr = try_font(command.font_id);
-    if (!gfx_font_ptr || gfx_font_ptr->is_invisible())
+    if (!gfx_font_ptr || gfx_font_ptr->is_invisible() || gfx_font_ptr->is_emoji_font())
         return;
     auto const& gfx_font = *gfx_font_ptr;
 

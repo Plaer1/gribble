@@ -26,6 +26,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -254,6 +255,8 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
     if (may_connect == MayConnect::Disappeared)
         return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
 
+    auto* window_or_worker = HTML::window_or_worker_global_scope_from_global_object(client.global_object());
+    VERIFY(window_or_worker);
     auto origin_string = window_or_worker->origin().to_byte_string();
 
     Vector<ByteString> protocol_byte_strings;

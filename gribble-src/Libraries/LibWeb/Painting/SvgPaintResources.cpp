@@ -57,7 +57,7 @@ FfiSvgPaintResourceResolution push_svg_filter_reference(Layout::BegunRead const&
         primitive.color_matrix_values = native_filter->matrix.data();
         primitive.color_matrix_value_count = native_filter->matrix.size();
         Layout::RustFFI::layout_arena_paint_push_svg_filter_primitive(sink, &primitive);
-        return true;
+        return FfiSvgPaintResourceResolution::Resolved;
     }
 
     auto filter_element = resolve_svg_filter_reference({ .pointer = url_value }, layout_node);

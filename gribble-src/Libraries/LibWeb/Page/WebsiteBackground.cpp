@@ -70,8 +70,7 @@ static JS::Value load_emoji_image(JS::Realm& realm, DOM::Document& document, GC:
                 return;
             }
             auto bitmap = HTML::ImageBitmap::create(move(frame));
-            auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, bitmap);
-            WebIDL::resolve_promise(*root, JS::Value { static_cast<JS::Object const*>(wrapper.ptr()) });
+            WebIDL::resolve_promise(realm, *root, bitmap);
         })
         .when_rejected([root = GC::make_root(promise), world](Error&) {
             if (!world || world->is_detached())

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/PromiseCapability.h>
 #include <LibWeb/Fetch/BodyInit.h>

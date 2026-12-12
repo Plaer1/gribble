@@ -1638,11 +1638,23 @@ void BookmarksBarContainer::set_hover_expanded(bool expanded)
 void BookmarksBarContainer::update_geometry()
 {
     auto const& settings = Application::settings();
-    auto show_bookmarks_bar = settings.appearance().show_bookmarks_bar;
+    auto const& appearance = settings.appearance();
+    auto show_bookmarks_bar = appearance.show_bookmarks_bar;
     auto on_hover = show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
+    auto is_trusted_new_tab = is_trusted_new_tab_page(m_tab);
+    auto is_allowed_page = !appearance.bookmarks_bar_only_on_new_tab || is_trusted_new_tab;
+    auto is_forced_new_tab_bar = appearance.bookmarks_bar_only_on_new_tab && is_trusted_new_tab;
+    if (!is_allowed_page && on_hover && m_hover_expanded) {
+        m_hover_expand_timer->stop();
+        m_hover_collapse_timer->stop();
+        m_hover_expand_animation->stop();
+        m_hover_expanded = false;
+        m_hover_expand_progress = 0;
+    }
 
-    auto visible = !m_suppressed && !window()->isFullScreen()
-        && (show_bookmarks_bar == WebView::ShowBookmarksBar::Always
+    auto visible = !m_suppressed && !window()->isFullScreen() && is_allowed_page
+        && (is_forced_new_tab_bar
+            || show_bookmarks_bar == WebView::ShowBookmarksBar::Always
             || (on_hover && m_hover_expanded)
             || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage && m_tab && m_tab->url() == settings.new_tab_page_url()));
 

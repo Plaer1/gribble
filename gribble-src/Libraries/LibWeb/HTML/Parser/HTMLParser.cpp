@@ -2179,11 +2179,16 @@ GC::Ref<HTMLParser> HTMLParser::create_for_decoded_string(DOM::Document& documen
 
 // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
 // NB: libweb_rust runs the algorithm, see Rust/src/dom/html_serialization.rs.
-Utf16String HTMLParser::serialize_html_fragment(DOM::Node const& node, SerializableShadowRoots serializable_shadow_roots, ReadonlySpan<GC::Ref<DOM::ShadowRoot>> shadow_roots, DOM::FragmentSerializationMode fragment_serialization_mode)
+Utf16String HTMLParser::serialize_html_fragment(DOM::Node const& node, SerializableShadowRoots serializable_shadow_roots, ReadonlySpan<GC::Ref<DOM::ShadowRoot>> shadow_roots, DOM::FragmentSerializationMode fragment_serialization_mode, OverrideSerializedAttributes const* override_attributes)
 {
     static_assert(sizeof(GC::Ref<DOM::ShadowRoot>) == sizeof(DOM::Node*));
+    auto collect = +[](void const* context, DOM::Node const* element, void* output, void (*append)(void*, size_t, size_t)) {
+        auto overrides = (*static_cast<OverrideSerializedAttributes const*>(context))(as<DOM::Element>(*element));
+        for (auto const& [name, value] : overrides)
+            append(output, name.to_raw_leaked(), value.has_value() ? value->to_raw_leaked() : 0);
+    };
     auto markup = DOM::RustFFI::rust_dom_html_fragment_serialization(&node, serializable_shadow_roots == SerializableShadowRoots::Yes,
-        const_cast<DOM::Node const**>(reinterpret_cast<DOM::Node const* const*>(shadow_roots.data())), shadow_roots.size(), fragment_serialization_mode == DOM::FragmentSerializationMode::Outer);
+        const_cast<DOM::Node const**>(reinterpret_cast<DOM::Node const* const*>(shadow_roots.data())), shadow_roots.size(), fragment_serialization_mode == DOM::FragmentSerializationMode::Outer, override_attributes, collect);
     return Utf16String::adopt_raw(markup);
 }
 

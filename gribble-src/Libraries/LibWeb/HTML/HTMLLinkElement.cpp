@@ -1660,7 +1660,7 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
             if (auto body = response->unsafe_response()->body()) {
                 auto discard_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
                 auto discard_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-                (void)body->incrementally_read(realm, discard_chunk, discard_end_of_body, process_body_error, global);
+                (void)body->incrementally_read(realm, discard_chunk, discard_end_of_body, process_body_error, GC::Ref { document->relevant_settings_object() });
             }
             return;
         }

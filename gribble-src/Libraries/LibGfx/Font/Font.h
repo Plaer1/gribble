@@ -113,7 +113,6 @@ public:
     FontSynthesis synthesis() const { return m_synthesis; }
 
     bool is_emoji_font() const;
-    bool append_glyph_svg_path(u32 glyph_id, float scale, StringBuilder&) const;
 
     // The constants of the OpenType MATH table and the underline thickness of the post table, read on first use.
 

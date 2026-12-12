@@ -200,6 +200,7 @@ public:
     StyleEngineFFI::PublishedPositionTryRules* m_published_position_try_rules { nullptr };
 
     RefPtr<StyleSheetState> m_user_style_sheet;
+    RefPtr<StyleSheetState> m_native_appearance_user_style_sheet;
     bool m_user_style_sheet_needs_update { true };
 
     bool m_needs_counter_style_cache_update : 1 { true };
