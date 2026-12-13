@@ -217,8 +217,8 @@ struct ExtensionTabsAction {
         // Opens a port with the name in the string, as JSON, to the content scripts of the extension in the tab, or in
         // its frame with the ID, and resolves with the ID of the port.
         Connect,
-        // Put the script or the style sheet in the string into the frames of the tab, or take the style sheet out of
-        // them, and resolve: with the result of the script in each frame for ExecuteScript.
+        // Put the scripts or the style sheets into the frames of the tab, or take the style sheets out of them, and
+        // resolve: with the result of the scripts in each frame for ExecuteScript.
         ExecuteScript,
         InsertCSS,
         RemoveCSS,
@@ -232,13 +232,18 @@ struct ExtensionTabsAction {
     bool bypass_cache { false };
     Optional<u64> frame_id;
     Vector<u64> tab_ids;
-    // For ExecuteScript, InsertCSS and RemoveCSS: whether they go into every frame of the tab, and into about:blank
-    // and about:srcdoc frames, when they go in, and whether their style sheet is of the user origin. Their URL is that
-    // of their file, if they have one.
+    // For ExecuteScript, InsertCSS and RemoveCSS: the scripts or the style sheets, with the extension's URL for code,
+    // and the frames that they go into. With all_frames, they go into every frame of the tab that the extension has the host
+    // permission for, and frame_ids names the frame that they need it for, if any. With match_about_blank, they go into
+    // about:blank and about:srcdoc frames, as the document that those inherit their origin from. The injections of the
+    // scripting API name the frame of each result and take a throw as a result.
+    Vector<Web::WebExtensions::ContentScriptFile> files;
+    Vector<u64> frame_ids;
     bool all_frames { false };
     bool match_about_blank { false };
     Web::WebExtensions::ContentInjectionTime run_at { Web::WebExtensions::ContentInjectionTime::DocumentIdle };
     bool is_user_style_sheet { false };
+    bool is_of_scripting_api { false };
 };
 
 // A WebExtension, loaded from an unpacked directory. The Hub owns it, and only the Hub decides what it may do.
@@ -333,8 +338,11 @@ public:
     // The match patterns of the URLs whose requests a webRequest listener of a page of the extension may see, or of
     // more URLs.
     Vector<String> web_request_url_patterns() const;
-    // Forgets the webRequest listeners of the documents of the extension that are not among the documents.
-    void retain_web_request_documents(ReadonlySpan<Web::HTML::CrossProcessId> documents);
+    // Forgets the webRequest listeners, and the content scripts that contentScripts.register() registered, of the
+    // documents of the extension that are not among the documents.
+    void retain_documents(ReadonlySpan<Web::HTML::CrossProcessId> documents);
+    // Whether the extension keeps state of its documents that retain_documents() may forget.
+    bool keeps_state_of_documents() const;
     // Calls the callback for each of the documents whose webRequest listeners the event of the request goes to, with
     // whether they block the request and the JSON of the event's arguments. The documents are those of the extension
     // that are active, and it forgets the listeners of any other.
@@ -371,7 +379,7 @@ public:
     u64 load_serial() const { return m_load_serial; }
     // The serial of the last extension that loaded.
     static u64 last_load_serial();
-    // Whether any content script of the extension goes into the document with the URL.
+    // Whether any content script of the manifest of the extension goes into the document with the URL.
     bool content_scripts_run_in_document(URL::URL const&, Optional<URL::URL> const& principal_url, bool is_top_level) const;
     // Whether the extension may put scripts and style sheets into the document with the URL, with the principal URL as
     // for content_scripts_of_document() if the injection matches about:blank.

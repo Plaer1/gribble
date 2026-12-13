@@ -21,10 +21,12 @@ use super::installed::InstallPrompt;
 use super::manifest::{ContentScriptWorld, RunAt};
 use super::permission_text;
 use super::popup;
+use super::registered_content_scripts::{ExtensionFileSource, RegisteredContentScripts};
 use super::registry::{
-    self, Extension, ExtensionRegistry, InstallError, InstalledChange, ProfileOwnership, ResourceAccess,
-    ResourceSource, UndeclaredId, new_undeclared_id,
+    self, ContentScriptFile, Extension, ExtensionRegistry, InstallError, InstalledChange, ProfileOwnership,
+    ResourceAccess, ResourceSource, UndeclaredId, new_undeclared_id,
 };
+use super::resource_path::{self, ResourcePathError};
 use super::storage::{self, ExtensionStorage};
 use super::tabs::{self, TabAccess};
 use super::toolbar;
@@ -55,6 +57,8 @@ pub struct FfiExtension {
     /// What the extension may see of tabs and open in them.
     tabs: TabAccess,
     content_scripts: ContentScripts,
+    /// The content scripts that the extension registered, if it may use the scripting API.
+    registered_content_scripts: Option<RegisteredContentScripts>,
     /// What the extension's toolbar button shows, if it has one.
     action: Option<ActionState>,
 }
@@ -234,7 +238,22 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
     let alarms = api::has_permission(&extension, "alarms").then(ExtensionAlarms::default);
     let web_navigation = api::has_permission(&extension, "webNavigation").then(WebNavigationListeners::default);
     let tabs = TabAccess::new(&extension.manifest, extension.flavor, &extension.uuid);
-    let content_scripts = ContentScripts::new(&extension.content_scripts);
+    let content_scripts = ContentScripts::new(extension.content_scripts.iter().map(|script| &script.entry));
+    // NB: The scripting API keeps the content scripts that persist across sessions. Those of contentScripts, of
+    //     Manifest V2, go away with their pages.
+    let has_scripting_permission = api::has_permission(&extension, "scripting");
+    let registered_content_scripts =
+        (has_scripting_permission || extension.manifest.manifest_version == 2).then(|| {
+            RegisteredContentScripts::load(
+                registry
+                    .storage_directory(&extension.uuid)
+                    .filter(|_| has_scripting_permission),
+                &FilesOfExtension {
+                    extension: &extension,
+                    tabs: &tabs,
+                },
+            )
+        });
     let action = ActionState::new(&extension);
     Box::into_raw(Box::new(FfiExtension {
         extension,
@@ -248,8 +267,34 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
         web_navigation,
         tabs,
         content_scripts,
+        registered_content_scripts,
         action,
     }))
+}
+
+/// The files of the extension, as the content scripts that it registers name them.
+struct FilesOfExtension<'a> {
+    extension: &'a Extension,
+    tabs: &'a TabAccess,
+}
+
+impl ExtensionFileSource for FilesOfExtension<'_> {
+    fn url_path_of(&self, text: &str) -> Option<String> {
+        match self.tabs.file_of_extension(text)? {
+            tabs::InjectionSource::File { path, .. } => Some(path),
+            tabs::InjectionSource::Code(_) => None,
+        }
+    }
+
+    fn read(&self, url_path: &str, max_length: u64) -> Result<String, ResourcePathError> {
+        let located = self.extension.locate_resource(url_path, ResourceAccess::All)?;
+        let contents = match located.source {
+            ResourceSource::File(reader) => reader.read_at_most(max_length.min(resource_path::MAX_RESOURCE_LENGTH))?,
+            ResourceSource::Contents(contents) if contents.len() as u64 <= max_length => contents,
+            ResourceSource::Contents(_) => return Err(ResourcePathError::TooLarge),
+        };
+        Ok(String::from_utf8_lossy(&contents).into_owned())
+    }
 }
 
 /// What became of an installed extension that the user installed, enabled or removed, see InstalledChange.
@@ -1013,6 +1058,10 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
                 arguments_json.to_string_lossy(),
             )
         };
+        let files = FilesOfExtension {
+            extension: &extension.extension,
+            tabs: &extension.tabs,
+        };
         let context = api::Context {
             extension_id: &extension.extension.id,
             document: (document_namespace_id, document_local_id),
@@ -1021,6 +1070,11 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
             web_requests: extension.web_requests.as_mut(),
             alarms: extension.alarms.as_mut(),
             web_navigation: extension.web_navigation.as_mut(),
+            registered_content_scripts: extension
+                .registered_content_scripts
+                .as_mut()
+                .map(|scripts| (scripts, &files as &dyn ExtensionFileSource)),
+            manifest_version: extension.extension.manifest.manifest_version,
             permissions: &extension.extension.manifest.permissions,
             optional_permissions: &extension.extension.manifest.optional_permissions,
         };
@@ -1260,21 +1314,19 @@ pub unsafe extern "C" fn web_extensions_extension_has_web_request_listeners(
     })
 }
 
-/// Forgets the webRequest listeners of each document of the extension that is not one of the documents, as pairs of the
-/// parts of their IDs, which are those of the extension that are active.
+/// Forgets the webRequest listeners and the content scripts that contentScripts.register() registered of each document of
+/// the extension that is not one of the documents, as pairs of the parts of their IDs, which are those of the extension
+/// that are active.
 ///
 /// # Safety
 /// `extension` must be live, and `documents` must point to `document_count` pairs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_extensions_extension_retain_web_request_documents(
+pub unsafe extern "C" fn web_extensions_extension_retain_documents(
     extension: &mut FfiExtension,
     documents: *const u64,
     document_count: usize,
 ) {
     abort_on_panic(|| {
-        let Some(web_requests) = extension.web_requests.as_mut() else {
-            return;
-        };
         // SAFETY: The caller lends the pairs.
         let documents = unsafe { ak::slice_from_raw_parts(documents, document_count.saturating_mul(2)) };
         let documents: Vec<DocumentKey> = documents
@@ -1283,8 +1335,32 @@ pub unsafe extern "C" fn web_extensions_extension_retain_web_request_documents(
             .iter()
             .map(|&[namespace_id, local_id]| (namespace_id, local_id))
             .collect();
-        web_requests.retain_documents(&documents);
+        if let Some(web_requests) = extension.web_requests.as_mut() {
+            web_requests.retain_documents(&documents);
+        }
+        if let Some(registered_content_scripts) = extension.registered_content_scripts.as_mut() {
+            registered_content_scripts.retain_owners(&documents);
+        }
     });
+}
+
+/// Whether the extension keeps state of its documents that goes away with them, see
+/// web_extensions_extension_retain_documents().
+///
+/// # Safety
+/// `extension` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_keeps_state_of_documents(extension: &FfiExtension) -> bool {
+    abort_on_panic(|| {
+        extension
+            .web_requests
+            .as_ref()
+            .is_some_and(WebRequestListeners::has_any_listeners)
+            || extension
+                .registered_content_scripts
+                .as_ref()
+                .is_some_and(RegisteredContentScripts::has_scripts_of_pages)
+    })
 }
 
 /// Calls `on_pattern` with each match pattern of the URLs whose requests a webRequest listener of the extension may see,
@@ -1548,17 +1624,31 @@ pub struct FfiTabsAction {
     /// The tabs that Remove closes.
     pub tab_ids: *const u64,
     pub tab_id_count: usize,
-    /// The JSON of a Result, the message of an Error, the JSON of the message that SendMessage sends, or the text of
-    /// the script or the style sheet of ExecuteScript, InsertCss and RemoveCss.
+    /// The JSON of a Result, the message of an Error, or the JSON of the message that SendMessage sends.
     pub string: FfiBytes,
-    /// Whether ExecuteScript, InsertCss and RemoveCss go into every frame of the tab, and into about:blank and
-    /// about:srcdoc frames, when they go in, and whether their style sheet is of the user origin. Their URL is that of
-    /// their file, or empty for code.
+    /// The scripts or the style sheets of ExecuteScript, InsertCss and RemoveCss, and the frames that they go into,
+    /// see tabs::Injection.
+    pub files: *const FfiInjectionFile,
+    pub file_count: usize,
+    pub frame_ids: *const u64,
+    pub frame_id_count: usize,
     pub all_frames: bool,
     pub match_about_blank: bool,
     pub run_at: ContentScriptInjection,
+    pub is_in_main_world: bool,
     pub is_user_style_sheet: bool,
+    pub is_of_scripting_api: bool,
 }
+
+/// A script or a style sheet of an injection: the URL of its file, or empty for code, and its text.
+#[repr(C)]
+pub struct FfiInjectionFile {
+    pub url: FfiBytes,
+    pub source: FfiBytes,
+}
+
+/// The most bytes of the files that one injection reads.
+const MAX_INJECTION_LENGTH: u64 = resource_path::MAX_RESOURCE_LENGTH;
 
 /// Runs a request of the tabs API of a page of the extension, see tabs::TabAccess::handle(), given the tabs and the ID
 /// of the page's tab, or 0, and calls `on_action` with what to do.
@@ -1597,16 +1687,45 @@ pub unsafe extern "C" fn web_extensions_extension_handle_tabs_request(
         let mut answer = extension
             .tabs
             .handle_request(&function, &arguments_json, &tabs, sender_tab);
-        // NB: The file of an injection is read here, as the Hub does it.
-        let mut file_contents = None;
-        if let Ok(tabs::Action::Inject { injection, .. }) = &answer
-            && let tabs::InjectionSource::File { url, path } = &injection.source
-        {
-            match extension.extension.read_resource(path, ResourceAccess::All) {
-                Ok(resource) => file_contents = Some(String::from_utf8_lossy(&resource.contents).into_owned()),
-                Err(_) => answer = Err(format!("The file {url} could not be read")),
+        // NB: The files of an injection are read here, as the Hub does it.
+        let mut file_contents = Vec::new();
+        if let Ok(tabs::Action::Inject { injection, .. }) = &answer {
+            let mut length = 0u64;
+            for source in &injection.sources {
+                let tabs::InjectionSource::File { url, path } = source else {
+                    file_contents.push(String::new());
+                    continue;
+                };
+                let Ok(resource) = extension.extension.read_resource(path, ResourceAccess::All) else {
+                    answer = Err(format!("The file {url} could not be read"));
+                    break;
+                };
+                length = length.saturating_add(resource.contents.len() as u64);
+                if length > MAX_INJECTION_LENGTH {
+                    answer = Err("The files are too long".to_owned());
+                    break;
+                }
+                file_contents.push(String::from_utf8_lossy(&resource.contents).into_owned());
             }
         }
+        let files: Vec<FfiInjectionFile> = match &answer {
+            Ok(tabs::Action::Inject { injection, .. }) => injection
+                .sources
+                .iter()
+                .zip(&file_contents)
+                .map(|(source, contents)| match source {
+                    tabs::InjectionSource::Code(code) => FfiInjectionFile {
+                        url: FfiBytes::from_slice(&[]),
+                        source: FfiBytes::from_slice(code.as_bytes()),
+                    },
+                    tabs::InjectionSource::File { url, .. } => FfiInjectionFile {
+                        url: FfiBytes::from_slice(url.as_bytes()),
+                        source: FfiBytes::from_slice(contents.as_bytes()),
+                    },
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut action = FfiTabsAction {
             kind: FfiTabsActionKind::Result,
             tab_id: 0,
@@ -1617,10 +1736,16 @@ pub unsafe extern "C" fn web_extensions_extension_handle_tabs_request(
             tab_ids: std::ptr::null(),
             tab_id_count: 0,
             string: FfiBytes::from_slice(&[]),
+            files: std::ptr::null(),
+            file_count: 0,
+            frame_ids: std::ptr::null(),
+            frame_id_count: 0,
             all_frames: false,
             match_about_blank: false,
             run_at: ContentScriptInjection::DocumentIdle,
+            is_in_main_world: false,
             is_user_style_sheet: false,
+            is_of_scripting_api: false,
         };
         let active_of = |active: Option<bool>| active.map_or(-1, i8::from);
         match &answer {
@@ -1677,14 +1802,10 @@ pub unsafe extern "C" fn web_extensions_extension_handle_tabs_request(
                     tabs::InjectionKind::RemoveStyleSheet => FfiTabsActionKind::RemoveCss,
                 };
                 action.tab_id = *tab_id;
-                action.frame_id = injection.frame_id.map_or(-1, |id| id as i64);
-                match &injection.source {
-                    tabs::InjectionSource::Code(code) => action.string = FfiBytes::from_slice(code.as_bytes()),
-                    tabs::InjectionSource::File { url, .. } => {
-                        action.url = FfiBytes::from_slice(url.as_bytes());
-                        action.string = FfiBytes::from_slice(file_contents.as_deref().unwrap_or_default().as_bytes());
-                    }
-                }
+                action.files = files.as_ptr();
+                action.file_count = files.len();
+                action.frame_ids = injection.frame_ids.as_ptr();
+                action.frame_id_count = injection.frame_ids.len();
                 action.all_frames = injection.all_frames;
                 action.match_about_blank = injection.match_about_blank;
                 action.run_at = match injection.run_at {
@@ -1692,7 +1813,9 @@ pub unsafe extern "C" fn web_extensions_extension_handle_tabs_request(
                     RunAt::DocumentEnd => ContentScriptInjection::DocumentEnd,
                     RunAt::DocumentIdle => ContentScriptInjection::DocumentIdle,
                 };
+                action.is_in_main_world = injection.world == ContentScriptWorld::Main;
                 action.is_user_style_sheet = injection.is_user_style_sheet;
+                action.is_of_scripting_api = injection.is_of_scripting_api;
             }
         }
         // SAFETY: The caller passes a callback for `ctx`.
@@ -1780,24 +1903,35 @@ pub unsafe extern "C" fn web_extensions_extension_content_scripts_of_document(
         // SAFETY: The caller lends the bytes.
         let (url, principal_url) = unsafe { (url.to_string_lossy(), principal_url.to_string_lossy()) };
         let principal_url = (!principal_url.is_empty()).then_some(principal_url.as_str());
-        extension.content_scripts.for_each_file_of_document(
-            &extension.extension.content_scripts,
-            &url,
-            principal_url,
-            is_top_level,
-            |injection, world, file| {
+        let mut report_file =
+            |injection: ContentScriptInjection, world: ContentScriptWorld, file: &ContentScriptFile| {
                 let (path, contents) = (
                     FfiBytes::from_slice(file.path.as_bytes()),
                     FfiBytes::from_slice(file.contents.as_bytes()),
                 );
                 // SAFETY: The caller passes a callback for `ctx`.
                 unsafe { on_file(ctx, injection, world == ContentScriptWorld::Main, path, contents) };
-            },
+            };
+        extension.content_scripts.for_each_file_of_document(
+            &extension.extension.content_scripts,
+            &url,
+            principal_url,
+            is_top_level,
+            &mut report_file,
         );
+        if let Some(registered) = &extension.registered_content_scripts {
+            registered.for_each_file_of_document(
+                &url,
+                principal_url,
+                is_top_level,
+                |match_about_blank| extension.tabs.may_inject_into(&url, principal_url, match_about_blank),
+                &mut report_file,
+            );
+        }
     });
 }
 
-/// Whether any content script of the extension goes into the document with the URL, see
+/// Whether any content script of the manifest of the extension goes into the document with the URL, see
 /// content_scripts::ContentScripts::run_in_document(). An empty `principal_url` is none.
 ///
 /// # Safety
