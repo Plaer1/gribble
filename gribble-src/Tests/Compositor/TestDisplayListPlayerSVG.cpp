@@ -486,7 +486,8 @@ TEST_CASE(non_srgb_gradient_samples_intermediate_stops)
             .polar_color_space = Gfx::PolarColorSpace::Oklch,
             .hue_interpolation_method = Gfx::HueInterpolationMethod::Longer,
         },
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal,
+        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Multiply,
+        .isolated_backdrop_color = Gfx::Color(128, 128, 128),
     };
 
     auto painter = player.begin_painting(fonts, nullptr, nullptr, {});
@@ -502,6 +503,8 @@ TEST_CASE(non_srgb_gradient_samples_intermediate_stops)
     StringView svg { bytes.bytes() };
 
     EXPECT_EQ(count_occurrences(svg, "<linearGradient "sv), 1u);
+    EXPECT(svg.contains("style=\"isolation:isolate\""sv));
+    EXPECT(svg.contains("style=\"mix-blend-mode:multiply\""sv));
     // Polar longer-hue interpolation samples 16 intervals -> 17 <stop> elements.
     EXPECT_EQ(count_occurrences(svg, "<stop "sv), 17u);
 }

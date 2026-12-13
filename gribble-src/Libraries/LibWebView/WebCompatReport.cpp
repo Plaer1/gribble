@@ -193,7 +193,7 @@ Optional<String> WebCompatReport::send(String const& description, Optional<ByteB
     contents.add_text("viewport_size"sv, "text"sv, viewport_size);
     contents.add("device_pixel_ratio"sv, "number"sv, m_page.device_pixel_ratio);
     contents.add("zoom_level"sv, "number"sv, m_page.zoom_level);
-    contents.add_build_information(platform, architecture, LADYBIRD_COMMIT, build_configuration);
+    contents.add_build_information(BROWSER_NAME ""sv, platform, architecture, LADYBIRD_COMMIT, build_configuration);
     for (auto const& detail : m_system)
         contents.add_text(detail.field.key, "text"sv, detail.value);
     if (include_platform_features == IncludePlatformFeatures::Yes && m_platform_features.has_value())

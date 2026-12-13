@@ -191,6 +191,10 @@ StyleSheetState* StyleScope::following_sheet(StyleSheetState& sheet)
                 following = &adopted_sheet;
         });
     }
+
+    // Injected author sheets cascade after every sheet of the document, adopted or not.
+    if (!following)
+        following = first_injected_author_style_sheet();
     return following;
 }
 
@@ -239,6 +243,8 @@ void StyleScope::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_user_style_sheet);
     visitor.visit(m_native_appearance_user_style_sheet);
     visitor.visit(m_style_sheets);
+    for (auto& injected_sheet : m_injected_style_sheets)
+        visitor.visit(injected_sheet.sheet);
     for (auto& customization_sheet : m_customization_user_style_sheets)
         visitor.visit(customization_sheet.sheet);
 }
@@ -254,8 +260,32 @@ StyleScope::~StyleScope()
     StyleEngineFFI::style_engine_published_position_try_rules_release(m_published_position_try_rules);
 }
 
+// The rule cache of every scope that defines no rule.
+static StyleRuleCache const& empty_rule_cache()
+{
+    static auto& cache = *new StyleRuleCache;
+    return cache;
+}
+
+bool StyleScope::has_active_author_sheets() const
+{
+    bool has_active_author_sheets = false;
+    for_each_active_css_style_sheet([&](auto&) { has_active_author_sheets = true; });
+    return has_active_author_sheets;
+}
+
 void StyleScope::build_rule_cache()
 {
+    // OPTIMIZATION: A shadow root's scope holds only its own sheets, so one with no active sheet defines no rule, and
+    //               has nothing to publish where it never published anything. That spares a rule cache for every shadow
+    //               root without sheets, such as the user-agent shadow tree of each form control. rule_cache() answers
+    //               with an empty one, shared by all of them, until a sheet change invalidates this scope's.
+    if (!m_rule_cache.has_value() && !m_node->is_document() && !m_has_published_named_layer_order && !m_has_published_animation_keyframes
+        && !m_published_position_try_rules && !has_active_author_sheets()) {
+        m_has_published_rule_cache = true;
+        return;
+    }
+
     if (!m_rule_cache.has_value()) {
         m_rule_cache.emplace();
         add_rules_to_rule_cache(CascadeOrigin::Author);
@@ -307,6 +337,93 @@ void StyleScope::invalidate_user_style_sheet()
     invalidate_counter_style_cache();
 }
 
+u64 StyleScope::add_injected_style_sheet(Utf16String text, CascadeOrigin origin)
+{
+    VERIFY(m_node->is_document());
+    VERIFY(origin == CascadeOrigin::Author || origin == CascadeOrigin::User);
+    static u64 s_next_handle = 1;
+
+    auto sheet = parse_css_stylesheet(Parser::ParsingParams { document() }, text.utf16_view());
+    sheet->set_injected();
+    auto handle = s_next_handle++;
+    m_injected_style_sheets.append({ .handle = handle, .origin = origin, .text = move(text), .sheet = sheet });
+
+    if (origin == CascadeOrigin::User) {
+        injected_user_style_sheets_did_change();
+        return handle;
+    }
+
+    // NB: These are the steps of adding a sheet to the list of document CSS style sheets, without the list. As the last
+    //     injected author sheet, the sheet follows every other author sheet of the document.
+    sheet->add_owning_document_or_shadow_root(node());
+    document().fonts()->synchronize_css_connected_font_order();
+    record_stylesheet_attached(*sheet, node(), nullptr);
+    sheet->evaluate_media_queries(document());
+    record_stylesheet_conditions(*sheet, node(), !sheet->disabled() && sheet->native_media_list().matches());
+    invalidate_rule_cache_after_style_sheet_change(node(), *sheet);
+    return handle;
+}
+
+bool StyleScope::remove_injected_style_sheet(u64 handle)
+{
+    auto index = m_injected_style_sheets.find_first_index_if([&](auto const& injected_sheet) { return injected_sheet.handle == handle; });
+    if (!index.has_value())
+        return false;
+
+    auto injected_sheet = m_injected_style_sheets.take(*index);
+    if (injected_sheet.origin == CascadeOrigin::User) {
+        injected_user_style_sheets_did_change();
+        return true;
+    }
+
+    auto& sheet = *injected_sheet.sheet;
+    sheet.remove_owning_document_or_shadow_root(node());
+    document().fonts()->synchronize_css_connected_font_order();
+    record_stylesheet_detached(sheet, node());
+    invalidate_rule_cache_after_style_sheet_change(node(), sheet);
+    return true;
+}
+
+bool StyleScope::remove_injected_style_sheets(Utf16View text, CascadeOrigin origin)
+{
+    Vector<u64> handles;
+    for (auto const& injected_sheet : m_injected_style_sheets) {
+        if (injected_sheet.origin == origin && injected_sheet.text == text)
+            handles.append(injected_sheet.handle);
+    }
+    for (auto handle : handles)
+        remove_injected_style_sheet(handle);
+    return !handles.is_empty();
+}
+
+void StyleScope::injected_user_style_sheets_did_change()
+{
+    // NB: As with a new user style sheet, the style engine takes the change in when the document's user-agent and user
+    //     sheets are recorded, which happens now if the document has a style computer yet.
+    ++m_injected_user_style_sheets_version;
+    invalidate_style_cache();
+    invalidate_counter_style_cache();
+    if (document().style_computer_if_created())
+        record_non_author_stylesheets(document());
+}
+
+void StyleScope::for_each_injected_style_sheet(CascadeOrigin origin, Function<void(StyleSheetState&)> const& callback) const
+{
+    for (auto const& injected_sheet : m_injected_style_sheets) {
+        if (injected_sheet.origin == origin)
+            callback(*injected_sheet.sheet);
+    }
+}
+
+StyleSheetState* StyleScope::first_injected_author_style_sheet() const
+{
+    for (auto const& injected_sheet : m_injected_style_sheets) {
+        if (injected_sheet.origin == CascadeOrigin::Author)
+            return injected_sheet.sheet.ptr();
+    }
+    return nullptr;
+}
+
 // Parsing a rule list is inert. Creating a StyleSheetState can start import fetches,
 // so a batch must pass preflight in full before any member becomes a live sheet.
 struct PreparedUserOriginSheet {
@@ -347,16 +464,6 @@ static size_t user_style_source_bytes(Utf16View source, size_t limit)
             break;
     }
     return bytes;
-}
-
-static void user_origin_sheets_changed(StyleScope& scope)
-{
-    scope.invalidate_style_cache();
-    scope.invalidate_counter_style_cache();
-    if (auto* style_computer = scope.document().style_computer_if_created()) {
-        style_computer->non_author_style_sheets_key() = {};
-        record_non_author_stylesheets(scope.document());
-    }
 }
 
 ErrorOr<void> StyleScope::replace_customization_user_style_sheets(ReadonlySpan<CustomizationUserStyleSheetInput> inputs)
@@ -408,7 +515,7 @@ ErrorOr<void> StyleScope::replace_customization_user_style_sheets(ReadonlySpan<C
     });
 
     m_customization_user_style_sheets = move(replacement);
-    user_origin_sheets_changed(*this);
+    injected_user_style_sheets_did_change();
     return {};
 }
 
@@ -428,7 +535,7 @@ bool StyleScope::remove_customization_user_style_sheet(StringView installation_i
         return false;
 
     m_customization_user_style_sheets.remove(*index);
-    user_origin_sheets_changed(*this);
+    injected_user_style_sheets_did_change();
     return true;
 }
 
@@ -447,7 +554,7 @@ ErrorOr<void> StyleScope::set_native_appearance_user_style_sheet(Utf16View css_t
         m_native_appearance_user_style_sheet = move(prepared).create_sheet();
     }
 
-    user_origin_sheets_changed(*this);
+    injected_user_style_sheets_did_change();
     return {};
 }
 
@@ -491,7 +598,8 @@ void StyleScope::build_user_style_sheet_if_needed()
 
 void StyleScope::build_rule_cache_if_needed() const
 {
-    if (m_rule_cache.has_value() && m_has_published_rule_cache)
+    // NB: Only build_rule_cache() sets this, and whatever makes what it built stale clears it.
+    if (m_has_published_rule_cache)
         return;
     const_cast<StyleScope&>(*this).build_rule_cache();
 }
@@ -499,7 +607,7 @@ void StyleScope::build_rule_cache_if_needed() const
 StyleRuleCache const& StyleScope::rule_cache() const
 {
     build_rule_cache_if_needed();
-    return *m_rule_cache;
+    return m_rule_cache.has_value() ? *m_rule_cache : empty_rule_cache();
 }
 
 static StyleSheetState& default_stylesheet()
@@ -606,6 +714,7 @@ void StyleScope::for_each_stylesheet(CascadeOrigin cascade_origin, Function<void
         style_scope.build_user_style_sheet_if_needed();
         if (style_scope.m_user_style_sheet)
             callback(*style_scope.m_user_style_sheet);
+        for_each_injected_style_sheet(CascadeOrigin::User, callback);
         for (auto& customization_sheet : style_scope.m_customization_user_style_sheets)
             callback(*customization_sheet.sheet);
         if (style_scope.m_native_appearance_user_style_sheet)
@@ -774,7 +883,10 @@ void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
     // Publish this scope's layer order before comparing definitions from different layers.
     build_rule_cache_if_needed();
 
-    auto* rules = Parser::ValueParserFFI::rust_counter_style_rules_create();
+    bool const is_document = m_node->is_document();
+    // OPTIMIZATION: A shadow root's scope holds only its own sheets, so one without an active sheet has no rule to
+    //               collect.
+    auto* rules = (is_document || has_active_author_sheets()) ? Parser::ValueParserFFI::rust_counter_style_rules_create() : nullptr;
     ScopeGuard release_rules = [&] { Parser::ValueParserFFI::rust_counter_style_rules_release(rules); };
     auto& style_engine = document().style_computer().style_engine();
     auto const tree_scope = style_engine_tree_scope();
@@ -785,16 +897,16 @@ void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
         Parser::ValueParserFFI::rust_counter_style_rules_add_rules_from_sheet(rules, rule_sheet.native_sheet().handle(), cascade_origin_precedence(cascade_origin));
     };
 
-    bool const is_document = m_node->is_document();
     if (is_document)
         for_each_stylesheet(CSS::CascadeOrigin::User, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::User, sheet); });
-    for_each_stylesheet(CSS::CascadeOrigin::Author, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::Author, sheet); });
+    if (rules)
+        for_each_stylesheet(CSS::CascadeOrigin::Author, [&](auto& sheet) { collect_counter_style_rules(CSS::CascadeOrigin::Author, sheet); });
 
     // OPTIMIZATION: The predefined counter styles are the same for every document (they all come from Default.css),
     //               and so is what a document that defines no counter style of its own registers. Every new iframe
     //               and SVG image registers them in its first style update, so they are made once.
     static Parser::ValueParserFFI::RegisteredCounterStyles const* user_agent_counter_styles = nullptr;
-    m_sheets_define_counter_styles = !Parser::ValueParserFFI::rust_counter_style_rules_is_empty(rules);
+    m_sheets_define_counter_styles = rules && !Parser::ValueParserFFI::rust_counter_style_rules_is_empty(rules);
     bool const registers_only_user_agent_counter_styles = is_document && !m_sheets_define_counter_styles;
     // OPTIMIZATION: A shadow root's scope registers only the counter styles its own sheets define, and leaves every other
     //               name to the outer scopes, so one whose sheets define none registers nothing. That spares asking the

@@ -14,21 +14,12 @@
 #include <LibGC/Heap.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/ExecutionContext.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
-#include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoading.h>
-#include <LibWeb/XML/XMLDocumentBuilder.h>
+#include <LibWeb/XML/XMLParser.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/HTMLDocument.h>
@@ -42,11 +33,11 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
 namespace Web::Customization {
@@ -75,19 +66,15 @@ static u64 next_gm_request_id()
 // one native primitive that forwards requests to the browser; the primitive is removed from the
 // global object before userscript code can observe it. Every API family is only defined when the
 // approved @grant list names it, and the browser independently re-checks each forwarded operation.
-static constexpr auto gm_prelude_source = R"~~~((function () {
+static constexpr auto gm_prelude_source = R"~~~((function (native, dataJson, snapshotJson) {
 "use strict";
 const g = globalThis;
-const native = g.__ladybirdGMNative;
-const data = JSON.parse(g.__ladybirdGMData);
-delete g.__ladybirdGMNative;
-delete g.__ladybirdGMData;
+const data = JSON.parse(dataJson);
 const grants = new Set(data.grants || []);
 const has = (...names) => names.some(name => grants.has(name));
 const unsafeWindowObject = has("unsafeWindow") ? native("unsafeWindow", "") : undefined;
 const installationRevision = Number(data.revision || 0);
-const values = new Map(Object.entries(g.__ladybirdGMValues || {}));
-delete g.__ladybirdGMValues;
+const values = new Map(Object.entries(JSON.parse(snapshotJson)));
 const committedValues = new Map(values);
 const valueChangeOriginId = String(data.valueChangeOriginId || "");
 const installationIncarnation = String(data.installationIncarnation || "");
@@ -1377,16 +1364,28 @@ if (has("GM_download", "GM.download")) {
     };
 }
 define("GM", Object.freeze(GM));
-})();
+})
 )~~~"sv;
 
-ScriptWorld::ScriptWorld(GC::Ref<DOM::Document> document, GC::Ref<HTML::Window> window, GC::Ref<JS::Realm> principal_realm, GC::Ref<Bindings::WrapperWorld> wrapper_world, NonnullOwnPtr<JS::ExecutionContext> execution_context)
+extern "C" {
+GC::Cell* web_bindings_realm_of_wrapper_world_for_window(Bindings::Wrappable*, Bindings::WrapperWorld*);
+bool web_userscript_run_surface(HTML::ClassicScript&, ScriptWorld&, FlatPtr data, FlatPtr snapshot);
+void web_userscript_call_dispatcher(WebIDL::CallbackType&, FlatPtr payload);
+bool web_userscript_is_active(ScriptWorld& world);
+bool web_userscript_is_revoked(ScriptWorld& world);
+HTML::WindowProxy* web_userscript_unsafe_window(ScriptWorld& world);
+bool web_userscript_track_node(ScriptWorld& world, DOM::Node& node);
+bool web_userscript_track_observer(ScriptWorld& world, DOM::MutationObserver& observer, bool remove);
+void web_userscript_set_dispatcher(ScriptWorld& world, WebIDL::CallbackType& handler);
+double web_userscript_send(ScriptWorld& world, FlatPtr operation, FlatPtr payload);
+Bindings::Wrappable* web_userscript_parse_document(ScriptWorld& world, FlatPtr body, FlatPtr mime, FlatPtr url);
+}
+
+ScriptWorld::ScriptWorld(GC::Ref<DOM::Document> document, GC::Ref<HTML::Window> window, GC::Ref<Bindings::WrapperWorld> wrapper_world, GC::Ref<GC::Cell> realm)
     : m_document(document)
     , m_window(window)
-    , m_principal_realm(principal_realm)
     , m_wrapper_world(wrapper_world)
-    , m_realm(*execution_context->realm())
-    , m_execution_context(move(execution_context))
+    , m_realm(realm)
 {
 }
 
@@ -1397,13 +1396,11 @@ void ScriptWorld::visit_edges(Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_document);
     visitor.visit(m_window);
-    visitor.visit(m_principal_realm);
     visitor.visit(m_wrapper_world);
     visitor.visit(m_realm);
     visitor.visit(m_gm_dispatcher);
     visitor.visit(m_gm_owned_nodes);
     visitor.visit(m_gm_owned_observers);
-    m_execution_context->visit_edges(visitor);
 }
 
 WebIDL::ExceptionOr<GC::Ref<ScriptWorld>> ScriptWorld::create(DOM::Document& document)
@@ -1415,37 +1412,37 @@ WebIDL::ExceptionOr<GC::Ref<ScriptWorld>> ScriptWorld::create(DOM::Document& doc
 
     auto wrapper_world = GC::Heap::the().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension);
     wrapper_world->enable_mutation_observer_tracking();
-    auto execution_context = Bindings::create_a_new_javascript_realm(HTML::CrossOriginIsolationMode::None, *window, browsing_context, wrapper_world);
-
-    auto& realm = *execution_context->realm();
-    realm.set_host_defined(realm.heap().allocate<Bindings::HostDefined>(*wrapper_world, window->principal_realm()));
-    Bindings::cache_global_object_wrapper(realm);
-
-    auto initialization = Bindings::initialize_window_web_interfaces(*window, realm);
-    if (initialization.is_exception()) {
+    auto* realm = web_bindings_realm_of_wrapper_world_for_window(window.ptr(), wrapper_world.ptr());
+    if (!realm) {
         wrapper_world->detach();
-        return initialization.exception();
+        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Cannot create an isolated script realm"_utf16 };
     }
-
-    return GC::Heap::the().allocate<ScriptWorld>(document, *window, window->principal_realm(), *wrapper_world, move(execution_context));
+    return GC::Heap::the().allocate<ScriptWorld>(document, *window, wrapper_world, *realm);
 }
 
-ErrorOr<JS::Completion> ScriptWorld::run(Utf16View source)
+bool ScriptWorld::is_active() const
 {
-    auto fail = [] { return Error::from_string_literal("Script world is detached or its document is no longer active"); };
-    if (m_gm_api_revoked || m_wrapper_world->is_detached() || !m_document->is_fully_active() || m_document->window().ptr() != m_window.ptr())
-        return fail();
-    if (&m_window->associated_document() != m_document.ptr())
-        return fail();
+    if (is_detached() || !m_document->is_fully_active() || m_document->window().ptr() != m_window.ptr() || &m_window->associated_document() != m_document.ptr())
+        return false;
     auto navigable = m_document->navigable();
-    if (!navigable || navigable->active_document().ptr() != m_document.ptr())
-        return fail();
+    return navigable && navigable->active_document().ptr() == m_document.ptr();
+}
 
-    auto filename = ByteString("userscript-world.js");
-    auto script_result = HTML::ClassicScript::create_in_isolated_world(move(filename), source, m_document->relevant_settings_object(), *m_realm, m_document->base_url());
-    if (script_result.is_error())
-        return Error::from_string_literal("Could not create a script in the isolated world");
-    return script_result.release_value()->run_and_rethrow_errors();
+ErrorOr<GC::Ref<HTML::ClassicScript>> ScriptWorld::create_script(Utf16View source)
+{
+    if (m_gm_api_revoked || !is_active())
+        return Error::from_string_literal("Script world is detached or its document is no longer active");
+    return HTML::ClassicScript::create("userscript-world.js", Utf16String::from_utf16(source), m_document->relevant_settings_object(), m_document->base_url(), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, m_realm);
+}
+
+ErrorOr<bool> ScriptWorld::run(Utf16View source)
+{
+    return TRY(create_script(source))->run();
+}
+
+ErrorOr<Optional<Utf16String>> ScriptWorld::run_for_string_result(Utf16View source)
+{
+    return TRY(create_script(source))->run_for_string_result();
 }
 
 ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, StringView gm_payload, ReadonlySpan<WireDocumentScriptStoredValue> stored_values)
@@ -1491,8 +1488,10 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
         }
     }
 
-    m_gm_installed = true;
+    HTML::TemporaryExecutionContext context { m_document->relevant_settings_object() };
+    auto script = TRY(create_script(Utf16String::from_utf8(gm_prelude_source)));
     m_gm_installation_id = TRY(String::from_utf8(installation_id));
+    m_gm_installed = true;
     m_gm_installation_incarnation = data->get_string("installationIncarnation"sv).value_or(String {});
     if (token.has_value() && !token->is_empty()) {
         m_gm_token = *token;
@@ -1500,168 +1499,140 @@ ErrorOr<Vector<String>> ScriptWorld::install_gm_api(StringView installation_id, 
         gm_worlds().set(m_gm_token, GC::Weak<ScriptWorld> { *this });
     }
 
-    auto& vm = m_realm->vm();
-    // NB: Allocating functions and defining properties needs this world's realm to be current.
-    vm.push_execution_context(*m_execution_context);
-    auto native_behavior = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(m_realm->heap(), GC::captures(GC::Weak<ScriptWorld> { *this }), [](GC::Weak<ScriptWorld>& world, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        if (!world || world->is_detached())
-            return vm.throw_completion<JS::TypeError>("Userscript world is no longer active"_utf16);
-        auto operation = TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
-        if (operation == "parseXhrDocument"sv) {
-            if (world->m_gm_api_revoked || world->m_gm_token.is_empty() || !vm.argument(2).is_object())
-                return JS::js_null();
-
-            constexpr size_t maximum_response_bytes = 16 * MiB;
-            constexpr size_t maximum_base64_bytes = ((maximum_response_bytes + 2) / 3) * 4;
-            auto body_base64 = TRY(vm.argument(1).to_utf16_string(vm)).to_utf8();
-            if (body_base64.bytes().size() > maximum_base64_bytes)
-                return JS::js_null();
-
-            auto& metadata = vm.argument(2).as_object();
-            auto content_type_value = TRY(metadata.get("contentType"_utf16_fly_string));
-            auto final_url_value = TRY(metadata.get("finalUrl"_utf16_fly_string));
-            if (!content_type_value.is_string() || !final_url_value.is_string())
-                return JS::js_null();
-            auto content_type = TRY(content_type_value.to_utf16_string(vm)).to_utf8();
-            auto final_url_text = TRY(final_url_value.to_utf16_string(vm)).to_utf8();
-            if (content_type.bytes().size() > 8192 || final_url_text.bytes().size() > 64 * 1024)
-                return JS::js_null();
-
-            auto final_url = URL::Parser::basic_parse(final_url_text.bytes_as_string_view());
-            if (!final_url.has_value() || (final_url->scheme() != "http"sv && final_url->scheme() != "https"sv))
-                return JS::js_null();
-            auto final_mime = MimeSniff::MimeType::parse(content_type.bytes_as_string_view());
-            if (!final_mime.has_value() || (!final_mime->is_html() && !final_mime->is_xml()))
-                return JS::js_null();
-
-            auto response_bytes = decode_base64(body_base64.bytes_as_string_view());
-            if (response_bytes.is_error() || response_bytes.value().size() > maximum_response_bytes)
-                return JS::js_null();
-
-            Optional<StringView> final_encoding;
-            if (auto charset = final_mime->parameters().find("charset"sv); charset != final_mime->parameters().end())
-                final_encoding = TextCodec::get_standardized_encoding(charset->value);
-
-            auto document = final_mime->is_html()
-                ? DOM::Document::create(world->m_document->page(), GC::Ref { *world->m_window }, *final_url)
-                : GC::Ref<DOM::Document> { DOM::XMLDocument::create(world->m_document->page(), GC::Ref { *world->m_window }, *final_url) };
-
-            Optional<Utf16String> document_encoding;
-            if (final_encoding.has_value())
-                document_encoding = Utf16String::from_utf8(*final_encoding);
-
-            if (final_mime->is_html()) {
-                if (!document_encoding.has_value()) {
-                    if (auto sniffed_encoding = HTML::run_prescan_byte_stream_algorithm(response_bytes.value()); sniffed_encoding.has_value())
-                        document_encoding = Utf16String::from_utf8(*sniffed_encoding);
-                }
-                if (!document_encoding.has_value())
-                    document_encoding = "UTF-8"_utf16;
-                auto parser = HTML::HTMLParser::create_from_byte_string(*document, response_bytes.value(), HTML::ParserScriptingMode::Disabled, document_encoding->to_utf8());
-                parser->run(*final_url);
-                document->set_document_type(DOM::Document::Type::HTML);
-            } else {
-                // The XML byte parser honors the HTTP charset, BOM and XML declaration, and
-                // reports malformed/unsupported encodings instead of returning parsererror DOMs.
-                if (!build_xml_document(*document, response_bytes.value(), final_encoding, XMLScriptingSupport::Disabled))
-                    return JS::js_null();
-                if (!document_encoding.has_value()) {
-                    if (auto xml_encoding = HTML::get_an_xml_encoding(response_bytes.value()); xml_encoding.has_value()) {
-                        if (auto standardized = TextCodec::get_standardized_encoding(StringView { xml_encoding->bytes() }); standardized.has_value())
-                            document_encoding = Utf16String::from_utf8(*standardized);
-                    }
-                }
-                if (!document_encoding.has_value())
-                    document_encoding = "UTF-8"_utf16;
-            }
-
-            document->set_url(*final_url);
-            document->set_origin(world->m_document->origin());
-            document->set_content_type(Utf16FlyString::from_utf8(final_mime->serialized()));
-            document->set_encoding(move(document_encoding));
-            return &Bindings::wrap(*world->m_realm, *document);
-        }
-        if (operation == "trackOwnedNode"sv || operation == "trackOwnedObserver"sv || operation == "untrackOwnedObserver"sv) {
-            auto object_value = vm.argument(2);
-            auto* object = object_value.is_object() ? &object_value.as_object() : nullptr;
-            if (operation == "trackOwnedNode"sv) {
-                auto* node = object ? Bindings::impl_from<DOM::Node>(object) : nullptr;
-                if (!node || node->owner_document().ptr() != world->m_document.ptr() || !world->m_document->is_fully_active())
-                    return vm.throw_completion<JS::TypeError>("Cannot track a node outside the active userscript document"_utf16);
-                if (world->m_gm_api_revoked)
-                    return vm.throw_completion<JS::TypeError>("Userscript capabilities were revoked"_utf16);
-                if (world->m_gm_owned_nodes.size() >= 1024)
-                    return vm.throw_completion<JS::RangeError>("This userscript exceeded its owned DOM node limit"_utf16);
-                world->m_gm_owned_nodes.append(*node);
-                return JS::js_undefined();
-            }
-            auto* observer = Bindings::impl_from<DOM::MutationObserver>(object);
-            if (!observer)
-                return vm.throw_completion<JS::TypeError>("Cannot track an invalid mutation observer"_utf16);
-            if (world->m_gm_api_revoked && operation != "untrackOwnedObserver"sv)
-                return JS::js_undefined();
-            if (operation == "untrackOwnedObserver"sv) {
-                world->m_gm_owned_observers.remove_all_matching([&](auto const& registered) { return registered.ptr() == observer; });
-                return JS::js_undefined();
-            }
-            if (world->m_gm_owned_observers.size() >= 1024)
-                return vm.throw_completion<JS::RangeError>("This userscript exceeded its pending observer limit"_utf16);
-            world->m_gm_owned_observers.append(*observer);
-            return JS::js_undefined();
-        }
-        if (operation == "dispatcher"sv) {
-            auto callback = vm.argument(2);
-            if (!callback.is_function())
-                return vm.throw_completion<JS::TypeError>("GM dispatcher must be a function"_utf16);
-            world->m_gm_dispatcher = vm.heap().allocate<WebIDL::CallbackType>(callback.as_function(), *world->m_realm);
-            return JS::js_undefined();
-        }
-        if (world->m_gm_api_revoked)
-            return vm.throw_completion<JS::TypeError>("Userscript capabilities were revoked"_utf16);
-        if (operation == "unsafeWindow"sv) {
-            auto browsing_context = world->m_document->browsing_context();
-            if (!browsing_context || !browsing_context->window_proxy())
-                return JS::js_undefined();
-            return JS::Value(&browsing_context->window_proxy()->object());
-        }
-        auto payload = TRY(vm.argument(1).to_utf16_string(vm)).to_utf8();
-        if (operation.bytes().size() > maximum_gm_operation_bytes)
-            return vm.throw_completion<JS::TypeError>("GM operation name is too long"_utf16);
-        if (payload.bytes().size() > maximum_gm_request_payload_bytes)
-            return vm.throw_completion<JS::RangeError>("GM request payload exceeds 16 MiB"_utf16);
-        if (world->m_gm_token.is_empty())
-            return vm.throw_completion<JS::TypeError>("This userscript has no granted browser capabilities"_utf16);
-        auto request_id = next_gm_request_id();
-        world->m_document->page().client().customization_send_gm_request(world->m_gm_token, request_id, operation, payload);
-        return JS::Value(static_cast<double>(request_id));
-    });
-    auto native = JS::NativeFunction::create(*m_realm, native_behavior, 3, "__ladybirdGMNative"_utf16_fly_string);
-
-    auto& global = m_realm->global_object();
-    (void)global.create_data_property_or_throw(JS::PropertyKey { "__ladybirdGMNative"_utf16_fly_string }, native);
-    auto value_snapshot = JS::Object::create(*m_realm, nullptr);
-    for (auto const& value : stored_values) {
-        (void)value_snapshot->create_data_property_or_throw(
-            JS::PropertyKey { Utf16FlyString::from_utf8(value.key) },
-            JS::PrimitiveString::create(vm, Utf16String::from_utf8(value.serialized_value)));
+    if (auto grants = data->get_array("grants"sv); grants.has_value()) {
+        for (auto const& grant : grants->values())
+            m_allow_unsafe_window |= grant.is_string() && grant.as_string() == "unsafeWindow"sv;
     }
-    (void)global.create_data_property_or_throw(JS::PropertyKey { "__ladybirdGMValues"_utf16_fly_string }, value_snapshot);
-    auto data_json = data->serialized();
-    (void)global.create_data_property_or_throw(JS::PropertyKey { "__ladybirdGMData"_utf16_fly_string }, JS::PrimitiveString::create(vm, Utf16String::from_utf8(data_json)));
-    vm.pop_execution_context();
-
-    auto prelude = Utf16String::from_utf8(gm_prelude_source);
-    auto completion = run(prelude);
-    vm.push_execution_context(*m_execution_context);
-    (void)global.internal_delete(JS::PropertyKey { "__ladybirdGMNative"_utf16_fly_string });
-    (void)global.internal_delete(JS::PropertyKey { "__ladybirdGMData"_utf16_fly_string });
-    (void)global.internal_delete(JS::PropertyKey { "__ladybirdGMValues"_utf16_fly_string });
-    vm.pop_execution_context();
-    if (completion.is_error())
-        return completion.release_error();
-    if (completion.value().type() == JS::Completion::Type::Throw)
+    JsonObject snapshot;
+    for (auto const& value : stored_values)
+        snapshot.set(value.key, value.serialized_value);
+    if (!web_userscript_run_surface(script, *this, Utf16String::from_utf8(data->serialized()).into_raw(), Utf16String::from_utf8(snapshot.serialized()).into_raw())) {
+        revoke_gm_api();
         return Error::from_string_literal("GM prelude threw during installation");
+    }
     return require_sources;
+}
+
+DOM::Document* ScriptWorld::parse_response_document(String const& body_base64, String const& content_type, String const& final_url_text)
+{
+    constexpr size_t maximum_response_bytes = 16 * MiB;
+    if (!is_active() || m_gm_api_revoked || m_gm_token.is_empty() || body_base64.bytes().size() > ((maximum_response_bytes + 2) / 3) * 4 || content_type.bytes().size() > 8192 || final_url_text.bytes().size() > 64 * 1024)
+        return nullptr;
+    auto final_url = URL::Parser::basic_parse(final_url_text.bytes_as_string_view());
+    if (!final_url.has_value() || (final_url->scheme() != "http"sv && final_url->scheme() != "https"sv))
+        return nullptr;
+    auto final_mime = MimeSniff::MimeType::parse(content_type.bytes_as_string_view());
+    if (!final_mime.has_value() || (!final_mime->is_html() && !final_mime->is_xml()))
+        return nullptr;
+
+    auto response_bytes = decode_base64(body_base64.bytes_as_string_view());
+    if (response_bytes.is_error() || response_bytes.value().size() > maximum_response_bytes)
+        return nullptr;
+
+    Optional<StringView> final_encoding;
+    if (auto charset = final_mime->parameters().find("charset"sv); charset != final_mime->parameters().end())
+        final_encoding = TextCodec::get_standardized_encoding(charset->value);
+
+    auto document = final_mime->is_html()
+        ? DOM::Document::create(m_document->page(), GC::Ref { *m_window }, *final_url)
+        : GC::Ref<DOM::Document> { DOM::XMLDocument::create(m_document->page(), GC::Ref { *m_window }, *final_url) };
+
+    Optional<Utf16String> document_encoding;
+    if (final_encoding.has_value())
+        document_encoding = Utf16String::from_utf8(*final_encoding);
+
+    if (final_mime->is_html()) {
+        if (!document_encoding.has_value()) {
+            if (auto sniffed_encoding = HTML::run_prescan_byte_stream_algorithm(response_bytes.value()); sniffed_encoding.has_value())
+                document_encoding = Utf16String::from_utf8(*sniffed_encoding);
+        }
+        if (!document_encoding.has_value())
+            document_encoding = "UTF-8"_utf16;
+        auto parser = HTML::HTMLParser::create_from_byte_string(*document, response_bytes.value(), HTML::ParserScriptingMode::Disabled, document_encoding->to_utf8());
+        parser->run();
+        document->set_document_type(DOM::Document::Type::HTML);
+    } else {
+        // The XML byte parser honors the HTTP charset, BOM and XML declaration, and
+        // reports malformed/unsupported encodings instead of returning parsererror DOMs.
+        if (!build_xml_document(*document, response_bytes.value(), final_encoding, XMLScriptingSupport::Disabled))
+            return nullptr;
+        if (!document_encoding.has_value()) {
+            if (auto xml_encoding = HTML::get_an_xml_encoding(response_bytes.value()); xml_encoding.has_value()) {
+                if (auto standardized = TextCodec::get_standardized_encoding(StringView { xml_encoding->bytes() }); standardized.has_value())
+                    document_encoding = Utf16String::from_utf8(*standardized);
+            }
+        }
+        if (!document_encoding.has_value())
+            document_encoding = "UTF-8"_utf16;
+    }
+
+    document->set_url(*final_url);
+    document->set_origin(m_document->origin());
+    document->set_content_type(Utf16FlyString::from_utf8(final_mime->serialized()));
+    document->set_encoding(move(document_encoding));
+    return document.ptr();
+}
+
+HTML::WindowProxy* ScriptWorld::unsafe_window_proxy() const
+{
+    auto context = m_document->browsing_context();
+    return m_allow_unsafe_window && is_active() && !m_gm_api_revoked && context ? context->window_proxy() : nullptr;
+}
+
+double ScriptWorld::send_request(String const& operation, String const& payload)
+{
+    if (!is_active() || m_gm_api_revoked || m_gm_token.is_empty())
+        return 0;
+    if (operation.bytes().size() > maximum_gm_operation_bytes)
+        return -1;
+    if (payload.bytes().size() > maximum_gm_request_payload_bytes)
+        return -2;
+    auto request_id = next_gm_request_id();
+    m_document->page().client().customization_send_gm_request(m_gm_token, request_id, operation, payload);
+    return static_cast<double>(request_id);
+}
+
+bool ScriptWorld::track_node(DOM::Node& node)
+{
+    if (!is_active() || m_gm_api_revoked || node.owner_document().ptr() != m_document.ptr() || m_gm_owned_nodes.size() >= 1024)
+        return false;
+    m_gm_owned_nodes.append(node);
+    return true;
+}
+
+bool ScriptWorld::track_observer(DOM::MutationObserver& observer, bool remove)
+{
+    if (remove) {
+        m_gm_owned_observers.remove_all_matching([&](auto const& entry) { return entry.ptr() == &observer; });
+        return true;
+    }
+    if (!is_active() || m_gm_api_revoked || m_gm_owned_observers.size() >= 1024)
+        return false;
+    m_gm_owned_observers.append(observer);
+    return true;
+}
+
+void ScriptWorld::set_dispatcher(WebIDL::CallbackType& callback)
+{
+    if (is_active() && !m_gm_api_revoked && !m_gm_dispatcher)
+        m_gm_dispatcher = callback;
+}
+
+extern "C" {
+bool web_userscript_is_active(ScriptWorld& world) { return world.is_active(); }
+bool web_userscript_is_revoked(ScriptWorld& world) { return world.gm_api_revoked(); }
+HTML::WindowProxy* web_userscript_unsafe_window(ScriptWorld& world) { return world.unsafe_window_proxy(); }
+bool web_userscript_track_node(ScriptWorld& world, DOM::Node& node) { return world.track_node(node); }
+bool web_userscript_track_observer(ScriptWorld& world, DOM::MutationObserver& observer, bool remove) { return world.track_observer(observer, remove); }
+void web_userscript_set_dispatcher(ScriptWorld& world, WebIDL::CallbackType& handler) { world.set_dispatcher(handler); }
+double web_userscript_send(ScriptWorld& world, FlatPtr operation, FlatPtr payload)
+{
+    return world.send_request(Utf16String::adopt_raw(operation).to_utf8(), Utf16String::adopt_raw(payload).to_utf8());
+}
+Bindings::Wrappable* web_userscript_parse_document(ScriptWorld& world, FlatPtr body, FlatPtr mime, FlatPtr url)
+{
+    return world.parse_response_document(Utf16String::adopt_raw(body).to_utf8(), Utf16String::adopt_raw(mime).to_utf8(), Utf16String::adopt_raw(url).to_utf8());
+}
 }
 
 void ScriptWorld::deliver_gm_message(StringView payload)
@@ -1670,9 +1641,7 @@ void ScriptWorld::deliver_gm_message(StringView payload)
         return;
     if (!m_document->is_fully_active())
         return;
-    auto& vm = m_realm->vm();
-    JS::Value argument = JS::PrimitiveString::create(vm, Utf16String::from_utf8(payload));
-    WebIDL::web_webidl_invoke_callback_and_report(*m_gm_dispatcher, JS::Value {}, &argument, 1);
+    web_userscript_call_dispatcher(*m_gm_dispatcher, Utf16String::from_utf8(payload).into_raw());
 }
 
 void ScriptWorld::clear_gm_owned_dom_state()

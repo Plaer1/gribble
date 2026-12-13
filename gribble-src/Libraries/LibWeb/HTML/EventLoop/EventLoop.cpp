@@ -13,10 +13,10 @@
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapAccess.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Animations/NamedTimelines.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
@@ -29,14 +29,13 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/ListOfAvailableImages.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkletGlobalScope.h>
@@ -49,17 +48,30 @@
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
+#include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
 namespace Web::HTML {
 
+extern "C" {
+// Defined in Bindings/Rust/src/html/microtask_queue.rs.
+void web_html_set_aside_the_javascript_execution_context_stack();
+void web_html_restore_the_javascript_execution_context_stack();
+bool web_html_javascript_execution_context_stack_is_empty();
+// Defined in Bindings/Rust/src/paint_timing/paint_timing.rs.
+void web_rust_paint_timing_mark_paint_timing(DOM::Document&);
+}
+
 GC_DEFINE_ALLOCATOR(EventLoop);
+
+bool javascript_execution_context_stack_is_empty()
+{
+    return web_html_javascript_execution_context_stack_is_empty();
+}
 
 EventLoop::EventLoop(Type type)
     : m_type(type)
@@ -158,9 +170,31 @@ bool EventLoop::destroy_if_requested()
     return true;
 }
 
+// NB: Spins the event loop until goal_condition(goal_context) is true, for the agent of the VM, which the Rust bindings
+//     set up in Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs. The goal holds no cell edges.
+struct SpinGoalCondition {
+    bool (*condition)(void*);
+    void* context;
+};
+
+}
+
+GC_UNTRACED_CAPTURE(Web::HTML::SpinGoalCondition);
+
+extern "C" void web_html_spin_event_loop_until(Web::HTML::EventLoop&, bool (*goal_condition)(void*), void* goal_context);
+
+void web_html_spin_event_loop_until(Web::HTML::EventLoop& event_loop, bool (*goal_condition)(void*), void* goal_context)
+{
+    event_loop.spin_until(GC::create_function(GC::Heap::the(), GC::captures(Web::HTML::SpinGoalCondition { goal_condition, goal_context }), [](auto& goal) {
+        return goal.condition(goal.context);
+    }));
+}
+
+namespace Web::HTML {
+
 EventLoop& main_thread_event_loop()
 {
-    return *static_cast<HTML::Agent*>(Bindings::main_thread_vm().agent())->event_loop;
+    return *Bindings::main_thread_similar_origin_window_agent().event_loop;
 }
 
 EventLoop& current_event_loop()
@@ -178,9 +212,7 @@ void EventLoop::spin_until(GC::Ref<GC::Function<bool()>> goal_condition)
 
     // 3. Let old stack be a copy of the JavaScript execution context stack.
     // 4. Empty the JavaScript execution context stack.
-    auto& vm = this->vm();
-    vm.save_execution_context_stack();
-    vm.clear_execution_context_stack();
+    web_html_set_aside_the_javascript_execution_context_stack();
 
     // AD-HOC: A rendering update whose style update flies finishes first, as a pause that updates the rendering
     //         finishes it: the tasks the nested event loop runs come after the whole of it.
@@ -213,7 +245,7 @@ void EventLoop::spin_until(GC::Ref<GC::Function<bool()>> goal_condition)
         return goal_condition->function()();
     }));
 
-    vm.restore_execution_context_stack();
+    web_html_restore_the_javascript_execution_context_stack();
 
     // 7. Stop task, allowing whatever algorithm that invoked it to resume.
     // NOTE: This is achieved by returning from the function.
@@ -608,6 +640,15 @@ void EventLoop::process_input_events() const
                 [&](Web::MouseEvent const& mouse_event) {
                     if (auto* pointer = mouse_event.pointer_data.ptr(); pointer && pointer->pointer_type != PointerType::Mouse)
                         return root->event_handler().handle_pointer_event(mouse_event, page.device_to_css_point(mouse_event.position), page.device_to_css_point(mouse_event.screen_position), &remote_target);
+                    // NB: The event of a lock that ended before the UI heard of it is not where the pointer is. The
+                    //     release of a button is the exception: the page would otherwise keep a press that never ends.
+                    //     The UI sends it from where the pointer was locked, which is where the cursor shows again.
+                    if (mouse_event.locked_pointer_movement.has_value() && mouse_event.type != Web::MouseEvent::Type::MouseUp && !PointerLock::pointer_lock_target(page))
+                        return EventResult::Dropped;
+                    // NB: The UI measures how far a locked pointer moves, as it keeps the cursor from the edge of the
+                    //     screen.
+                    auto locked_pointer_movement = mouse_event.locked_pointer_movement.value_or({}).scaled(1 / page.client().device_pixels_per_css_pixel());
+                    TemporaryChange movement_of_locked_pointer { page.locked_pointer_movement({}), CSSPixelPoint { locked_pointer_movement.x(), locked_pointer_movement.y() } };
                     switch (mouse_event.type) {
                     case Web::MouseEvent::Type::MouseDown:
                         return page.handle_mousedown(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.click_count, mouse_event.scrollbar_dragged_by_compositor, &remote_target);
@@ -813,7 +854,7 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
         return HeldTasks::All;
     // The focus fixup of every doc whose focused area is not its viewport reads that area as the update leaves it, and
     // the Event Timing entries pending for a doc are reported as the update reaches them.
-    if (any_of(docs.span().slice(0, docs.size() - 1), [](auto const& document) { return focus_fixup_rule_may_apply(*document) || EventTiming::has_pending_event_timing_entries(*document); }))
+    if (any_of(docs.span().slice(0, docs.size() - 1), [](auto const& document) { return DOM::RustFFI::rust_html_focus_fixup_rule_may_apply(document->focused_area().ptr()) || EventTiming::has_pending_event_timing_entries(*document); }))
         return HeldTasks::All;
     // The lanes of a doc the update took in present nothing until it seals their plan, which its tasks would hold up.
     auto lanes_wait = [&](DOM::Document const& document) {
@@ -823,7 +864,7 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
     if (any_of(docs.span().slice(0, docs.size() - 1), [&](auto const& document) { return lanes_wait(*document); }))
         return HeldTasks::All;
     auto& document = *docs.last();
-    if (document.has_resize_observers() || focus_fixup_rule_may_apply(document) || EventTiming::has_pending_event_timing_entries(document))
+    if (document.has_resize_observers() || DOM::RustFFI::rust_html_focus_fixup_rule_may_apply(document.focused_area().ptr()) || EventTiming::has_pending_event_timing_entries(document))
         return HeldTasks::OfLastDocument;
     if (lanes_wait(document))
         return HeldTasks::OfLastDocument;
@@ -1028,7 +1069,7 @@ void EventLoop::update_the_rendering()
     // INTEROP: A compositor timestamp may describe a display tick immediately before a newly created document's
     //          time origin. Keep document-relative rendering timestamps within the DOMHighResTimeStamp domain.
     auto relative_frame_timestamp_for = [&](DOM::Document const& document) {
-        return max(0.0, HighResolutionTime::relative_high_resolution_time(frame_timestamp, relevant_global_object(document)));
+        return max(0.0, HighResolutionTime::relative_high_resolution_time(frame_timestamp, relevant_settings_object(document)));
     };
 
     // 2. Let docs be all fully active Document objects whose relevant agent's event loop is
@@ -1061,6 +1102,11 @@ void EventLoop::update_the_rendering()
 
     // FIXME: 5. Remove from docs all Document objects for which the user agent believes that it's preferable to skip updating the rendering for other reasons.
 
+    // AD-HOC: A style sheet link only holds the first rendering of its document, see
+    //         HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps().
+    for (auto& document : docs)
+        document->set_has_been_rendered();
+
     // FIXME: 6. For each doc of docs, reveal doc.
 
     // 7. For each doc of docs, flush autofocus candidates for doc if its node navigable is a top-level traversable.
@@ -1083,7 +1129,7 @@ void EventLoop::update_the_rendering()
             navigable->end_scroll_sequences_that_completed_since_the_last_frame();
         }
         // AD-HOC: A text control that script edited reveals its cursor now, once for all of the edits. See the note
-        //         at FormAssociatedTextControlElement::CursorRevealAfterEdit.
+        //         at FormAssociatedTextControlElement::reveal_cursor_if_pending().
         if (auto* text_control = as_if<FormAssociatedTextControlElement>(document->focused_area().ptr()))
             text_control->reveal_cursor_if_pending();
         document->run_the_scroll_steps(frame_timestamp);
@@ -1098,6 +1144,19 @@ void EventLoop::update_the_rendering()
     for (auto& document : docs) {
         document->update_animations_and_send_events(relative_frame_timestamp_for(*document));
     };
+
+    // AD-HOC: The documents of SVG images aren't in docs, but their animations run as the rendering updates. Running
+    //         animations keep asking for frames, so only the documents that asked since the last update need it.
+    if (!m_decoded_svg_documents_that_requested_frames.is_empty()) {
+        GC::RootVector<GC::Ref<DOM::Document>> decoded_svg_documents;
+        for (auto* document : m_decoded_svg_documents_that_requested_frames)
+            decoded_svg_documents.append(*document);
+        m_decoded_svg_documents_that_requested_frames.clear();
+        for (auto& document : decoded_svg_documents) {
+            SVG::ScopedSVGImageDocument scope { *document, SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
+            document->update_animations_and_send_events(relative_frame_timestamp_for(*document));
+        }
+    }
 
     // AD-HOC: Marquee elements move their contents in each rendering update, as animations do.
     for (auto& document : docs)
@@ -1259,7 +1318,11 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         // 3. For each element element with 'auto' used value of 'content-visibility':
         auto* document_element = document.document_element();
         if (document_element) {
-            for (auto box_slot : document.paint_state().boxes_with_auto_content_visibility()) {
+            Vector<Compositing::RustFFI::NodeSlotId> boxes_with_auto_content_visibility;
+            Layout::RustFFI::render_state_boxes_with_auto_content_visibility(document.layout_node_arena().host(), &boxes_with_auto_content_visibility, [](void* boxes, Compositing::RustFFI::NodeSlotId slot) {
+                static_cast<Vector<Compositing::RustFFI::NodeSlotId>*>(boxes)->append(slot);
+            });
+            for (auto box_slot : boxes_with_auto_content_visibility) {
                 auto* layout_node = Painting::layout_node_for_committed_slot(read, document.layout_node_arena(), box_slot);
                 if (!layout_node)
                     continue;
@@ -1290,7 +1353,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         // 6. If doc has active resize observations:
         if (document.has_active_resize_observations()) {
             // 1. Set resizeObserverDepth to the result of broadcasting active resize observations given doc.
-            resize_observer_depth = document.broadcast_active_resize_observations(read);
+            resize_observer_depth = document.broadcast_active_resize_observations();
 
             // 2. Continue.
             continue;
@@ -1356,7 +1419,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
 void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM::Document>> const& docs, double frame_timestamp, u64 update_serial, TakenLayout taken_layout, RenderingUpdateInFlight const* update_in_flight)
 {
     auto relative_frame_timestamp_for = [&](DOM::Document const& document) {
-        return max(0.0, HighResolutionTime::relative_high_resolution_time(frame_timestamp, relevant_global_object(document)));
+        return max(0.0, HighResolutionTime::relative_high_resolution_time(frame_timestamp, relevant_settings_object(document)));
     };
 
     // AD-HOC: The CSS animations and transitions the style updates of step 16 began render their first frame in this
@@ -1380,11 +1443,14 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         //         tasks of a doc whose focused area is not its viewport, so that script found the viewport focused, which
         //         needs no fixup: the next rendering update fixes up what the script focused.
         if (update_in_flight && update_in_flight->ran_script_of_beside(*document)) {
-            if (focus_fixup_rule_applies(*document))
+            if (DOM::RustFFI::rust_html_focus_fixup_rule_applies(document.ptr()))
                 document->page().client().request_frame();
             continue;
         }
-        run_focus_fixup_rule(*document);
+        if (!DOM::RustFFI::rust_html_focus_fixup_rule_applies(document.ptr()))
+            continue;
+        TemporaryExecutionContext execution_context { document->relevant_settings_object() };
+        DOM::RustFFI::rust_html_run_focus_fixup_rule(document.ptr());
     }
 
     // 18. For each doc of docs, perform pending transition operations for doc. [CSSVIEWTRANSITIONS]
@@ -1436,7 +1502,10 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         //         in step 16. Nothing is rendered for it anymore.
         if (!document->navigable() || document->navigable()->active_document().ptr() != document.ptr())
             continue;
-        PaintTiming::mark_paint_timing(*document);
+        // AD-HOC: Nothing is painted for a document whose initial paint is deferred until its fonts load.
+        if (document->font_computer().should_defer_initial_paint())
+            continue;
+        web_rust_paint_timing_mark_paint_timing(*document);
     }
 
     // https://w3c.github.io/event-timing/#sec-modifications-HTML
@@ -1483,6 +1552,11 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     for (auto& document : docs) {
         DOM::RustFFI::rust_dom_process_top_layer_removals(document.ptr());
     }
+
+    // AD-HOC: The CSS image resources whose last user left before this update, and that the update gave no new user,
+    //         go now. See Document::note_css_image_resource_unused().
+    for (auto& document : docs)
+        document->remove_unused_css_image_resources();
 
     // NB: Where the update's layout flew, this runs once the docs no longer read as that layout left them: a FontFaceSet
     //     that stops being pending on the environment resolves its ready promise, whose reactions run script that may
@@ -1643,7 +1717,7 @@ void EventLoop::ensure_frame_completion_registered()
 
 bool EventLoop::has_frame_in_flight() const
 {
-    if (m_rendering_update_in_flight && m_rendering_update_in_flight->document().style_computer().style_engine().render_document().frame_flies())
+    if (m_rendering_update_in_flight && Layout::RustFFI::document_host_frame_flies(m_rendering_update_in_flight->document().style_computer().style_engine().render_document().host()))
         return true;
     return !m_navigables_with_frames_in_flight.is_empty();
 }
@@ -1767,7 +1841,7 @@ void EventLoop::take_finished_frames_in()
 
     // NB: This runs between tasks, so no end of a task takes what the style drains above queued, such as the reaction
     //     to a promise an animation resolved, and no task may follow for a long time.
-    if (!microtask_queue_empty() && vm().execution_context_stack().is_empty())
+    if (!microtask_queue_empty() && web_html_javascript_execution_context_stack_is_empty())
         perform_a_microtask_checkpoint();
 }
 
@@ -1822,14 +1896,16 @@ TaskID queue_a_task(HTML::Task::Source source, GC::Ptr<EventLoop> event_loop, GC
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-global-task
-TaskID queue_global_task(HTML::Task::Source source, JS::Object& global_object, GC::Ref<GC::Function<void()>> steps, Task::Priority priority, GC::Ptr<GC::Function<void()>> discard_steps)
+TaskID queue_global_task(HTML::Task::Source source, EnvironmentSettingsObject& global_settings_object, GC::Ref<GC::Function<void()>> steps, Task::Priority priority, GC::Ptr<GC::Function<void()>> discard_steps)
 {
+    auto& global_object = global_settings_object.global_object_impl();
+
     // 1. Let event loop be global's relevant agent's event loop.
-    auto& event_loop = relevant_agent(global_object).event_loop;
+    auto& event_loop = relevant_agent(global_settings_object).event_loop;
 
     // 2. Let document be global's associated Document, if global is a Window object; otherwise null.
     DOM::Document* document { nullptr };
-    if (auto* window_object = window_from_global_object(global_object))
+    if (auto* window_object = as_if<Window>(global_object))
         document = &window_object->associated_document();
 
     // 3. Queue a task given source, event loop, document, and steps.
@@ -1851,6 +1927,7 @@ void web_html_run_in_decoded_svg_document(DOM::Document&, void* context, void (*
 static_assert(sizeof(MicrotaskCheckpointState) == 32);
 static_assert(offsetof(MicrotaskCheckpointState, execution_pause_depth) == 4);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_checkpoint_deferrals) == 8);
+static_assert(offsetof(MicrotaskCheckpointState, script_forbidden_depth) == 12);
 static_assert(offsetof(MicrotaskCheckpointState, microtasks_run) == 16);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_queue_size) == 24);
 
@@ -1969,7 +2046,7 @@ void EventLoop::add_stats(JsonObject& values) const
         // NB: Unless script still holds its objects, a destroyed document that survives a collection is leaked.
         if (document->has_been_destroyed())
             ++destroyed_documents;
-        available_images += document->list_of_available_images().size();
+        available_images += DOM::RustFFI::rust_html_available_images_count(&document->list_of_available_images());
         shared_image_requests += document->shared_resource_requests().size();
         style_sheets += document->style_scope().style_sheets().size();
         font_faces += document->fonts()->set_size();
@@ -1991,6 +2068,13 @@ void EventLoop::unregister_document(Badge<DOM::Document>, DOM::Document& documen
     // This runs from the document's finalizer, so the GC may already have cleared our weak pointer to it, as well as to
     // any other document dying in the same collection.
     m_documents.remove_all_matching([&](auto const& entry) { return !entry || entry.ptr().ptr() == &document; });
+    m_decoded_svg_documents_that_requested_frames.remove(&document);
+}
+
+void EventLoop::decoded_svg_document_with_animations_did_request_frame(DOM::Document& document)
+{
+    VERIFY(document.is_decoded_svg());
+    m_decoded_svg_documents_that_requested_frames.set(&document);
 }
 
 void EventLoop::document_navigable_did_change(Badge<DOM::Document>)
@@ -2064,6 +2148,12 @@ GC::Ptr<EnvironmentSettingsObject> EventLoop::environment_settings_object_with_i
     return nullptr;
 }
 
+void EventLoop::for_each_related_environment_settings_object(Function<void(EnvironmentSettingsObject&)> const& callback) const
+{
+    for (auto const& entry : m_related_environment_settings_objects)
+        callback(*entry.value);
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#same-loop-windows
 Vector<GC::Root<HTML::Window>> EventLoop::same_loop_windows() const
 {
@@ -2114,16 +2204,16 @@ double EventLoop::compute_deadline() const
     return deadline;
 }
 
-EventLoop::PauseHandle::PauseHandle(EventLoop& event_loop, JS::Object const& global, HighResolutionTime::DOMHighResTimeStamp time_before_pause)
+EventLoop::PauseHandle::PauseHandle(EventLoop& event_loop, EnvironmentSettingsObject const& global_settings_object, HighResolutionTime::DOMHighResTimeStamp time_before_pause)
     : event_loop(event_loop)
-    , global(global)
+    , global_settings_object(global_settings_object)
     , time_before_pause(time_before_pause)
 {
 }
 
 EventLoop::PauseHandle::~PauseHandle()
 {
-    event_loop->unpause({}, *global, time_before_pause);
+    event_loop->unpause({}, *global_settings_object, time_before_pause);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#pause
@@ -2132,10 +2222,12 @@ EventLoop::PauseHandle EventLoop::pause(UpdateTheRendering should_update_the_ren
     ++m_microtask_checkpoint_state.execution_pause_depth;
 
     // 1. Let global be the current global object.
-    auto& global = current_global_object();
+    // NB: The current high resolution time uses the relevant settings object of global, which is the current settings
+    //     object.
+    auto& global_settings_object = current_settings_object();
 
     // 2. Let timeBeforePause be the current high resolution time given global.
-    auto time_before_pause = HighResolutionTime::current_high_resolution_time(global);
+    auto time_before_pause = HighResolutionTime::current_high_resolution_time(global_settings_object);
 
     // 3. If necessary, update the rendering or user interface of any Document or navigable to reflect the current state.
     // NB: UpdateTheRendering::No skips this step, for a caller that must not run author callbacks (e.g., rAF callbacks)
@@ -2160,10 +2252,10 @@ EventLoop::PauseHandle EventLoop::pause(UpdateTheRendering should_update_the_ren
     //    responsive to user input while paused, however, albeit in a reduced capacity since the event loop will not be
     //    doing anything.
 
-    return PauseHandle { *this, global, time_before_pause };
+    return PauseHandle { *this, global_settings_object, time_before_pause };
 }
 
-void EventLoop::unpause(Badge<PauseHandle>, JS::Object const& global, HighResolutionTime::DOMHighResTimeStamp time_before_pause)
+void EventLoop::unpause(Badge<PauseHandle>, EnvironmentSettingsObject const& global_settings_object, HighResolutionTime::DOMHighResTimeStamp time_before_pause)
 {
     VERIFY(m_microtask_checkpoint_state.execution_pause_depth > 0);
     --m_microtask_checkpoint_state.execution_pause_depth;
@@ -2171,7 +2263,7 @@ void EventLoop::unpause(Badge<PauseHandle>, JS::Object const& global, HighResolu
         schedule();
 
     // FIXME: 5. Record pause duration given the duration from timeBeforePause to the current high resolution time given global.
-    [[maybe_unused]] auto pause_duration = HighResolutionTime::current_high_resolution_time(global) - time_before_pause;
+    [[maybe_unused]] auto pause_duration = HighResolutionTime::current_high_resolution_time(global_settings_object) - time_before_pause;
 }
 
 }

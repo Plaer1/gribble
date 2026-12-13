@@ -7,6 +7,7 @@
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/View.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/Customization/Manager.h>
@@ -101,6 +102,13 @@ private:
     View& m_view;
 };
 
+// NB: The views of private windows may have a theme of their own, which is not that of the browser.
+static void take_browser_system_theme(View const& view, Core::AnonymousBuffer const& theme)
+{
+    if (view.is_private() == WebView::IsPrivate::No)
+        Application::the().set_browser_system_theme(theme);
+}
+
 View::View(InitialState initial_state)
     : ViewImplementation(initial_state.is_private)
     , m_system_theme(move(initial_state.system_theme))
@@ -114,6 +122,7 @@ View::View(InitialState initial_state)
     , m_is_tab(initial_state.is_tab)
 {
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
+    m_is_extension_popup = initial_state.is_extension_popup;
     m_maximum_frames_per_second = initial_state.maximum_frames_per_second;
     m_display_id = initial_state.display_id;
     m_high_dynamic_range_headroom = initial_state.high_dynamic_range_headroom;
@@ -126,6 +135,7 @@ View::View(InitialState initial_state)
             set_owner_view(*owner_view);
     }
     set_page_background_color_to_system_canvas(m_websites_prefer_dark);
+    take_browser_system_theme(*this, m_system_theme);
 }
 
 ErrorOr<void> View::initialize(Optional<WebView::CanonicalTraversable&> traversable)
@@ -152,6 +162,17 @@ View::InitialState View::initial_state_for_related_view() const
     };
 }
 
+View::~View()
+{
+    release_pending_navigation_source();
+}
+
+void View::release_pending_navigation_source()
+{
+    if (m_navigation_waiting_for_logical_identity.has_value())
+        WebView::WebContentPage::release_held_source_of_navigation(m_navigation_waiting_for_logical_identity.release_value().navigation_id);
+}
+
 bool View::bind_logical_tab_identity(WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId window_id, WebView::TabRestoreDisposition disposition, String restore_failure_message)
 {
     if (!identity.is_valid() || window_id <= 0)
@@ -169,7 +190,7 @@ bool View::bind_logical_tab_identity(WebView::LogicalTabIdentity const& identity
     if (m_requires_logical_tab_identity_binding) {
         m_requires_logical_tab_identity_binding = false;
         if (m_tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed) {
-            m_navigation_waiting_for_logical_identity.clear();
+            release_pending_navigation_source();
         } else if (m_navigation_waiting_for_logical_identity.has_value()) {
             auto navigation = m_navigation_waiting_for_logical_identity.release_value();
             resume_navigation_after_admission(move(navigation), m_waiting_navigation_is_native_url_navigation);
@@ -299,14 +320,17 @@ void View::set_hibernation_status(Optional<u64> operation_nonce, HibernationStat
 
 bool View::should_begin_navigation(Web::HTML::PreparedNavigationDescriptor& navigation, bool is_native_url_navigation)
 {
-    if (m_tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed)
+    if (m_tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed) {
+        WebView::WebContentPage::release_held_source_of_navigation(navigation.navigation_id);
         return false;
+    }
     if (!m_requires_logical_tab_identity_binding)
         return true;
 
     // These descriptors have not been dispatched or assigned a request yet. A later native
     // navigation replaces the pending about:blank target just as it would supersede an unstarted
     // navigation; retaining only one keeps the unbound window bounded and fail-closed.
+    release_pending_navigation_source();
     m_navigation_waiting_for_logical_identity = move(navigation);
     m_waiting_navigation_is_native_url_navigation = is_native_url_navigation;
     return false;
@@ -330,6 +354,7 @@ void View::set_system_theme(Core::AnonymousBuffer theme)
 {
     m_system_theme = move(theme);
     update_system_theme(m_system_theme);
+    take_browser_system_theme(*this, m_system_theme);
 }
 
 void View::set_screen_rects(ScreenRects screen_rects)
@@ -375,10 +400,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_site_customizations_activity_changed(view_id(), revision, url, scripts, styles, complete);
     };
-    on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon) {
+    on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&> icon_url) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_favicon_change(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }));
+            Vector<URL::URL> redirect_sources;
+            if (favicon.has_value())
+                redirect_sources = traversable().active_document().favicon_redirect_sources();
+            ui->async_view_favicon_change(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), icon_url.copy(), move(redirect_sources));
         }
     };
 
@@ -528,6 +556,18 @@ void View::forward_callbacks_to_ui(bool is_tab)
             }
             return view.handle();
         };
+    } else if (is_extension_popup()) {
+        // A page that the popup of an extension opens, by window.open() or a link, opens in a tab of the window of the
+        // tab that the popup is part of, as the popup goes away when the user leaves it.
+        on_new_web_view = [this](Web::HTML::ActivateTab, Web::HTML::WebViewHints, WebView::CanonicalTraversable& traversable) -> String {
+            // NB: Without a window to show it in, the page gets no view, which nothing could close.
+            auto* ui = ConnectionFromUI::the();
+            if (!ui || !owner_view_id().has_value())
+                return {};
+            auto& view = Application::the().create_view(initial_state_for_related_view(), traversable);
+            ui->async_view_open_new_view(*owner_view_id(), view.view_id(), view.current_state(), Web::HTML::ActivateTab::Yes, {});
+            return view.handle();
+        };
     }
 
     on_finish_handling_key_event = [this](Web::KeyEvent const& event) {
@@ -581,6 +621,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
             ui->async_view_activate_tab(view_id());
+        }
+    };
+
+    on_activate_tab_and_window = [this] {
+        if (auto* ui = ConnectionFromUI::the()) {
+            push_state_to_ui();
+            ui->async_view_activate_tab_and_window(view_id());
         }
     };
 
@@ -812,6 +859,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
+    on_pointer_lock_change = [this](bool locked, String const& host) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_pointer_lock_change(view_id(), locked, host);
+        else if (locked)
+            did_capture_pointer();
+    };
+
     on_request_color_picker = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -865,6 +919,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_show_validation_message = [this](auto position, auto const& message) {
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_show_validation_message(view_id(), position, message);
+    };
+
+    on_close_select_dropdown = [this] {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_close_select_dropdown(view_id());
     };
 
     on_request_select_dropdown = [this](auto const&... arguments) {

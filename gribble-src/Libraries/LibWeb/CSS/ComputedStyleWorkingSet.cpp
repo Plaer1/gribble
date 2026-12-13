@@ -12,20 +12,13 @@
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontResolution.h>
+#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ColorSchemeStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CounterStyleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/OpacityValueStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
@@ -334,7 +327,7 @@ PreferredColorScheme ComputedStyleWorkingSet::color_scheme(PreferredColorScheme 
 
 CSSPixels normal_line_height(Gfx::FontPixelMetrics const& font_metrics)
 {
-    return CSSPixels { round_to<i32>(font_metrics.ascent) + round_to<i32>(font_metrics.descent) + round_to<i32>(font_metrics.line_gap) };
+    return CSSPixels { static_cast<i64>(round_to<i32>(font_metrics.ascent)) + round_to<i32>(font_metrics.descent) + round_to<i32>(font_metrics.line_gap) };
 }
 
 CSSPixels ComputedStyleWorkingSet::line_height(FontComputer const& font_computer) const
@@ -387,6 +380,7 @@ FontResolutionFeatureValues ComputedStyleWorkingSet::font_resolution_feature_val
     set(FontResolutionFeatureInput::FontVariantAlternates, PropertyID::FontVariantAlternates, Keyword::Normal);
     set(FontResolutionFeatureInput::FontKerning, PropertyID::FontKerning, Keyword::Auto);
     set(FontResolutionFeatureInput::TextRendering, PropertyID::TextRendering, Keyword::Auto);
+    set(FontResolutionFeatureInput::FontPalette, PropertyID::FontPalette, Keyword::Normal);
     return values;
 }
 
@@ -453,7 +447,7 @@ ValueComparingNonnullRefPtr<Gfx::Font const> ComputedStyleWorkingSet::first_avai
 
 int ComputedStyleWorkingSet::math_depth() const
 {
-    return property(PropertyID::MathDepth).as_integer().integer();
+    return property(PropertyID::MathDepth).rust_style_value_data()->integer.value;
 }
 
 Optional<FontSizeAdjust> ComputedStyleWorkingSet::font_size_adjust() const
@@ -472,7 +466,9 @@ CSSPixels ComputedStyleWorkingSet::font_size() const
 
 double ComputedStyleWorkingSet::font_size_for_lengths() const
 {
-    return StyleValueFFI::rust_style_value_computed_length_value(effective_property_data(PropertyID::FontSize));
+    auto const* font_size = effective_property_data(PropertyID::FontSize);
+    VERIFY(font_size->tag == StyleValueFFI::StyleValueData::Tag::Length);
+    return font_size->length.value;
 }
 
 Vector<ComputedFontFamily> ComputedStyleWorkingSet::computed_font_families() const
@@ -505,25 +501,29 @@ Vector<ComputedFontFamily> ComputedStyleWorkingSet::computed_font_families() con
 
 double ComputedStyleWorkingSet::font_weight() const
 {
-    return StyleValueFFI::rust_style_value_computed_number(effective_property_data(PropertyID::FontWeight));
+    auto const* font_weight = effective_property_data(PropertyID::FontWeight);
+    VERIFY(font_weight->tag == StyleValueFFI::StyleValueData::Tag::Number);
+    return font_weight->number.value;
 }
 
 Percentage ComputedStyleWorkingSet::font_width() const
 {
-    return Percentage { StyleValueFFI::rust_style_value_computed_percentage(effective_property_data(PropertyID::FontWidth)) };
+    auto const* font_width = effective_property_data(PropertyID::FontWidth);
+    VERIFY(font_width->tag == StyleValueFFI::StyleValueData::Tag::Percentage);
+    return Percentage { font_width->percentage.value };
 }
 
 // https://drafts.csswg.org/css-fonts-4/#valdef-font-style-oblique-angle
 // "The lack of an <angle> represents 14deg."
 double ComputedStyleWorkingSet::font_oblique_angle() const
 {
-    auto const& font_style = property(PropertyID::FontStyle).as_font_style();
-    if (font_style.font_style() != FontStyleKeyword::Oblique)
+    auto const& font_style = property(PropertyID::FontStyle).rust_style_value_data()->font_style;
+    if (static_cast<FontStyleKeyword>(font_style.font_style) != FontStyleKeyword::Oblique)
         return 14;
-    auto angle = font_style.angle();
-    if (!angle || !angle->is_angle())
+    auto const* angle = static_cast<StyleValueFFI::StyleValueData const*>(font_style.angle_value.pointer);
+    if (!angle || angle->tag != StyleValueFFI::StyleValueData::Tag::Angle)
         return 14;
-    return angle->as_angle().angle().to_degrees();
+    return Angle(angle->angle.value, static_cast<AngleUnit>(angle->angle.unit)).to_degrees();
 }
 
 // Which synthesis the font-synthesis longhands forbid, in the encoding of the style engine's font resolution requests.
@@ -544,7 +544,7 @@ u8 ComputedStyleWorkingSet::font_synthesis() const
 
 int ComputedStyleWorkingSet::font_slope() const
 {
-    return property(PropertyID::FontStyle).as_font_style().to_font_slope();
+    return StyleComputer::font_slope(property(PropertyID::FontStyle));
 }
 
 FontOpticalSizing ComputedStyleWorkingSet::font_optical_sizing() const

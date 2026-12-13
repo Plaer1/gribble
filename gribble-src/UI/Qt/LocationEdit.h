@@ -167,6 +167,7 @@ private:
     void set_text_and_restart_editing(QString const& text);
 
     WebView::IsPrivate m_is_private;
+    WebView::Settings const& m_settings;
     WebView::Omnibox m_omnibox;
     Autocomplete* m_autocomplete { nullptr };
     QToolButton* m_leading_icon_button { nullptr };

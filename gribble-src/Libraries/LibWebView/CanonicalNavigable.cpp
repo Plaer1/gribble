@@ -12,6 +12,7 @@
 #include <LibCore/StatsLog.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibHTTP/HeaderList.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
@@ -24,7 +25,13 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/ExtensionActions.h>
+#include <LibWebView/ExtensionContentScripts.h>
+#include <LibWebView/ExtensionPorts.h>
+#include <LibWebView/ExtensionWebNavigation.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/PictureInPictureManager.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebDriverBiDi.h>
@@ -35,6 +42,8 @@ CanonicalNavigable::CanonicalNavigable(Web::HTML::CrossProcessId id, RefPtr<Cano
     : m_id(id)
     , m_container_document(move(container_document))
 {
+    static u64 s_next_extension_frame_id = 1;
+    m_extension_frame_id = s_next_extension_frame_id++;
 }
 
 RefPtr<WebContentPage> CanonicalNavigable::reporting_page() const
@@ -63,6 +72,15 @@ CanonicalBrowsingContext& CanonicalNavigable::active_browsing_context() const
     return active_document().browsing_context();
 }
 
+static u64 s_next_focus_order { 1 };
+
+void CanonicalNavigable::did_gain_focus()
+{
+    auto focus_order = s_next_focus_order++;
+    for (auto* navigable = this; navigable; navigable = navigable->parent())
+        navigable->m_last_focus_order = focus_order;
+}
+
 static Utf16String generate_a_random_uuid()
 {
     auto uuid = generate_random_uuid();
@@ -72,6 +90,7 @@ static Utf16String generate_a_random_uuid()
 RefPtr<WebContentPage> CanonicalNavigation::worker() const
 {
     return state.visit(
+        [&](WaitingForWorker const&) -> RefPtr<WebContentPage> { return nullptr; },
         [&](Populating const& populating) -> RefPtr<WebContentPage> { return populating.loader->page_to_populate() ? nullptr : page; },
         [&](auto const& state) -> RefPtr<WebContentPage> { return state.runs_in == RunsIn::Worker ? page : nullptr; });
 }
@@ -79,6 +98,7 @@ RefPtr<WebContentPage> CanonicalNavigation::worker() const
 RefPtr<WebContentPage> CanonicalNavigation::host() const
 {
     return state.visit(
+        [&](WaitingForWorker const&) -> RefPtr<WebContentPage> { return nullptr; },
         [&](Populating const& populating) { return populating.loader->page_to_populate(); },
         [&](auto const& state) -> RefPtr<WebContentPage> { return state.runs_in == RunsIn::Host ? page : nullptr; });
 }
@@ -143,7 +163,7 @@ static bool navigation_must_be_a_replace(URL::URL const& url, CanonicalDocument 
 // NB: This is a navigation from the browser's UI, whose sourceDocument is null.
 void CanonicalNavigable::navigate(URL::URL url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling)
 {
-    begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling), {}, NativeURLNavigation::Yes);
+    begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling), {}, {}, StartedInBrowserUI::No, NativeURLNavigation::Yes);
 }
 
 // Steps 1 to 7 of navigate, for a navigation from the browser's UI.
@@ -195,17 +215,33 @@ Web::HTML::PreparedNavigationDescriptor CanonicalNavigable::prepare_navigation(U
 }
 
 // Continue the navigate algorithm at step 9 with the values prepared by steps 1-7.
-void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, RefPtr<WebContentPage> source_page, NativeURLNavigation native_url_navigation)
+// AD-HOC: The browser shows the popup of a WebExtension as the extension's, so the popup only shows pages of the extension.
+//         Its navigations to other pages fail, and the popup stays where it was. Frames in the popup may go anywhere.
+bool CanonicalNavigable::is_navigation_refused_by_extension_popup(URL::URL const& url) const
+{
+    if (!is_top_level_traversable())
+        return false;
+    auto view = top_level_traversable().view();
+    return view.has_value() && view->is_extension_popup() && !Application::the().extension_popup_may_show(view->view_id(), url);
+}
+
+void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescriptor navigation, RefPtr<WebContentPage> source_page, Optional<WebContentPage::SourceOfNavigation> held_source, StartedInBrowserUI started_in_browser_ui, NativeURLNavigation native_url_navigation)
 {
     auto& traversable = top_level_traversable();
     auto const& url = navigation.url;
     auto user_involvement = navigation.user_involvement;
     auto const& navigation_id = navigation.navigation_id;
 
+    if (is_navigation_refused_by_extension_popup(url)) {
+        if (auto* webdriver_bidi = WebDriverBiDi::the())
+            webdriver_bidi->navigation_failed(*this, { .id = navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = url });
+        return;
+    }
+
     // AD-HOC: Step 8 continues these steps given navigable's active window, which no page holds while the navigable is
     //         handed to another page. They continue against the document activated next.
     if (m_handoff.has_value()) {
-        m_handoff->waiting_navigations.append({ move(navigation), move(source_page), native_url_navigation });
+        m_handoff->waiting_navigations.append({ move(navigation), move(source_page), move(held_source), started_in_browser_ui, native_url_navigation });
         return;
     }
 
@@ -321,10 +357,11 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
     // NB: The page hosting navigable's active document, or standing in for it, runs the unload check and population's
     //     first steps.
     auto worker = traversable.page_hosting(*this);
-    // NB: The source of a navigation another page requested is in the process of that page. A navigation that fetches
-    //     without a source the UI process found makes no request.
-    Optional<WebContentPage::SourceOfNavigation> source;
-    if (auto const& fetch_client = navigation.source_snapshot_params.fetch_client; fetch_client.has_value() && worker)
+    // NB: The source of a navigation another page requested is in the process of that page. A navigation that the
+    //     browser's UI held on to before loading it keeps the source found as it was held, as if it had begun then. A
+    //     navigation that fetches without a source the UI process found makes no request.
+    Optional<WebContentPage::SourceOfNavigation> source = move(held_source);
+    if (auto const& fetch_client = navigation.source_snapshot_params.fetch_client; fetch_client.has_value() && worker && !source.has_value())
         source = WebContentPage::find_source_of_navigation(source_page ? source_page->client() : worker->client(), *fetch_client);
     if (!worker || !worker->is_open()) {
         clear_ongoing_navigation();
@@ -348,26 +385,68 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
         .navigation_id = navigation_id,
     };
     worker->async_set_ongoing_navigation(id(), navigation_id);
-    admit_navigation(move(start_request), move(source), *worker, native_url_navigation);
+    admit_navigation(move(start_request), move(source), *worker, started_in_browser_ui, native_url_navigation);
 }
 
-void CanonicalNavigable::admit_navigation(Web::HTML::NavigationStartRequest start_request, Optional<WebContentPage::SourceOfNavigation> source, WebContentPage& worker, NativeURLNavigation native_url_navigation)
+void CanonicalNavigable::admit_navigation(Web::HTML::NavigationStartRequest start_request, Optional<WebContentPage::SourceOfNavigation> source, WebContentPage& worker, StartedInBrowserUI started_in_browser_ui, NativeURLNavigation native_url_navigation)
 {
     auto retry = prepare_navigation_to_retry(start_request);
     if (source.has_value())
         retry.source_page_id = source->page->id();
     auto url = start_request.url;
     auto navigation_id = start_request.navigation_id;
+
+    // AD-HOC: Step 23 waits while a navigation being finalized is to activate a document in another page, so that it
+    //         runs in the page hosting the navigable once that is settled.
+    auto waits_for_worker = has_document_to_activate_in_another_page();
+    auto state = waits_for_worker
+        ? CanonicalNavigation::State { CanonicalNavigation::WaitingForWorker { move(start_request), move(source), worker } }
+        : CanonicalNavigation::State { CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(start_request), move(source) } };
     set_ongoing_navigation({
         .url = move(url),
         .navigation_id = navigation_id,
         .retry = move(retry),
         .sequence_number = top_level_traversable().next_sequence_number(),
         .is_native_url_navigation = native_url_navigation == NativeURLNavigation::Yes,
-        .state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(start_request), move(source) },
-        .page = worker,
+        .state = move(state),
+        .page = waits_for_worker ? nullptr : &worker,
+        .started_in_browser_ui = started_in_browser_ui,
     });
-    worker.begin_navigation_unload_check(*this, navigation_id);
+    if (!waits_for_worker)
+        worker.begin_navigation_unload_check(*this, navigation_id);
+}
+
+bool CanonicalNavigable::has_document_to_activate_in_another_page() const
+{
+    return any_of(m_navigations, [&](auto const& navigation) {
+        if (!navigation->is_finalizing() || !navigation->history_entry)
+            return false;
+        auto const& document = navigation->history_entry->document_state->populated_document;
+        return document && document->host() && document->host() != active_document().host();
+    });
+}
+
+void CanonicalNavigable::continue_navigation_waiting_for_worker()
+{
+    auto navigation = uncommitted_navigation();
+    if (!navigation || !navigation->state.has<CanonicalNavigation::WaitingForWorker>() || has_document_to_activate_in_another_page())
+        return;
+
+    auto worker = top_level_traversable().page_hosting(*this);
+    if (!worker || !worker->is_open()) {
+        cancel_uncommitted_navigation(*navigation);
+        return;
+    }
+    auto& waiting = navigation->state.get<CanonicalNavigation::WaitingForWorker>();
+    if (worker != waiting.holding_page) {
+        if (waiting.holding_page->is_open())
+            waiting.holding_page->async_navigation_ended(id(), navigation->navigation_id);
+        worker->async_adopt_held_navigation(id(), navigation->navigation_id);
+    }
+
+    navigation->state = CanonicalNavigation::CheckingIfUnloadingIsCanceled { move(waiting.start_request), move(waiting.source) };
+    navigation->page = worker;
+    worker->begin_navigation_unload_check(*this, navigation->navigation_id);
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#obtain-browsing-context-navigation
@@ -500,6 +579,11 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
         if (navigation_params.reserved_environment.has_value())
             existing_environment_id = navigation_params.reserved_environment->id;
         window->set_up_a_window_environment_settings_object(move(existing_environment_id), top_level_creation_url);
+
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+        // 4. Set window's relevant settings object's execution ready flag.
+        // NB: The process that creates the document sets the flag once it has made the document active.
+        window->relevant_settings_object().set_execution_ready_flag(false);
         window_initialization = Web::HTML::NewWindow {
             .has_reserved_environment = navigation_params.reserved_environment.has_value(),
             .top_level_creation_url = move(top_level_creation_url),
@@ -507,6 +591,52 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
             .agent_cluster_id = agent->agent_cluster_id(),
             .cross_origin_isolation_mode = agent->agent_cluster_cross_origin_isolation_mode(),
         };
+    }
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
+    // 4.1. Set settings object's id to reservedEnvironment's id, target browsing context to reservedEnvironment's
+    //      target browsing context, and active service worker to reservedEnvironment's active service worker.
+    // 5. Otherwise, set settings object's id to a new unique opaque string, settings object's target browsing context
+    //    to null, and settings object's active service worker to null.
+    // NB: The service worker registry holds the active service worker of each environment.
+    Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker;
+    auto const& window_environment_id = window->relevant_settings_object().id();
+    if (navigation_params.reserved_environment.has_value()) {
+        active_service_worker = ServiceWorkerRegistry::reserved_client_became_window(navigation_params.reserved_environment->id, window_environment_id);
+        if (navigation_params.reserved_environment_lifetime)
+            navigation_params.reserved_environment_lifetime->did_become_window();
+    }
+
+    // https://w3c.github.io/ServiceWorker/#control-and-use-window-client
+    // When a window client is created in the process of the browsing context's navigation:
+    // If the fetch is routed through HTTP fetch, the window client's active service worker is set to the result of the
+    // service worker registration matching. Otherwise, if the created document's origin is an opaque origin or not the
+    // same as its creator document's origin, the window client's active service worker is set to null. Otherwise, it is
+    // set to the creator document's service worker client's active service worker.
+    // NOTE: For an initial replacement navigation, the initial window client that was created when the browsing context
+    //       was created is reused, but the active service worker is determined by the same behavior as above.
+    // NOTE: Sandboxed iframes without the sandboxing directives, allow-same-origin and allow-scripts, result in having
+    //       the active service worker value of null as their origin is an opaque origin.
+    // AD-HOC: The steps above give a document that was fetched through HTTP fetch the registration that its URL
+    //         matched, also when a response's Content Security Policy sandboxes it into an opaque origin.
+    //         https://github.com/w3c/ServiceWorker/issues/1390
+    if (navigation_params.origin.is_opaque() && Web::Fetch::Infrastructure::is_http_or_https_scheme(creation_url->scheme())) {
+        ServiceWorkerRegistry::client_has_no_active_service_worker(window_environment_id);
+        active_service_worker = {};
+    }
+
+    // NB: The creator document of a child navigable's document is its container's node document.
+    // FIXME: Find the creator document of a top-level navigable's document.
+    if (!Web::Fetch::Infrastructure::is_http_or_https_scheme(creation_url->scheme())) {
+        auto const* creator = container_document();
+        if (creator && !navigation_params.origin.is_opaque() && navigation_params.origin.is_same_origin(creator->origin())) {
+            active_service_worker = ServiceWorkerRegistry::client_inherits_active_service_worker(window_environment_id, creator->relevant_global_object().relevant_settings_object().id());
+        } else {
+            // NB: A reused initial about:blank window took its creator's active service worker, which its navigation
+            //     replaces.
+            ServiceWorkerRegistry::client_has_no_active_service_worker(window_environment_id);
+            active_service_worker = {};
+        }
     }
 
     auto const& agent = window->agent();
@@ -542,6 +672,7 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
         .permissions_policy = move(permissions_policy),
         .window = window_initialization.release_value(),
         .environment_id = window->relevant_settings_object().id(),
+        .active_service_worker = move(active_service_worker),
         .agent_cluster_is_origin_keyed = agent.agent_cluster_is_origin_keyed() || navigation_params.origin.is_opaque() || agent.agent_cluster_cross_origin_isolation_mode() != Web::HTML::CrossOriginIsolationMode::None,
         .new_browsing_context_group_id = {},
         .referrer = referrer ? Optional<URL::URL> { *referrer } : Optional<URL::URL> {},
@@ -578,8 +709,11 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
 
 CanonicalNavigable::~CanonicalNavigable()
 {
-    if (m_active_session_history_entry)
+    if (m_active_session_history_entry) {
+        if (auto const& document = m_active_session_history_entry->document_state->document)
+            ExtensionPorts::document_did_go_away(document->id());
         m_active_session_history_entry->document_state->document = nullptr;
+    }
 }
 
 bool CanonicalNavigable::has_remote_host() const
@@ -1058,7 +1192,9 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host_for_site_isolation(
 // could have made: only local file content, documents of its origin, documents local file content made from what it
 // holds, and about:blank documents no other process can reach. Local file content goes to no other process.
 // Likewise, a process that has hosted a WebUI's documents may speak for that WebUI, so it hosts only that WebUI's
-// documents and about:blank documents no other process can reach, and a WebUI's documents go to no other process.
+// documents and about:blank documents no other process can reach, and a WebUI's documents go to no other process. The
+// same goes for a WebExtension's pages, which all go to the one process that hosts the extension's pages, if there is
+// one already.
 RefPtr<WebContentClient> CanonicalNavigable::process_to_host(CanonicalDocument const& document, Optional<URL::Origin> const& initiator_origin) const
 {
     auto process = process_to_host_for_site_isolation(document, initiator_origin);
@@ -1069,12 +1205,27 @@ RefPtr<WebContentClient> CanonicalNavigable::process_to_host(CanonicalDocument c
         return process;
     auto process_has_hosted_local_file_content = process && process->has_hosted_local_file_content();
     auto process_has_hosted_web_ui = process && process->hosted_web_ui().has_value();
+    auto process_has_hosted_extension = process && process->hosted_extension_uuid().has_value();
 
     if (document.web_ui_host().has_value())
         return process && process->hosted_web_ui() == document.web_ui_host() ? process : nullptr;
+    if (auto const& extension_uuid = document.extension_uuid(); extension_uuid.has_value()) {
+        // NB: A process that acted for an extension that unloaded since acts for none, even if it loaded again.
+        if (process && process->hosted_extension() && process->hosted_extension_uuid() == extension_uuid)
+            return process;
+        // NB: A top-level navigable has no reporting page, but the view that displays it is as private as its tab.
+        Optional<IsPrivate> is_private;
+        if (auto reporting_page = this->reporting_page())
+            is_private = reporting_page->client().is_private();
+        else if (auto view = top_level_traversable().view(); view.has_value())
+            is_private = view->is_private();
+        if (!is_private.has_value())
+            return nullptr;
+        return WebContentClient::process_hosting_extension(*extension_uuid, *is_private);
+    }
     if (document.is_local_file_content())
         return process_has_hosted_local_file_content ? process : nullptr;
-    if (!process_has_hosted_local_file_content && !process_has_hosted_web_ui)
+    if (!process_has_hosted_local_file_content && !process_has_hosted_web_ui && !process_has_hosted_extension)
         return process;
     if (process_has_hosted_local_file_content && document.origin().is_file_origin())
         return process;
@@ -1108,6 +1259,9 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host(C
     }
     if (document.is_local_file_content())
         page->client().set_has_hosted_local_file_content();
+    // NB: Without site isolation, no process hosts an extension's pages alone, so none may act for the extension.
+    if (auto const& extension_uuid = document.extension_uuid(); extension_uuid.has_value() && Application::the().tab_processes() != TabProcesses::PerTabWithoutSiteIsolation)
+        page->client().set_hosted_extension_uuid(*extension_uuid);
     if (auto const& web_ui_host = document.web_ui_host(); web_ui_host.has_value()) {
         page->client().set_hosted_web_ui(*web_ui_host);
         // NB: The page took the view's preferences before it hosted the WebUI, so it now takes the interface theme.
@@ -1218,12 +1372,26 @@ RefPtr<CanonicalDocument> CanonicalNavigable::document_with_id(Web::HTML::CrossP
     return document;
 }
 
+RefPtr<CanonicalDocument> CanonicalNavigable::document_to_commit() const
+{
+    if (m_document_state_populated_by_history_job)
+        return m_document_state_populated_by_history_job->populated_document;
+    auto navigation = navigation_being_finalized();
+    if (!navigation)
+        navigation = uncommitted_navigation();
+    if (!navigation || !navigation->history_entry)
+        return nullptr;
+    return navigation->history_entry->document_state->populated_document;
+}
+
 // A document state that is not a navigation's is a history job's, which the navigable holds while the job runs.
 void CanonicalNavigable::populate_document(NonnullRefPtr<CanonicalDocumentState> document_state, NonnullRefPtr<CanonicalDocument> document, Optional<URL::Origin const&> resource_origin)
 {
     document->determine_whether_it_is_local_file_content(blob_url_store(), resource_origin.value_or(document->origin()));
     if (document->is_local_file_content())
         document_state->held_local_file_content = true;
+    if (auto const& extension_uuid = document->extension_uuid(); extension_uuid.has_value())
+        document_state->held_extension_uuid = *extension_uuid;
     abandon_populated_document(document_state);
     auto is_for_navigation = any_of(m_navigations, [&](auto const& navigation) {
         return navigation->history_entry && navigation->history_entry->document_state == document_state;
@@ -1246,6 +1414,8 @@ void CanonicalNavigable::populate_document_for_javascript_url(CanonicalNavigatio
         return;
     if (document->web_ui_host().has_value() && document->web_ui_host() != active_document().web_ui_host())
         return;
+    if (document->extension_uuid().has_value() && document->extension_uuid() != active_document().extension_uuid())
+        return;
     navigation.history_entry = move(history_entry);
     populate_document(navigation.history_entry->document_state, move(document));
 }
@@ -1265,6 +1435,9 @@ void CanonicalNavigable::abandon_populated_document(NonnullRefPtr<CanonicalDocum
     if (!document_state->populated_document)
         return;
     auto document = document_state->populated_document.release_nonnull();
+    // NB: The scripts of a document that was about to be committed may have opened ports already.
+    if (!m_active_session_history_entry || m_active_session_history_entry->document_state->document != document.ptr())
+        ExtensionPorts::document_did_go_away(document->id());
     RefPtr<WebContentPage> host = document->host();
     if (!host || top_level_traversable().hosts(*this, *host) || pending_host_matches(*host))
         return;
@@ -1570,9 +1743,32 @@ bool CanonicalNavigable::is_script_closable() const
     if (!is_top_level_traversable())
         return false;
 
+    // AD-HOC: Script cannot close the background page of a WebExtension.
     auto const& traversable = top_level_traversable();
+    if (auto view = traversable.view(); view.has_value() && view->is_extension_background_page())
+        return false;
+    // AD-HOC: Script of an extension's popup can close it, however far the popup navigated.
+    if (auto view = traversable.view(); view.has_value() && view->is_extension_popup())
+        return true;
     return traversable.is_created_by_web_content()
         || traversable.session_history().size() == 1;
+}
+
+// NB: A document that document.open() replaced the contents of loads again, which extensions do not see as a load. The
+//     initial about:blank document of a new browsing context is completely loaded as it is created, before extensions
+//     can be told, so what they were told of is kept apart from that. As no navigation committed it, extensions are
+//     told of all of its load at once.
+static void tell_extensions_of_completion(CanonicalNavigable const& navigable, CanonicalDocument& document)
+{
+    if (document.extensions_were_told_of_completion())
+        return;
+    document.set_extensions_were_told_of_completion();
+    if (document.is_initial_about_blank() && !document.has_dispatched_dom_content_loaded()) {
+        document.set_has_dispatched_dom_content_loaded();
+        ExtensionWebNavigation::initial_about_blank_did_complete(navigable);
+        return;
+    }
+    ExtensionWebNavigation::active_document_did_complete(navigable);
 }
 
 void CanonicalNavigable::document_completely_finished_loading(CanonicalDocument& document)
@@ -1582,6 +1778,18 @@ void CanonicalNavigable::document_completely_finished_loading(CanonicalDocument&
         return;
     send_replicated_state();
     send_completely_finished_loading_to_container();
+    tell_extensions_of_completion(*this, document);
+}
+
+void CanonicalNavigable::document_did_dispatch_dom_content_loaded(CanonicalDocument& document)
+{
+    // NB: A document that document.open() replaced the contents of fires DOMContentLoaded again, which extensions are
+    //     told of only once.
+    if (document.has_dispatched_dom_content_loaded())
+        return;
+    document.set_has_dispatched_dom_content_loaded();
+    if (&document == &active_document())
+        ExtensionWebNavigation::active_document_did_dispatch_dom_content_loaded(*this);
 }
 
 void CanonicalNavigable::send_completely_finished_loading_to_container() const
@@ -1602,8 +1810,9 @@ bool CanonicalNavigable::active_document_is(CanonicalSessionHistoryEntry const& 
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
-// NB: The fields of entry that populating its document changed, as the UI process's population request has them. A new
-//     document state replaces entry's, which then holds the document populated for the one it replaces.
+// NB: The fields of entry that populating its document changed, as the UI process's population request has them.
+//     A new document state replaces entry's, as in step 19, and takes its populated document. Entries that share the
+//     replaced state keep its document until entry is activated.
 void CanonicalNavigable::apply_history_entry_updates(CanonicalSessionHistoryEntry& entry, Web::HTML::HistoryEntryUpdates const& updates)
 {
     if (updates.url.has_value())
@@ -1614,10 +1823,11 @@ void CanonicalNavigable::apply_history_entry_updates(CanonicalSessionHistoryEntr
         entry.classic_history_api_state = Web::HTML::storage_serialization_record_for_null();
     if (updates.replacement_document_state.has_value() && entry.document_state->id != updates.replacement_document_state->id) {
         auto document_state = CanonicalDocumentState::create_from_descriptor(*updates.replacement_document_state);
-        document_state->document = exchange(entry.document_state->document, nullptr);
         document_state->populated_document = exchange(entry.document_state->populated_document, {});
-        if (document_state->populated_document)
+        if (document_state->populated_document) {
             document_state->held_local_file_content = document_state->populated_document->is_local_file_content();
+            document_state->held_extension_uuid = document_state->populated_document->extension_uuid();
+        }
         if (m_document_state_populated_by_history_job == entry.document_state)
             m_document_state_populated_by_history_job = document_state;
         entry.document_state = move(document_state);
@@ -1639,7 +1849,41 @@ void CanonicalNavigable::apply_history_entry_updates(CanonicalSessionHistoryEntr
         state.navigable_target_name = {};
 }
 
-void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& entry, Web::HTML::HostedNavigableState hosted_state, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host)
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#activate-history-entry
+// NB: The process hosting newDocument runs the steps that concern the document itself.
+void CanonicalNavigable::activate_history_entry(CanonicalSessionHistoryEntry& entry, Web::HTML::HistoryEntryUpdates const& updates, NonnullRefPtr<CanonicalDocument> new_document)
+{
+    NonnullRefPtr displaced_document_state = m_active_session_history_entry->document_state;
+    auto activates_another_document = displaced_document_state->document.ptr() != new_document.ptr();
+    RefPtr displaced_document = displaced_document_state->document;
+
+    // AD-HOC: For a reload, entry is already the active entry, which the active document and its URL derive from. So
+    //         what populating its document changed, and steps 2 and 3 of afterDocumentPopulated, are applied here, on
+    //         activation. See https://github.com/whatwg/html/issues/9869.
+    apply_history_entry_updates(entry, updates);
+
+    // 2. Let newDocument be entry's document.
+    // NB: The populated document becomes entry's document state's document. A document state only holds its document
+    //     while its entry is active, so the displaced state gives its document up, unless it is still entry's.
+    entry.document_state->populated_document = nullptr;
+    if (m_document_state_populated_by_history_job == entry.document_state)
+        m_document_state_populated_by_history_job = nullptr;
+    entry.document_state->document = new_document;
+    if (displaced_document_state != entry.document_state)
+        displaced_document_state->document = nullptr;
+
+    // 4. Set navigable's active session history entry to entry.
+    m_active_session_history_entry = entry;
+
+    // 5. Make active newDocument.
+    if (activates_another_document) {
+        if (displaced_document)
+            ExtensionContentScripts::document_did_go_away(displaced_document->id());
+        new_document->make_active();
+    }
+}
+
+void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& entry, Web::HTML::HistoryEntryUpdates const& updates, Web::HTML::HostedNavigableState hosted_state, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host)
 {
     // A navigation admitted after the operation, such as one admitted during a same-document traversal, is newer than it.
     auto ongoing_navigation_id = this->ongoing_navigation_id();
@@ -1649,17 +1893,14 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
                 ? *navigation_id == ongoing_navigation->navigation_id
                 : ongoing_navigation->sequence_number < operation_sequence_number);
 
-    auto active_document_changed = !active_document_is(entry);
+    // NB: displayedDocument, which the document populated for entry replaces. With none populated, it stays active.
     NonnullRefPtr previous_document = active_document();
-
-    // The document populated for the entry becomes its document state's document. The state saved during
-    // population was applied by the caller.
-    auto document = exchange(entry.document_state->populated_document, {});
-    if (m_document_state_populated_by_history_job == entry.document_state)
-        m_document_state_populated_by_history_job = nullptr;
-    VERIFY(document || !active_document_changed);
-    if (!document)
-        document = previous_document;
+    auto previous_url = active_document_url();
+    NonnullRefPtr document = previous_document;
+    if (auto const& populated_document = entry.document_state->populated_document)
+        document = *populated_document;
+    else
+        VERIFY(active_document_is(entry));
 
     // The commands WebDriver has waiting in the page that hosted the displaced document follow the navigable to the
     // page hosting the activated one.
@@ -1670,14 +1911,9 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     if (is_top_level_traversable())
         previous_display_page = top_level_traversable().display_page();
 
-    // A document state holds its document while its entry is active.
-    if (m_active_session_history_entry->document_state != entry.document_state)
-        m_active_session_history_entry->document_state->document = nullptr;
-    entry.document_state->document = document;
-    m_active_session_history_entry = entry;
+    activate_history_entry(entry, updates, document);
 
     if (document != previous_document) {
-        document->make_active();
         if (!document->host())
             document->set_host(host);
         // NB: A browsing context group switch discarded the previous document's browsing context. It is removed from
@@ -1699,9 +1935,24 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     if (document != previous_document && document->is_completely_loaded())
         send_completely_finished_loading_to_container();
 
+    // NB: A document can load before it becomes active, so the events of its load follow that of its navigation.
+    ExtensionWebNavigation::navigation_did_commit(*this, previous_url, document != previous_document ? ExtensionWebNavigation::Commit::NewDocument : ExtensionWebNavigation::Commit::Traversal);
+    if (document != previous_document && document->has_dispatched_dom_content_loaded())
+        ExtensionWebNavigation::active_document_did_dispatch_dom_content_loaded(*this);
+    if (document != previous_document && document->is_completely_loaded())
+        tell_extensions_of_completion(*this, *document);
+
+    // NB: What extensions set their toolbar buttons to show for a tab lasts until it shows another document.
+    if (document != previous_document && is_top_level_traversable()) {
+        if (auto view = top_level_traversable().view(); view.has_value())
+            ExtensionActions::tab_did_change_document(view->view_id());
+    }
+
     // The displaced document is gone, and its child navigables with it. When another page hosts the activated
     // document, the page that hosted the displaced one holds the navigable remotely from now on.
     if (document != previous_document) {
+        ExtensionPorts::document_did_go_away(previous_document->id());
+        ExtensionWebRequests::documents_may_have_gone_away();
         auto& traversable = top_level_traversable();
         auto previous_host = previous_document->host();
         traversable.remove_child_navigables_of(*this, *previous_document);
@@ -1809,6 +2060,8 @@ void CanonicalNavigable::set_ongoing_navigation(CanonicalNavigation::Start navig
     //     let go of in between.
     auto blob_url = BlobURLHandle::for_url(blob_url_store(), navigation.url);
 
+    ExtensionWebNavigation::navigation_did_start(*this, navigation.url);
+
     auto navigation_id = navigation.navigation_id;
     auto ongoing_navigation = CanonicalNavigation::create(move(navigation));
     ongoing_navigation->blob_url = move(blob_url);
@@ -1870,9 +2123,19 @@ void CanonicalNavigable::end_navigation(CanonicalNavigation& navigation)
     VERIFY(index.has_value());
     auto ended_navigation = m_navigations.take(*index);
 
+    if (navigation.is_finalizing()) {
+        Core::deferred_invoke([weak_this = make_weak_ptr()] {
+            if (weak_this)
+                weak_this->continue_navigation_waiting_for_worker();
+        });
+    }
+
     // The page that started the navigation holds it until it is told to continue it, or that it creates no document.
-    if (auto worker = navigation.worker(); worker && worker->is_open())
-        worker->async_navigation_ended(id(), navigation.navigation_id);
+    auto holding_page = navigation.worker();
+    if (auto const* waiting = navigation.state.get_pointer<CanonicalNavigation::WaitingForWorker>())
+        holding_page = waiting->holding_page;
+    if (holding_page && holding_page->is_open())
+        holding_page->async_navigation_ended(id(), navigation.navigation_id);
     if (auto* populating = navigation.state.get_pointer<CanonicalNavigation::Populating>())
         populating->loader->cancel();
 
@@ -1939,10 +2202,11 @@ void CanonicalNavigable::end_handoff(Web::HTML::CrossProcessId operation_id)
         if (!weak_this || !weak_this->m_handoff.has_value() || weak_this->m_handoff->operation_id != operation_id)
             return;
         auto handoff = weak_this->m_handoff.release_value();
+        weak_this->continue_navigation_waiting_for_worker();
         for (auto& waiting : handoff.waiting_navigations) {
             if (!weak_this)
                 return;
-            weak_this->begin_navigation(move(waiting.navigation), move(waiting.source_page), waiting.native_url_navigation);
+            weak_this->begin_navigation(move(waiting.navigation), move(waiting.source_page), move(waiting.held_source), waiting.started_in_browser_ui, waiting.native_url_navigation);
         }
         if (weak_this)
             weak_this->top_level_traversable().run_webdriver_commands_waiting_for_a_document();
@@ -1951,6 +2215,8 @@ void CanonicalNavigable::end_handoff(Web::HTML::CrossProcessId operation_id)
 
 void CanonicalNavigable::cancel_navigations_waiting_for_handoff()
 {
+    if (auto navigation = uncommitted_navigation(); navigation && navigation->state.has<CanonicalNavigation::WaitingForWorker>())
+        cancel_uncommitted_navigation(*navigation);
     if (!m_handoff.has_value())
         return;
     auto waiting_navigations = move(m_handoff->waiting_navigations);
@@ -1970,6 +2236,7 @@ void CanonicalNavigable::cancel_uncommitted_navigation(CanonicalNavigation& navi
     auto* webdriver_bidi = WebDriverBiDi::the();
     if (webdriver_bidi && !(loader && loader->has_reported_navigation_failed()))
         webdriver_bidi->navigation_failed(*this, { .id = navigation.navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = navigation.url });
+    ExtensionWebNavigation::navigation_did_fail(*this, navigation.url);
     end_navigation(navigation);
 }
 

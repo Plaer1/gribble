@@ -13,6 +13,7 @@ mod harness;
 mod scripted_http_server;
 mod tls_server;
 
+mod alternative_services;
 mod browser_navigation;
 mod certificate_exceptions;
 mod content_coding_retry;
@@ -22,6 +23,9 @@ mod dns_over_udp;
 mod export_import;
 mod http2_connection_specific_fields;
 mod network_usage;
+// NB: Only on Linux does the service have the UI process look names up, which is what these tests answer for.
+#[cfg(target_os = "linux")]
 mod proxy_host_resolution;
 mod request_timing_info;
 mod site_binding;
+mod unspecified_addresses;

@@ -6,19 +6,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
+#include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::Streams {
 
 extern "C" {
 
 // Defined in Bindings/Rust/src/streams/exports.rs.
-void* web_rust_readable_stream_create(void* realm);
+void* web_rust_readable_stream_create(HTML::EnvironmentSettingsObject&);
+HTML::EnvironmentSettingsObject* web_rust_readable_stream_settings_object(void* stream);
+WebIDL::Promise* web_rust_readable_stream_create_promise(void* stream);
 void web_rust_readable_stream_set_up_with_byte_reading_support(void* stream, PullAlgorithm* pull_algorithm, double high_water_mark);
 u8 web_rust_readable_stream_state(void* stream);
 bool web_rust_readable_stream_is_locked(void* stream);
@@ -26,16 +26,16 @@ bool web_rust_readable_stream_is_disturbed(void* stream);
 bool web_rust_readable_stream_close_requested(void* stream);
 bool web_rust_readable_stream_is_readable_byte_stream(void* stream);
 bool web_rust_readable_stream_desired_size(void* stream, double* desired_size);
-JSCompletion web_rust_readable_stream_enqueue_native_bytes(void* stream, ReadonlyBytes);
+bool web_rust_readable_stream_enqueue_native_bytes(void* stream, ReadonlyBytes);
 bool web_rust_readable_stream_enqueue_native_bytes_or_error(void* stream, ReadonlyBytes);
 bool web_rust_readable_stream_current_byob_request_view_byte_length(void* stream, u64* byte_length);
-JSCompletion web_rust_readable_stream_pull_from_bytes(void* stream, ReadonlyBytes);
+bool web_rust_readable_stream_pull_from_bytes(void* stream, ReadonlyBytes);
 bool web_rust_readable_stream_pull_from_bytes_or_error_if_readable(void* stream, ReadonlyBytes);
 void web_rust_readable_stream_close(void* stream);
-void web_rust_readable_stream_error(void* stream, JSValue error);
+void web_rust_readable_stream_error_with_dom_exception(void* stream, Bindings::Wrappable* exception);
 void web_rust_readable_stream_error_with_type_error(void* stream, FlatPtr message);
-JSCompletion web_rust_readable_stream_tee(void* stream, void** branch1, void** branch2);
-JSCompletion web_rust_readable_stream_get_a_reader(void* stream, void** reader);
+bool web_rust_readable_stream_tee(void* stream, void** branch1, void** branch2);
+bool web_rust_readable_stream_get_a_reader(void* stream, void** reader);
 void web_rust_readable_stream_default_reader_read_a_chunk(void* reader, ReadRequest* read_request);
 void web_rust_readable_stream_default_reader_read_all_bytes(void* reader, ReadableStreamDefaultReader::SuccessSteps* success_steps, ReadableStreamDefaultReader::FailureSteps* failure_steps);
 void* web_rust_readable_stream_default_reader_read(void* reader);
@@ -54,17 +54,27 @@ void web_streams_call_steps(GC::Function<void()>*);
 void web_streams_complete_rendering_pending_stream(ReadableStream*);
 }
 
-static WebIDL::ExceptionOr<void> exception_or_void(JSCompletion completion)
+// What a Rust export that completed normally, or else left what it threw pending, returns.
+static WebIDL::ExceptionOr<void> exception_or_void(bool completed_normally)
 {
-    auto result = JS::HostABI::completion_from_abi<JS::Value>(completion);
-    if (result.is_error())
-        return result.release_error();
+    if (!completed_normally)
+        return WebIDL::PendingJavaScriptException {};
     return {};
 }
 
-GC::Ref<ReadableStream> ReadableStream::create(JS::Realm& realm)
+GC::Ref<ReadableStream> ReadableStream::create(HTML::EnvironmentSettingsObject& settings_object)
 {
-    return GC::Ref { *static_cast<ReadableStream*>(web_rust_readable_stream_create(&realm)) };
+    return GC::Ref { *static_cast<ReadableStream*>(web_rust_readable_stream_create(settings_object)) };
+}
+
+HTML::EnvironmentSettingsObject& ReadableStream::settings_object() const
+{
+    return *web_rust_readable_stream_settings_object(const_cast<ReadableStream*>(this));
+}
+
+GC::Ref<WebIDL::Promise> ReadableStream::create_promise()
+{
+    return *web_rust_readable_stream_create_promise(this);
 }
 
 void ReadableStream::set_up_with_byte_reading_support(GC::Ptr<PullAlgorithm> pull_algorithm, double high_water_mark)
@@ -148,9 +158,9 @@ void ReadableStream::close()
     web_rust_readable_stream_close(this);
 }
 
-void ReadableStream::error(JS::Value error)
+void ReadableStream::error(GC::Ref<WebIDL::DOMException> exception)
 {
-    web_rust_readable_stream_error(this, JS::HostABI::value_to_abi(error));
+    web_rust_readable_stream_error_with_dom_exception(this, exception.ptr());
 }
 
 void ReadableStream::error_with_type_error(Utf16String message)

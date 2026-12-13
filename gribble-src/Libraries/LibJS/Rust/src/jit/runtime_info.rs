@@ -15,8 +15,8 @@ use libjs_abi::value as nan_box;
 use libjs_jit::bytecode::OpCode;
 use libjs_jit::codegen::slow_path_symbol;
 use libjs_jit::snapshot::{
-    CellId, DynamicCallLayout, Float64FunctionAddresses, HelperCallAddresses, IntrinsicHelpers, RuntimeInfo,
-    RuntimeLayout, RuntimeOffsets, TypeofStrings,
+    CellId, DynamicCallLayout, Float64FunctionAddresses, HelperCallAddresses, IntrinsicHelpers, RawNativeResult,
+    RuntimeInfo, RuntimeLayout, RuntimeOffsets, TypeofStrings,
 };
 use libjs_runtime_macros::jit_function_address;
 
@@ -33,7 +33,7 @@ use crate::gc::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, Cla
 use crate::gc::defer_gc::DeferGc;
 use crate::interpreter::runtime_functions::runtime_function_addresses;
 use crate::interpreter::vm::{
-    FLY_STRING_CACHE_SIZE, KEY_CONCATENATION_CACHE_SIZE, KeyConcatenationCacheEntry, LARGE_NUMERIC_STRING_CACHE_SIZE,
+    KEY_CONCATENATION_CACHE_SIZE, KeyConcatenationCacheEntry, LARGE_NUMERIC_STRING_CACHE_SIZE,
     NUMERIC_STRING_CACHE_SIZE, NumericStringCacheEntry, Vm,
 };
 use crate::layout::accessor::Accessor;
@@ -57,8 +57,8 @@ use crate::layout::object::{
 use crate::layout::primitive_string::{DEFERRED_KIND_MASK, DeferredKind, INTERNED_FLAG, InlineString, PrimitiveString};
 use crate::layout::property_lookup_cache::{
     GlobalVariableCache, ObjectPropertyIteratorCacheData, ObjectPropertyIteratorFastPath,
-    PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA, PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG, PropertyLookupCacheEntry,
-    PropertyLookupCacheEntryType,
+    PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK, PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA,
+    PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG, PropertyLookupCacheEntry, PropertyLookupCacheEntryType,
 };
 use crate::layout::realm::Realm;
 use crate::layout::shape::{Shape, WatchpointSet};
@@ -71,6 +71,7 @@ use crate::runtime::function_environment::{
 use crate::runtime::generator_object::GeneratorObject;
 use crate::runtime::module_environment::ModuleEnvironment;
 use crate::runtime::object::{ObjectMethods, PropertyKind};
+use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::string_object::StringObject;
 use crate::runtime::string_prototype::StringPrototype;
 
@@ -112,11 +113,7 @@ impl RuntimeFunctionAddresses {
             }),
             try_get_by_id_cache: address("asm_try_get_by_id_cache"),
             try_put_by_id_cache: address("asm_try_put_by_id_cache"),
-            raw_native_exception: if RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS {
-                address("asm_helper_handle_raw_native_exception")
-            } else {
-                0
-            },
+            raw_native_exception: address("asm_helper_handle_raw_native_exception"),
             to_boolean: address("asm_helper_to_boolean"),
         }
     }
@@ -257,9 +254,11 @@ fn runtime_layout() -> RuntimeLayout {
         builtin_math_pow: Builtin::MathPow as u8,
         builtin_math_random: Builtin::MathRandom as u8,
         // NB: Filled in by runtime_info().
+        empty_string: 0,
         typeof_strings: TypeofStrings::default(),
         fly_string_cache: 0,
-        fly_string_cache_mask: (FLY_STRING_CACHE_SIZE - 1) as u32,
+        fly_string_hash_multiplier: crate::runtime::primitive_string::FLY_STRING_HASH_MULTIPLIER,
+        fly_string_hash_shift: crate::runtime::primitive_string::FLY_STRING_HASH_SHIFT,
         key_concatenation_cache: 0,
         key_concatenation_cache_mask: (KEY_CONCATENATION_CACHE_SIZE - 1) as u32,
         key_concatenation_cache_entry_size: size_of::<KeyConcatenationCacheEntry>() as u32,
@@ -284,8 +283,12 @@ fn runtime_layout() -> RuntimeLayout {
         array_iterator_kind: offset(offset_of!(ArrayIterator, iteration_kind)),
         array_iterator_kind_value: PropertyKind::Value as u8,
         generator_object_class: core::ptr::from_ref(GeneratorObject::CLASS) as u64,
-        generator_object_pending_completion_value: offset(offset_of!(GeneratorObject, pending_completion_value)),
-        generator_object_pending_completion_type: offset(offset_of!(GeneratorObject, pending_completion_type)),
+        proxy_object_class: core::ptr::from_ref(ProxyObject::CLASS) as u64,
+        generator_object_pending_completion_value: offset(offset_of!(GeneratorObject, pending_completion.value)),
+        generator_object_pending_completion_type: offset(offset_of!(
+            GeneratorObject,
+            pending_completion.completion_type
+        )),
         declarative_environment_binding_values_size: offset(offset_of!(DeclarativeEnvironment, binding_count)),
         declarative_environment_inline_binding_capacity: offset(offset_of!(Environment, inline_binding_capacity)),
         environment_shape_binding_names: offset(offset_of!(EnvironmentShape, binding_names)),
@@ -343,9 +346,10 @@ fn runtime_layout() -> RuntimeLayout {
         property_iterator_property_offsets: offset(offset_of!(ObjectPropertyIteratorCacheData, property_offsets)),
         property_iterator_fast_path_none: ObjectPropertyIteratorFastPath::None as u8,
         property_iterator_fast_path_packed_indexed: ObjectPropertyIteratorFastPath::PackedIndexed as u8,
-        executable_property_lookup_caches: offset(offset_of!(ExecutableHead, property_lookup_caches.data)),
-        property_lookup_cache_data_pointer_mask:
-            !(crate::layout::property_lookup_cache::PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK as u64),
+        property_lookup_cache_data_pointer_mask: {
+            const { assert!(PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA & !PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK == 0) };
+            !(PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK as u64)
+        },
         property_lookup_cache_entry_type: offset(offset_of!(PropertyLookupCacheEntry, entry_type)),
         property_lookup_cache_entry_property_offset: offset(offset_of!(PropertyLookupCacheEntry, property_offset)),
         property_lookup_cache_entry_dictionary_generation: offset(offset_of!(
@@ -382,7 +386,6 @@ fn runtime_layout() -> RuntimeLayout {
         property_lookup_cache_polymorphic_entry_count: MAX_NUMBER_OF_SHAPES_TO_REMEMBER as u32,
         property_lookup_cache_entry_size: offset(size_of::<PropertyLookupCacheEntry>()),
         property_lookup_cache_entry_key: offset(offset_of!(PropertyLookupCacheEntry, key)),
-        property_lookup_cache_keyed_generic: PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA as u64,
         property_lookup_cache_entry_new_shape: offset(offset_of!(PropertyLookupCacheEntry, new_shape)),
         property_lookup_cache_megamorphic_tag: MEGAMORPHIC_DATA_TAG as u64,
         property_lookup_cache_megamorphic_primary_entries: offset(MEGAMORPHIC_PRIMARY_ENTRIES_OFFSET),
@@ -512,6 +515,7 @@ pub fn runtime_info(
     layout.large_numeric_string_cache = vm.large_numeric_string_cache().as_ptr().expose_provenance() as u64;
     let strings = vm.cached_strings();
     let string = |string| Value::from_string(string).0;
+    layout.empty_string = string(vm.empty_string());
     layout.typeof_strings = TypeofStrings {
         number: string(strings.number),
         undefined: string(strings.undefined),
@@ -537,15 +541,13 @@ pub fn runtime_info(
         raw_native_exception: addresses.raw_native_exception,
         push_inlined_call_frames: jit_function_address!(super::entry_exit::libjs_jit_push_inlined_call_frames),
         finish_inlined_direct_call: jit_function_address!(super::entry_exit::libjs_jit_finish_inlined_direct_call),
-        inlined_raw_native_exception: if RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS {
-            jit_function_address!(super::entry_exit::libjs_jit_inlined_raw_native_exception)
-        } else {
-            0
-        },
+        raw_native_result: RAW_NATIVE_RESULT,
+        inlined_raw_native_exception: jit_function_address!(super::entry_exit::libjs_jit_inlined_raw_native_exception),
         array_push: jit_function_address!(super::calls::libjs_jit_array_push),
         array_splice: jit_function_address!(super::intrinsics::libjs_jit_array_splice),
         store_holey_element: jit_function_address!(super::calls::libjs_jit_store_holey_element),
         slice_arguments: jit_function_address!(super::calls::libjs_jit_slice_arguments),
+        open_property_iteration: jit_function_address!(super::intrinsics::libjs_jit_open_property_iteration),
         open_array_iteration: jit_function_address!(super::intrinsics::libjs_jit_open_array_iteration),
         // NB: Filled in by capture_snapshot(), which lists the cells as embedded cells.
         array_iterator_next: None,
@@ -589,12 +591,16 @@ pub fn runtime_info(
     info
 }
 
-/// Whether raw native functions return their completion in two registers, the way JIT code calls them. Elsewhere they
-/// return it through a pointer, and JIT code leaves calls of them to the runtime.
-pub const RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS: bool = !cfg!(any(
+/// How raw native functions give their completion to JIT code that calls them: in two registers on most targets, and
+/// through a pointer where a RawNativeFunctionPointer takes one.
+const RAW_NATIVE_RESULT: RawNativeResult = if cfg!(any(
     all(target_arch = "x86_64", target_vendor = "apple"),
     target_os = "windows"
-));
+)) {
+    RawNativeResult::Memory
+} else {
+    RawNativeResult::Registers
+};
 
 fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
     let entry_table = vm
@@ -621,11 +627,7 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
             registers_and_locals_and_constants_count
         )),
         shape_realm: offset(offset_of!(Shape, realm)),
-        object_flag_is_raw_native_function: if RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS {
-            object_flag::IS_RAW_NATIVE_FUNCTION
-        } else {
-            0
-        },
+        object_flag_is_raw_native_function: object_flag::IS_RAW_NATIVE_FUNCTION,
         raw_native_function_index: offset(offset_of!(NativeFunction, raw_native_function_index)),
         vm_native_function_table: offset(offset_of!(VmHead, native_function_table_data)),
         native_function_table_index_mask: NATIVE_FUNCTION_TABLE_INDEX_MASK,

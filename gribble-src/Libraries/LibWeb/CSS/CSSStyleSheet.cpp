@@ -82,7 +82,7 @@ void* web_css_sheet_state_rule_list(void* state);
 Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void* state, FlatPtr rule);
 void web_css_sheet_state_rule_inserted(void* state, Parser::ValueParserFFI::NativeRule const* rule);
 void web_css_sheet_state_remove_rule(void* state, u32 index);
-void* web_css_sheet_state_replace(void* state, FlatPtr text);
+void web_css_sheet_state_replace(void* state, FlatPtr text, WebIDL::Promise* promise);
 void web_css_sheet_state_replace_rules(void* state, FlatPtr text);
 u32 web_css_style_sheet_list_length(void* scope);
 void* web_css_style_sheet_list_item(void* scope, u32 index);
@@ -96,16 +96,6 @@ static StyleSheetStateCell& state_cell_of(void* cell)
 static StyleSheetState& state_of(void* cell)
 {
     return state_cell_of(cell).state();
-}
-
-static JS::Value css_style_sheet(JS::Realm& realm, StyleSheetState& style_sheet)
-{
-    return Bindings::web_rust_bindings_wrap(&realm, to_underlying(CSSStyleSheet::s_interface_name), &style_sheet.cssom_sheet());
-}
-
-GC::Ref<JS::SyntheticModule> create_css_style_sheet_default_export_module(JS::Realm& realm, StyleSheetState& style_sheet, StringView filename)
-{
-    return JS::SyntheticModule::create_default_export_synthetic_module(realm, css_style_sheet(realm, style_sheet), filename);
 }
 
 GC::Ref<CSSStyleSheet> CSSStyleSheet::create(StyleSheetState& state)
@@ -231,9 +221,9 @@ void web_css_sheet_state_remove_rule(void* state, u32 index)
     state_of(state).remove_rule(index);
 }
 
-void* web_css_sheet_state_replace(void* state, FlatPtr text)
+void web_css_sheet_state_replace(void* state, FlatPtr text, WebIDL::Promise* promise)
 {
-    return state_of(state).replace(Utf16String::adopt_raw(text)).ptr();
+    state_of(state).replace(Utf16String::adopt_raw(text), *promise);
 }
 
 void web_css_sheet_state_replace_rules(void* state, FlatPtr text)

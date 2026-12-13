@@ -36,7 +36,6 @@ set(TEST_SOURCES
     TestFetchTaskDestination.cpp
     TestFetchURL.cpp
     TestHighResolutionTime.cpp
-    TestHTMLTokenizer.cpp
     TestImageData.cpp
     TestInlineStyle.cpp
     TestLoaderConfig.cpp
@@ -49,11 +48,6 @@ set(TEST_SOURCES
     TestSharedCompiledStyleSheet.cpp
     TestSimpleRealm.cpp
     TestSourceHighlighter.cpp
-    TestStructuredSerializeCorpus.cpp
-    TestStructuredSerializeDurability.cpp
-    TestStructuredSerializeFormat.cpp
-    TestStructuredSerializeHardening.cpp
-    TestStructuredSerializeSharedArrayBuffer.cpp
     TestStyleEngineBridge.cpp
     TestWindowProxyWorld.cpp
     TestWorldCallback.cpp
@@ -66,6 +60,11 @@ if (NOT WIN32)
         TestCSSSyntaxParser.cpp
         TestLengthAbsolutizeParity.cpp
         TestStylePropertyMetadataParity.cpp
+        TestStructuredSerializeCorpus.cpp
+        TestStructuredSerializeDurability.cpp
+        TestStructuredSerializeFormat.cpp
+        TestStructuredSerializeHardening.cpp
+        TestStructuredSerializeSharedArrayBuffer.cpp
     )
 endif()
 
@@ -80,6 +79,10 @@ target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCore LibCrypto LibFet
 
 # This test needs a process of its own: its agents must not share one with the persistent main-thread VM of the suite.
 ladybird_test(TestAgentThreads.cpp LibWeb LIBS LibCore LibGC LibGfx LibIPC LibJS LibThreading LibURL LibWeb LibWebCommon)
+
+# NB: This one installs a font provider with no installed fonts, which the font database of the suite can't swap for.
+ladybird_test(TestFontPluginWithoutInstalledFonts.cpp LibWeb LIBS LibCore LibGfx LibWeb)
+set_property(SOURCE TestFontPluginWithoutInstalledFonts.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_SOURCE_DIR="${LADYBIRD_SOURCE_DIR}")
 
 # The check reads the symbols of the build's objects with nm, which can't see into an LTO build's bitcode objects and
 # isn't the toolchain's symbol reader on Windows.

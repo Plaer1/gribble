@@ -10,6 +10,7 @@
 #include <LibCore/Resource.h>
 #include <LibDatabase/Database.h>
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
@@ -25,6 +26,9 @@
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ServiceWorkerStore.h>
 #include <LibWebView/StorageJar.h>
 
 namespace WebView {
@@ -32,7 +36,8 @@ namespace WebView {
 static u64 s_next_id { 1 };
 
 BrowsingSession::BrowsingSession(IsPrivate is_private, u64 session_id)
-    : m_id(s_next_id++)
+    : service_worker_registry(make<ServiceWorkerRegistry>(*this))
+    , m_id(s_next_id++)
     , m_is_private(is_private)
     , m_session_id(session_id)
     , m_content_blocking_log_action_nonce(AK::generate_random_uuid())
@@ -43,6 +48,9 @@ BrowsingSession::BrowsingSession(IsPrivate is_private, u64 session_id)
 
 BrowsingSession::~BrowsingSession()
 {
+    // A session that a reset replaced outlives it until its views are gone, and the overrides by then are the new one's.
+    if (m_is_private == IsPrivate::Yes && Application::is_initialized() && !Application::the().another_private_session_is_current(*this))
+        Application::settings().forget_private_host_settings();
     if (on_destroy) {
         auto callback = move(on_destroy);
         callback(*this);

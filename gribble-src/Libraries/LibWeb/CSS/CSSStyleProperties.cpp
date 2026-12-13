@@ -18,18 +18,15 @@
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PendingSubstitutionStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ShorthandStyleValue.h>
-#include <LibWeb/CSS/StyleValues/UnresolvedStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/Page.h>
@@ -279,11 +276,26 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property(Utf16FlyString const&
     if (!property.has_value())
         return {};
 
+    return set_supported_property(property.release_value(), value, priority);
+}
+
+WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_value(PropertyID property_id, Utf16View value)
+{
+    // 1. If the computed flag is set, then throw a NoModificationAllowedError exception.
+    if (is_computed())
+        return WebIDL::NoModificationAllowedError::create("Cannot modify properties in result of getComputedStyle()"_utf16);
+
+    // NB: Step 2 has nothing to do for a property that the caller names by its ID.
+    return set_supported_property(PropertyNameAndID::from_id(property_id), value, u""sv);
+}
+
+WebIDL::ExceptionOr<void> CSSStyleProperties::set_supported_property(PropertyNameAndID const& property, Utf16View value, Utf16View priority)
+{
     if (value.is_empty() && is_readonly())
         return WebIDL::NoModificationAllowedError::create("Cannot remove property: CSSStyleProperties is read-only."_utf16);
 
     // NB: The remaining steps are implemented in set_property_internal().
-    return set_property_internal(property.release_value(), value, priority);
+    return set_property_internal(property, value, priority);
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
@@ -351,14 +363,25 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property(PropertyID property_i
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
 Utf16String CSSStyleProperties::get_property_value(Utf16FlyString const& property_name) const
 {
-    if (auto property = PropertyNameAndID::from_name(property_name); property.has_value()) {
-        if (is_computed() && !property->is_custom_property()) {
-            if (auto serialized = serialized_computed_value_from_stored_handle(property->id()); serialized.has_value())
-                return serialized.release_value();
-        }
-        if (auto style_property = get_property_internal(*property); style_property.has_value())
-            return style_property->value->to_utf16_string(is_computed() ? SerializationMode::ResolvedValue : SerializationMode::Normal);
+    if (auto property = PropertyNameAndID::from_name(property_name); property.has_value())
+        return get_supported_property_value(*property);
+
+    return {};
+}
+
+Utf16String CSSStyleProperties::get_property_value(PropertyID property_id) const
+{
+    return get_supported_property_value(PropertyNameAndID::from_id(property_id));
+}
+
+Utf16String CSSStyleProperties::get_supported_property_value(PropertyNameAndID const& property) const
+{
+    if (is_computed() && !property.is_custom_property()) {
+        if (auto serialized = serialized_computed_value_from_stored_handle(property.id()); serialized.has_value())
+            return serialized.release_value();
     }
+    if (auto style_property = get_property_internal(property); style_property.has_value())
+        return style_property->value->to_utf16_string(is_computed() ? SerializationMode::ResolvedValue : SerializationMode::Normal);
 
     return {};
 }
@@ -406,6 +429,13 @@ RefPtr<StyleValue const> CSSStyleProperties::get_property_style_value(PropertyID
     return get_property_style_value(PropertyNameAndID::from_id(property_id));
 }
 
+// A non-empty space-separated list of filter functions and url() references.
+static bool is_filter_value_list(StyleValueList const& list)
+{
+    return list.size() != 0 && list.separator() == StyleValueList::Separator::Space
+        && all_of(list.values(), [](auto const& value) { return value->is_filter() || value->is_url(); });
+}
+
 WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_style_value(PropertyNameAndID const& property, NonnullRefPtr<StyleValue const> style_value)
 {
     if (is_computed()) {
@@ -440,7 +470,7 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_style_value(PropertyN
 
     if (first_is_one_of(property.id(), PropertyID::BackdropFilter, PropertyID::Filter)
         && style_value->is_value_list()
-        && !is_filter_style_value_list(*style_value)) {
+        && !is_filter_value_list(style_value->as_value_list())) {
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::formatted("Setting {} to '{}' is not allowed.", property.name(), style_value->to_string(SerializationMode::Normal)) };
     }
 
@@ -483,9 +513,19 @@ Optional<StyleProperty> CSSStyleProperties::get_property_internal(PropertyNameAn
                 if (!declaration.has_value())
                     return {};
 
+                // INTEROP: The resolved value of text-decoration-color is a used color, but the text-decoration shorthand
+                //          leaves out a computed currentcolor, the initial value, like other engines do.
+                auto value = declaration->value;
+                if (is_computed() && property.id() == PropertyID::TextDecoration && longhand_property_id == PropertyID::TextDecorationColor) {
+                    if (auto style = owner_node()->computed_style()) {
+                        if (auto computed_value = style->computed_style_value(PropertyID::TextDecorationColor); computed_value && computed_value->to_keyword() == Keyword::Currentcolor)
+                            value = computed_value.release_nonnull();
+                    }
+                }
+
                 // 3. Append the declaration to list.
-                longhand_values.append(declaration->value->rust_style_value_data());
-                list.append(declaration->value);
+                longhand_values.append(value->rust_style_value_data());
+                list.append(value);
 
                 if (last_important_flag.has_value() && declaration->important != *last_important_flag)
                     return {};
@@ -703,7 +743,7 @@ static bool property_needs_layout_for_resolved_value(DOM::AbstractElement abstra
 
     case PropertyID::Transform: {
         auto const* transform = static_cast<ComputedValues::TransformValues const*>(style.style_group_payload(StyleGroupIndex::TransformValues));
-        return transform && transform->has_transformations();
+        return transform && transform->transformations.pointer;
     }
 
     case PropertyID::TransformOrigin:
@@ -806,7 +846,7 @@ static Optional<Layout::NodeWithStyle*> prepare_computed_style_and_layout_for_pr
         style_or_inheritance_ancestor_depends_on_size_container_query = ancestor->element().style_depends_on_size_container_query();
     }
     bool const needs_layout_for_container_queries = style_or_inheritance_ancestor_depends_on_size_container_query
-        && !abstract_element.document().layout_is_up_to_date();
+        && (!abstract_element.document().layout_is_up_to_date() || abstract_element.document().has_style_work(read));
     if (needs_layout_for_container_queries) {
         abstract_element.document().update_layout_if_needed_for_node(abstract_element.element(), DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
         layout_node = abstract_element.layout_node(read);
@@ -894,12 +934,54 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
             return {};
         auto* layout_node = *maybe_layout_node;
 
+        // A pseudo-element without a style record still has the transient style that the style engine derives for
+        // one read.
+        auto transient_pseudo_style = [&]() -> RefPtr<ComputedValues const> {
+            RefPtr<ComputedValues const> transient_style;
+            if (has_valid_cached_transient_pseudo_style(abstract_element)) {
+                transient_style = m_cached_transient_pseudo_style;
+            } else {
+                // A pseudo-element without a box has no durable style: a synthetic one without matching rules, one no
+                // element in the shadow tree backs, or a named view transition one. The style engine derives the one
+                // it would have for this read alone; a read it answers with none has no value.
+                auto& style_computer = abstract_element.document().style_computer();
+                if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
+                    auto highlight_name = abstract_element.is_custom_highlight() ? style_computer.style_engine().intern_atom(abstract_element.highlight_name()) : StyleAtomID {};
+                    if (auto demanded_pseudo_element = StyleEngine::demanded_pseudo_element(*pseudo_element); demanded_pseudo_element.has_value())
+                        transient_style = style_computer.engine_transient_pseudo_element_style(read, abstract_element.element(), *demanded_pseudo_element, highlight_name);
+                    auto originating_record = abstract_element.element().installed_style().record().value();
+                    if (originating_record != 0) {
+                        m_cached_transient_pseudo_style = transient_style;
+                        m_cached_transient_pseudo_originating_record = originating_record;
+                        m_cached_transient_pseudo_style_generation = style_computer.style_change_generation();
+                        m_has_cached_transient_pseudo_style = true;
+                    }
+                }
+            }
+            return transient_style;
+        };
+
         // FIXME: Somehow get custom properties if there's no layout node.
         if (property_name_and_id.is_custom_property()) {
+            // https://drafts.csswg.org/css-color-4/#resolving-color-values
+            // The resolved value of a <color> is its used value, so currentcolor names the element's own color.
+            auto resolved_custom_property_value = [&](NonnullRefPtr<StyleValue const> value) -> NonnullRefPtr<StyleValue const> {
+                auto color_resolution_style = ColorResolutionStyle::for_element(abstract_element);
+                if (auto transient_style = abstract_element.computed_style() ? nullptr : transient_pseudo_style()) {
+                    color_resolution_style = {
+                        .inherited_ui_values = transient_style->style_group_payload(StyleGroupIndex::InheritedUIValues),
+                        .inherited_text_values = transient_style->style_group_payload(StyleGroupIndex::InheritedTextValues),
+                    };
+                }
+                auto color_style = color_resolution_style.to_ffi();
+                if (auto const* resolved = StyleValueFFI::rust_custom_property_resolved_value(value->rust_style_value_data(), &color_style))
+                    return StyleValue::adopt_rust_style_value_data(resolved);
+                return value;
+            };
             if (auto maybe_value = abstract_element.get_custom_property(property_name_and_id.name())) {
                 return StyleProperty {
                     .property_id = property_id,
-                    .value = maybe_value.release_nonnull(),
+                    .value = resolved_custom_property_value(maybe_value.release_nonnull()),
                 };
             }
             // Pseudo-elements may have no own custom-property data if the matching rule targeted the originating
@@ -911,7 +993,7 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
                     if (auto maybe_value = inherit_from->get_custom_property(property_name_and_id.name())) {
                         return StyleProperty {
                             .property_id = property_id,
-                            .value = maybe_value.release_nonnull(),
+                            .value = resolved_custom_property_value(maybe_value.release_nonnull()),
                         };
                     }
                 }
@@ -919,7 +1001,7 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
             if (auto registration = abstract_element.document().get_registered_custom_property(property_name_and_id.name()); registration.has_value() && registration->initial_value) {
                 return StyleProperty {
                     .property_id = property_id,
-                    .value = compute_registered_custom_property_initial_value(abstract_element.document(), *registration),
+                    .value = resolved_custom_property_value(compute_registered_custom_property_initial_value(abstract_element.document(), *registration)),
                 };
             }
 
@@ -930,26 +1012,7 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
             auto style_record = abstract_element.computed_style();
             RefPtr<ComputedValues const> transient_style;
             if (!style_record) {
-                if (has_valid_cached_transient_pseudo_style(abstract_element)) {
-                    transient_style = m_cached_transient_pseudo_style;
-                } else {
-                    // A pseudo-element without a box has no durable style: a synthetic one without matching rules, one no
-                    // element in the shadow tree backs, or a named view transition one. The style engine derives the one
-                    // it would have for this read alone; a read it answers with none has no value.
-                    auto& style_computer = abstract_element.document().style_computer();
-                    if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
-                        auto highlight_name = abstract_element.is_custom_highlight() ? style_computer.style_engine().intern_atom(abstract_element.highlight_name()) : StyleAtomID {};
-                        if (auto demanded_pseudo_element = StyleEngine::demanded_pseudo_element(*pseudo_element); demanded_pseudo_element.has_value())
-                            transient_style = style_computer.engine_transient_pseudo_element_style(read, abstract_element.element(), *demanded_pseudo_element, highlight_name);
-                        auto originating_record = abstract_element.element().installed_style().record().value();
-                        if (originating_record != 0) {
-                            m_cached_transient_pseudo_style = transient_style;
-                            m_cached_transient_pseudo_originating_record = originating_record;
-                            m_cached_transient_pseudo_style_generation = style_computer.style_change_generation();
-                            m_has_cached_transient_pseudo_style = true;
-                        }
-                    }
-                }
+                transient_style = transient_pseudo_style();
                 if (!transient_style)
                     return {};
             } else if (m_has_cached_transient_pseudo_style) {
@@ -967,11 +1030,13 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
                 VERIFY(value);
                 return StyleValueFFI::rust_style_value_retain(value->rust_style_value_data());
             };
+            auto pseudo_element = abstract_element.pseudo_element();
             StyleValueFFI::FfiResolvedValueStyle resolved_value_style {
                 .groups = style_groups.data(),
                 .writing_mode = to_underlying(computed_values->writing_mode()),
                 .direction = to_underlying(computed_values->direction()),
                 .generates_no_box = element_generates_no_box(abstract_element, *computed_values),
+                .is_before_or_after = pseudo_element.has_value() && first_is_one_of(*pseudo_element, PseudoElement::Before, PseudoElement::After),
                 .computed_value_context = const_cast<ComputedValues*>(computed_values),
                 .computed_value = computed_value,
             };
@@ -1244,6 +1309,11 @@ void CSSStyleProperties::invalidate_owners()
             sheet->invalidate_owners();
             if (rule->type() == CSSRule::Type::FontFace)
                 sheet->synchronize_fonts_after_rule_change();
+
+            // NB: The position options of boxes are made from the @position-try rules a scope publishes as it builds
+            //     its rule cache, and a change to a rule's declarations leaves no other style work that would build it.
+            if (rule->type() == CSSRule::Type::PositionTry)
+                sheet->for_each_owning_style_scope([](StyleScope& style_scope) { style_scope.build_rule_cache_if_needed(); });
         }
     }
 }

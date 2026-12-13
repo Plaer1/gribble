@@ -45,9 +45,7 @@ public:
 
 private:
     explicit RTCRtpSender(GC::Ref<RTCPeerConnection>, u64 sender_id, u32 ssrc);
-    virtual void visit_edges(JS::Cell::Visitor&) override;
-
-    JS::Realm& relevant_realm() const;
+    virtual void visit_edges(Cell::Visitor&) override;
 
     GC::Ref<RTCPeerConnection> m_connection;
     u64 m_sender_id { 0 };
@@ -62,7 +60,7 @@ private:
     Vector<RTCRtpEncodingParameters> m_send_encodings;
     // [[LastReturnedParameters]]
     Optional<RTCRtpSendParameters> m_last_returned_parameters;
-    GC::Ptr<Bindings::Wrappable> m_transform;
+    RTCRtpSenderTransform m_transform { Empty {} };
 };
 
 }

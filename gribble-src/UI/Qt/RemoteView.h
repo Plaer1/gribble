@@ -109,7 +109,8 @@ public:
     void did_finish_hibernation(u64 operation_nonce, Hub::HibernationOutcome, String message);
     Utf16String const& title() const { return m_state.title; }
     Optional<String> const& favicon_hash() const { return m_favicon_hash; }
-    void did_change_favicon(Optional<Gfx::Bitmap const&>);
+    bool favicon_is_root() const { return m_favicon_is_root; }
+    void did_change_favicon(Optional<Gfx::Bitmap const&>, Optional<URL::URL const&> icon_url = {}, ReadonlySpan<URL::URL> redirect_sources = {});
     void did_visit_page(URL::URL const&, Optional<String> const& title, WebView::HistoryVisitTransition);
     void did_change_visited_page_title(URL::URL const&, String const& title);
     void did_finish_loading(URL::URL const&);
@@ -123,6 +124,8 @@ public:
     void set_hosts_remote_layer(bool hosts_remote_layer) { HubConnection::the().async_view_set_hosts_remote_layer(view_id(), hosts_remote_layer); }
     void set_wants_frame_notifications(bool wants_frame_notifications) { HubConnection::the().async_view_set_wants_frame_notifications(view_id(), wants_frame_notifications); }
     // What the view shows, from the Compositor, scaled down to fit within the size given.
+    void get_context_menu_image_png(u64 menu_id, URL::URL const&, Function<void(Optional<ByteBuffer>)>);
+    void did_get_context_menu_image_png(u64 menu_id, Optional<ByteBuffer>);
     void take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap>)>);
     void begin_synchronized_resize(u64 token) { HubConnection::the().async_view_begin_synchronized_resize(view_id(), token); }
     void await_synchronized_resize_frame(u64 token, Gfx::IntSize size) { HubConnection::the().async_view_await_synchronized_resize_frame(view_id(), token, size); }
@@ -233,7 +236,7 @@ public:
     void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) { HubConnection::the().async_view_color_picker_update(view_id(), move(picked_color), move(state)); }
     void date_picker_closed(Optional<Utf16String> picked_value) { HubConnection::the().async_view_date_picker_closed(view_id(), move(picked_value)); }
     void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files) { HubConnection::the().async_view_file_picker_closed(view_id(), move(selected_files)); }
-    void select_dropdown_closed(Optional<u32> const& selected_item_id) { HubConnection::the().async_view_select_dropdown_closed(view_id(), selected_item_id); }
+    void select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id) { HubConnection::the().async_view_select_dropdown_closed(view_id(), request_id, selected_item_id); }
     void set_marked_text_from_input_method(Utf16String const& text) { HubConnection::the().async_view_set_marked_text_from_input_method(view_id(), text); }
     void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0) { HubConnection::the().async_view_commit_text_from_input_method(view_id(), text, replacement_start, replacement_length); }
     InputMethodState const& input_method_state() const { return m_state.input_method_state; }
@@ -309,8 +312,15 @@ public:
         if (auto* hub = HubConnection::the_if_connected())
             hub->async_forget_state_of_discarded_tab(discarded_tab_state_id);
     }
+    static void release_held_source_of_navigation(Utf16String const& navigation_id)
+    {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_release_held_source_of_navigation(navigation_id);
+    }
     void exit_fullscreen() { HubConnection::the().async_view_exit_fullscreen(view_id()); }
     void deny_fullscreen_window() { HubConnection::the().async_view_deny_fullscreen_window(view_id()); }
+    void exit_pointer_lock() { HubConnection::the().async_view_exit_pointer_lock(view_id()); }
+    void did_capture_pointer() { HubConnection::the().async_view_did_capture_pointer(view_id()); }
     void set_is_fullscreen(Web::ViewportIsFullscreen is_fullscreen) { HubConnection::the().async_view_set_is_fullscreen(view_id(), is_fullscreen); }
     Function<void()> prepare_for_close_without_prompting();
     void prepare_for_immediate_close();
@@ -398,6 +408,7 @@ private:
         URL::URL url;
         Web::Bindings::NavigationHistoryBehavior navigation_history_behavior;
     };
+    void release_navigation_once_opened();
     Optional<Variant<DeferredLoad, Web::HTML::PreparedNavigationDescriptor>> m_navigation_once_opened;
     bool m_pinned { false };
     Optional<u64> m_discarded_tab_state_id_once_opened;
@@ -407,6 +418,7 @@ private:
     Optional<u64> m_display_id;
     Optional<SessionTabId> m_session_tab_id;
     Optional<String> m_favicon_hash;
+    bool m_favicon_is_root { false };
 
     // The external URLs that the user asked for, one at a time, so that their prompts do not overlap.
     struct PendingExternalURL {
@@ -437,6 +449,8 @@ private:
     u64 m_hibernation_operation_nonce { 0 };
     bool m_hibernation_begin_in_flight { false };
     HashMap<u64, NonnullRefPtr<Core::Promise<String>>> m_pending_page_dumps;
+    u64 m_pending_image_menu_id { 0 };
+    Function<void(Optional<ByteBuffer>)> m_image_menu_callback;
     HashMap<u64, Function<void(Optional<Gfx::ShareableBitmap>)>> m_pending_frame_snapshots;
     u64 m_next_request_id { 1 };
     u64 m_next_navigation_listener_id { 1 };
@@ -456,6 +470,7 @@ public:
     decltype(Hub::View::on_compositor_layers_change) on_compositor_layers_change;
     Function<void(Web::HTML::ActivateTab, Web::HTML::WebViewHints, u64 view_id)> on_open_new_view;
     decltype(Hub::View::on_activate_tab) on_activate_tab;
+    decltype(Hub::View::on_activate_tab_and_window) on_activate_tab_and_window;
     decltype(Hub::View::on_close) on_close;
     // The Hub asks to discard the tab of the view, which the tab may decline.
     Function<void()> on_discard;
@@ -467,7 +482,7 @@ public:
     decltype(Hub::View::on_top_level_navigation_commit) on_top_level_navigation_commit;
     decltype(Hub::View::on_browser_history_traversal_complete) on_browser_history_traversal_complete;
     decltype(Hub::View::on_request_dictionary_lookup) on_request_dictionary_lookup;
-    decltype(Hub::View::on_favicon_change) on_favicon_change;
+    Function<void(Optional<Gfx::Bitmap const&>)> on_favicon_change;
     decltype(Hub::View::on_cursor_change) on_cursor_change;
     decltype(Hub::View::on_input_method_state_change) on_input_method_state_change;
     decltype(Hub::View::on_enter_tooltip_area) on_enter_tooltip_area;
@@ -499,6 +514,7 @@ public:
     decltype(Hub::View::on_minimize_window) on_minimize_window;
     decltype(Hub::View::on_fullscreen_window) on_fullscreen_window;
     decltype(Hub::View::on_exit_fullscreen_window) on_exit_fullscreen_window;
+    decltype(Hub::View::on_pointer_lock_change) on_pointer_lock_change;
     decltype(Hub::View::on_request_color_picker) on_request_color_picker;
     decltype(Hub::View::on_request_date_picker) on_request_date_picker;
     decltype(Hub::View::on_request_permission) on_request_permission;
@@ -516,6 +532,7 @@ public:
     decltype(Hub::View::on_request_file_picker) on_request_file_picker;
     decltype(Hub::View::on_show_validation_message) on_show_validation_message;
     decltype(Hub::View::on_request_select_dropdown) on_request_select_dropdown;
+    decltype(Hub::View::on_close_select_dropdown) on_close_select_dropdown;
     decltype(Hub::View::on_finish_handling_key_event) on_finish_handling_key_event;
     decltype(Hub::View::on_finish_handling_mouse_event) on_finish_handling_mouse_event;
     decltype(Hub::View::on_picture_in_picture_control_activated) on_picture_in_picture_control_activated;

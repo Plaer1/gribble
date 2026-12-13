@@ -16,8 +16,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/Scripting/DevToolsLoggedObjects.h>
-#include <LibWeb/HTML/Scripting/DevToolsObjectTable.h>
 #include <LibWeb/Internals/InternalAnimationTimeline.h>
 #include <LibWeb/Internals/InternalsBase.h>
 #include <LibWeb/Painting/Forward.h>
@@ -29,6 +27,7 @@
 
 namespace JS {
 
+struct ExecutionContext;
 class Object;
 class Realm;
 
@@ -77,9 +76,8 @@ public:
     u32 worker_agent_count() const;
     u32 network_body_pump_count() const;
     void gc_async(bool move_cells, GC::Ref<WebIDL::Promise>);
-    WebIDL::UnsignedLongLong discard_decoded_image_frames();
-    WebIDL::ExceptionOr<void> mark_as_garbage(Utf16String const& variable_name);
-    bool has_pending_activity(JS::Object&, GC::Ptr<DOM::Document>);
+    String decoded_image_frame_size(DOM::Element&);
+    void set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds);
     WebIDL::UnsignedLongLong message_port_pending_outgoing_message_count(HTML::MessagePort&);
     bool html_collection_has_valid_cache(DOM::HTMLCollection&);
     void fail_next_message_port_transfer(HTML::MessagePort&);
@@ -91,6 +89,7 @@ public:
     void hit_test(double x, double y, void* context, WebDriver::JSONNodeSteps);
     void take_context_menu_request(void* context, WebDriver::JSONNodeSteps);
     bool select_word_for_dictionary_lookup(double x, double y);
+    void copy_context_menu_image();
     void toggle_media_context_menu_picture_in_picture();
     void set_media_context_menu_playback_rate(double);
 
@@ -111,7 +110,7 @@ public:
 
     void send_text(HTML::HTMLElement&, Utf16String const&, WebIDL::UnsignedShort modifiers);
     void send_text_through_ui_process(Utf16String const&);
-    void send_key_through_ui_process(Utf16String const& key_name);
+    void send_key_through_ui_process(Utf16String const& key_name, WebIDL::UnsignedShort modifiers);
     void grant_transient_activation();
     void click_through_ui_process(double x, double y, GC::Ref<WebIDL::Promise>);
     void perform_actions(Utf16String const&, GC::Ref<WebIDL::Promise>);
@@ -120,6 +119,11 @@ public:
     void mouse_event_through_ui_process(Bindings::MouseEventThroughUIProcessType, double x, double y, Bindings::MouseEventThroughUIProcessOptions const&, GC::Ref<WebIDL::Promise>);
     void wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&, WebIDL::UnsignedShort modifiers, GC::Ref<WebIDL::Promise>);
     void send_key(HTML::HTMLElement&, Utf16String const&, WebIDL::UnsignedShort modifiers, WebIDL::UnsignedLong repeat_count);
+    String select_picker_items();
+    void choose_select_picker_item(Utf16String const& label);
+    WebIDL::UnsignedLong select_picker_item_id(Utf16String const& label);
+    WebIDL::UnsignedLongLong select_picker_request_id();
+    void complete_select_picker(WebIDL::UnsignedLongLong request_id, WebIDL::UnsignedLong item_id);
     void send_key_at_position(HTML::HTMLElement&, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers);
     WebIDL::ExceptionOr<void> send_text_editing_command(HTML::HTMLElement&, Utf16String const& command_name, bool extend_selection);
     void paste(HTML::HTMLElement& target, Utf16String const& text);
@@ -152,13 +156,9 @@ public:
 
     Utf16String selected_text_for_clipboard();
     Optional<Utf16String> generate_text_fragment_url(DOM::Range&, Utf16String const& current_url);
-    // NB: The Rust bindings give the values as JS values of the embedding ABI.
-    Utf16String devtools_grip(JSValue);
-    Utf16String devtools_properties(JSValue);
-    Utf16String devtools_log(ReadonlySpan<JSValue> arguments);
-    Utf16String devtools_logged_properties(u64 object_id);
-    Utf16String devtools_log_table(JSValue table_data);
-    void set_long_stack_traces_enabled(bool);
+    // NB: The objects that the DevTools methods of the Rust bindings keep, in a cell of the Rust bindings.
+    GC::Ptr<GC::ForeignCell> devtools_objects() const { return m_devtools_objects; }
+    void set_devtools_objects(GC::Ref<GC::ForeignCell> devtools_objects) { m_devtools_objects = devtools_objects; }
     Optional<Vector<String>> complete_console_input(Utf16String const& input);
 
     void find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive, bool dim_page);
@@ -194,24 +194,25 @@ public:
     WebIDL::ExceptionOr<bool> has_cookie_for_url(Utf16String const& url, String const& name, String const& value);
 
     bool set_http_memory_cache_enabled(bool enabled);
-    bool functions_share_code(JS::Value a, JS::Value b);
+    WebIDL::UnsignedLongLong insert_css(Utf16String const& css, Bindings::InternalsCSSOrigin);
+    bool remove_css(Utf16String const& css, Bindings::InternalsCSSOrigin);
+    bool remove_css_by_handle(WebIDL::UnsignedLongLong handle);
     bool compiled_script_cache_contains(Utf16String const& url);
     bool set_disk_cache_enabled_for_navigations(bool enabled);
     void simulate_request_server_connection_loss();
     void simulate_worker_request_server_connection_loss();
+    void terminate_service_worker(GC::Ref<ServiceWorker::ServiceWorker>);
+    void kill_service_worker_process(GC::Ref<ServiceWorker::ServiceWorker>);
+    void reload_stored_service_worker_registrations();
     WebIDL::ExceptionOr<void> send_bad_ipc_message_for_testing(Utf16String const& kind);
     WebIDL::ExceptionOr<void> set_content_blockers(Utf16String const& patterns);
     WebIDL::ExceptionOr<void> set_site_compatibility_data(Utf16String const& source);
     void set_content_blocking_enabled(bool enabled);
     void begin_layout_trace(Bindings::LayoutTraceOptions const&);
     void update_layout_for_testing();
-    Utf16String take_layout_trace();
-    void begin_display_list_trace();
-    void begin_visual_context_trace();
     Utf16String take_visual_context_trace();
     void update_visual_contexts_for_testing();
     u64 describe_owners_of_visual_context_nodes();
-    Utf16String take_display_list_trace();
     void begin_input_trace();
     JsonArray take_input_trace();
     JsonObject compositor_wheel_target_at(double x, double y, double delta_x, double delta_y);
@@ -277,7 +278,6 @@ public:
     void crash_remote_frame_processes();
     i32 web_content_process_id();
     Vector<String> documents_in_this_process();
-    bool is_in_realm_of_destroyed_document(JS::Object&);
     void close_tab_through_ui_process();
     void stop_loading_through_ui_process();
     void reload_through_ui_process();
@@ -297,6 +297,9 @@ public:
     void disconnect_virtual_gamepad(GC::Ref<InternalGamepad>);
 
     void perform_per_test_cleanup();
+
+    // The realm execution context of the realm that the window has in the world of the name, made on first use.
+    GC::Ref<GC::Cell> world_realm_execution_context(Utf16String const& world_name);
 
     void set_highlighted_node(GC::Ptr<DOM::Node> node);
 
@@ -321,6 +324,15 @@ public:
     GC::Ref<WebIDL::Promise> advance_permission_clock(WebIDL::UnsignedLongLong milliseconds);
     Vector<String> permission_cache_origins();
     String notifications_state_for_testing();
+    GC::Ref<WebIDL::Promise> open_extension_popup(Utf16String const& extension_id);
+    String extension_popup_state();
+    GC::Ref<WebIDL::Promise> extension_popup_state_change(Utf16String const& state);
+    GC::Ref<WebIDL::Promise> load_test_extension(Utf16String const& name);
+    GC::Ref<WebIDL::Promise> unload_extension(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> click_extension_action(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> extension_action_state(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> extension_background_page_loaded(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> before_unload_prompt_requested(Utf16String const& origin);
     String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);
     void click_notification_for_testing(NotificationsAPI::Notification&);
     void click_notification_by_id_for_testing(WebIDL::UnsignedLongLong browser_notification_id);
@@ -364,13 +376,10 @@ public:
     void request_reentrant_animation_style_flush_for_testing(GC::Ref<DOM::Node>);
     JsonObject compare_layout_tree_with_full_rebuild();
     void request_full_layout_tree_update();
-    void force_parallel_layout();
-    void verify_reused_layouts();
     JsonObject style_engine_counters();
     JsonObject style_memory_report();
     JsonObject layout_memory_report();
     u64 style_memory_of_frames();
-    void panic_render_state_for_testing();
     Vector<String> style_self_check();
     void begin_style_trace();
     void begin_rendering_trace();
@@ -385,8 +394,8 @@ public:
     void set_system_visibility_state(Utf16String const& state);
     void set_hidden_document_timer_wake_up_interval(double milliseconds);
     void set_hidden_document_intensive_timer_throttling(double wake_up_interval, double grace_period_once_loaded, double grace_period_while_loading);
-    WebIDL::UnsignedLongLong active_timer_count(JS::Object& window);
-    Vector<WebIDL::Long> active_timer_ids(JS::Object& window);
+    size_t active_timer_count(HTML::Window&);
+    Vector<i32> active_timer_ids(HTML::Window&);
     WebIDL::UnsignedLongLong task_queue_length();
     Utf16String canvas_color_scheme();
     Vector<String> image_request_urls(DOM::Document const&) const;
@@ -395,9 +404,9 @@ public:
     bool media_element_is_playing_audio(HTML::HTMLMediaElement&);
     JsonValue active_media_session_state();
     JsonValue now_playing_state_for_testing();
-    WebIDL::ExceptionOr<void> trigger_now_playing_action_for_testing(Bindings::MediaSessionAction, GC::Ptr<JS::Object> details);
+    void trigger_now_playing_action_for_testing(Bindings::MediaSessionAction, Bindings::InternalMediaSessionActionDetails const&);
     GC::Ref<WebIDL::Promise> wait_for_media_session_artwork();
-    WebIDL::ExceptionOr<void> trigger_media_session_action(Bindings::MediaSessionAction, GC::Ptr<JS::Object> details);
+    void trigger_media_session_action(Bindings::MediaSessionAction, Bindings::InternalMediaSessionActionDetails const&);
     bool document_is_playing_audio(DOM::Document&);
     bool tab_is_playing_audio();
     bool tab_is_heard_playing_audio();
@@ -441,8 +450,7 @@ private:
     };
     Optional<DisplayListDumpForChanges> m_display_list_dump_for_changes;
     Vector<GC::Ref<InternalGamepad>> m_gamepads;
-    Optional<HTML::DevToolsObjectTable> m_devtools_object_table;
-    HTML::DevToolsLoggedObjects m_devtools_logged_objects;
+    GC::Ptr<GC::ForeignCell> m_devtools_objects;
     // The accessibility tree as accessibility_change_tracking_mismatches() last left it, built up from changes alone.
     DOM::AccessibilityChangeTracker m_accessibility_change_tracker;
     HashMap<i64, WebView::AccessibilityNodeData> m_accessibility_tracked_tree;

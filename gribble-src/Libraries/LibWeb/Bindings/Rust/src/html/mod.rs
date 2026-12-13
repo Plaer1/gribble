@@ -76,6 +76,8 @@ pub(crate) mod command_event;
 #[cfg(not(test))]
 pub(crate) mod console_input_completion;
 #[cfg(not(test))]
+pub(crate) mod create_image_bitmap;
+#[cfg(not(test))]
 pub(crate) mod cross_origin;
 #[cfg(not(test))]
 pub(crate) mod custom_element_algorithms;
@@ -92,7 +94,13 @@ pub(crate) mod data_transfer_item;
 #[cfg(not(test))]
 pub(crate) mod data_transfer_item_list;
 #[cfg(not(test))]
+pub(crate) mod debug_output;
+#[cfg(not(test))]
+pub(crate) mod decoded_image_data;
+#[cfg(not(test))]
 pub(crate) mod dedicated_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod devtools_console;
 #[cfg(not(test))]
 pub(crate) mod devtools_object_table;
 #[cfg(not(test))]
@@ -103,6 +111,8 @@ pub(crate) mod dom_parser;
 pub(crate) mod dom_string_list;
 #[cfg(not(test))]
 pub(crate) mod dom_string_map;
+#[cfg(not(test))]
+pub(crate) mod drag_and_drop;
 #[cfg(not(test))]
 pub(crate) mod drag_data_store;
 #[cfg(not(test))]
@@ -150,6 +160,10 @@ pub(crate) mod html_base_element;
 #[cfg(not(test))]
 pub(crate) mod html_button_element;
 #[cfg(not(test))]
+pub(crate) mod html_canvas_element;
+#[cfg(not(test))]
+pub(crate) mod html_constructor;
+#[cfg(not(test))]
 pub(crate) mod html_data_list_element;
 #[cfg(not(test))]
 pub(crate) mod html_dialog_element;
@@ -169,6 +183,8 @@ pub(crate) mod html_iframe_element;
 pub(crate) mod html_image_element;
 #[cfg(not(test))]
 pub(crate) mod html_input_element;
+#[cfg(not(test))]
+pub(crate) mod html_insertion;
 #[cfg(not(test))]
 pub(crate) mod html_label_element;
 #[cfg(not(test))]
@@ -228,11 +244,15 @@ pub(crate) mod image_bitmap;
 #[cfg(not(test))]
 pub(crate) mod image_bitmap_rendering_context;
 #[cfg(not(test))]
+pub(crate) mod image_bitmap_rendering_context_settings;
+#[cfg(not(test))]
 pub(crate) mod image_data;
 #[cfg(not(test))]
 pub(crate) mod import_map;
 #[cfg(not(test))]
 pub(crate) mod import_meta;
+#[cfg(not(test))]
+pub(crate) mod javascript_tokens;
 #[cfg(not(test))]
 pub(crate) mod location;
 #[cfg(not(test))]
@@ -255,6 +275,8 @@ pub(crate) mod mime_type;
 pub(crate) mod mime_type_array;
 #[cfg(not(test))]
 pub(crate) mod module_loading;
+#[cfg(not(test))]
+pub(crate) mod named_items;
 #[cfg(not(test))]
 pub(crate) mod navigable;
 #[cfg(not(test))]
@@ -279,12 +301,16 @@ pub(crate) mod navigation_transition;
 pub(crate) mod navigation_type;
 #[cfg(not(test))]
 pub(crate) mod navigator;
+#[cfg(all(web_idl_bindings, not(test)))]
+pub(crate) mod navigator_ua_data;
 #[cfg(not(test))]
 pub(crate) mod navigator_mixins;
 #[cfg(not(test))]
 pub(crate) mod numbers;
 #[cfg(not(test))]
 pub(crate) mod offscreen_canvas;
+#[cfg(not(test))]
+pub(crate) mod offscreen_canvas_base;
 #[cfg(not(test))]
 pub(crate) mod offscreen_canvas_rendering_context2d;
 #[cfg(not(test))]
@@ -312,11 +338,25 @@ pub(crate) mod radio_node_list;
 #[cfg(not(test))]
 pub(crate) mod running_scripts;
 #[cfg(not(test))]
+pub(crate) mod page_customization;
+#[cfg(not(test))]
 pub(crate) mod sanitizer;
 #[cfg(not(test))]
 pub(crate) mod sanitizer_configuration;
 #[cfg(not(test))]
+pub(crate) mod script_compilation;
+#[cfg(not(test))]
+pub(crate) mod script_debugger;
+#[cfg(not(test))]
+pub(crate) mod script_interrupter;
+#[cfg(not(test))]
+pub(crate) mod script_registry;
+#[cfg(not(test))]
+pub(crate) mod scripts;
+#[cfg(not(test))]
 pub(crate) mod session_history_entry;
+#[cfg(not(test))]
+pub(crate) mod shared_resource_request;
 #[cfg(not(test))]
 pub(crate) mod shared_worker;
 #[cfg(not(test))]
@@ -369,6 +409,8 @@ pub(crate) mod window_or_worker_global_scope;
 pub(crate) mod window_proxy;
 #[cfg(not(test))]
 pub(crate) mod worker;
+#[cfg(not(test))]
+pub(crate) mod worker_debug_console_client;
 #[cfg(not(test))]
 pub(crate) mod worker_global_scope;
 #[cfg(not(test))]

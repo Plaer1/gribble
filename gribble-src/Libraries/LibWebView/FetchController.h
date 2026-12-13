@@ -27,6 +27,7 @@
 #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
 #include <LibWebView/BrowserOwnedNavigation.h>
 #include <LibWebView/Export.h>
+#include <LibWebView/Extension.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/PartitionedRequestServerClient.h>
 #include <LibWebView/WebDriverBiDiNetworkEvents.h>
@@ -40,6 +41,32 @@ WEBVIEW_API Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession&);
 enum class MayReadLocalFile : u8 {
     No,
     Yes,
+};
+
+// Whether the user started a navigation in the browser's UI: from the address bar, a bookmark or the command line, say.
+// Only the Hub knows, as a navigation without a source document can also be a traversal that a page asked for.
+enum class StartedInBrowserUI : u8 {
+    No,
+    Yes,
+};
+
+// Which extensions' files a navigation may load all of. It may load the other extensions' files only if they are
+// web-accessible.
+struct ExtensionNavigationAccess {
+    enum class Scope : u8 {
+        // A navigation in a private session, and any fetch other than a navigation's, loads no extension's files.
+        None,
+        WebAccessibleResources,
+        // A navigation that an extension's page starts, or a traversal to an entry that held one.
+        OneExtension,
+        // A navigation that the user starts from the browser's UI.
+        EveryExtension,
+    };
+    Scope scope { Scope::None };
+    // The UUID of the extension, for OneExtension.
+    String extension_uuid;
+    // The source document of the navigation, which web_accessible_resources may name, if it has one.
+    ExtensionResourceRequester requester;
 };
 
 // Loads each request through a RequestServer client bound to its network partition key's sites.
@@ -61,6 +88,8 @@ public:
 
     void set_uses_proxy_autoconfig() { m_uses_proxy_autoconfig = true; }
 
+    void set_extension_access(ExtensionNavigationAccess access) { m_extension_access = move(access); }
+
     // The content blocker does not filter a request whose top-level creation URL's site is one of these hosts.
     void set_sites_without_content_blocking(HashTable<String> sites) { m_sites_without_content_blocking = move(sites); }
 
@@ -81,11 +110,13 @@ private:
     RefPtr<Web::Fetch::Engine::NetworkTransportHandle> load_over_the_network(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease);
     void load_local_file(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);
     void load_local_resource(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);
+    void load_extension_resource(Web::Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnComplete);
 
     RefPtr<BrowserOwnedNavigation> m_browser_owned_navigation;
     ClientProvider m_client_provider;
     ContentBlocking m_content_blocking { ContentBlocking::Disabled };
     MayReadLocalFile m_may_read_local_file { MayReadLocalFile::No };
+    ExtensionNavigationAccess m_extension_access;
     RefPtr<PartitionedRequestServerClient> m_client;
     bool m_disk_cache_enabled_for_testing { false };
     bool m_uses_proxy_autoconfig { false };
@@ -100,23 +131,41 @@ class WEBVIEW_API FetchController
 public:
     struct FetchAlgorithms {
         // https://fetch.spec.whatwg.org/#process-response
-        // Runs for each response, including a manual redirect, which the navigation answers with
-        // process_the_next_manual_redirect(), accept_redirect_as_final() or abandon_redirect().
+        // Runs for each response, including a manual redirect that the fetch's owner processes, which it answers
+        // with process_the_next_manual_redirect(), accept_redirect_as_final() or abandon_redirect().
         Function<void(NonnullRefPtr<Web::Fetch::Infrastructure::Response const>, Web::Fetch::Engine::LocalBodyPresentation)> process_response;
         // A violation of a policy that main fetch checks the request or its response against.
         Function<void(Web::ContentSecurityPolicy::RequestViolation)> on_violation;
         Function<void(Web::Fetch::Engine::Event::TransportActivity const&)> on_transport_activity;
+        // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+        Function<void(NonnullRefPtr<Web::Fetch::Infrastructure::Request>, Function<void(RefPtr<Web::Fetch::Infrastructure::Response>)>)> handle_fetch {};
+    };
+
+    // Where the body of an HTTP(S) response goes: it stays in RequestServer for a document or download to adopt, or it
+    // is delivered to the Hub.
+    enum class ResponseBody : u8 {
+        LeftInRequestServer,
+        Delivered,
+    };
+
+    enum class ManualRedirects : u8 {
+        Processed,
+        NotProcessed,
     };
 
     ~FetchController();
 
-    friend WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, FetchAlgorithms);
+    friend WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, ResponseBody, ManualRedirects, FetchAlgorithms);
 
     Web::Fetch::Infrastructure::FetchTimingInfo const& timing_info() const { return m_fetch_params->timing_info(); }
     Optional<Web::FileAPI::SerializedBlobURLEntry> const& blob_url_entry() const { return m_fetch_params->blob_url_entry(); }
 
     // What the process populating the navigation's document reports the response's completion to WebDriver BiDi with.
     JsonValue webdriver_bidi_network_response(Web::Fetch::Infrastructure::Response const&);
+
+    // Reports the response's completion to WebDriver BiDi. The owner of a fetch whose response body is delivered calls
+    // this once it has read the body to its end.
+    void did_read_response_body(Web::Fetch::Infrastructure::Response const&);
 
     void process_the_next_manual_redirect();
     void accept_redirect_as_final();
@@ -144,6 +193,6 @@ private:
 };
 
 // https://fetch.spec.whatwg.org/#concept-fetch
-WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, FetchController::FetchAlgorithms);
+WEBVIEW_API NonnullRefPtr<FetchController> fetch(BrowsingSession&, NonnullRefPtr<Web::Fetch::Infrastructure::Request>, NonnullRefPtr<NetworkLoader>, FetchController::ResponseBody, FetchController::ManualRedirects, FetchController::FetchAlgorithms);
 
 }

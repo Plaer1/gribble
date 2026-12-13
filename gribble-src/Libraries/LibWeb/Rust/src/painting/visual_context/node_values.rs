@@ -859,17 +859,35 @@ pub(crate) struct ResolvedEffects {
 
 // https://www.w3.org/TR/compositing-1/#csscompositingrules
 // Everything in CSS that creates a stacking context must be considered an ‘isolated’ group.
-fn stacking_context_needs_isolation(arena: &impl PaintRead, slot: NodeSlotId) -> bool {
-    // NB: The document root already paints inside the viewport's isolated group.
-    if arena
-        .node_parent_if_live(slot)
-        .is_some_and(|parent| arena.node_kind_if_live(parent) == Some(crate::layout::node_data::NodeKind::Viewport))
-        || !style_queries::establishes_stacking_context(arena, slot)
-    {
+/// `paints_own_filter_layer` tells whether the box's own filter or backdrop-filter resolved to something it paints.
+fn stacking_context_needs_isolation(arena: &impl PaintRead, slot: NodeSlotId, paints_own_filter_layer: bool) -> bool {
+    // NB: The document root already paints inside the viewport's isolated group. A top layer element is a child of
+    //     the viewport too, but it is not the root.
+    if style_queries::node_is_root_element(arena, slot) || !style_queries::establishes_stacking_context(arena, slot) {
         return false;
     }
+    // https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
+    // A Backdrop Root bounds the backdrop its backdrop-filter descendants read, so it paints them into a group of its
+    // own. One with opacity, a blend mode, or a filter or backdrop-filter that it paints already paints into a layer,
+    // which does that. An invisible box paints no backdrop-filter of its own, though its visible descendants paint
+    // theirs.
+    if !paints_own_filter_layer
+        && arena.node_style_if_live(slot).is_some_and(|style| {
+            let effects = style.effects();
+            style_queries::is_backdrop_root(style)
+                && effects.opacity == 1.0
+                && effects.mix_blend_mode == crate::css::css_enums::mix_blend_mode::NORMAL
+        })
+        && has_backdrop_filter_below_backdrop_root(arena, slot)
+    {
+        return true;
+    }
     // NB: A group without blending descendants can paint directly into its backdrop.
-    let mut needs_isolation = false;
+    has_blending_descendants(arena, slot)
+}
+
+fn has_blending_descendants(arena: &impl PaintRead, slot: NodeSlotId) -> bool {
+    let mut found = false;
     arena.for_each_node_in_layout_subtree_in_pre_order_with_pruning(slot, |descendant| {
         if descendant == slot {
             return true;
@@ -878,11 +896,34 @@ fn stacking_context_needs_isolation(arena: &impl PaintRead, slot: NodeSlotId) ->
             .node_style_if_live(descendant)
             .is_some_and(|style| style.effects().mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL)
         {
-            needs_isolation = true;
+            found = true;
         }
-        !needs_isolation && !style_queries::establishes_stacking_context(arena, descendant)
+        !found && !style_queries::establishes_stacking_context(arena, descendant)
     });
-    needs_isolation
+    found
+}
+
+/// Whether a box below `root` has a backdrop-filter whose backdrop reaches up to `root`, past no Backdrop Root nearer to
+/// it.
+fn has_backdrop_filter_below_backdrop_root(arena: &impl PaintRead, root: NodeSlotId) -> bool {
+    let mut found = false;
+    arena.for_each_node_in_layout_subtree_in_pre_order_with_pruning(root, |descendant| {
+        if found {
+            return false;
+        }
+        if descendant == root {
+            return true;
+        }
+        let Some(style) = arena.node_style_if_live(descendant) else {
+            return true;
+        };
+        if style.effects().backdrop_filter.operations.length != 0 {
+            found = true;
+            return false;
+        }
+        !style_queries::is_backdrop_root(style)
+    });
+    found
 }
 
 /// Resolves a box's effects, or `None` for a box without style.
@@ -890,11 +931,24 @@ pub(crate) fn resolve_effects_data(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
     device_pixels_per_css_pixel: f64,
+    force_dark: bool,
 ) -> Option<ResolvedEffects> {
     use crate::css::css_enums::mix_blend_mode;
     let style = layout_arena.node_style_if_live(slot)?;
     let effects_values = style.effects();
-    let isolation = stacking_context_needs_isolation(layout_arena, slot);
+    // AD-HOC: Force-dark darkens a light backdrop but leaves photos as authored, so a darkening blend of a box with no
+    //         background color of its own (a photo multiplied onto a white tile, e.g.) would come out near black.
+    //         While force-dark applies, such a box composites normally, though still as a group of its own for the
+    //         blending inside it. A box with its own color is a tint, and keeps its blend mode.
+    let blend_darkens = matches!(
+        effects_values.mix_blend_mode,
+        mix_blend_mode::MULTIPLY | mix_blend_mode::DARKEN | mix_blend_mode::COLOR_BURN | mix_blend_mode::PLUS_DARKER
+    );
+    let mix_blend_mode = if force_dark && blend_darkens && libgfx_rust::Color(style.background_color()).alpha() == 0 {
+        mix_blend_mode::NORMAL
+    } else {
+        effects_values.mix_blend_mode
+    };
     let mut svg_filter_bounds = None;
     let filter = if crate::painting::css_filter::contains_url(&effects_values.filter) {
         let resolved_svg_filter = published_svg_filter(
@@ -919,6 +973,8 @@ pub(crate) fn resolve_effects_data(
             .map(std::sync::Arc::new)
     };
     let backdrop_filter = compute_backdrop_filter_data(layout_arena, slot, style, device_pixels_per_css_pixel);
+    let isolation = stacking_context_needs_isolation(layout_arena, slot, filter.is_some() || backdrop_filter.is_some())
+        || (mix_blend_mode != effects_values.mix_blend_mode && has_blending_descendants(layout_arena, slot));
     let keeps_effects_node_for_later_values = layout_arena
         .node_has_compositor_animation_frame(slot, crate::layout::node_data::CompositorAnimationFrameKind::Opacity)
         || style_queries::will_change_promotes_effects_node(style);
@@ -926,7 +982,7 @@ pub(crate) fn resolve_effects_data(
         && filter.is_none()
         && backdrop_filter.is_none()
         && effects_values.opacity == 1.0
-        && effects_values.mix_blend_mode == mix_blend_mode::NORMAL
+        && mix_blend_mode == mix_blend_mode::NORMAL
         && !keeps_effects_node_for_later_values
     {
         return Some(ResolvedEffects {
@@ -937,7 +993,7 @@ pub(crate) fn resolve_effects_data(
     let effects = EffectsData {
         isolation,
         opacity: effects_values.opacity,
-        blend_mode: mix_blend_mode_to_compositing_and_blending_operator(effects_values.mix_blend_mode),
+        blend_mode: mix_blend_mode_to_compositing_and_blending_operator(mix_blend_mode),
         filter,
         backdrop_filter,
     };
@@ -1121,8 +1177,12 @@ fn used_overflow(
         // NOTE: The behavior described in this paragraph is equivalent to changing 'overflow-x: visible' into
         // 'overflow-x: clip' and 'overflow-y: visible' into 'overflow-y: clip' at used value time, while leaving
         // other values of 'overflow-x' and 'overflow-y' unchanged.
-        overflow_x = overflow::CLIP;
-        overflow_y = overflow::CLIP;
+        if overflow_x == overflow::VISIBLE {
+            overflow_x = overflow::CLIP;
+        }
+        if overflow_y == overflow::VISIBLE {
+            overflow_y = overflow::CLIP;
+        }
     }
     (overflow_x, overflow_y)
 }

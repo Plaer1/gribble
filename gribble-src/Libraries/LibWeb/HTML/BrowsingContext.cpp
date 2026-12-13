@@ -25,9 +25,10 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 
 namespace Web::HTML {
@@ -128,8 +129,6 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
     // - For the global this binding, use browsingContext's WindowProxy object.
     auto realm_execution_context = Bindings::create_a_new_javascript_realm(agent_cluster_cross_origin_isolation_mode, window, browsing_context);
 
-    auto& realm = *realm_execution_context->realm();
-
     // 11. Let topLevelCreationURL be the return value of running these steps:
     auto top_level_creation_url = [&] {
         // 1. If embedder is non-null, then return embedder's relevant settings object's top-level creation URL.
@@ -163,12 +162,20 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
         || (creator && origin.is_same_origin(*creator_origin) && as<WindowEnvironmentSettingsObject>(creator->relevant_settings_object()).agent_cluster_is_origin_keyed());
     as<WindowEnvironmentSettingsObject>(relevant_settings_object(*window)).set_agent_cluster_is_origin_keyed(agent_cluster_is_origin_keyed);
 
+    // https://w3c.github.io/ServiceWorker/#control-and-use-window-client
+    // When a window client is created in the process of a browsing context creation:
+    // If the browsing context's initial active document's origin is an opaque origin, the window client's active
+    // service worker is set to null. Otherwise, it is set to the creator document's service worker client's active
+    // service worker.
+    if (creator && !origin.is_opaque())
+        relevant_settings_object(*window).active_service_worker = creator->relevant_settings_object().active_service_worker;
+
     // 14. Let loadTimingInfo be a new document load timing info with its navigation start time set to the result of calling
     //     coarsen time with unsafeContextCreationTime and the new environment settings object's cross-origin isolated capability.
     auto load_timing_info = DOM::DocumentLoadTimingInfo();
     load_timing_info.navigation_start_time = HighResolutionTime::coarsen_time(
         unsafe_context_creation_time,
-        as<WindowEnvironmentSettingsObject>(Bindings::principal_host_defined_environment_settings_object(realm)).cross_origin_isolated_capability());
+        as<WindowEnvironmentSettingsObject>(relevant_settings_object(*window)).cross_origin_isolated_capability());
 
     // 15. Let document be a new Document, with:
     auto document = HTML::HTMLDocument::create(page, *window);
@@ -248,6 +255,9 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
     // 20. Assert: document's URL and document's relevant settings object's creation URL are about:blank.
     VERIFY(document->url() == URL::about_blank());
     VERIFY(document->relevant_settings_object().creation_url == URL::about_blank());
+
+    // AD-HOC: A document of a WebExtension's origin gets the extension's API before any script of it runs.
+    WebExtensions::document_was_created(*document);
 
     // 21. Mark document as ready for post-load tasks.
     document->set_ready_for_post_load_tasks(true);
@@ -406,32 +416,15 @@ HTML::WindowProxy const* BrowsingContext::window_proxy() const
     return m_window_proxy.ptr();
 }
 
-HTML::WindowProxy* BrowsingContext::window_proxy_for(Bindings::WrapperWorld& wrapper_world, JS::Realm& realm)
+HTML::WindowProxy* BrowsingContext::window_proxy_for(Bindings::WrapperWorld& wrapper_world)
 {
-    if (wrapper_world.is_main_world()) {
-        VERIFY(m_window_proxy);
-        return window_proxy();
-    }
-
-    auto& cache = m_window_proxies.cache_for(wrapper_world);
-    if (auto proxy = cache.get(wrapper_world))
-        return proxy.ptr();
-
-    auto proxy = WindowProxy::create(realm);
-    if (auto window = active_window())
-        proxy->set_window(*window);
-    cache.set(wrapper_world, proxy);
-    return proxy.ptr();
+    VERIFY(m_window_proxy);
+    return &m_window_proxy->window_proxy_for(wrapper_world);
 }
 
 void BrowsingContext::set_active_window(GC::Ref<HTML::Window> window)
 {
     m_window_proxy->set_window(window);
-    m_window_proxies.for_each([&](auto& cache) {
-        cache.for_each([&](auto& proxy) {
-            proxy.set_window(window);
-        });
-    });
 }
 
 void BrowsingContext::set_window_proxy(GC::Ptr<WindowProxy> window_proxy)

@@ -263,16 +263,6 @@ impl<'a> MacroAssembler<'a> {
         }
     }
 
-    /// `dst = imm`, like `move_imm64()`, for a mask of bits to test, which is never a cell.
-    fn move_mask(&mut self, dst: Gpr, imm: u64) {
-        if u32::try_from(imm).is_ok() || i32::try_from(imm as i64).is_ok() {
-            self.assembler.mov_ri(dst, imm);
-        } else {
-            let label = self.constant(imm);
-            self.assembler.mov_r_label(dst, label);
-        }
-    }
-
     /// The label of `cell` in the constant pool.
     fn cell_constant(&mut self, cell: CellConstant) -> Label {
         *self
@@ -333,7 +323,7 @@ impl<'a> MacroAssembler<'a> {
         } else if let Ok(imm) = i32::try_from(mask as i64) {
             self.assembler.test_ri(W64, value, imm);
         } else {
-            self.move_mask(SCRATCH, mask);
+            self.assembler.mov_ri(SCRATCH, mask);
             self.assembler.test_rr(W64, value, SCRATCH);
         }
     }
@@ -524,7 +514,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn move_imm64(&mut self, dst: Gpr, imm: u64) {
         self.check_plain_bits(imm);
-        self.move_mask(dst, imm);
+        self.assembler.mov_ri(dst, imm);
     }
 
     fn move_cell(&mut self, dst: Gpr, cell: CellConstant) {
@@ -716,6 +706,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         if imm == u64::from(u32::MAX) {
             // Zero-extending move.
             self.assembler.mov_rr(W32, dst, lhs);
+        } else if dst != lhs
+            && imm > u64::from(u32::MAX)
+            && imm.wrapping_add(1).is_power_of_two()
+            && self.assembler.cpu_features().bmi2
+        {
+            // A wide low-bit mask (e.g. the heap offset mask) would take a copy and a load
+            // from the constant pool. Use the destination for the bit count instead.
+            self.check_plain_bits(imm);
+            self.assembler.mov_ri32(dst, imm.trailing_ones());
+            self.assembler.bzhi(W64, dst, lhs, dst);
         } else {
             self.with_imm64(AluOp::And, dst, lhs, imm as i64);
         }
@@ -999,7 +999,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label) {
         if mask != u64::MAX && i32::try_from(mask as i64).is_err() {
-            self.move_mask(SCRATCH, mask);
+            self.assembler.mov_ri(SCRATCH, mask);
             self.branch_group(|m| {
                 m.assembler.test_rr(W64, value, SCRATCH);
                 m.assembler.jcc(condition_code(condition), target);
@@ -1076,6 +1076,23 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     fn call_absolute(&mut self, address: u64) {
         let label = self.constant(address);
         self.assembler.call_label_indirect(label);
+    }
+
+    fn call_with_result_pointer(&mut self, target: Gpr, argument: Gpr) {
+        // NB: The Windows calling convention has its own argument registers, and has the caller leave 32 bytes of
+        //     stack above the return address for the callee to use.
+        let (registers, home) = if cfg!(windows) {
+            ([RCX, RDX], 32)
+        } else {
+            ([RDI, RSI], 0)
+        };
+        self.allocate_stack(i64::from(home) + 16);
+        self.assembler.lea(W64, registers[0], &Address::new(RSP, home));
+        self.assembler.mov_rr(W64, registers[1], argument);
+        self.assembler.call_r(target);
+        self.assembler.mov_rm(W64, RAX, &Address::new(RSP, home));
+        self.assembler.mov_rm(W64, RDX, &Address::new(RSP, home + 8));
+        self.assembler.add_ri(W64, RSP, home + 16);
     }
 
     fn ret(&mut self) {

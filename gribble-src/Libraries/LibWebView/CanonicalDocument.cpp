@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibURL/ExtensionScheme.h>
 #include <LibURL/Site.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowserOwnedNavigation.h>
@@ -11,6 +12,7 @@
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/Extension.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI.h>
@@ -44,6 +46,7 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
     , m_relevant_global_object(move(relevant_global_object))
     , m_active_sandboxing_flag_set(active_sandboxing_flag_set)
     , m_is_initial_about_blank(is_initial_about_blank)
+    , m_extension_load_serial(Extension::last_load_serial())
     , m_is_browser_ui_document(is_browser_error_document)
 {
     if (m_creation_url.scheme() == "about"sv && m_creation_url.path_segment_count() == 1) {
@@ -53,6 +56,8 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
                 m_web_ui_host = MUST(String::from_utf8(page->host));
         }
     }
+    if (!m_origin.is_opaque() && URL::is_extension_scheme(m_origin.scheme().value_or({})))
+        m_extension_uuid = m_origin.host().serialize();
 }
 
 CanonicalDocument::~CanonicalDocument() = default;
@@ -132,6 +137,12 @@ void CanonicalDocument::determine_whether_it_is_local_file_content(BlobURLStore 
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+void CanonicalDocument::did_get_content_scripts(HashTable<u64> extensions_with_content_scripts)
+{
+    m_extension_load_serial = Extension::last_load_serial();
+    m_extensions_with_content_scripts = move(extensions_with_content_scripts);
+}
+
 void CanonicalDocument::make_active()
 {
     // 1. Let window be document's relevant global object.

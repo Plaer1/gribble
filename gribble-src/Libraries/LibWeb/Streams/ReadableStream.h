@@ -8,7 +8,6 @@
 #pragma once
 
 #include <AK/Forward.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Bindings/ReadableStream.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
@@ -38,8 +37,16 @@ class WEB_API ReadableStream : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(ReadableStream, readable_stream)
 
 public:
-    // A new ReadableStream in the realm, which set_up_with_byte_reading_support() then sets up.
-    [[nodiscard]] static GC::Ref<ReadableStream> create(JS::Realm&);
+    // A new ReadableStream in the principal realm of the settings object, which set_up_with_byte_reading_support()
+    // then sets up. A stream that script of another world than the main one may see is created in the Rust bindings,
+    // which know the realm of that world.
+    [[nodiscard]] static GC::Ref<ReadableStream> create(HTML::EnvironmentSettingsObject&);
+
+    // The settings object of the stream's realm, which is that of its principal realm in every wrapper world.
+    [[nodiscard]] HTML::EnvironmentSettingsObject& settings_object() const;
+
+    // A new promise in the stream's realm, for the algorithms that set the stream up.
+    [[nodiscard]] GC::Ref<WebIDL::Promise> create_promise();
 
     // https://streams.spec.whatwg.org/#readablestream-set-up-with-byte-reading-support
     void set_up_with_byte_reading_support(GC::Ptr<PullAlgorithm> = {}, double high_water_mark = 0);
@@ -92,9 +99,8 @@ public:
     // https://streams.spec.whatwg.org/#readablestream-close
     void close();
 
-    // https://streams.spec.whatwg.org/#readablestream-error
-    // NB: Only TestFetchAlgorithms errors a stream with a JS value from C++.
-    void error(JS::Value);
+    // https://streams.spec.whatwg.org/#readablestream-error, with the wrapper of the DOMException in the stream's realm.
+    void error(GC::Ref<WebIDL::DOMException>);
 
     // https://streams.spec.whatwg.org/#readablestream-error, with a new TypeError in the stream's realm.
     void error_with_type_error(Utf16String message);

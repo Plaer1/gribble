@@ -62,11 +62,11 @@ static bool is_tt_policy_name(Utf16View token)
 
 static ContentSecurityPolicy::PolicyList const* csp_list_of_global(HTML::EnvironmentSettingsObject& global_settings_object)
 {
-    auto& global = global_settings_object.global_object();
-    if (auto* window = Bindings::window_from_global_object(global))
+    auto& global = global_settings_object.global_object_impl();
+    if (auto* window = as_if<HTML::Window>(global))
         return &window->associated_document().policy_container()->csp_list;
 
-    if (auto* worker = Bindings::worker_global_scope_from_global_object(global))
+    if (auto* worker = as_if<HTML::WorkerGlobalScope>(global))
         return &worker->policy_container()->csp_list;
 
     return nullptr;
@@ -109,7 +109,11 @@ ContentSecurityPolicy::Directives::Directive::Result require_trusted_types_for_p
         InjectionSink::Location_href);
 
     // If that algorithm threw an error or convertedScriptSource is not a TrustedScript object, return "Blocked" and abort further steps.
-    if (converted_script_source.is_error() || !converted_script_source.value().has_value())
+    if (converted_script_source.is_error()) {
+        WebIDL::discard_exception(converted_script_source.exception());
+        return Result::Blocked;
+    }
+    if (!converted_script_source.value().has_value())
         return Result::Blocked;
 
     auto const* converted_script_source_value = converted_script_source.value().value().get_pointer<GC::Ref<TrustedScript>>();

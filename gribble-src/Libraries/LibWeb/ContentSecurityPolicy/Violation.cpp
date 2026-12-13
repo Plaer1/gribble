@@ -7,7 +7,6 @@
 #include <AK/ByteBuffer.h>
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWeb/ContentSecurityPolicy/SecurityPolicyViolationEvent.h>
@@ -26,6 +25,11 @@
 
 namespace Web::ContentSecurityPolicy {
 
+extern "C" {
+// Defined in Bindings/Rust/src/html/exception_reporting.rs.
+bool web_html_innermost_source_location(FlatPtr* filename, u32* line, u32* column);
+}
+
 GC_DEFINE_ALLOCATOR(Violation);
 
 Violation::Violation(GC::Ptr<DOM::EventTarget> global_scope, NonnullRefPtr<Policy const> policy, String directive)
@@ -40,7 +44,7 @@ static GC::Ptr<DOM::EventTarget> global_scope_from_settings_object(GC::Ptr<HTML:
     if (!settings_object)
         return nullptr;
 
-    auto* global_scope = HTML::window_or_worker_global_scope_from_global_object(settings_object->global_object());
+    auto* global_scope = HTML::global_window_or_worker_global_scope_if_any(*settings_object);
     if (!global_scope)
         return nullptr;
     return global_scope->this_impl();
@@ -60,17 +64,21 @@ GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_di
     // NOTE: User agents need to ensure that the source file is the URL requested by the page, pre-redirects. If that’s
     //       not possible, user agents need to strip the URL down to an origin to avoid unintentional leakage.
     // NB: We use the innermost stack frame that has a source location.
-    if (auto source_range = JS::VM::the().innermost_source_range(); source_range.has_value()) {
-        if (auto source_file = URL::Parser::basic_parse(source_range->filename().utf16_view()); source_file.has_value()) {
+    FlatPtr raw_filename = 0;
+    u32 line_number = 0;
+    u32 column_number = 0;
+    if (web_html_innermost_source_location(&raw_filename, &line_number, &column_number)) {
+        auto filename = Utf16String::adopt_raw(raw_filename);
+        if (auto source_file = URL::Parser::basic_parse(filename.utf16_view()); source_file.has_value()) {
             violation->m_source_file = source_file.release_value();
-            violation->m_line_number = source_range->start.line;
-            violation->m_column_number = source_range->start.column;
+            violation->m_line_number = line_number;
+            violation->m_column_number = column_number;
         }
     }
 
     // 3. If global is a Window object, set violation’s referrer to global’s document's referrer.
     if (global_settings_object) {
-        if (auto* window = HTML::window_from_global_object(global_settings_object->global_object()))
+        if (auto* window = as_if<HTML::Window>(global_settings_object->global_object_impl()))
             violation->m_referrer = URL::Parser::basic_parse(window->associated_document().referrer());
     }
 
@@ -363,7 +371,7 @@ void Violation::report_a_violation(HTML::EnvironmentSettingsObject& settings_obj
             //    violation's sample
             event_init.sample = self.m_sample;
 
-            auto event = create_security_policy_violation_event(HighResolutionTime::current_high_resolution_time(settings_object->global_object()), HTML::EventNames::securitypolicyviolation, event_init);
+            auto event = create_security_policy_violation_event(HighResolutionTime::current_high_resolution_time(*settings_object), HTML::EventNames::securitypolicyviolation, event_init);
             event_target->dispatch_event(event);
         }
 
@@ -439,7 +447,7 @@ void Violation::report_a_violation(HTML::EnvironmentSettingsObject& settings_obj
                         request->set_redirect_mode(Fetch::Infrastructure::Request::RedirectMode::Error);
 
                         // 4. Fetch request. The result will be ignored.
-                        (void)Fetch::Fetching::fetch(settings_object->realm(), request, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
+                        (void)Fetch::Fetching::fetch(*settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
                     }
                 }
             }

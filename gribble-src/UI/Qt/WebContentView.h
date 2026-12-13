@@ -34,6 +34,7 @@
 #include <UI/Qt/ScreenshotSelectionOverlay.h>
 
 #include <LibWebCommon/Page/QueuedInputEvent.h>
+#include <QCursor>
 #include <QImage>
 #include <QPixmap>
 #include <QPointer>
@@ -73,6 +74,7 @@ class QCursor;
 namespace Ladybird {
 
 class WaylandPageSurface;
+class WaylandPointerLock;
 class WindowBackdrop;
 enum class LayerUpdateStage : u8;
 
@@ -183,7 +185,11 @@ public:
     void set_page_dim(qreal);
     // A card that floats over the page, such as the find bar. Qt paints it above the page, so whatever presents the
     // page above Qt's painting steps aside while it shows.
-    void add_floating_surface(QWidget&);
+    enum class FloatingSurfaceStay : u8 {
+        Briefly,
+        UntilDismissed,
+    };
+    void add_floating_surface(QWidget&, FloatingSurfaceStay = FloatingSurfaceStay::Briefly);
     void remove_floating_surface(QWidget&);
     // The address field's suggestions float over the page as such a card does, but outlive the view, as they belong to
     // the window.
@@ -202,6 +208,12 @@ public:
 
     Function<void(WebCompatReportCapture)> on_request_web_compat_report_review;
     Function<void(Function<void(QImage)> on_selected)> on_request_web_compat_report_screenshot;
+    Function<void()> on_close_web_compat_report_tab;
+    // The view locked or unlocked the pointer, which the user is told of.
+    Function<void()> on_pointer_lock_notice;
+    // The host of the page that has the pointer locked, empty for an opaque origin, while the view keeps it locked.
+    Optional<QString> const& pointer_lock_host() const { return m_pointer_lock_host; }
+    bool pointer_is_locked() const { return m_pointer_lock_host.has_value(); }
 
     enum class PaletteMode {
         Default,
@@ -214,6 +226,8 @@ public:
 
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     QAccessibleInterface* accessibility_interface_for_node(i64 node_id);
+    // The node of an interface this view made, if it made that one.
+    Optional<i64> accessibility_node_id_of(QAccessibleInterface const*) const;
 #endif
 
     QPoint map_point_to_global_position(Gfx::IntPoint) const;
@@ -289,6 +303,15 @@ private:
     void enqueue_native_event(Web::KeyEvent::Type, QKeyEvent const& event);
     void finish_handling_key_event(Web::KeyEvent const&);
 
+    // https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
+    void lock_pointer(QString host);
+    void unlock_pointer();
+    void give_up_pointer_lock();
+    void enqueue_locked_pointer_event(Web::MouseEvent, QPointF movement);
+    void send_locked_pointer_move(QPointF movement);
+    void recenter_locked_cursor(QPointF cursor_position);
+    static void warp_cursor(QPoint global_position);
+
     void watch_screen_geometry(QScreen&);
 
     void set_crash_overlay_visible(bool);
@@ -305,6 +328,7 @@ private:
     Array<QWidget*, 4> overlays() const;
     bool is_page_covered_by_overlay() const;
     bool has_floating_surface_over_page() const;
+    bool presents_from_cpu_memory_while_covered() const;
 
 #if !defined(Q_OS_WIN)
     virtual void accessibilityActiveChanged(bool active) override;
@@ -322,6 +346,8 @@ private:
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     void deregister_accessibility_interfaces();
     QHash<i64, AccessibilityInterface*> m_accessibility_elements;
+    QHash<QAccessibleInterface const*, i64> m_accessibility_node_ids;
+    AccessibilityInterface* take_accessibility_interface(i64 node_id);
     i64 m_caret_node_id { -1 };
     int m_caret_offset { -1 };
     friend class WebContentViewAccessible;
@@ -329,6 +355,13 @@ private:
 
     // Takes the steps that follow each tree update: after a change, with the IDs of the nodes it removed.
     void did_update_accessibility_tree(Optional<Vector<i64>> removed_ids);
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+    void announce_accessibility_objects_leaving(WebView::AccessibilityTreeDelta const&, WebView::AccessibilityTreeManager::NodeAfterChange const&,
+        WebView::AccessibilityTreeManager::ParentAfterChange const&);
+    void announce_accessibility_objects_arriving();
+    Vector<i64> m_accessibility_objects_arriving;
+    bool m_accessibility_focus_needs_new_identity { false };
+#endif
 
     OwnPtr<WebView::AccessibilityTreeManager> m_accessibility_manager;
     bool m_posted_initial_accessibility_focus { false };
@@ -359,6 +392,7 @@ private:
 
     QPointer<SelectDropdown> m_select_dropdown;
     u64 m_select_dropdown_crash_count { 0 };
+    u64 m_select_dropdown_closes_queued { 0 };
     QPointer<QMenu> m_context_menu;
     OwnPtr<RadialMenuController> m_radial_menu_controller;
 
@@ -379,6 +413,7 @@ private:
     struct FloatingSurface {
         QPointer<QWidget> surface;
         QPointer<QObject> watcher;
+        FloatingSurfaceStay stay { FloatingSurfaceStay::Briefly };
     };
     Vector<FloatingSurface> m_floating_surfaces;
     bool m_suggestions_over_page { false };
@@ -397,6 +432,23 @@ private:
     };
     NativeGestureState m_native_gesture_state { NativeGestureState::None };
 
+    // While the page locks the pointer, the cursor is hidden, and the page hears how far the pointer moves, at the
+    // position where it was locked.
+    Optional<QString> m_pointer_lock_host;
+    // Where the pointer was locked, in logical pixels of the view and of the screen.
+    QPointF m_pointer_lock_position;
+    QPointF m_pointer_lock_global_position;
+    // The global position from which the next move of the pointer is measured, where the pointer was seen last.
+    QPointF m_pointer_lock_reference_position;
+    // Where the cursor was moved back to, until the move there, or one near there, arrives. The moves far from there that
+    // arrive before it happened before the cursor was moved back.
+    Optional<QPointF> m_pointer_lock_recentered_position;
+    QCursor m_cursor_before_pointer_lock;
+    Optional<Gfx::Cursor> m_cursor_requested_while_pointer_locked;
+    OwnPtr<WaylandPointerLock> m_wayland_pointer_lock;
+    // Tells a lock from the ones before it.
+    u64 m_pointer_lock_number { 0 };
+
 #ifdef AK_OS_MACOS
     void track_scroll_gesture_as_swipe(Web::MouseEvent const&, u64 appkit_gesture);
     void show_swipe_indicator(bool swipes_back, qreal progress);
@@ -404,6 +456,11 @@ private:
     void hide_swipe_indicator(bool swipes_back);
 
     NativeTextEditingBindings m_native_text_editing_bindings;
+
+    void hold_cursor_for_pointer_lock();
+    void release_cursor_from_pointer_lock();
+    // Reports how far the pointer moves while the cursor is held in place for a pointer lock.
+    void* m_pointer_lock_event_monitor { nullptr };
 
     // The end of a flick's fingers, held back while the momentum AppKit said would follow it has yet to begin.
     std::unique_ptr<QWheelEvent> m_wheel_end_awaiting_momentum;
@@ -523,6 +580,7 @@ private:
     // Shows the page's frames on Wayland by handing their dma-bufs to the compositor of the desktop. Without it, the
     // page's window draws them in a swap chain of its own.
     OwnPtr<WaylandPageSurface> m_page_surface;
+
     bool m_page_surface_failed { false };
     bool m_page_surface_cannot_show_backdrop { false };
     // Where the page surface shows a frame, in device pixels of the view.
@@ -573,7 +631,5 @@ private:
     int m_bookmarks_bar_overlay_height { 0 };
 #endif
 };
-
-bool wheel_event_scrolls_continuously(QWheelEvent const&);
 
 }

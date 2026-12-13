@@ -118,9 +118,11 @@ impl fmt::Display for ConditionText {
             BranchCondition::IndexInBounds => "IndexInBounds",
             BranchCondition::MagicalLength => "MagicalLength",
             BranchCondition::Extensible => "Extensible",
+            BranchCondition::HtmlDdaObject => "HtmlDdaObject",
             BranchCondition::HoleFillableArray => "HoleFillableArray",
             BranchCondition::ArrayIterator => "ArrayIterator",
             BranchCondition::GeneratorObject => "GeneratorObject",
+            BranchCondition::ProxyObject => "ProxyObject",
             BranchCondition::PlainArrayPrototypeChain => "PlainArrayPrototypeChain",
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 "ArrayWithRealmArrayPrototypeAndNoNamedProperties"
@@ -139,6 +141,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::Int32OrBoolean => "Int32OrBoolean",
             BranchCondition::Double => "Double",
             BranchCondition::String => "String",
+            BranchCondition::IdentityComparable => "IdentityComparable",
             BranchCondition::ResolvedString => "ResolvedString",
             BranchCondition::Builtin(id) => return write!(f, "Builtin {id}"),
             BranchCondition::PropertyIteratorCacheValid => "PropertyIteratorCacheValid",
@@ -300,6 +303,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             pc,
             inlined_frame_bytes,
             stores_operands,
+            through_call,
         } => {
             let site = Site {
                 executable: *executable,
@@ -307,13 +311,28 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             };
             let frames = InlinedFrames(*inlined_frame_bytes);
             let stores = if *stores_operands { " storing operands" } else { "" };
-            inputs.after(f, format_args!("CallNative {site}{frames}{stores}"))
+            let through = if *through_call { " through call" } else { "" };
+            inputs.after(f, format_args!("CallNative {site}{through}{frames}{stores}"))
         }
-        Op::CallNativeAccessor { pc, part, target } => {
+        Op::CallNativeAccessor {
+            executable,
+            pc,
+            inlined_frame_bytes,
+            part,
+            target,
+        } => {
+            let site = Site {
+                executable: *executable,
+                pc: *pc,
+            };
             let direct = if target.direct_getter.is_some() { " direct" } else { "" };
+            let frames = InlinedFrames(*inlined_frame_bytes);
             inputs.after(
                 f,
-                format_args!("CallNativeAccessor @{pc} {part:?} {:#x}{direct}", target.function),
+                format_args!(
+                    "CallNativeAccessor {site} {part:?} {:#x}{direct}{frames}",
+                    target.function
+                ),
             )
         }
         Op::AllocateObject {
@@ -450,6 +469,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         | Op::CallArraySplice
         | Op::CallStoreHoleyElement
         | Op::OpenArrayIteration
+        | Op::OpenPropertyIteration
         | Op::LoadArrayIteratorArray
         | Op::LoadArrayIteratorIndex
         | Op::StoreArrayIteratorIndex

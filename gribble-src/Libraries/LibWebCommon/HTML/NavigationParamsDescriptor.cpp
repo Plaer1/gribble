@@ -9,6 +9,8 @@
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/NavigationResponseCodecs.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
+#include <LibWebCommon/WebExtensions/ContentScriptsCodecs.h>
 
 namespace IPC {
 
@@ -55,6 +57,14 @@ ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder& decoder)
 }
 
 template<>
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationResponseBodyStream const& stream)
+{
+    TRY(encoder.encode(stream.bytes_read));
+    TRY(encoder.encode(stream.channel));
+    return {};
+}
+
+template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::BrowserOwnedNavigationResponseBodyHandle const& body)
 {
     constexpr size_t max_top_level_site_code_units = 16 * 1024;
@@ -69,6 +79,15 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::BrowserOwnedNavigationResponse
     TRY(encoder.encode(body.handle));
     TRY(encoder.encode(body.prefix));
     return {};
+}
+
+template<>
+ErrorOr<Web::HTML::NavigationResponseBodyStream> decode(Decoder& decoder)
+{
+    return Web::HTML::NavigationResponseBodyStream {
+        .bytes_read = TRY(decoder.decode<ByteBuffer>()),
+        .channel = TRY(decoder.decode<IPC::TransportHandle>()),
+    };
 }
 
 template<>
@@ -170,13 +189,15 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::DocumentInitialization const& 
     TRY(encoder.encode(initialization.permissions_policy));
     TRY(encoder.encode(initialization.window));
     TRY(encoder.encode(initialization.environment_id));
+    TRY(encoder.encode(initialization.active_service_worker));
     TRY(encoder.encode(initialization.agent_cluster_is_origin_keyed));
     TRY(encoder.encode(initialization.new_browsing_context_group_id));
     TRY(encoder.encode(initialization.referrer));
     TRY(encoder.encode(initialization.navigation_cache_mode));
     TRY(encoder.encode(initialization.text_directive_user_activation));
     TRY(encoder.encode(initialization.browsing_context_group_has_multiple_contexts));
-    return encoder.encode(initialization.redirect_count);
+    TRY(encoder.encode(initialization.redirect_count));
+    return encoder.encode(initialization.content_scripts);
 }
 
 template<>
@@ -226,6 +247,7 @@ ErrorOr<Web::HTML::DocumentInitialization> decode(Decoder& decoder)
         .permissions_policy = TRY(decoder.decode<Web::PermissionsPolicy::PermissionsPolicy>()),
         .window = TRY((decoder.decode<Variant<Web::HTML::ReusedWindow, Web::HTML::NewWindow>>())),
         .environment_id = TRY(decoder.decode<Web::HTML::EnvironmentId>()),
+        .active_service_worker = TRY(decoder.decode<Optional<Web::ServiceWorker::ServiceWorkerDescriptor>>()),
         .agent_cluster_is_origin_keyed = TRY(decoder.decode<bool>()),
         .new_browsing_context_group_id = TRY(decoder.decode<Optional<u64>>()),
         .referrer = TRY(decoder.decode<Optional<URL::URL>>()),
@@ -233,6 +255,7 @@ ErrorOr<Web::HTML::DocumentInitialization> decode(Decoder& decoder)
         .text_directive_user_activation = TRY(decoder.decode<bool>()),
         .browsing_context_group_has_multiple_contexts = TRY(decoder.decode<bool>()),
         .redirect_count = TRY(decoder.decode<u16>()),
+        .content_scripts = TRY(decoder.decode<Vector<Web::WebExtensions::ContentScriptsOfExtension>>()),
     };
 }
 

@@ -173,14 +173,12 @@ void StyleElementBase::update_a_style_block(UpdateSource update_source)
     //            Left at its default value.
     //        CSS rules
     //          Left uninitialized.
-    auto text_content = style_element.text_content();
-    auto text_content_view = text_content.has_value() ? text_content->utf16_view() : u""sv;
     auto media_attribute = style_element.attribute(HTML::AttributeNames::media);
     auto media_attribute_view = media_attribute.has_value() ? media_attribute->utf16_view() : u""sv;
     auto title_attribute = style_element.in_a_document_tree() ? style_element.attribute(HTML::AttributeNames::title) : Optional<Utf16String> {};
     m_style_sheet_scope = &style_element.document_or_shadow_root_style_scope();
     m_associated_css_style_sheet = m_style_sheet_scope->create_a_css_style_sheet(
-        text_content_view,
+        child_text.utf16_view(),
         &style_element,
         media_attribute_view,
         title_attribute.has_value() ? title_attribute.release_value() : Utf16String {},
@@ -261,12 +259,12 @@ void StyleElementBase::finished_loading_critical_subresources(AnyFailed any_fail
         if (success)
             element.dispatch_event(DOM::Event::create(
                 HTML::EventNames::load,
-                HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element))));
+                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
         // 2. Otherwise, fire an event named error at element.
         else
             element.dispatch_event(DOM::Event::create(
                 HTML::EventNames::error,
-                HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element))));
+                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
         // NB: A load or error handler can replace the sheet and start blocking for its new resources.
         if (style_element_base->m_style_sheet_update_generation != style_sheet_update_generation)
             return;

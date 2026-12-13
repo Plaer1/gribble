@@ -665,6 +665,7 @@ unsafe extern "C" fn run_function_of_call(call: *mut c_void) -> ! {
 mod tests {
     use super::*;
     use crate::abi::{FUNCTION_KIND_COMPILED, STACK_LIMIT_INTERRUPTED};
+    use crate::runtime::test_backtrace::functions_of_frames;
     use crate::runtime::{
         ExternValue, HostCallback, HostFunction, HostOutcome, InstanceAddress, MemoryAddress, TagAddress,
     };
@@ -1413,7 +1414,11 @@ mod tests {
         assert!(top - stack_pointer > 2 * MEMORY_OF_A_TRIMMED_STACK);
         // SAFETY: The words are memory of the stack, which the store keeps once the call is gone.
         let has_registers = || unsafe {
-            let registers = ak::slice_from_raw_parts(stack_pointer as *const usize, 8);
+            #[cfg(windows)]
+            if !is_memory(stack_pointer) {
+                return false;
+            }
+            let registers = ak::slice_from_raw_parts(stack_pointer as *const usize, 32);
             registers.iter().any(|register| *register != 0)
         };
 
@@ -1424,6 +1429,31 @@ mod tests {
         drop(other_call);
         assert_eq!(fixture.idle_stacks(), 2);
         assert!(!has_registers());
+    }
+
+    #[cfg(windows)]
+    fn is_memory(address: usize) -> bool {
+        #[repr(C)]
+        struct MemoryBasicInformation {
+            _base_address: usize,
+            _allocation_base: usize,
+            _allocation_protect: u32,
+            _partition_id: u16,
+            _region_size: usize,
+            state: u32,
+            _protect: u32,
+            _kind: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualQuery(address: usize, information: *mut MemoryBasicInformation, length: usize) -> usize;
+        }
+        const MEM_COMMIT: u32 = 0x1000;
+        let mut information = core::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
+        unsafe {
+            let written = VirtualQuery(address, information.as_mut_ptr(), size_of::<MemoryBasicInformation>());
+            written != 0 && information.assume_init().state == MEM_COMMIT
+        }
     }
 
     #[test]
@@ -1898,41 +1928,6 @@ mod tests {
         assert_eq!(*seen.borrow(), [(1, true, false), (2, true, true), (1, true, false)]);
         assert_eq!(look(&fixture.store), (0, false, false));
         drop((outer_call, inner_call.take()));
-    }
-
-    #[repr(C)]
-    struct UnwindContext {
-        _opaque: [u8; 0],
-    }
-
-    unsafe extern "C" {
-        fn _Unwind_Backtrace(
-            note_frame: unsafe extern "C" fn(*mut UnwindContext, *mut c_void) -> i32,
-            argument: *mut c_void,
-        ) -> i32;
-        fn _Unwind_GetIP(context: *mut UnwindContext) -> usize;
-        fn _Unwind_GetRegionStart(context: *mut UnwindContext) -> usize;
-    }
-
-    /// The function of every frame that the unwinder finds, from the frame of this function on, as the address the
-    /// function starts at.
-    #[inline(never)]
-    fn functions_of_frames() -> Vec<usize> {
-        unsafe extern "C" fn note_function(context: *mut UnwindContext, functions: *mut c_void) -> i32 {
-            // SAFETY: The unwinder passes its context and the vector that `functions_of_frames()` gave it.
-            unsafe {
-                // The unwinder of Linux also reports where a walk ended, which is no frame.
-                if _Unwind_GetIP(context) != 0 {
-                    (*functions.cast::<Vec<usize>>()).push(_Unwind_GetRegionStart(context));
-                }
-            }
-            0
-        }
-
-        let mut functions = Vec::new();
-        // SAFETY: The callback gets the vector, which outlives the walk.
-        unsafe { _Unwind_Backtrace(note_function, (&raw mut functions).cast()) };
-        functions
     }
 
     #[test]

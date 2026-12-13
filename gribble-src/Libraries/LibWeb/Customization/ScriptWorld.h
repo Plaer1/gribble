@@ -7,12 +7,10 @@
 #pragma once
 
 #include <AK/Error.h>
-#include <AK/OwnPtr.h>
+#include <AK/Utf16String.h>
 #include <AK/String.h>
 #include <AK/Utf16View.h>
 #include <LibGC/Cell.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/Completion.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWebCommon/Customization/DocumentScriptDescriptors.h>
 #include <LibWeb/Export.h>
@@ -30,7 +28,18 @@ public:
 
     virtual ~ScriptWorld() override;
 
-    ErrorOr<JS::Completion> run(Utf16View source);
+    ErrorOr<GC::Ref<HTML::ClassicScript>> create_script(Utf16View source);
+    ErrorOr<bool> run(Utf16View source);
+    ErrorOr<Optional<Utf16String>> run_for_string_result(Utf16View source);
+    GC::Ref<GC::Cell> world_realm() const { return m_realm; }
+    bool is_active() const;
+    bool gm_api_revoked() const { return m_gm_api_revoked; }
+    double send_request(String const& operation, String const& payload);
+    DOM::Document* parse_response_document(String const& body, String const& content_type, String const& final_url);
+    bool track_node(DOM::Node&);
+    bool track_observer(DOM::MutationObserver&, bool remove);
+    void set_dispatcher(WebIDL::CallbackType&);
+    HTML::WindowProxy* unsafe_window_proxy() const;
     void detach();
     bool is_detached() const { return m_wrapper_world->is_detached(); }
 
@@ -43,15 +52,14 @@ public:
     static void dispatch_gm_message(Page const&, StringView token, StringView installation_id, StringView payload);
 
 private:
-    ScriptWorld(GC::Ref<DOM::Document>, GC::Ref<HTML::Window>, GC::Ref<JS::Realm>, GC::Ref<Bindings::WrapperWorld>, NonnullOwnPtr<JS::ExecutionContext>);
+    ScriptWorld(GC::Ref<DOM::Document>, GC::Ref<HTML::Window>, GC::Ref<Bindings::WrapperWorld>, GC::Ref<GC::Cell>);
     virtual void visit_edges(Cell::Visitor&) override;
 
     GC::Ref<DOM::Document> m_document;
     GC::Ref<HTML::Window> m_window;
-    GC::Ref<JS::Realm> m_principal_realm;
     GC::Ref<Bindings::WrapperWorld> m_wrapper_world;
-    GC::Ref<JS::Realm> m_realm;
-    NonnullOwnPtr<JS::ExecutionContext> m_execution_context;
+    GC::Ref<GC::Cell> m_realm;
+    bool m_allow_unsafe_window { false };
 
     void deliver_gm_message(StringView payload);
     void revoke_gm_api();

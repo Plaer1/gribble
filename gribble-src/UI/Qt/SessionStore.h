@@ -44,6 +44,9 @@ struct ClosedSessionTab {
     URL::URL active_url;
     Optional<WebView::SessionHistorySnapshot> history;
     bool pinned { false };
+    // The tab's saved row, which stays in the database until a tab opened from it takes it over.
+    Optional<SessionTabId> tab_id {};
+    size_t current_used_step_index { 0 };
 };
 
 struct ClosedSessionUnit {
@@ -110,6 +113,13 @@ public:
     enum class IsActive {
         No,
         Yes,
+    };
+
+    struct ReopenedTab {
+        SessionWindowId unit_id { 0 };
+        SessionTabId tab_id { 0 };
+        URL::URL active_url;
+        size_t current_used_step_index { 0 };
     };
 
     struct TabOpened {
@@ -188,7 +198,7 @@ public:
     void window_detached(SessionWindowId);
     void window_activated(SessionWindowId);
     void window_geometry_changed(SessionWindowId, SessionWindowGeometry);
-    ErrorOr<SessionTabId> tab_opened(TabOpened);
+    ErrorOr<SessionTabId> tab_opened(TabOpened, Optional<ReopenedTab> = {});
     ErrorOr<Optional<WebView::LogicalTabIdentity>> logical_tab_identity(SessionTabId) const;
     ErrorOr<Vector<SessionTabId>> append_tabs_with_typed_stack_snapshot(SessionWindowId, Vector<URL::URL>, TabModelStackSnapshotBuilder);
     ErrorOr<Optional<String>> load_tab_model_stack_snapshot(SessionWindowId) const;
@@ -289,6 +299,9 @@ private:
         Database::StatementID update_session_metadata;
         Database::StatementID update_session_geometry;
         Database::StatementID delete_session;
+        Database::StatementID select_session_active_tab_index;
+        Database::StatementID clear_session_restore_at_launch;
+        Database::StatementID update_session_active_tab_index;
         Database::StatementID delete_tab;
         Database::StatementID prune_closed;
         Database::StatementID select_max_session_id;
@@ -390,6 +403,7 @@ private:
         TabWrite tab;
         String incarnation;
         WindowMetadataWrite window;
+        Optional<SessionWindowId> reopened_from_unit;
     };
 
     struct ClosedUnitWrite {
@@ -471,8 +485,9 @@ private:
         static ErrorOr<PersistedStorage> create(Database::Database&);
 
         ErrorOr<void> insert_open_window(SessionWindowId);
+        // Whether the closed unit a reopened tab came from is gone, with no tabs left in it.
+        ErrorOr<bool> open_tab(OpenTabWrite const&);
         ErrorOr<void> insert_open_tab_row(TabWrite const&, String const& incarnation);
-        ErrorOr<void> open_tab(OpenTabWrite const&);
         ErrorOr<void> append_tabs(Vector<TabWrite> const&, ReadonlySpan<String> incarnations, WindowMetadataWrite const&, String const& stack_snapshot);
         ErrorOr<Optional<String>> tab_incarnation(SessionTabId) const;
         ErrorOr<Vector<WebView::LogicalTabIdentity>> tab_identities_for_window(SessionWindowId) const;
@@ -497,6 +512,7 @@ private:
         ErrorOr<WebView::SessionHistorySnapshot> load_tab_snapshot(SessionTabId, size_t current_used_step_index);
         ErrorOr<Vector<ClosedUnit>> load_closed_units();
         ErrorOr<Vector<ClosedSessionTab>> take_closed_unit(SessionWindowId);
+        ErrorOr<bool> compact_closed_unit(SessionWindowId);
         ErrorOr<Vector<ClosedSessionTab>> read_closed_unit(SessionWindowId);
         ErrorOr<Vector<ClosedSessionTab>> load_closed_unit(SessionWindowId);
         ErrorOr<void> delete_closed_unit(SessionWindowId);
@@ -631,6 +647,8 @@ private:
     Vector<PendingTabClose> m_pending_tab_closes;
     Vector<PendingWindowClose> m_pending_window_closes;
     Optional<PendingClearClosedUnits> m_pending_clear_closed_units;
+    // Taken units whose rows wait for the tabs that reopen them, by when they closed.
+    HashMap<SessionWindowId, UnixDateTime> m_units_being_reopened;
     Vector<WindowMetadataWrite> m_retired_window_metadata;
     bool m_quitting { false };
     u32 m_consecutive_unclean_exits { 0 };

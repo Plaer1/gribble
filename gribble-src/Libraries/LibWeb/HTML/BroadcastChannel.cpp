@@ -33,7 +33,7 @@ void web_rust_broadcast_channel_deliver_message_locally(URL::FFI::FfiOrigin cons
 
 void web_html_broadcast_channel_set_strongly_referenced(EnvironmentSettingsObject* settings_object, DOM::EventTarget* event_target, bool strongly_referenced)
 {
-    auto& global_scope = relevant_window_or_worker_global_scope(settings_object->global_object());
+    auto& global_scope = global_window_or_worker_global_scope(*settings_object);
     if (strongly_referenced)
         global_scope.add_strong_reference_to_broadcast_channel(*event_target);
     else
@@ -46,13 +46,15 @@ void web_html_broadcast_channel_post_message_to_other_processes(EnvironmentSetti
 
     // NB: The UI process forwards the message to the other processes hosting an environment with its storage key, and
     //     each delivers it to its own BroadcastChannel objects.
+    IPCSerializationRecord serialized;
+    serialized.data.append(serialized_message.data(), serialized_message.size());
     PostedBroadcastChannelMessage posted_message {
         .environment_id = settings_object->id,
         .channel_name = Utf16FlyString::from_utf16(name.utf16_view()),
-        .serialized_message = create_ipc_serialization_record(serialized_message, {}),
+        .serialized_message = move(serialized),
         .shared_store_lifeline = SharedStoreLifeline { Core::Handle::adopt(shared_store_lifeline) },
     };
-    Bindings::principal_host_defined_page(settings_object->realm()).client().page_did_post_broadcast_channel_message(posted_message);
+    settings_object->page().client().page_did_post_broadcast_channel_message(posted_message);
 }
 
 void deliver_broadcast_channel_message_locally(BroadcastChannelMessage message)

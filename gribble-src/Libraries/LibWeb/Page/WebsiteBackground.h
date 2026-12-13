@@ -9,7 +9,6 @@
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <LibGC/Cell.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Forward.h>
 
 namespace Web {
@@ -34,13 +33,12 @@ public:
     DOM::Document const& document() const { return *m_document; }
 
 private:
-    WebsiteBackground(DOM::Document&, Customization::ScriptWorld&, JS::FunctionObject&);
+    WebsiteBackground(DOM::Document&, Customization::ScriptWorld&);
     virtual void visit_edges(Visitor&) override;
     bool call_controller(StringView action, String const& preferences = {}, bool low_motion = false);
 
     GC::Ref<DOM::Document> m_document;
     GC::Ref<Customization::ScriptWorld> m_world;
-    GC::Ref<JS::FunctionObject> m_controller;
     String m_preferences;
     bool m_low_motion { false };
 };

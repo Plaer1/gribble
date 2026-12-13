@@ -51,6 +51,7 @@ CSSFontFaceDescriptors
 CSSFontFaceRule
 CSSFontFeatureValuesMap
 CSSFontFeatureValuesRule
+CSSFontPaletteValuesRule
 CSSFunctionDeclarations
 CSSFunctionDescriptors
 CSSFunctionRule
@@ -359,6 +360,7 @@ NavigationCurrentEntryChangeEvent
 NavigationDestination
 NavigationHistoryEntry
 NavigationPrecommitController
+NavigationPreloadManager
 NavigationTransition
 Navigator
 NavigatorUAData

@@ -17,8 +17,6 @@
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
@@ -64,7 +62,7 @@ public:
     // https://fetch.spec.whatwg.org/#fetch-controller-abort
     // NB: Aborts the controller without an error. The Rust bindings run the steps, given the realm to create the
     //     fallback error in.
-    void abort(JS::Realm&);
+    void abort(HTML::EnvironmentSettingsObject&);
     // Step 1 of aborting the controller, for the Rust bindings.
     void set_state_to_aborted();
     Optional<HTML::IPCSerializationRecord> const& serialized_abort_reason() const { return m_serialized_abort_reason; }
@@ -80,13 +78,16 @@ public:
     // The request the controller's fetch params were created with.
     [[nodiscard]] NonnullRefPtr<Request> request() const;
 
-    // The realm that started the fetch.
-    void set_realm(JS::Realm& realm) { m_realm = realm; }
-    [[nodiscard]] JS::Realm& realm() const
-    {
-        VERIFY(m_realm);
-        return *m_realm;
-    }
+    // The settings object of the principal realm of the realm that started the fetch.
+    void set_settings_object(HTML::EnvironmentSettingsObject& settings_object) { m_settings_object = settings_object; }
+    [[nodiscard]] HTML::EnvironmentSettingsObject& settings_object() const;
+
+    // Creates a new ReadableStream for a body of the fetch's response, in the realm that script sees the response in.
+    // That may be the realm of another world than the main one, which a settings object does not tell apart, so the
+    // caller of fetch gives the steps; without them, it is the principal realm of the settings object.
+    using CreateBodyStreamSteps = GC::Function<GC::Ref<Streams::ReadableStream>()>;
+    void set_create_body_stream_steps(GC::Ptr<CreateBodyStreamSteps> steps) { m_create_body_stream_steps = steps; }
+    [[nodiscard]] GC::Ref<Streams::ReadableStream> create_body_stream() const;
 
     // AD-HOC: Whether the preload whose response the fetch consumes reports its own timing to Resource Timing.
     [[nodiscard]] bool preload_reports_timing() const { return m_preload_reports_timing; }
@@ -108,7 +109,6 @@ public:
 
     // The page of the realm that started the fetch.
     [[nodiscard]] GC::Ref<Page> page() const;
-    void set_page(Page& page) { m_page = page; }
 
     // Moves the fetch, before its response has arrived, to another task destination and body intent.
     void retarget(TaskDestination, Engine::BodyIntent);
@@ -130,6 +130,8 @@ public:
     void stop_request();
     void set_stop_steps(GC::Ref<GC::Function<void()>> stop_steps) { m_stop_steps = stop_steps; }
 
+    void set_handle_fetch_cancel_steps(GC::Ptr<GC::Function<void(Optional<HTML::IPCSerializationRecord> const&)>> steps) { m_handle_fetch_cancel_steps = steps; }
+
     void queue_fetch_task(GC::Ref<GC::Function<void()>>);
 
 private:
@@ -142,7 +144,7 @@ private:
     FetchControllerToken m_token;
     NonnullRefPtr<FetchControlBlock> m_control_block;
     RefPtr<Request> m_request;
-    GC::Ptr<JS::Realm> m_realm;
+    GC::Ptr<HTML::EnvironmentSettingsObject> m_settings_object;
     RefPtr<NetworkObservation> m_network_observation;
     Optional<Engine::Event::ObservedRequest> m_observed_request;
     bool m_has_reported_network_activity { false };
@@ -186,7 +188,7 @@ private:
     // task destination (default null)
     //     Null, a global object, or a parallel queue.
     TaskDestination m_task_destination;
-    GC::Ptr<Page> m_page;
+    GC::Ptr<CreateBodyStreamSteps> m_create_body_stream_steps;
 
     bool m_is_keepalive { false };
     bool m_preload_reports_timing { false };
@@ -202,6 +204,7 @@ private:
 
     // AD-HOC: Run when the fetch is stopped, for whatever was waiting on its response.
     GC::Ptr<GC::Function<void()>> m_stop_steps;
+    GC::Ptr<GC::Function<void(Optional<HTML::IPCSerializationRecord> const&)>> m_handle_fetch_cancel_steps;
 };
 
 class FetchControllerHolder : public GC::Cell {

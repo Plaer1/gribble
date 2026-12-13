@@ -28,8 +28,8 @@ void web_rust_event_source_process_body_chunk(void* event_source, ReadonlyBytes)
 
 // Called by Bindings/Rust/src/html/event_source.rs.
 Fetch::Infrastructure::Request* web_html_event_source_create_request(EnvironmentSettingsObject*, URL::FFI::RustUrl const*, bool use_credentials);
-Fetch::Infrastructure::FetchController* web_html_event_source_fetch(void* realm, Fetch::Infrastructure::Request*, void* event_source);
-void web_html_event_source_incrementally_read_body(void* realm, Fetch::Infrastructure::ResponseView*, void* event_source);
+Fetch::Infrastructure::FetchController* web_html_event_source_fetch(EnvironmentSettingsObject&, Fetch::Infrastructure::Request*, void* event_source);
+void web_html_event_source_incrementally_read_body(EnvironmentSettingsObject&, Fetch::Infrastructure::ResponseView*, void* event_source);
 }
 
 // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
@@ -57,7 +57,7 @@ Fetch::Infrastructure::Request* web_html_event_source_create_request(Environment
 }
 
 // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
-Fetch::Infrastructure::FetchController* web_html_event_source_fetch(void* realm, Fetch::Infrastructure::Request* request, void* event_source)
+Fetch::Infrastructure::FetchController* web_html_event_source_fetch(EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::Request* request, void* event_source)
 {
     GC::Ref<GC::Cell> event_source_cell = *static_cast<GC::Cell*>(event_source);
 
@@ -71,13 +71,12 @@ Fetch::Infrastructure::FetchController* web_html_event_source_fetch(void* realm,
         web_rust_event_source_process_response(event_source.ptr(), response->unsafe_response().ptr());
     });
 
-    return Fetch::Fetching::fetch(*static_cast<JS::Realm*>(realm), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input))).ptr();
+    return Fetch::Fetching::fetch(settings_object, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input))).ptr();
 }
 
 // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
-void web_html_event_source_incrementally_read_body(void* realm, Fetch::Infrastructure::ResponseView* response, void* event_source)
+void web_html_event_source_incrementally_read_body(EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::ResponseView* response, void* event_source)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
     GC::Ref<GC::Cell> event_source_cell = *static_cast<GC::Cell*>(event_source);
 
     auto process_body_chunk = GC::create_function(GC::Heap::the(), GC::captures(event_source_cell), [](auto& event_source, ByteBuffer bytes) {
@@ -87,7 +86,7 @@ void web_html_event_source_incrementally_read_body(void* realm, Fetch::Infrastru
     auto process_end_of_body = GC::create_function(GC::Heap::the(), [] { });
     auto process_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
 
-    response->body()->incrementally_read(js_realm, process_body_chunk, process_end_of_body, process_body_error, GC::Ref { HTML::principal_realm_settings_object(js_realm) });
+    response->body()->incrementally_read(settings_object, process_body_chunk, process_end_of_body, process_body_error, GC::Ref { settings_object });
 }
 
 }

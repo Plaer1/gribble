@@ -12,7 +12,6 @@ use ak::Utf16StringUnits;
 use super::microsyntaxes::Dimension;
 use super::microsyntaxes::code_units;
 use super::microsyntaxes::is_ascii_digit;
-use super::microsyntaxes::is_ascii_whitespace;
 use super::microsyntaxes::parse_dimension_value;
 use super::microsyntaxes::parse_integer;
 use super::microsyntaxes::parse_legacy_color_value;
@@ -47,6 +46,8 @@ use crate::dom::element_steps::PresentationalHints;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal_ascii;
+use crate::editing::algorithms::is_one_of;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
 /// The attributes of `element`, each as its qualified name and its value.
 pub(crate) fn attributes(
@@ -207,11 +208,6 @@ fn keyword_hints(
     }
 }
 
-/// Whether `name` is one of `names`.
-fn is_one_of(name: Utf16StringUnits<'_>, names: &[&str]) -> bool {
-    names.iter().any(|candidate| units_equal_ascii(name, candidate))
-}
-
 pub(crate) const BR: ElementSteps = ElementSteps {
     is_presentational_hint: Some(|_, name| units_equal_ascii(name, "clear")),
     presentational_hints: Some(br_presentational_hints),
@@ -288,6 +284,14 @@ fn font_presentational_hints(element: Element<'_>, hints: &mut PresentationalHin
             }
         }
     }
+}
+
+/// The value that the first presentational hint of the font element `element` for the property `property_id` sets it
+/// to, if it has one.
+pub(crate) fn font_element_presentational_hint(element: Element<'_>, property_id: u16) -> Option<StyleValueArc> {
+    let mut hints = PresentationalHints::default();
+    font_presentational_hints(element, &mut hints);
+    hints.value_of(property_id).cloned()
 }
 
 /// https://html.spec.whatwg.org/multipage/rendering.html#rules-for-parsing-a-legacy-font-size
@@ -381,12 +385,7 @@ fn hr_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints
     for (name, value) in attributes(element) {
         // https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2
         if units_equal_ascii(name, "color") || units_equal_ascii(name, "noshade") {
-            for property in [
-                property_id::BORDER_TOP_STYLE,
-                property_id::BORDER_RIGHT_STYLE,
-                property_id::BORDER_BOTTOM_STYLE,
-                property_id::BORDER_LEFT_STYLE,
-            ] {
+            for property in BORDER_STYLES {
                 hints.set(property, keyword_value(keyword::SOLID));
             }
         }
@@ -425,12 +424,7 @@ fn hr_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints
         if units_equal_ascii(name, "size") && has_color_or_noshade {
             if let Some(size) = parse_non_negative_integer(&code_units(value)) {
                 let width = px_value(f64::from(size) / 2.0);
-                for property in [
-                    property_id::BORDER_TOP_WIDTH,
-                    property_id::BORDER_RIGHT_WIDTH,
-                    property_id::BORDER_BOTTOM_WIDTH,
-                    property_id::BORDER_LEFT_WIDTH,
-                ] {
+                for property in BORDER_WIDTHS {
                     hints.set(property, width.clone());
                 }
             }
@@ -725,6 +719,22 @@ fn ulist_presentational_hints(element: Element<'_>, hints: &mut PresentationalHi
         }
     }
 }
+
+/// The border width properties of the four sides, in the order top, right, bottom, left.
+const BORDER_WIDTHS: [u16; 4] = [
+    property_id::BORDER_TOP_WIDTH,
+    property_id::BORDER_RIGHT_WIDTH,
+    property_id::BORDER_BOTTOM_WIDTH,
+    property_id::BORDER_LEFT_WIDTH,
+];
+
+/// The border style properties of the four sides, in the order top, right, bottom, left.
+const BORDER_STYLES: [u16; 4] = [
+    property_id::BORDER_TOP_STYLE,
+    property_id::BORDER_RIGHT_STYLE,
+    property_id::BORDER_BOTTOM_STYLE,
+    property_id::BORDER_LEFT_STYLE,
+];
 
 const VALUE_LIST_SEPARATOR_COMMA: u8 = 1;
 
@@ -1172,20 +1182,10 @@ fn embedded_content_border_hint(hints: &mut PresentationalHints, value: Utf16Str
         return;
     };
     let width = px_value(f64::from(border));
-    for property in [
-        property_id::BORDER_TOP_WIDTH,
-        property_id::BORDER_RIGHT_WIDTH,
-        property_id::BORDER_BOTTOM_WIDTH,
-        property_id::BORDER_LEFT_WIDTH,
-    ] {
+    for property in BORDER_WIDTHS {
         hints.set(property, width.clone());
     }
-    for property in [
-        property_id::BORDER_TOP_STYLE,
-        property_id::BORDER_RIGHT_STYLE,
-        property_id::BORDER_BOTTOM_STYLE,
-        property_id::BORDER_LEFT_STYLE,
-    ] {
+    for property in BORDER_STYLES {
         hints.set(property, keyword_value(keyword::SOLID));
     }
 }
@@ -1288,12 +1288,7 @@ fn iframe_presentational_hints(element: Element<'_>, hints: &mut PresentationalH
         && parse_integer(&code_units(frameborder.units())).is_none_or(|frameborder| frameborder == 0)
     {
         let zero = px_value(0.0);
-        for property in [
-            property_id::BORDER_TOP_WIDTH,
-            property_id::BORDER_RIGHT_WIDTH,
-            property_id::BORDER_BOTTOM_WIDTH,
-            property_id::BORDER_LEFT_WIDTH,
-        ] {
+        for property in BORDER_WIDTHS {
             hints.set(property, zero.clone());
         }
     }

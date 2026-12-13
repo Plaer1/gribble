@@ -11,7 +11,7 @@
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -27,6 +27,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibWeb/Namespace.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWebCommon/Customization/UserCSSResourcePolicy.h>
@@ -85,7 +86,6 @@ public:
 GC_DEFINE_ALLOCATOR(TestPageClient);
 
 struct TestDocument {
-    GC::Ref<JS::Realm> realm;
     GC::Ref<TestPageClient> client;
     GC::Ref<Web::Page> page;
     GC::Ref<HTML::LocalTraversableNavigable> traversable;
@@ -105,9 +105,8 @@ static void install_font_plugin()
 static TestDocument create_document()
 {
     install_font_plugin();
-    auto realm = Bindings::create_a_principal_javascript_realm();
-    auto& vm = Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    auto& bootstrap = Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto page = Page::create(client);
     client->m_page = page.ptr();
     auto traversable = HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
@@ -115,7 +114,8 @@ static TestDocument create_document()
     auto document = GC::Ref { *traversable->active_document() };
     if (!document->body())
         MUST(document->populate_with_html_head_and_body());
-    return { realm, client, page, traversable, document };
+    HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
+    return { client, page, traversable, document };
 }
 
 }

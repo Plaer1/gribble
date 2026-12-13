@@ -355,6 +355,7 @@ TEST_CASE(all_web_ui_pages_are_suggested)
         "about:customization"sv,
         "about:identity"sv,
         "about:crashes"sv,
+        "about:extensions"sv,
         "about:devtools"sv,
         "about:licenses"sv,
         "about:newtab"sv,

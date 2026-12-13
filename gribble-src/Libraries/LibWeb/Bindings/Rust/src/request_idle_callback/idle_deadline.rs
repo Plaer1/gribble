@@ -12,12 +12,14 @@ use core::ffi::c_void;
 
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
+use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 unsafe extern "C" {
-    fn web_high_resolution_time_current_high_resolution_time(global_object: *mut c_void) -> f64;
-    fn web_request_idle_callback_idle_deadline_deadline(global_object: *mut c_void) -> f64;
+    fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
+    fn web_request_idle_callback_idle_deadline_deadline(settings_object: *mut c_void) -> f64;
 }
 
 #[derive(Trace)]
@@ -29,7 +31,7 @@ impl Wrappable for IdleDeadline {}
 
 impl IdleDeadline {
     // https://w3c.github.io/requestidlecallback/#dom-idledeadline-timeremaining
-    pub(crate) fn time_remaining(&self, cx: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn time_remaining(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         if self.did_timeout {
             return Ok(0.0);
         }
@@ -37,11 +39,13 @@ impl IdleDeadline {
         // 1. Let now be a DOMHighResTimeStamp representing current high resolution time in milliseconds.
         let global = cx.realm().global_object();
         // SAFETY: The global object is live.
-        let now = unsafe { web_high_resolution_time_current_high_resolution_time(global.as_ptr().cast()) };
+        let now =
+            unsafe { web_high_resolution_time_current_high_resolution_time(relevant_settings_object(global).as_ptr()) };
 
         // 2. Let deadline be the result of calling IdleDeadline's get deadline time algorithm.
         // SAFETY: The global object is live.
-        let deadline = unsafe { web_request_idle_callback_idle_deadline_deadline(global.as_ptr().cast()) };
+        let deadline =
+            unsafe { web_request_idle_callback_idle_deadline_deadline(relevant_settings_object(global).as_ptr()) };
 
         // 3. Let timeRemaining be deadline - now.
         let mut time_remaining = deadline - now;
@@ -57,7 +61,7 @@ impl IdleDeadline {
     }
 
     // https://w3c.github.io/requestidlecallback/#dom-idledeadline-didtimeout
-    pub(crate) fn did_timeout(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn did_timeout(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.did_timeout)
     }
 }

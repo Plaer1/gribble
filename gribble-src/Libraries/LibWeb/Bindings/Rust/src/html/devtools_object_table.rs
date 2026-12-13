@@ -4,18 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The values that DevTools shows, and the previews of the objects it refers to by ID, which this serializes for a
-//! DevToolsObjectTable of C++ in Libraries/LibWeb/HTML/Scripting/DevToolsObjectTable.cpp. The table keeps the objects.
+//! The values that DevTools shows, and the previews of the objects it refers to by ID, which this serializes. A table of
+//! the objects keeps them.
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
-use core::ptr::NonNull;
+use std::collections::HashMap;
 
 use ak::{Span, Utf16String};
 use libjs_rust::api::{
-    Array, Date, Error, FunctionObject, Gc, Map, MarkedVec, NativeFunction, Object, PrintContext, PropertyKey,
-    ProxyObject, RegExpObject, Set, Utf16View, Value, Vm, call, print, wrappable_of,
+    Array, Date, Error, FunctionObject, Gc, GcRefCell, Map, MarkedVec, NativeFunction, Object, PrintContext,
+    PropertyKey, ProxyObject, RegExpObject, Set, Trace, Utf16View, Value, Vm, call, print, wrappable_of,
 };
 use libweb_rust::dom::node_class::NodeClassId;
 
@@ -34,13 +34,6 @@ const MAX_PREVIEW_DEPTH: u8 = 1;
 
 /// How many rows of a console.table() message a client is given.
 const MAX_CONSOLE_TABLE_ROWS: u32 = 1000;
-
-/// A DevToolsObjectTable of C++, which C++ lends for the call.
-#[repr(C)]
-pub(crate) struct DevToolsObjectTable {
-    _opaque: UnsafeCell<[u8; 0]>,
-    _not_send_sync_or_unpin: PhantomData<(*const (), PhantomPinned)>,
-}
 
 /// A WebView::DebuggerValue of C++, which C++ lends for the call.
 #[repr(C)]
@@ -94,12 +87,11 @@ pub(crate) enum PropertiesError {
     Prototype,
     Properties,
     Property,
+    /// The table has no object of the ID.
+    UnknownObject,
 }
 
 unsafe extern "C" {
-    /// The ID of the object in the table, which the table keeps from then on.
-    fn web_devtools_id_for_object(table: &DevToolsObjectTable, object: *mut c_void) -> u64;
-
     /// Sets the value to the given parts, of which the text is a string that the call references if has_text is true,
     /// and whose grip fields the steps append, if they are given.
     fn web_devtools_set_value(
@@ -153,7 +145,7 @@ enum Serialized {
     },
 }
 
-fn preview_text(text: Utf16View<'_>) -> Vec<u8> {
+pub(crate) fn preview_text(text: Utf16View<'_>) -> Vec<u8> {
     const LIMIT: usize = 1024;
     let length = text.length_in_code_units();
     let mut prefix = text.substring_view(0, length.min(LIMIT)).to_wtf8();
@@ -264,7 +256,7 @@ fn array_like_length(vm: &Vm, object: Gc<Object>) -> Option<u32> {
 }
 
 /// The text that a console prints for a value, compactly.
-fn compact_text(vm: &Vm, value: Value) -> Vec<u8> {
+pub(crate) fn compact_text(vm: &Vm, value: Value) -> Vec<u8> {
     let mut text = Vec::new();
     let mut context = PrintContext {
         vm,
@@ -281,11 +273,10 @@ fn length_json(length: usize) -> Json {
     Json::Integer(i64::try_from(length).expect("a length fits in an i64"))
 }
 
-impl DevToolsObjectTable {
-    fn id_for_object(&self, object: Gc<Object>) -> u64 {
-        // SAFETY: The table is live, and so is the object.
-        unsafe { web_devtools_id_for_object(self, object.as_ptr().cast()) }
-    }
+/// A table of the objects that DevTools refers to by ID, which names each object it is given by an ID it keeps.
+trait ObjectTable {
+    /// The ID of the object in the table, which the table keeps from then on.
+    fn id_for_object(&self, object: Gc<Object>) -> u64;
 
     fn serialize_value(&self, vm: &Vm, value: Value, depth: u8) -> Serialized {
         if value.is_empty() {
@@ -687,69 +678,13 @@ fn set_value(result: &DebuggerValue, serialized: Serialized) {
     }
 }
 
-/// Serializes the value as DevTools shows it into the result.
-///
-/// # Safety
-///
-/// `value` must be a live value.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_devtools_serialize_value(table: &DevToolsObjectTable, value: u64, result: &DebuggerValue) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: Guaranteed by the caller.
-    let value = unsafe { Value::from_raw(value) };
-    set_value(result, table.serialize_value(vm, value, 0));
-}
-
-/// Appends the grip of the value to the builder.
-///
-/// # Safety
-///
-/// `value` must be a live value.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_devtools_serialize_value_as_grip(
-    table: &DevToolsObjectTable,
-    value: u64,
-    builder: &JsonBuilder,
-) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: Guaranteed by the caller.
-    let value = unsafe { Value::from_raw(value) };
-    table.grip_value(vm, value, 0).append_to(builder);
-}
-
-/// Appends the arguments of a console.table() message to the builder, as an array, given the data that the console
-/// made of the table.
-///
-/// # Safety
-///
-/// `table_data` must be a live object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_devtools_serialize_console_table_arguments(
-    table: &DevToolsObjectTable,
-    table_data: u64,
-    builder: &JsonBuilder,
-) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: Guaranteed by the caller.
-    let table_data = unsafe { Value::from_raw(table_data) }.as_object();
-    Json::Array(table.console_table_arguments(vm, table_data)).append_to(builder);
-}
-
 /// Lists the prototype and the own properties of the object, which the table keeps, into the result.
-///
-/// # Safety
-///
-/// `object` must be a live object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_devtools_properties_for_object(
-    table: &DevToolsObjectTable,
-    object: NonNull<Object>,
+fn properties_for_object(
+    table: &impl ObjectTable,
+    vm: &Vm,
+    object: Gc<Object>,
     result: &DebuggerObjectProperties,
 ) -> PropertiesError {
-    let vm = Vm::of_this_thread();
-    // SAFETY: Guaranteed by the caller.
-    let object = unsafe { Gc::from_non_null(object) };
-
     // Reading the prototype or the properties of a proxy runs its traps, which can be page script.
     if is_proxy(object) {
         return PropertiesError::None;
@@ -823,4 +758,154 @@ pub unsafe extern "C" fn web_devtools_properties_for_object(
     }
 
     PropertiesError::None
+}
+
+/// A table of the objects that DevTools refers to by ID, which the cell that holds it keeps alive.
+#[derive(Default, Trace)]
+pub(crate) struct OwnedObjectTable {
+    objects: GcRefCell<HashMap<u64, Gc<Object>>>,
+    #[gc(untraced = "the objects are the ones that the map above holds")]
+    object_ids: RefCell<HashMap<usize, u64>>,
+}
+
+thread_local! {
+    // NB: Every table takes its IDs from one count, so an ID never names a different object: The table of a document's
+    //     console starts over when the next document replaces it, and DevTools may still hold IDs from the last.
+    static NEXT_OBJECT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+impl ObjectTable for OwnedObjectTable {
+    fn id_for_object(&self, object: Gc<Object>) -> u64 {
+        let address = object.as_ptr() as usize;
+        if let Some(object_id) = self.object_ids.borrow().get(&address) {
+            return *object_id;
+        }
+        let object_id = NEXT_OBJECT_ID.with(|next_object_id| {
+            let object_id = next_object_id.get();
+            next_object_id.set(object_id + 1);
+            object_id
+        });
+        self.object_ids.borrow_mut().insert(address, object_id);
+        self.objects.borrow_mut(Vm::of_this_thread()).insert(object_id, object);
+        object_id
+    }
+}
+
+impl OwnedObjectTable {
+    pub(crate) fn contains(&self, object_id: u64) -> bool {
+        self.objects.borrow().contains_key(&object_id)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.objects.borrow_mut(Vm::of_this_thread()).clear();
+        self.object_ids.borrow_mut().clear();
+    }
+
+    /// The grip of the value, as a DevTools console shows it.
+    pub(crate) fn grip(&self, vm: &Vm, value: Value) -> Json {
+        self.grip_value(vm, value, 0)
+    }
+
+    /// Lists the prototype and the own properties of the object into the result, which the table keeps from then on.
+    pub(crate) fn properties_for_new_object(
+        &self,
+        vm: &Vm,
+        object: Gc<Object>,
+        result: &DebuggerObjectProperties,
+    ) -> PropertiesError {
+        self.id_for_object(object);
+        properties_for_object(self, vm, object, result)
+    }
+
+    /// Serializes the value as DevTools shows it into the result.
+    pub(crate) fn serialize_value_into(&self, vm: &Vm, value: Value, result: &DebuggerValue) {
+        set_value(result, self.serialize_value(vm, value, 0));
+    }
+
+    /// Lists the prototype and the own properties of the object of the ID into the result.
+    pub(crate) fn properties_for_object(
+        &self,
+        vm: &Vm,
+        object_id: u64,
+        result: &DebuggerObjectProperties,
+    ) -> Option<PropertiesError> {
+        // NB: Serializing the properties may add objects to the table.
+        let object = *self.objects.borrow().get(&object_id)?;
+        Some(properties_for_object(self, vm, object, result))
+    }
+}
+
+/// How many messages the objects of one table of the logged objects belong to.
+const MESSAGES_PER_TABLE: usize = 500;
+
+/// The objects of the messages that a page logs to its console, which DevTools may expand. Only the latest messages keep
+/// theirs, so a page that logs in a loop doesn't keep alive everything it ever logged: A message's objects go into the
+/// current table, and once that holds MESSAGES_PER_TABLE messages, it replaces the previous table.
+#[derive(Default, Trace)]
+pub(crate) struct LoggedObjects {
+    current_table: OwnedObjectTable,
+    previous_table: OwnedObjectTable,
+    #[gc(untraced)]
+    messages_in_current_table: Cell<usize>,
+}
+
+impl LoggedObjects {
+    fn start_message(&self) {
+        if self.messages_in_current_table.get() == MESSAGES_PER_TABLE {
+            // NB: The previous table takes the objects of the current one, which starts over.
+            let vm = Vm::of_this_thread();
+            core::mem::swap(
+                &mut *self.current_table.objects.borrow_mut(vm),
+                &mut *self.previous_table.objects.borrow_mut(vm),
+            );
+            self.current_table.object_ids.swap(&self.previous_table.object_ids);
+            self.current_table.clear();
+            self.messages_in_current_table.set(0);
+        }
+        self.messages_in_current_table
+            .set(self.messages_in_current_table.get() + 1);
+    }
+
+    /// The grips of the arguments of a message, of which a client is given the first 100.
+    pub(crate) fn serialize_message_arguments(&self, vm: &Vm, arguments: &[Value]) -> Vec<Json> {
+        self.start_message();
+        let preview_arguments = &arguments[..arguments.len().min(100)];
+        let mut serialized_arguments: Vec<Json> = preview_arguments
+            .iter()
+            .map(|argument| self.current_table.grip_value(vm, *argument, 0))
+            .collect();
+        if preview_arguments.len() < arguments.len() {
+            serialized_arguments.push(Json::string("..."));
+        }
+        serialized_arguments
+    }
+
+    // https://console.spec.whatwg.org/#table
+    /// The arguments of a console.table() message, given the data that the console made of the table.
+    pub(crate) fn serialize_console_table_arguments(&self, vm: &Vm, table_data: Gc<Object>) -> Vec<Json> {
+        self.start_message();
+        self.current_table.console_table_arguments(vm, table_data)
+    }
+
+    pub(crate) fn contains(&self, object_id: u64) -> bool {
+        self.current_table.contains(object_id) || self.previous_table.contains(object_id)
+    }
+
+    pub(crate) fn properties_for_object(
+        &self,
+        vm: &Vm,
+        object_id: u64,
+        result: &DebuggerObjectProperties,
+    ) -> Option<PropertiesError> {
+        if self.previous_table.contains(object_id) {
+            return self.previous_table.properties_for_object(vm, object_id, result);
+        }
+        self.current_table.properties_for_object(vm, object_id, result)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.current_table.clear();
+        self.previous_table.clear();
+        self.messages_in_current_table.set(0);
+    }
 }

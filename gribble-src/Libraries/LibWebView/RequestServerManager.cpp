@@ -17,6 +17,7 @@
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
@@ -401,6 +402,14 @@ void RequestServerManager::disk_cache_settings_changed()
         instance->control_client().async_set_disk_cache_settings(settings);
 
     evict_least_recently_used_cache_entries_if_needed();
+}
+
+void RequestServerManager::web_request_interception_changed()
+{
+    for (auto& instance : m_instances) {
+        auto events = ExtensionWebRequests::observed_events(instance->session().is_private());
+        instance->control_client().async_set_web_request_interception(events.before_request, events.before_send_headers, events.headers_received, events.finished);
+    }
 }
 
 void RequestServerManager::dns_settings_changed()

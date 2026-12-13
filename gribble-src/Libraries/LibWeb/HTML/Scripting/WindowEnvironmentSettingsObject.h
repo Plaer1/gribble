@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 
 namespace Web::HTML {
@@ -25,7 +24,7 @@ public:
         UnsafeRequest = 1 << 5,
     };
 
-    static WEB_API void setup(Page&, URL::URL const& creation_url, NonnullOwnPtr<JS::ExecutionContext>, GC::Ptr<BrowsingContext> target_browsing_context, URL::URL top_level_creation_url, URL::Origin top_level_origin, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, Optional<EnvironmentId> environment_id = {});
+    static WEB_API void setup(Page&, URL::URL const& creation_url, GC::Ref<GC::Cell>, GC::Ptr<BrowsingContext> target_browsing_context, URL::URL top_level_creation_url, URL::Origin top_level_origin, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, Optional<EnvironmentId> environment_id = {});
 
     // Marking is a no-op when the settings object has no associated Window environment. Querying is conservative:
     // an unresolvable/non-window environment is treated as having sensitive activity.
@@ -49,7 +48,7 @@ public:
     void set_agent_cluster_is_origin_keyed(bool value) { m_agent_cluster_is_origin_keyed = value; }
 
 private:
-    WindowEnvironmentSettingsObject(Window&, NonnullOwnPtr<JS::ExecutionContext>);
+    WindowEnvironmentSettingsObject(Window&, GC::Ref<GC::Cell>);
     static WindowEnvironmentSettingsObject* actual_window_environment(EnvironmentSettingsObject&);
 
     virtual void visit_edges(GC::Cell::Visitor&) override;

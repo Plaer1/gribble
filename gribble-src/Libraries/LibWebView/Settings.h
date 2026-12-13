@@ -90,6 +90,7 @@ struct NewTabBackground {
 struct Appearance {
     bool show_all_tabs_button { true };
     bool show_sidebar_button { true };
+    bool show_home_button { false };
     bool show_menu_bar { false };
 #if defined(AK_OS_MACOS)
     bool always_show_scrollbars { false };
@@ -600,6 +601,10 @@ public:
 
     // Called with the settings as they are, whenever they have changed.
     Function<void(JsonValue const&)> on_persist;
+    // Called with each change to the force-dark choices of private windows, which are never persisted: the host, and
+    // its choice, or none once reset.
+    Function<void(String const& host, Optional<bool> enabled)> on_private_force_dark_change;
+    Function<void()> on_private_host_settings_forgotten;
 
     JsonValue serialize_json() const;
 
@@ -621,6 +626,7 @@ public:
     URL::URL const& new_tab_page_url() const { return m_new_tab_page_url; }
     NewTabPageMode new_tab_page_mode() const { return m_startup_settings.new_tab_page_mode; }
     void set_new_tab_page_url(URL::URL);
+    bool is_builtin_new_tab_page(URL::URL const&) const;
 
     // Read only at launch, so a change applies at the next launch.
     bool restore_previous_session() const { return m_restore_previous_session; }
@@ -651,6 +657,18 @@ public:
     void set_force_dark_for_host(String const& host, bool enabled);
     void add_site_element_style(StringView host, u8 mode, String const& selector);
     String site_element_styles_css(StringView host) const;
+
+    // Private windows start from the profile's choices, and keep their own in memory only, for as long as the private
+    // session lasts.
+    bool force_dark_for_host(StringView host, IsPrivate) const;
+    void set_force_dark_for_host(String const& host, bool enabled, IsPrivate);
+    HashMap<String, bool> force_dark_per_host(IsPrivate) const;
+    bool has_private_force_dark_for_host(StringView host) const { return m_private_force_dark_per_host.contains(host); }
+    void reset_private_force_dark_for_host(StringView host);
+    double zoom_for_host(StringView host, IsPrivate) const;
+    void set_zoom_for_host(String const& host, double zoom_level, IsPrivate);
+    // Runs as the private session ends, so no private view is left to tell.
+    void forget_private_host_settings();
 
     double zoom_for_host(StringView host) const;
     void set_zoom_for_host(String const& host, double zoom_level);
@@ -800,6 +818,9 @@ private:
     ByteString m_settings_path;
     bool m_last_save_failed { false };
     bool m_dns_override_by_command_line { false };
+
+    HashMap<String, bool> m_private_force_dark_per_host;
+    HashMap<String, double> m_private_zoom_per_host;
 
     Vector<SettingsObserver&> m_observers;
 };

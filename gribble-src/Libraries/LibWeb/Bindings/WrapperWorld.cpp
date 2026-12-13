@@ -6,14 +6,23 @@
 
 #include <LibGC/Heap.h>
 #include <LibGC/WeakInlines.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/MutationObserver.h>
+#include <LibWeb/HTML/Window.h>
 
 namespace Web::Bindings {
+
+extern "C" {
+// Defined on the Rust side, see Bindings/Rust/src/bindings/wrapper.rs.
+bool web_bindings_is_of_main_world_wrapper_realm(GC::Cell const*, bool cell_is_object, Wrappable const*);
+bool web_bindings_is_wrapper_with_host_data(GC::Cell const*, GC::Cell const* host_data);
+
+// For the Rust bindings, see Bindings/Rust/src/bindings/realm_data.rs.
+GC::Cell* web_bindings_wrapper_world_bindings_data(WrapperWorld*);
+void web_bindings_set_wrapper_world_bindings_data(WrapperWorld*, GC::Cell*);
+}
 
 GC_DEFINE_ALLOCATOR(WrapperWorld);
 
@@ -24,24 +33,12 @@ WrapperWorld::WrapperWorld(Type type)
 
 WrapperWorld::~WrapperWorld() = default;
 
-extern "C" void web_bindings_clear_world_wrappers(JS::Realm*);
-extern "C" bool web_bindings_has_cached_isolated_wrapper(JS::Realm*, Wrappable*);
-bool has_cached_isolated_wrapper(JS::Realm& realm, Wrappable& wrappable)
-{
-    VERIFY(!host_defined_wrapper_world(realm).is_main_world());
-    return web_bindings_has_cached_isolated_wrapper(&realm, &wrappable);
-}
-
+extern "C" void web_bindings_clear_world_wrappers(GC::Cell*);
 extern "C" bool web_bindings_wrapper_world_is_detached(WrapperWorld*);
 
 bool web_bindings_wrapper_world_is_detached(WrapperWorld* world)
 {
     return world->is_detached();
-}
-
-void WrapperWorld::set_realm(JS::Realm& realm)
-{
-    m_realm = realm;
 }
 
 void WrapperWorld::detach()
@@ -51,8 +48,8 @@ void WrapperWorld::detach()
         return;
     m_detached = true;
     disconnect_mutation_observers();
-    if (m_realm)
-        web_bindings_clear_world_wrappers(m_realm.ptr().ptr());
+    if (m_bindings_data)
+        web_bindings_clear_world_wrappers(m_bindings_data.ptr());
 }
 
 void WrapperWorld::enable_mutation_observer_tracking()
@@ -106,14 +103,36 @@ void WrapperWorld::disconnect_mutation_observers()
         observer->disconnect();
 }
 
-WrapperWorld& host_defined_wrapper_world(JS::Realm& realm)
+void WrapperWorld::visit_edges(Visitor& visitor)
 {
-    return *host_defined_of(realm).wrapper_world;
+    Base::visit_edges(visitor);
+    visitor.visit(m_bindings_data);
 }
 
-WrapperWorld const& host_defined_wrapper_world(JS::Realm const& realm)
+// The cell that the Rust bindings keep for the world, or null if they keep none yet.
+GC::Cell* web_bindings_wrapper_world_bindings_data(WrapperWorld* wrapper_world)
 {
-    return *host_defined_of(realm).wrapper_world;
+    return wrapper_world->bindings_data().ptr();
+}
+
+// Makes the cell that the Rust bindings created the one they keep for the world, which keeps none yet.
+void web_bindings_set_wrapper_world_bindings_data(WrapperWorld* wrapper_world, GC::Cell* bindings_data)
+{
+    VERIFY(!wrapper_world->bindings_data());
+    wrapper_world->set_bindings_data(*bindings_data);
+}
+
+// NB: The principal realm of a window is the realm of its wrapper in the main world.
+bool is_of_principal_realm_of_window(GC::Cell const& cell, HTML::Window const& window)
+{
+    return web_bindings_is_of_main_world_wrapper_realm(&cell, cell.cell_kind() == GC::CellKind::Object, &window);
+}
+
+bool is_wrapper_with_host_data(GC::Cell const& cell, GC::Cell const& host_data)
+{
+    if (cell.cell_kind() != GC::CellKind::Object)
+        return false;
+    return web_bindings_is_wrapper_with_host_data(&cell, &host_data);
 }
 
 }

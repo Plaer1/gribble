@@ -19,6 +19,7 @@ use crate::css::descriptor_metadata::{CUSTOM_DESCRIPTOR_ID, descriptor_longhands
 use crate::css::ffi_support::{ArcRef, FfiUtf16View, OwnedArc};
 pub use crate::css::font_feature_values::FontFeatureValuesRuleKind;
 use crate::css::font_feature_values::{FontFeatureValuesData, FontFeatureValuesRule};
+use crate::css::font_palette_values::{FONT_PALETTE_VALUES_AT_RULE, FfiFontPaletteValues, FontPaletteValuesData};
 use crate::css::function_signature::{FunctionParameterData, FunctionSignature};
 use crate::css::import_rule::ImportRuleData;
 use crate::css::keyframes::{FfiKeyframe, KeyframeData};
@@ -105,6 +106,7 @@ pub(crate) enum RuleContext {
     Margin,
     AtPositionTry,
     AtStartingStyle,
+    AtFontPaletteValues,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +129,7 @@ enum ParsedRuleKind {
     FontFace,
     FontFeatureValues,
     FontFeatureValuesRule,
+    FontPaletteValues,
     Function,
     Import,
     Keyframes,
@@ -1092,6 +1095,10 @@ where
                     name.starts_with(&[u16::from(b'-'), u16::from(b'-')]) && name.len() > 2
                 })
             }),
+        // https://drafts.csswg.org/css-fonts-4/#font-palette-values
+        (Rule::At(rule), ParsedRuleKind::FontPaletteValues) => parse_single_name(&rule.prelude, |name| {
+            name.starts_with(&[u16::from(b'-'), u16::from(b'-')])
+        }),
         (Rule::At(rule), ParsedRuleKind::CounterStyle) => parse_single_name(&rule.prelude, |name| {
             is_valid_custom_ident(name, &["none"])
                 && (parse_context.is_some_and(|context| context.is_ua_style_sheet)
@@ -1212,6 +1219,7 @@ fn context_rule_name(context: RuleContext) -> Option<ParserString> {
         RuleContext::Margin => b"@margin",
         RuleContext::AtPositionTry => b"@position-try",
         RuleContext::AtStartingStyle => b"@starting-style",
+        RuleContext::AtFontPaletteValues => b"@font-palette-values",
     };
     Some(utf16_from_ascii(name))
 }
@@ -1345,6 +1353,8 @@ fn at_rule_kind(name: &[u16]) -> ParsedRuleKind {
         ParsedRuleKind::FontFeatureValues
     } else if font_feature_values_rule(name).is_some() {
         ParsedRuleKind::FontFeatureValuesRule
+    } else if equals_ascii_case_insensitive(name, b"font-palette-values") {
+        ParsedRuleKind::FontPaletteValues
     } else if equals_ascii_case_insensitive(name, b"function") {
         ParsedRuleKind::Function
     } else if equals_ascii_case_insensitive(name, b"import") {
@@ -1416,6 +1426,8 @@ fn context_for_at_rule(name: &[u16]) -> RuleContext {
         RuleContext::AtFontFeatureValues
     } else if is_font_feature_value_rule_name(name) {
         RuleContext::FontFeatureValue
+    } else if equals_ascii_case_insensitive(name, b"font-palette-values") {
+        RuleContext::AtFontPaletteValues
     } else if equals_ascii_case_insensitive(name, b"function") {
         RuleContext::AtFunction
     } else if equals_ascii_case_insensitive(name, b"keyframes")
@@ -1458,6 +1470,7 @@ pub(crate) fn supports_declaration_matches(context: &ParseContext, source: &[u16
     impl structure::Sink for Declarations {
         fn begin_rule(&mut self, _: Rule, _: Option<&Rows>) {
             self.rule_count += 1;
+            self.is_in_list = false;
         }
         fn end_rule(&mut self) {}
         fn declaration(&mut self, declaration: Declaration) {
@@ -1598,6 +1611,7 @@ pub enum FfiSyntaxDiagnosticCode {
     FontFaceMustBeBlock,
     FontFacePreludeNotAllowed,
     FontFeatureValuesMustBeBlock,
+    FontPaletteValuesMustBeBlock,
     FunctionMustBeBlock,
     PageMustBeBlock,
     MarginMustBeBlock,
@@ -1610,6 +1624,7 @@ pub enum FfiSyntaxDiagnosticCode {
     ImportInvalid,
     KeyframeSelectorsInvalid,
     FontFeatureValuesPreludeInvalid,
+    FontPaletteValuesInvalidName,
     FunctionPreludeInvalid,
     PagePreludeInvalid,
     PropertyPreludeInvalid,
@@ -1704,6 +1719,7 @@ enum ParsedRulePayload {
     Margin(Box<NamedBlockPayload>),
     PositionTry(Box<NamedBlockPayload>),
     CounterStyle(Arc<CounterStyleData>),
+    FontPaletteValues(Arc<FontPaletteValuesData>),
     Namespace(Arc<NamespaceRuleData>),
     Property(Arc<PropertyRuleData>),
     Function(Arc<FunctionSignature>),
@@ -1823,12 +1839,13 @@ impl ParsedRule {
         }
     }
 
-    /// The descriptors of a rule that holds them: `@font-face`, `@page` and `@counter-style`.
+    /// The descriptors of a rule that holds them: `@font-face`, `@page`, `@counter-style` and `@font-palette-values`.
     fn descriptor_block(&self) -> Option<&Arc<DescriptorBlockData>> {
         match &self.payload {
             ParsedRulePayload::FontFace(descriptors) => Some(descriptors),
             ParsedRulePayload::Page(payload) => Some(&payload.descriptors),
             ParsedRulePayload::CounterStyle(counter_style) => Some(&counter_style.descriptors),
+            ParsedRulePayload::FontPaletteValues(palette_values) => Some(&palette_values.descriptors),
             _ => None,
         }
     }
@@ -1864,6 +1881,13 @@ impl ParsedRule {
     fn counter_style(&self) -> Option<&Arc<CounterStyleData>> {
         match &self.payload {
             ParsedRulePayload::CounterStyle(counter_style) => Some(counter_style),
+            _ => None,
+        }
+    }
+
+    fn font_palette_values(&self) -> Option<&Arc<FontPaletteValuesData>> {
+        match &self.payload {
+            ParsedRulePayload::FontPaletteValues(palette_values) => Some(palette_values),
             _ => None,
         }
     }
@@ -1909,6 +1933,11 @@ struct OpenRule {
     /// The declarations in the lists of declarations that are children of an `@property` rule, which its prelude is
     /// made from.
     kept_declarations: Vec<Declaration>,
+    /// Whether the rule is a nested style rule with an invalid selector list, which is dropped without a trace in the
+    /// rule it is in.
+    is_invalid_nested_style_rule: bool,
+    /// The open list of declarations of the rule an invalid nested style rule is in, which continues after it.
+    outer_declarations: Vec<Declaration>,
 }
 
 // Parser state is discarded before publishing the owned result.
@@ -2241,6 +2270,9 @@ impl ParsedStyleSheet {
             NativeRuleType::CounterStyle => {
                 RulePayload::CounterStyle(Box::new(FfiCounterStyle::new(rule.counter_style().unwrap().clone())))
             }
+            NativeRuleType::FontPaletteValues => RulePayload::FontPaletteValues(Box::new(FfiFontPaletteValues::new(
+                rule.font_palette_values().unwrap().clone(),
+            ))),
             NativeRuleType::Property => RulePayload::Property(rule.property_rule().unwrap().clone()),
             NativeRuleType::NestedDeclarations | NativeRuleType::FunctionDeclarations => unreachable!(),
         };
@@ -2354,6 +2386,7 @@ fn descriptor_at_rule(rule_context: RuleContext) -> Option<u8> {
         RuleContext::AtProperty => Some(2),
         RuleContext::AtCounterStyle => Some(3),
         RuleContext::AtFunction => Some(4),
+        RuleContext::AtFontPaletteValues => Some(FONT_PALETTE_VALUES_AT_RULE),
         _ => None,
     }
 }
@@ -2521,6 +2554,15 @@ fn structural_validation_code(
                 Some(FfiSyntaxDiagnosticCode::ContainerMustBeBlock)
             } else if !matches!(parsed_prelude, ParsedRulePrelude::ContainerConditions(_)) {
                 Some(FfiSyntaxDiagnosticCode::ContainerConditionsInvalid)
+            } else {
+                None
+            }
+        }
+        (Rule::At(rule), ParsedRuleKind::FontPaletteValues) => {
+            if !rule.has_block {
+                Some(FfiSyntaxDiagnosticCode::FontPaletteValuesMustBeBlock)
+            } else if !matches!(parsed_prelude, ParsedRulePrelude::Name(_)) {
+                Some(FfiSyntaxDiagnosticCode::FontPaletteValuesInvalidName)
             } else {
                 None
             }
@@ -3366,7 +3408,10 @@ impl<'a> SyntaxParseBuilder<'a> {
         if data.as_ref().is_none_or(|data| data.descriptors.is_empty())
             && !matches!(
                 kind,
-                ParsedRuleKind::FontFace | ParsedRuleKind::Page | ParsedRuleKind::CounterStyle
+                ParsedRuleKind::FontFace
+                    | ParsedRuleKind::Page
+                    | ParsedRuleKind::CounterStyle
+                    | ParsedRuleKind::FontPaletteValues
             )
         {
             return None;
@@ -3409,6 +3454,20 @@ impl<'a> SyntaxParseBuilder<'a> {
                 }),
             _ => (None, None),
         };
+        // INTEROP: A nested style rule whose selector list is invalid does not split the declarations around it into two
+        //          lists, as other engines do and as the tests expect, though the syntax spec appends the list before it.
+        let is_invalid_nested_style_rule = matches!(&rule, Rule::Qualified(qualified) if qualified.prelude_is_selector
+            && qualified.nesting_parent != StyleNestingParent::None
+            && (selectors.is_none() || !qualified.valid_in_context));
+        let outer_declarations = if is_invalid_nested_style_rule {
+            // NB: The list stays open past the rule, so it is set aside while the rule's block is consumed.
+            std::mem::take(&mut self.open_declarations)
+        } else {
+            if matches!(rule, Rule::Qualified(_)) {
+                self.end_declarations();
+            }
+            Vec::new()
+        };
         // NB: A `&` in a `<scope-start>` names the rule the `@scope` is directly in.
         let outer_parent = self.parent.get().unwrap_or(outer_nesting);
         let (inner_nesting, inner_parent) = match &rule {
@@ -3433,6 +3492,8 @@ impl<'a> SyntaxParseBuilder<'a> {
             outer_parent,
             first_child: self.open_children.len(),
             kept_declarations: Vec::new(),
+            is_invalid_nested_style_rule,
+            outer_declarations,
         });
     }
 
@@ -3470,7 +3531,10 @@ impl<'a> SyntaxParseBuilder<'a> {
 
     /// Ends the rule that is open, and makes it a child of the rule it is in, or a rule of the sheet.
     fn end_rule(&mut self) {
-        let open = self.open_rules.pop().expect("a rule is open");
+        let mut open = self.open_rules.pop().expect("a rule is open");
+        if open.is_invalid_nested_style_rule {
+            self.open_declarations = std::mem::take(&mut open.outer_declarations);
+        }
         // NB: The children of the rule move to the end of the children of the sheet, where they stay together.
         let first_child = self.children.len();
         self.children.extend(self.open_children.drain(open.first_child..));
@@ -3481,7 +3545,7 @@ impl<'a> SyntaxParseBuilder<'a> {
         self.rules.push(parsed);
         if self.open_rules.is_empty() && !self.roots_are_items {
             self.append_root(&open.rule, index);
-        } else {
+        } else if !open.is_invalid_nested_style_rule {
             self.open_children.push(ParsedRuleChild::Rule(index));
         }
     }
@@ -3773,6 +3837,14 @@ impl<'a> SyntaxParseBuilder<'a> {
         } else {
             None
         };
+        let font_palette_values = if rule_kind == ParsedRuleKind::FontPaletteValues {
+            Some(Arc::new(FontPaletteValuesData {
+                name: CssString::from_utf16(parsed_prelude_name.as_deref().unwrap()),
+                descriptors: descriptor_block.as_ref().unwrap().clone(),
+            }))
+        } else {
+            None
+        };
         let first_native_child = self.native_children.len();
         if keyframe.is_none() {
             self.native_children.extend(shared_rules::native_child_indices(
@@ -3835,6 +3907,8 @@ impl<'a> SyntaxParseBuilder<'a> {
             }))
         } else if let Some(counter_style) = counter_style {
             ParsedRulePayload::CounterStyle(counter_style)
+        } else if let Some(palette_values) = font_palette_values {
+            ParsedRulePayload::FontPaletteValues(palette_values)
         } else if let Some(namespace) = namespace_rule {
             ParsedRulePayload::Namespace(namespace)
         } else if let Some(property) = property_rule {
@@ -4275,7 +4349,7 @@ pub(crate) fn parse_stylesheet_uncached(
 }
 
 /// Every rule context, at the index of its discriminant.
-const RULE_CONTEXTS: [RuleContext; RuleContext::AtStartingStyle as usize + 1] = {
+const RULE_CONTEXTS: [RuleContext; RuleContext::AtFontPaletteValues as usize + 1] = {
     use RuleContext::*;
     let contexts = [
         Unknown,
@@ -4298,6 +4372,7 @@ const RULE_CONTEXTS: [RuleContext; RuleContext::AtStartingStyle as usize + 1] = 
         Margin,
         AtPositionTry,
         AtStartingStyle,
+        AtFontPaletteValues,
     ];
     let mut index = 0;
     while index < contexts.len() {

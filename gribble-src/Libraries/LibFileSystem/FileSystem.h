@@ -11,6 +11,7 @@
 #include <AK/Error.h>
 #include <AK/LexicalPath.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <LibCore/File.h>
 
 namespace FileSystem {
@@ -53,7 +54,9 @@ ErrorOr<void> rename_without_replacing(StringView destination_path, StringView s
 // Replaces a file in the same file system with a rename, with no copy fallback.
 ErrorOr<void> replace_file_without_copy(StringView destination_path, StringView source_path);
 ErrorOr<void> remove(StringView path, RecursionMode);
-ErrorOr<off_t> size_from_stat(StringView path);
+ErrorOr<void> remove_directory(StringView path);
+ErrorOr<u64> size_from_stat(StringView path);
+ErrorOr<void> set_modification_time(StringView path, UnixDateTime);
 
 struct DiskSpace {
     u64 free_bytes { 0 };

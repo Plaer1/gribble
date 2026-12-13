@@ -5,7 +5,19 @@ set(FONTS
 list(TRANSFORM FONTS PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/fonts/")
 
 set(16x16_ICONS
+    ladybird.svg
     open-parent-directory.png
+    page-bookmarks.svg
+    page-certificate.svg
+    page-crashes.svg
+    page-downloads.svg
+    page-extensions.svg
+    page-history.svg
+    page-info.svg
+    page-licenses.svg
+    page-newtab.svg
+    page-settings.svg
+    page-support.svg
 )
 set(32x32_ICONS
     filetype-folder.png
@@ -241,10 +253,13 @@ set(ABOUT_PAGES
     devtools.js
     devtools.css
     downloads.html
+    extensions.html
     history.html
     identity.html
     identity.js
     licenses.html
+    logomark-bright.svg
+    logomark-dark.svg
     newtab.html
     customization.html
     customization.js
@@ -253,6 +268,7 @@ set(ABOUT_PAGES
     settings.html
     support.html
     version.html
+    version-logomark.js
     compact-layout.css
     webui.css
     welcome.css

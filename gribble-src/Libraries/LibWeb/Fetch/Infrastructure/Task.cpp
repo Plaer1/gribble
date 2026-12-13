@@ -22,7 +22,7 @@ TaskDestination::TaskDestination(GC::Ref<HTML::EnvironmentSettingsObject> settin
     : Variant(settings_object)
 {
     // AD-HOC: SVG images share a Window. Track it's document so that it can be made active when executing the task.
-    if (auto* window = HTML::window_from_global_object(settings_object->global_object()); window && window->associated_document().is_decoded_svg())
+    if (auto* window = as_if<HTML::Window>(settings_object->global_object_impl()); window && window->associated_document().is_decoded_svg())
         document_override = window->associated_document();
 }
 
@@ -57,7 +57,7 @@ HTML::TaskID queue_fetch_task(TaskDestination task_destination, GC::Ref<GC::Func
     // 2. Otherwise, queue a global task on the networking task source with taskDestination and algorithm.
     auto scope_guard = SVG::ScopedSVGImageDocument::create_if_needed(task_destination.document_override, SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage);
 
-    return HTML::queue_global_task(HTML::Task::Source::Networking, task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>()->global_object(), algorithm);
+    return HTML::queue_global_task(HTML::Task::Source::Networking, *task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>(), algorithm);
 }
 
 }

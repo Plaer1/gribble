@@ -9,6 +9,7 @@
 #include <AK/Debug.h>
 #include <AK/Math.h>
 #include <AK/kmalloc.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibURL/Parser.h>
@@ -23,6 +24,7 @@
 #include <LibWebView/Utilities.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BookmarkPopover.h>
+#include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/BrowserCommandDispatcher.h>
 #include <UI/Qt/ChromeStyle.h>
@@ -518,6 +520,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_view->set_window_size({ m_window->width(), m_window->height() });
     m_javascript_dialog = new JavaScriptDialog(m_view);
     m_javascript_dialog->on_page_dim_change = [this](qreal dim) { m_view->set_page_dim(dim); };
+#ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
+    // The dialog dims the page by painting over it, which only shows over a page that Qt paints.
+    m_view->add_floating_surface(*m_javascript_dialog, WebContentView::FloatingSurfaceStay::UntilDismissed);
+#endif
 
     // The window's toolbar holds the address field while it shows this tab.
     m_location_edit = new LocationEdit(this, m_window->is_private(), m_window->session_window_id(), m_session_tab_id);
@@ -701,6 +707,17 @@ void Tab::initialize(Optional<u64> hub_view_id)
             m_window->activate_tab(index);
     };
 
+    view().on_activate_tab_and_window = [this] {
+        auto index = tab_index();
+        if (index < 0)
+            return;
+        m_window->activate_tab(index);
+        if (m_window->isMinimized())
+            m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);
+        m_window->raise();
+        m_window->activateWindow();
+    };
+
     view().on_discard = [this] {
         m_window->discard_tab(*this);
     };
@@ -877,7 +894,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             return;
         }
 
-        auto qimage = QImage(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), QImage::Format_ARGB32);
+        auto qimage = image_borrowing_bitmap(*bitmap);
         if (qimage.isNull())
             return;
         auto qpixmap = QPixmap::fromImage(qimage);
@@ -906,7 +923,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             return;
         }
         hide_hover_label();
-        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->set_title_icon(favicon_on_panel());
         m_javascript_dialog->show_alert(javascript_dialog_title(), qstring_from_utf16_string(message), offer_to_block_further_dialogs());
     };
 
@@ -914,7 +931,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         hide_hover_label();
         m_before_unload_completion = AK::move(on_complete);
         m_window->show_tab_for_close_prompt(*this);
-        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->set_title_icon(favicon_on_panel());
         m_javascript_dialog->show_before_unload(qstring_from_ak_string(source));
     };
 
@@ -924,7 +941,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             return;
         }
         hide_hover_label();
-        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->set_title_icon(favicon_on_panel());
         m_javascript_dialog->show_confirm(javascript_dialog_title(), qstring_from_utf16_string(message), offer_to_block_further_dialogs());
     };
 
@@ -934,7 +951,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             return;
         }
         hide_hover_label();
-        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->set_title_icon(favicon_on_panel());
         m_javascript_dialog->show_prompt(javascript_dialog_title(), qstring_from_utf16_string(message), qstring_from_utf16_string(default_), offer_to_block_further_dialogs());
     };
 
@@ -1201,7 +1218,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_color_picker_dialog = new QColorDialog(QColor(current_color.red(), current_color.green(), current_color.blue()), &view());
 
         auto& dialog = *m_color_picker_dialog;
-        dialog.setWindowTitle("Gribble");
+        dialog.setWindowTitle(BROWSER_NAME);
         dialog.setOption(QColorDialog::ShowAlphaChannel, false);
         QObject::connect(&dialog, &QColorDialog::currentColorChanged, this, [this](QColor const& color) {
             view().color_picker_update(Color(color.red(), color.green(), color.blue()), Web::HTML::ColorPickerUpdateState::Update);
@@ -1263,7 +1280,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
                                                     : QStringLiteral("HH:mm");
         auto* dialog = new QDialog(&view());
         m_date_picker_dialog = dialog;
-        dialog->setWindowTitle("Gribble");
+        dialog->setWindowTitle(BROWSER_NAME);
         auto* layout = new QVBoxLayout(dialog);
 
         QCalendarWidget* calendar = nullptr;
@@ -1451,6 +1468,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_window->fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::WebContent, this);
     };
 
+    view().on_pointer_lock_notice = [this] {
+        m_window->did_change_pointer_lock(*this);
+    };
+
     view().on_screen_wake_lock_state_changed = [this](auto wake_lock_state) {
         set_screen_wake_lock_state(wake_lock_state);
     };
@@ -1588,6 +1609,10 @@ Tab::~Tab()
         m_gesture_input_filter->cancel();
     if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
         WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
+    if (m_deferred_tab.has_value()) {
+        if (auto const* navigation = m_deferred_tab->first_load.get_pointer<Web::HTML::PreparedNavigationDescriptor>())
+            WebContentView::release_held_source_of_navigation(navigation->navigation_id);
+    }
     delete m_location_edit;
 }
 
@@ -1623,13 +1648,14 @@ void Tab::park_location_editing()
 
 void Tab::ensure_loaded()
 {
-    if (is_loaded())
+    if (is_loaded() || !m_window->begin_tab_host_materialization(logical_tab_id()))
         return;
 
     // Until initialize() has built the view, url() reads the deferred tab's URL, so the deferred tab stays until then.
     auto deferred_url = m_deferred_tab->url;
     auto history = AK::move(m_deferred_tab->history);
     auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
+    auto first_load = AK::move(m_deferred_tab->first_load);
     initialize({});
     m_deferred_tab.clear();
     m_favicon_shrunk_until_loaded = true;
@@ -1647,6 +1673,15 @@ void Tab::ensure_loaded()
     if (m_session_tab_id.has_value() && view().session_tab_id() != m_session_tab_id)
         view().set_session_tab_id(*m_session_tab_id);
     emit loaded();
+
+    if (auto* navigation = first_load.get_pointer<Web::HTML::PreparedNavigationDescriptor>()) {
+        view().load(AK::move(*navigation));
+        return;
+    }
+    if (auto* url = first_load.get_pointer<URL::URL>()) {
+        navigate(*url);
+        return;
+    }
 
     if (!history.has_value() && m_session_tab_id.has_value())
         history = m_window->session().load_tab_history(*m_session_tab_id);
@@ -1806,12 +1841,28 @@ void Tab::location_edit_return_pressed(String input, Optional<URL::URL> fallback
     view().setFocus();
 }
 
+// The browser's own pages have favicons in a single color, which take the color of the chrome's icons.
+QIcon Tab::favicon() const
+{
+    if (url().scheme() != "about"sv)
+        return m_favicon;
+    return favicon_in_color(m_favicon, Theme::single_color_favicon(*this));
+}
+
+// On a panel, a favicon in a single color takes the color of the panel's icons instead.
+QIcon Tab::favicon_on_panel() const
+{
+    if (url().scheme() != "about"sv)
+        return m_favicon;
+    return favicon_in_color(m_favicon, Theme::panel().body);
+}
+
 // A tab whose page crashed shows a warning in place of its favicon.
 QIcon Tab::tab_icon() const
 {
     if (is_loaded() && view().crash_overlay_active())
         return create_chrome_icon(ChromeIcon::Warning, Theme::chrome(*this).warning);
-    return m_favicon;
+    return favicon();
 }
 
 QString Tab::title() const
@@ -1978,9 +2029,8 @@ void Tab::update_tab_icon()
 void Tab::open_file()
 {
     auto filename = QFileDialog::getOpenFileUrl(this, "Open file", QDir::homePath(), "All Files (*.*)");
-    if (filename.isValid()) {
-        navigate(ak_url_from_qurl(filename));
-    }
+    if (auto url = ak_url_from_qurl(filename); url.has_value())
+        navigate(url.release_value());
 }
 
 int Tab::tab_index()
@@ -2173,12 +2223,12 @@ bool Tab::event(QEvent* event)
         update_permission_prompts();
     }
 
-    if (event->type() == QEvent::PaletteChange && is_loaded()) {
-        update_chrome_style();
-        view().update_action_icons();
-        if (m_is_loading)
-            update_tab_icon();
-        return QWidget::event(event);
+    if (event->type() == QEvent::PaletteChange) {
+        update_tab_icon();
+        if (is_loaded()) {
+            update_chrome_style();
+            view().update_action_icons();
+        }
     }
 
     return QWidget::event(event);
@@ -2401,7 +2451,12 @@ void Tab::show_bookmark_popover()
         if (auto page_title = view().title().to_utf8(); !page_title.is_empty())
             title = AK::move(page_title);
         m_location_edit->animate_trailing_action_change(LocationEdit::TrailingActionMotion::Pop, [&] {
-            store.add_bookmark(view().url(), AK::move(title), view().favicon_hash());
+            Application::bookmarks().add_bookmark({
+                .url = view().url(),
+                .title = AK::move(title),
+                .favicon_hash = view().favicon_hash(),
+                .favicon_is_site_fallback = view().favicon_is_root(),
+            });
         });
         bookmark = store.find_bookmark_by_url(view().url());
         just_added = BookmarkPopover::JustAdded::Yes;
@@ -2437,7 +2492,7 @@ void Tab::close_popovers()
 static QString explanation_for_page_without_site(URL::URL const& url)
 {
     if (url.scheme() == "about"sv)
-        return QStringLiteral("Gribble pages have no site settings.");
+        return QStringLiteral(BROWSER_NAME " pages have no site settings.");
     if (url.scheme() == "file"sv)
         return QStringLiteral("Files on this computer have no site settings.");
     // NB: A page from a website can still have no origin of its own to keep settings for, for example when its
@@ -2470,7 +2525,7 @@ void Tab::show_site_settings_popover(QWidget* anchor)
             show_site_customizations_popover(&site_settings_anchor());
         };
         // A change reaches every page of the site at once, and the panel shows it right away. It applies to the site
-        // the panel was opened for: its menu runs a nested event loop, during which the tab may move on to another.
+        // the panel was opened for, as the tab may move on to another while a menu of the panel is open.
         m_site_settings_popover->on_permission_change = [this](Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) {
             if (!m_site_settings_popover || !m_site_settings_popover->site_specific_settings_available() || !m_site_settings_popover_origin.has_value() || m_site_settings_popover_origin->is_opaque())
                 return;
@@ -2491,7 +2546,7 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     m_site_settings_popover->update_chrome_style(palette());
     if (origin.is_opaque()) {
         m_site_settings_popover_origin = {};
-        m_site_settings_popover->set_page_without_site(title(), explanation_for_page_without_site(view().url()), m_favicon);
+        m_site_settings_popover->set_page_without_site(title(), explanation_for_page_without_site(url()), favicon_on_panel());
     } else {
         m_site_settings_popover->set_site({
             .origin = AK::move(origin),
@@ -2660,10 +2715,7 @@ void Tab::show_private_session_popover()
     if (!m_private_session_popover) {
         m_private_session_popover = new MessagePopover(this, PRIVATE_SESSION_POPOVER_WIDTH, "Start a fresh private session?",
             "This closes all private windows and deletes history and other site data from the current private browsing session.",
-            "Cancel", "Start fresh session");
-        m_private_session_popover->on_accept = [] {
-            Application::the().restart_private_browsing_session();
-        };
+            MessagePopover::Action { "Cancel", {} }, { "Start fresh session", [] { Application::the().restart_private_browsing_session(); } });
     }
 
     m_private_session_popover->update_chrome_style(palette());
@@ -2687,7 +2739,7 @@ FindInPageWidget& Tab::ensure_find_in_page()
 {
     if (!m_find_in_page) {
         m_find_in_page = new FindInPageWidget(this, m_view);
-        m_view->add_floating_surface(*m_find_in_page);
+        m_view->add_floating_surface(*m_find_in_page, WebContentView::FloatingSurfaceStay::UntilDismissed);
         m_find_in_page->setVisible(false);
     }
     return *m_find_in_page;

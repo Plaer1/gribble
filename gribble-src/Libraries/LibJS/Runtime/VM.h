@@ -35,7 +35,6 @@
 #include <LibJS/Export.h>
 #include <LibJS/Heap/Cell.h>
 #include <LibJS/Heap/EngineCell.h>
-#include <LibJS/Runtime/Agent.h>
 #include <LibJS/Runtime/CommonPropertyNames.h>
 #include <LibJS/Runtime/Completion.h>
 #include <LibJS/Runtime/Error.h>
@@ -374,8 +373,6 @@ public:
 
     CommonPropertyNames names;
 
-    void set_agent(OwnPtr<Agent>);
-
     // How Error.prototype.stack writes its frames and how Function.prototype.toString writes a built-in function: the
     // embedder's choice, since scripts read both to tell engines apart. This goes for all the VMs of the process, on any
     // thread.
@@ -388,8 +385,6 @@ public:
         MultiLine,  // "function f() {\n    [native code]\n}"
     };
     static void set_source_text_syntaxes(StackFrameSyntax, NativeFunctionSourceSyntax);
-    Agent* agent() { return m_agent; }
-    Agent const* agent() const { return m_agent; }
 
     void save_execution_context_stack();
     void clear_execution_context_stack();
@@ -407,11 +402,6 @@ public:
 
     // The frames of the execution context stack from the running one down, with where in its source code each one is.
     [[nodiscard]] Vector<StackTraceElement> stack_trace() const;
-
-    // Whether errors keep at least 200 frames, for a debugger that lists them, even when Error.stackTraceLimit is not a
-    // number. What script can observe stays the same: stack strings show as many frames as Error.stackTraceLimit says,
-    // and ErrorData::script_visible_traceback() has the frames that the error would keep without this.
-    void set_keeps_long_stack_traces(bool);
 
     // The source range of the innermost frame on the stack that has one, as the first such element of stack_trace().
     [[nodiscard]] Optional<SourceRange> innermost_source_range() const;
@@ -497,7 +487,6 @@ private:
     mutable u32 m_reference_count { 1 };
     GC::Heap* m_heap { nullptr };
     ErrorMessages m_error_messages;
-    OwnPtr<Agent> m_agent;
 };
 
 template<typename GlobalObjectType, typename... Args>

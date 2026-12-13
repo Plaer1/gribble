@@ -10,7 +10,6 @@
 #include <AK/String.h>
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibHTTP/Cookie/Cookie.h>
-#include <LibJS/ConsoleLogLevel.h>
 #include <LibWebCommon/CSS/StyleSheetIdentifier.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
@@ -29,40 +28,40 @@ namespace WebView {
 // Console output carrying this prefix is panel plumbing (e.g. an in-page manifest fetch), not page output.
 static constexpr auto s_internal_console_prefix = "__gribble_devtools__"sv;
 
-static StringView console_level_name(JS::ConsoleLogLevel level)
+static StringView console_level_name(ConsoleLogLevel level)
 {
     switch (level) {
-    case JS::ConsoleLogLevel::Assert:
+    case ConsoleLogLevel::Assert:
         return "assert"sv;
-    case JS::ConsoleLogLevel::Count:
+    case ConsoleLogLevel::Count:
         return "count"sv;
-    case JS::ConsoleLogLevel::CountReset:
+    case ConsoleLogLevel::CountReset:
         return "countReset"sv;
-    case JS::ConsoleLogLevel::Debug:
+    case ConsoleLogLevel::Debug:
         return "debug"sv;
-    case JS::ConsoleLogLevel::Dir:
+    case ConsoleLogLevel::Dir:
         return "dir"sv;
-    case JS::ConsoleLogLevel::DirXML:
+    case ConsoleLogLevel::DirXML:
         return "dirxml"sv;
-    case JS::ConsoleLogLevel::Error:
+    case ConsoleLogLevel::Error:
         return "error"sv;
-    case JS::ConsoleLogLevel::Group:
+    case ConsoleLogLevel::Group:
         return "group"sv;
-    case JS::ConsoleLogLevel::GroupCollapsed:
+    case ConsoleLogLevel::GroupCollapsed:
         return "groupCollapsed"sv;
-    case JS::ConsoleLogLevel::Info:
+    case ConsoleLogLevel::Info:
         return "info"sv;
-    case JS::ConsoleLogLevel::Log:
+    case ConsoleLogLevel::Log:
         return "log"sv;
-    case JS::ConsoleLogLevel::TimeEnd:
+    case ConsoleLogLevel::TimeEnd:
         return "timeEnd"sv;
-    case JS::ConsoleLogLevel::TimeLog:
+    case ConsoleLogLevel::TimeLog:
         return "timeLog"sv;
-    case JS::ConsoleLogLevel::Table:
+    case ConsoleLogLevel::Table:
         return "table"sv;
-    case JS::ConsoleLogLevel::Trace:
+    case ConsoleLogLevel::Trace:
         return "trace"sv;
-    case JS::ConsoleLogLevel::Warn:
+    case ConsoleLogLevel::Warn:
         return "warn"sv;
     }
     return "log"sv;

@@ -14,7 +14,6 @@
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Vector.h>
-#include <LibJS/Forward.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -55,17 +54,16 @@ WEB_API void forget_environment_identity(HTML::EnvironmentSettingsObject const&)
 
 // The identity a request is made with. A top-level navigation resolves its identity once and retains it through
 // redirects and request clones; every other request takes the identity of its client.
-WEB_API RefPtr<SharedDocumentIdentity const> identity_for_request(JS::Realm&, Fetch::Infrastructure::Request&);
+WEB_API RefPtr<SharedDocumentIdentity const> identity_for_request(HTML::EnvironmentSettingsObject&, Fetch::Infrastructure::Request&);
 
 // The default `User-Agent` value for a URL under an identity: the identity's own string, or the loader's otherwise.
 WEB_API String user_agent_for_url(SharedDocumentIdentity const*, LoaderConfig const&, URL::URL const&);
 
 WEB_API NavigatorCompatibilityMode navigator_compatibility_mode(SharedDocumentIdentity const*);
-WEB_API NavigatorCompatibilityMode navigator_compatibility_mode_for_realm(JS::Realm&);
+WEB_API NavigatorCompatibilityMode navigator_compatibility_mode_for_environment(HTML::EnvironmentSettingsObject&);
 
-WEB_API bool exposes_user_agent_data_for_realm(JS::Realm&);
-WEB_API bool exposes_navigator_scalar_for_realm(JS::Realm&, NavigatorScalarProperty);
-WEB_API void apply_custom_navigator_properties_to_realm_prototype(JS::Realm&, JS::Object&);
-WEB_API bool has_explicit_navigator_scalar_for_realm(JS::Realm&, NavigatorScalarProperty);
+WEB_API bool exposes_user_agent_data_for_environment(HTML::EnvironmentSettingsObject&);
+WEB_API bool exposes_navigator_scalar_for_environment(HTML::EnvironmentSettingsObject&, NavigatorScalarProperty);
+WEB_API bool has_explicit_navigator_scalar_for_environment(HTML::EnvironmentSettingsObject&, NavigatorScalarProperty);
 
 }

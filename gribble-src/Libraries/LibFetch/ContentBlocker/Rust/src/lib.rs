@@ -2991,7 +2991,7 @@ mod tests {
             0
         );
         let serialized = blocker.engine.serialize();
-        assert_eq!(serialized[4], 19);
+        assert_eq!(serialized[4], 20);
         let mut restored = adblock::engine::Engine::default();
         restored.deserialize(&serialized).unwrap();
         let mut round_trip = ContentBlockerEngine {
@@ -3269,7 +3269,7 @@ mod tests {
         );
 
         let serialized = engine("||ads.example^$strict3p", false).engine.serialize();
-        assert_eq!(serialized[4], 19);
+        assert_eq!(serialized[4], 20);
         let mut restored = adblock::engine::Engine::default();
         restored.deserialize(&serialized).unwrap();
         let round_trip = ContentBlockerEngine {
@@ -3999,7 +3999,7 @@ mod tests {
         );
 
         let serialized = blocker.engine.serialize();
-        assert_eq!(serialized[4], 19);
+        assert_eq!(serialized[4], 20);
         let mut restored = adblock::engine::Engine::default();
         restored.deserialize(&serialized).unwrap();
         let mut restored = ContentBlockerEngine {
@@ -5154,7 +5154,7 @@ mod tests {
         unsafe { rust_content_blocker_free_decision(badfilter_result) };
 
         let serialized = negated.engine.serialize();
-        assert_eq!(serialized[4], 19);
+        assert_eq!(serialized[4], 20);
         let mut old_v17_cache = serialized.clone();
         old_v17_cache[4] = 17;
         assert!(adblock::engine::Engine::default().deserialize(&old_v17_cache).is_err());
@@ -5398,7 +5398,7 @@ mod tests {
         let rules = "||ads.example^$empty,domain=page.example";
         let engine = engine_with_resource_pack(rules, &pack);
         let serialized = engine.engine.serialize();
-        assert_eq!(serialized[4], 19);
+        assert_eq!(serialized[4], 20);
         let mut old_v17_cache = serialized;
         old_v17_cache[4] = 17;
         assert!(adblock::engine::Engine::default().deserialize(&old_v17_cache).is_err());
@@ -6095,7 +6095,7 @@ mod tests {
         }
 
         let serialized = all.engine.serialize();
-        assert_eq!(serialized[4], 19);
+        assert_eq!(serialized[4], 20);
         let mut current_format_engine = adblock::engine::Engine::default();
         current_format_engine.deserialize(&serialized).unwrap();
         let current_format = ContentBlockerEngine {

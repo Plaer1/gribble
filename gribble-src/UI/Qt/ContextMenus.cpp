@@ -5,7 +5,6 @@
  */
 
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebView/SearchEngine.h>
@@ -19,6 +18,7 @@
 #include <UI/Qt/RemoteDownloadCenter.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -421,11 +421,12 @@ static void add_search_action(QMenu& menu, RemoteView& source_view, Optional<Str
     auto engine = resolved->engine;
     auto remember_engine = resolved->used_nickname;
     auto activate = Application::settings().search_engine_settings().search_selection_in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
-    add_menu_action(menu, label, ActionID::SearchSelectedText, on_view(view_id, [navigation = navigation.release_value(), engine = move(engine), remember_engine, activate](RemoteView& view) {
+    auto* action = add_menu_action(menu, label, ActionID::SearchSelectedText, on_view(view_id, [navigation = navigation.release_value(), engine = move(engine), remember_engine, activate](RemoteView& view) {
         if (remember_engine)
             Application::settings().remember_search_engine_use(engine);
         view.open_navigation_in_new_tab(navigation, activate);
     }));
+    action->setText(escape_ampersands(action->text()));
 }
 
 static void add_spelling_actions(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
@@ -532,7 +533,7 @@ static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest 
     report_website_issue_action.setEnabled(view.can_report_website_issue());
     menu->addSeparator();
     if (is_about_page) {
-        add_menu_action(*menu, "Take Screenshot..."sv, ActionID::TakeScreenshot, on_view(view_id, [](RemoteView& view) {
+        add_menu_action(*menu, "Take Screenshot…"sv, ActionID::TakeScreenshot, on_view(view_id, [](RemoteView& view) {
             if (view.on_request_screenshot)
                 view.on_request_screenshot();
         }));
@@ -577,18 +578,11 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
     auto url = navigation.url;
 
     auto* menu = new QMenu("Image Context Menu", &view);
-    auto* copy_image_action = create_action(*menu, "Copy Image"sv, [bitmap = request.image_bitmap]() {
-        if (!bitmap.has_value() || !bitmap->is_valid())
-            return;
-
-        auto encoded = Gfx::PNGWriter::encode(*bitmap->bitmap());
-        if (encoded.is_error())
-            return;
-
-        Application::the().insert_clipboard_item({ { { "image/png"_string, ByteString { encoded.value().bytes() } } } });
+    auto* copy_image_action = create_action(*menu, "Copy Image"sv, [view_id]() {
+        HubConnection::the().async_view_copy_context_menu_image(view_id);
     });
     set_radial_action_id(*copy_image_action, ActionID::CopyImage);
-    copy_image_action->setEnabled(request.image_bitmap.has_value());
+    copy_image_action->setEnabled(request.image_can_be_copied);
 
     if (request.link_navigation.has_value()) {
         add_link_actions(*menu, view, *request.link_navigation);
@@ -623,39 +617,28 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
             && (engine.image_search->action_url.contains("{{imageDataBase64}}"sv)
                 || any_of(engine.image_search->parameters, [](auto const& parameter) { return parameter.value_template.contains("{{imageDataBase64}}"sv); }));
         auto label = MUST(String::formatted("Search {} for Image", engine.name));
-        auto* image_search = add_menu_action(*menu, move(label), ActionID::SearchImage, on_view(view_id, [navigation, bitmap = request.image_bitmap, requires_image_data, engine = move(engine)](RemoteView& view) mutable {
-            Optional<ByteBuffer> png;
-            if (requires_image_data) {
-                if (!bitmap.has_value() || !bitmap->is_valid()) {
-                    show_search_error("This image search engine requires image data, but the selected image is unavailable"sv);
+        auto* image_search = add_menu_action(*menu, move(label), ActionID::SearchImage, on_view(view_id, [url, menu_id = request.image_menu_id, requires_image_data, engine = move(engine)](RemoteView& view) {
+            auto search = [view_id = view.view_id(), url, engine, requires_image_data](Optional<ByteBuffer> png) {
+                auto* source = RemoteView::find(view_id);
+                if (!source)
+                    return;
+                if (requires_image_data && !png.has_value()) {
+                    show_search_error("The selected image is unavailable or exceeds the image search limit"sv);
                     return;
                 }
-                auto const& image = *bitmap->bitmap();
-                constexpr size_t max_image_pixels = 2 * 1024 * 1024;
-                auto dimensions = image.size();
-                if (dimensions.width() <= 0 || dimensions.height() <= 0 || static_cast<size_t>(dimensions.width()) > max_image_pixels / static_cast<size_t>(dimensions.height())) {
-                    show_search_error("Image is too large for this search engine"sv);
+                auto prepared = WebView::prepare_image_search_navigation(engine, url, png);
+                if (prepared.is_error()) {
+                    show_search_error(prepared.error().string_literal());
                     return;
                 }
-                auto encoded = Gfx::PNGWriter::encode(image);
-                if (encoded.is_error()) {
-                    show_search_error("Unable to encode the selected image"sv);
-                    return;
-                }
-                if (encoded.value().size() > 2 * 1024 * 1024) {
-                    show_search_error("Image is too large for this search engine"sv);
-                    return;
-                }
-                png = encoded.release_value();
-            }
-            auto prepared = WebView::prepare_image_search_navigation(engine, navigation.url, png);
-            if (prepared.is_error()) {
-                show_search_error(prepared.error().string_literal());
-                return;
-            }
-            view.open_navigation_in_new_tab(prepared.release_value(), Web::HTML::ActivateTab::Yes);
+                source->open_navigation_in_new_tab(prepared.release_value(), Web::HTML::ActivateTab::Yes);
+            };
+            if (requires_image_data)
+                view.get_context_menu_image_png(menu_id, url, move(search));
+            else
+                search({});
         }));
-        image_search->setEnabled(url.scheme().is_one_of("http"sv, "https"sv) && url.username().is_empty() && url.password().is_empty());
+        image_search->setEnabled((!requires_image_data || request.image_can_be_copied) && url.scheme().is_one_of("http"sv, "https"sv) && url.username().is_empty() && url.password().is_empty());
     }
     add_inspect_element_action(*menu, view_id, request);
     return *menu;

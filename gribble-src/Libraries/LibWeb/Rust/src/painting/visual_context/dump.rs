@@ -83,7 +83,7 @@ pub trait VisualContextTreeDump {
     // chain counts as reachable, since replay enters it before the effect.
     fn reachable_nodes_in_print_order<'a>(
         &self,
-        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun> + Clone,
+        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun>,
         names: &mut DumpNames,
         owner_label: impl FnMut(SlotKind, u32) -> Option<String>,
     ) -> Vec<DumpedNode>;
@@ -312,13 +312,10 @@ impl VisualContextTreeDump for VisualContextTree {
 
     fn reachable_nodes_in_print_order<'a>(
         &self,
-        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun> + Clone,
+        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun>,
         names: &mut DumpNames,
         mut owner_label: impl FnMut(SlotKind, u32) -> Option<String>,
     ) -> Vec<DumpedNode> {
-        let effect_clips =
-            crate::painting::display_list::effect_clip_plan::EffectClipPlan::new(self, command_runs.clone())
-                .expect("dumped command runs reference live visual context nodes");
         let mut visited_spatial_nodes: HashSet<u32> = HashSet::new();
         let mut visited_clip_nodes: HashSet<u32> = HashSet::new();
         let mut visited_effect_nodes: HashSet<u32> = HashSet::new();
@@ -328,9 +325,22 @@ impl VisualContextTreeDump for VisualContextTree {
         let mut effect_children: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut effect_roots: Vec<u32> = Vec::new();
 
+        let mut visit_spatial_chain = |mut spatial: SpatialNodeIndex| {
+            while visited_spatial_nodes.insert(spatial.0) {
+                if spatial == VISUAL_VIEWPORT_NODE_INDEX {
+                    break;
+                }
+                let parent = self.spatial_nodes[spatial.0 as usize].parent;
+                spatial_children.entry(parent.0).or_default().push(spatial.0);
+                spatial = parent;
+            }
+        };
+        let mut clip_spaces = Vec::new();
         let mut visit_clip_chain = |mut clip: ClipNodeIndex| {
             while !clip.is_none() && visited_clip_nodes.insert(clip.0) {
-                let parent = self.clip_nodes[clip.0 as usize].parent;
+                let node = &self.clip_nodes[clip.0 as usize];
+                clip_spaces.push(node.spatial);
+                let parent = node.parent;
                 if parent.is_none() {
                     clip_roots.push(clip.0);
                 } else {
@@ -340,20 +350,12 @@ impl VisualContextTreeDump for VisualContextTree {
             }
         };
         for run in command_runs {
-            let mut spatial = run.context.spatial;
-            while visited_spatial_nodes.insert(spatial.0) {
-                if spatial == VISUAL_VIEWPORT_NODE_INDEX {
-                    break;
-                }
-                let parent = self.spatial_nodes[spatial.0 as usize].parent;
-                spatial_children.entry(parent.0).or_default().push(spatial.0);
-                spatial = parent;
-            }
+            visit_spatial_chain(run.context.spatial);
             visit_clip_chain(run.context.clip);
             let mut effect = run.context.effect;
             while !effect.is_none() && visited_effect_nodes.insert(effect.0) {
                 let node = &self.effect_nodes[effect.0 as usize];
-                visit_clip_chain(effect_clips.output_clip(effect));
+                visit_clip_chain(node.output_clip);
                 if node.parent.is_none() {
                     effect_roots.push(effect.0);
                 } else {
@@ -361,6 +363,10 @@ impl VisualContextTreeDump for VisualContextTree {
                 }
                 effect = node.parent;
             }
+        }
+
+        for space in clip_spaces {
+            visit_spatial_chain(space);
         }
 
         let mut nodes = Vec::new();
@@ -409,8 +415,7 @@ impl VisualContextTreeDump for VisualContextTree {
                         let node = &self.effect_nodes[index as usize];
                         let name = names.effect(EffectNodeIndex(index));
                         let space = names.spatial(node.spatial);
-                        let resolved_clip = effect_clips.output_clip(EffectNodeIndex(index));
-                        let output_clip = (!resolved_clip.is_none()).then(|| names.clip(resolved_clip));
+                        let output_clip = (!node.output_clip.is_none()).then(|| names.clip(node.output_clip));
                         let parent = (!node.parent.is_none()).then(|| names.effect(node.parent));
                         DumpedNode {
                             kind,

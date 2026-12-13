@@ -11,11 +11,9 @@
 #include <LibGC/CellAllocator.h>
 #include <LibGfx/Palette.h>
 #include <LibGfx/SystemTheme.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
@@ -23,6 +21,8 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/FontPlugin.h>
 
@@ -157,14 +157,12 @@ TEST_CASE(document_lifecycle_runs_start_before_author_end_before_dcl_and_idle_be
 {
     Core::EventLoop event_loop;
     ensure_font_plugin_installed();
-    auto bootstrap_realm = Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    auto& bootstrap = Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     client->m_reenter_style_hook = true;
     auto document = create_document(client);
-    auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*bootstrap_realm);
-    EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
-    EXPECT(vm.execution_context_stack().is_empty());
+    Web::HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
+    EXPECT(Web::HTML::javascript_execution_context_stack_is_empty());
 
     client->m_descriptors.append(descriptor("start"sv, "globalThis.privateStart = true; document.appendChild(document.createComment('S'));"sv, Web::Customization::WireDocumentScriptRunStage::Start));
     client->m_descriptors.append(descriptor("end"sv, "document.appendChild(document.createComment('E'));"sv, Web::Customization::WireDocumentScriptRunStage::End));
@@ -199,13 +197,11 @@ TEST_CASE(document_write_parser_replacement_does_not_requery_or_repeat_start)
 {
     Core::EventLoop event_loop;
     ensure_font_plugin_installed();
-    auto bootstrap_realm = Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    auto& bootstrap = Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto document = create_document(client);
-    auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*bootstrap_realm);
-    EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
-    EXPECT(vm.execution_context_stack().is_empty());
+    Web::HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
+    EXPECT(Web::HTML::javascript_execution_context_stack_is_empty());
 
     client->m_descriptors.append(descriptor("start"sv, "document.appendChild(document.createComment('S'));"sv, Web::Customization::WireDocumentScriptRunStage::Start));
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document,
@@ -216,19 +212,16 @@ TEST_CASE(document_write_parser_replacement_does_not_requery_or_repeat_start)
     EXPECT(count_comment(*document, "S"sv) == 1);
     EXPECT(client->m_style_apply_requests == 1);
     auto check_replacement = [&] {
-        auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "window.documentWriteReplacementRan === true;"_utf16,
+        auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "String(window.documentWriteReplacementRan === true);"_utf16,
             document->relevant_settings_object(), document->base_url());
-        auto result = check->run_and_rethrow_errors();
-        return result.type() != JS::Completion::Type::Throw && result.value().is_boolean() && result.value().as_bool();
+        return check->run_for_string_result() == "true"_utf16;
     };
     EXPECT(wait_until(event_loop, check_replacement));
     EXPECT(client->m_snapshot_requests == 1);
     EXPECT(client->m_style_apply_requests == 1);
     EXPECT(count_comment(*document, "S"sv) == 0);
-    auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "window.documentWriteReplacementRan === true;"_utf16,
+    auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "String(window.documentWriteReplacementRan === true);"_utf16,
         document->relevant_settings_object(), document->base_url());
-    auto result = check->run_and_rethrow_errors();
-    EXPECT(result.type() != JS::Completion::Type::Throw);
-    EXPECT(result.value().is_boolean() && result.value().as_bool());
+    EXPECT(check->run_for_string_result() == "true"_utf16);
     (void)event_loop;
 }

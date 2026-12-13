@@ -178,6 +178,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             spare_bytes: ZoneVec::new_in(&zone),
             invalidation_points: ZoneVec::new_in(&zone),
             fused_probe_failure: None,
+            deferred_direct_calls: ZoneVec::new_in(&zone),
             deferred_allocations: ZoneVec::new_in(&zone),
             deferred_storage_growths: ZoneVec::new_in(&zone),
             absorbed_initializations: ZoneVec::new_in(&zone),
@@ -1139,8 +1140,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 displacement: layout.native_function_table_entry_function as i32,
             },
         );
-        self.masm.move64(registers[0], vm);
-        self.masm.call_register(scratch);
+        self.emit_raw_native_call(scratch);
         let [value_register, variant] = [M::RETURN_GPRS[0], M::RETURN_GPRS[1]];
         let threw = self.masm.new_label();
         self.masm.branch_test32(Condition::NonZero, variant, 0xFF, threw);

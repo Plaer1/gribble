@@ -373,6 +373,7 @@ pub enum FontResolutionFeatureInput {
     FontVariantAlternates,
     FontKerning,
     TextRendering,
+    FontPalette,
 }
 
 /// What a resolution request's `font-size-adjust` asks of the resolver.
@@ -392,8 +393,8 @@ pub enum FontSizeAdjustKind {
 }
 
 /// How many values a resolution request names, one per `FontResolutionFeatureInput`.
-pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 11;
-const _: () = assert!(FontResolutionFeatureInput::TextRendering as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
+pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 12;
+const _: () = assert!(FontResolutionFeatureInput::FontPalette as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
 
 /// The bits of `FfiFontResolutionRequest::font_synthesis`.
 pub const FONT_SYNTHESIS_NO_WEIGHT: u8 = 1;
@@ -799,6 +800,14 @@ pub mod element_construction_fact {
     /// collapses into the cell's or the body's own start or end.
     pub const HAS_QUIRKY_BLOCK_START_MARGIN: u32 = 1 << 11;
     pub const HAS_QUIRKY_BLOCK_END_MARGIN: u32 = 1 << 12;
+    /// The element holds the editable text of a text input, inside the input's internal shadow tree. Its box has the
+    /// baselines of one empty line while it has no content, as the text has none before the input has a value.
+    pub const IS_TEXT_INPUT_INNER_EDITOR: u32 = 1 << 13;
+    /// The element is a shape, a text or a use element, the elements that can draw a clipPath's clipping path.
+    /// https://drafts.fxtf.org/css-masking/#ClipPathElement
+    pub const IS_SVG_CLIP_PATH_CONTENT_ELEMENT: u32 = 1 << 14;
+    /// An input whose type makes it a text field, whatever its appearance.
+    pub const IS_TEXT_FIELD: u32 = 1 << 15;
     /// The layout algorithm a MathML element's tag name selects, as a `MathLayoutKind` in these bits.
     pub const MATHML_LAYOUT_KIND_SHIFT: u32 = 16;
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;

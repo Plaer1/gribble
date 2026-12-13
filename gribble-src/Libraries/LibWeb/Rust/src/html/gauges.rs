@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 use libgc_api::Trace;
 
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::element::{Element, as_element};
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
@@ -48,7 +48,10 @@ fn parse_attribute(element: Element<'_>, name: &str) -> Option<f64> {
 /// Gives `host`, a progress or meter element, its shadow tree if it has none yet, and returns the bar of the tree and
 /// the element in it that draws the value.
 fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, host: NodeRef) -> Option<(NodeRef, NodeRef)> {
-    if host.shadow_root().is_some() {
+    // OPTIMIZATION: Only a connected element is rendered, so the tree is made as the element connects, which runs its
+    //               insertion steps again. An element in the contents of a template, or in a fragment it never left,
+    //               has none.
+    if host.shadow_root().is_some() || !host.is_connected() {
         return None;
     }
     let bar = hooks::create_slider_shadow_tree(main_thread, host);
@@ -104,15 +107,6 @@ fn meter_core(meter: &NodeRef) -> &MeterCore {
     assert!(meter.class_id() == NodeClassId::HTMLMeterElement);
     // SAFETY: The payload of a meter element is a MeterCore.
     unsafe { meter.payload::<MeterCore>() }
-}
-
-/// `element`, a progress or meter element, as an element, to read its attributes, for as long as `main_thread` is
-/// borrowed.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Element<'a> {
-    element
-        .read(main_thread)
-        .as_element()
-        .expect("a progress or meter element is an element")
 }
 
 /// AK::clamp(), which the values of the progress and meter elements keep the behavior of.
@@ -291,12 +285,16 @@ pub(crate) fn meter_attribute_change_steps(
 
 /// The insertion steps of a meter element.
 pub(crate) fn meter_insertion_steps(main_thread: &mut MainThread<'_>, meter: NodeRef) {
-    let Some((bar, fill)) = create_shadow_tree_if_needed(main_thread, meter) else {
+    if meter.shadow_root().is_some() {
         return;
-    };
-    let core = meter_core(&meter);
-    core.bar.set(Some(bar.pointer()));
-    core.fill.set(Some(fill.pointer()));
+    }
+    if let Some((bar, fill)) = create_shadow_tree_if_needed(main_thread, meter) {
+        let core = meter_core(&meter);
+        core.bar.set(Some(bar.pointer()));
+        core.fill.set(Some(fill.pointer()));
+    }
+    // NB: An element that is not connected has no shadow tree yet, but still works out the region its actual value is
+    //     in, which its pseudo-classes match.
     update_meter_value_element(main_thread, meter);
 }
 
@@ -384,9 +382,7 @@ pub struct MeterValues {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_meter_values(meter: &NodeCell) -> MeterValues {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let meter = unsafe { NodeRef::from_cell(meter, &main_thread) };
+    let (main_thread, meter) = unsafe { main_thread_and_node(meter) };
     let element = as_element(&main_thread, meter);
     MeterValues {
         actual: actual_value(element),
@@ -581,9 +577,7 @@ pub struct ProgressValues {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_progress_values(progress: &NodeCell) -> ProgressValues {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let progress = unsafe { NodeRef::from_cell(progress, &main_thread) };
+    let (main_thread, progress) = unsafe { main_thread_and_node(progress) };
     let element = as_element(&main_thread, progress);
     ProgressValues {
         value: progress_value(element),
@@ -600,9 +594,7 @@ pub unsafe extern "C" fn rust_html_progress_values(progress: &NodeCell) -> Progr
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_slider_track(element: &NodeCell) -> Option<NonNull<NodeCell>> {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     let bar = match element.class_id() {
         NodeClassId::HTMLMeterElement => &meter_core(&element).bar,
         NodeClassId::HTMLProgressElement => &progress_core(&element).bar,

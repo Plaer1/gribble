@@ -15,7 +15,6 @@
 #include <LibGfx/Forward.h>
 #include <LibHTTP/Forward.h>
 #include <LibIPC/Forward.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Forward.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
@@ -56,8 +55,6 @@ GC_UNTRACED_CAPTURE(URL::Origin);
 namespace Web {
 
 class AutoScrollHandler;
-class DragAndDropEventHandler;
-class ElementResizeAction;
 class EventHandler;
 class MiddleButtonScrollHandler;
 class InputEventsTarget;
@@ -65,7 +62,7 @@ class Page;
 class PageClient;
 class Resource;
 class ResourceLoader;
-class XMLDocumentBuilder;
+class XMLParser;
 
 enum class InvalidateDisplayList;
 enum class TraversalDecision;
@@ -87,8 +84,6 @@ class NavigablePresenter;
 namespace Web::Painting {
 
 class BackingStore;
-class ChromeWidget;
-class ChromeWidgetRegistry;
 enum class PaintCommandCacheMode : u8;
 struct GradientPaintStyle;
 struct PatternPaintStyle;
@@ -175,7 +170,6 @@ class MediaStreamTrack;
 
 namespace Web::WebRTC {
 
-class RTCCertificate;
 class RTCDataChannel;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
@@ -237,25 +231,17 @@ namespace Web::CSS {
 
 enum class ElementBoxKind : u8;
 
-class AbstractImageStyleValue;
 class Angle;
 class AnglePercentage;
 class AngleStyleValue;
-class BackgroundSizeStyleValue;
-class BlurFilterStyleValue;
 class CalculatedStyleValue;
 class CustomPropertyData;
 enum class IsAnimationOverlay : bool;
-class ColorFilterStyleValue;
 class ColorFunctionStyleValue;
-class ColorSchemeStyleValue;
 class ColorStyleValue;
 class ComputedStyleWorkingSet;
 class ComputedValues;
 class ComputedStyleRecordView;
-class ContentStyleValue;
-class CounterDefinitionsStyleValue;
-class CounterStyleStyleValue;
 class CSSDescriptors;
 class CSSFontFaceRule;
 class CSSFontFeatureValuesRule;
@@ -273,32 +259,15 @@ class CSSStyleRule;
 class CSSStyleSheet;
 class StyleSheetState;
 class CursorStyleValue;
-class CustomIdentStyleValue;
-class DimensionStyleValue;
 class Display;
-class DisplayStyleValue;
-class DropShadowFilterStyleValue;
-class FilterStyleValue;
-class Flex;
-class FlexStyleValue;
 class FontComputer;
 class FontFace;
 class FontFaceState;
 class FontFaceSet;
-class FontSourceStyleValue;
-class FontStyleStyleValue;
-class Frequency;
 class FrequencyPercentage;
-class FrequencyStyleValue;
-class FunctionStyleValue;
 class HighlightRegistry;
-class HueRotateFilterStyleValue;
-class ImageSetStyleValue;
-class ImageStyleValue;
-class IntegerStyleValue;
 class KeywordStyleValue;
 class Length;
-class LengthBox;
 class LengthPercentage;
 class LengthPercentageOrAuto;
 class LengthStyleValue;
@@ -306,17 +275,12 @@ class MediaList;
 class MediaQueryList;
 class NumberStyleValue;
 class NumericType;
-class OpacityValueStyleValue;
-class PendingSubstitutionStyleValue;
 class Percentage;
 class PercentageStyleValue;
 class PropertyNameAndID;
-class RatioStyleValue;
 class Resolution;
-class ResolutionStyleValue;
 class Screen;
 class Selector;
-class ShadowStyleValue;
 class ShorthandStyleValue;
 class StringStyleValue;
 class StyleComputer;
@@ -327,14 +291,9 @@ class StyleSheetImport;
 class StyleSheetList;
 class StyleValue;
 class StyleValueList;
-class Time;
 class TimePercentage;
-class TimeStyleValue;
 class TransformationStyleValue;
-class UnicodeRangeStyleValue;
-class UnresolvedStyleValue;
 class URL;
-class URLStyleValue;
 class VisualViewport;
 
 enum class FontFeatureValueType : u8;
@@ -427,8 +386,17 @@ struct ParsingParams;
 
 }
 
+namespace Web::DOM::RustFFI {
+
+enum class SelectionAlteration : u8;
+enum class SelectionDirection : u8;
+enum class SelectionGranularity : u8;
+
+}
+
 namespace Web::DOM {
 
+class AbortController;
 class AbortSignal;
 class AbstractElement;
 class AbstractRange;
@@ -437,7 +405,6 @@ class AccessibilityTreeNode;
 class AnchorNameMap;
 class Attr;
 class CDATASection;
-class CaretPosition;
 class CharacterData;
 class Comment;
 class CommitMessages;
@@ -483,7 +450,6 @@ enum class QuirksMode;
 enum class SetNeedsLayoutReason;
 enum class UpdateLayoutReason;
 
-using HTMLSerializationOptions = Bindings::GetHTMLOptions;
 using ShadowRootMode = Bindings::ShadowRootMode;
 using SlotAssignmentMode = Bindings::SlotAssignmentMode;
 
@@ -498,11 +464,6 @@ class DocumentTranslator;
 namespace Web::Editing {
 
 class EditCommand;
-class EditingHistory;
-class SpellCheckController;
-class SpellingMarkers;
-class WritingSuggestionController;
-class UndoStep;
 enum class HistoryAction : u8;
 
 }
@@ -566,8 +527,6 @@ class Request;
 class Response;
 class ResponseView;
 
-struct BodyWithType;
-
 }
 
 namespace Web::FileAPI {
@@ -604,6 +563,12 @@ class DOMRectReadOnly;
 
 }
 
+namespace Web::HTML::Parser {
+
+struct EndState;
+
+}
+
 namespace Web::HTML {
 
 enum class CheckIfUnloadingIsCanceledResult;
@@ -632,7 +597,6 @@ class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
 class ElementInternals;
-class EventHandler;
 class EventLoop;
 class External;
 class FormAssociatedElement;
@@ -691,8 +655,6 @@ class HTMLOutputElement;
 class HTMLParagraphElement;
 class HTMLParamElement;
 class HTMLParser;
-class HTMLParserEndState;
-class SpeculativeHTMLParser;
 class HTMLPictureElement;
 class HTMLPreElement;
 class HTMLProgressElement;
@@ -721,9 +683,6 @@ class HTMLUnknownElement;
 class HTMLVideoElement;
 class ImageBitmap;
 class ImageBitmapRenderingContext;
-class ImageData;
-class ImageRequest;
-class ListOfAvailableImages;
 class LocalNavigable;
 class LocalTraversableNavigable;
 class Location;
@@ -740,7 +699,6 @@ class NavigationObserver;
 class Navigator;
 class NavigatorUAData;
 class OffscreenCanvas;
-class OffscreenCanvasRenderingContext2D;
 class PluginArray;
 class PreloadEntry;
 struct PreloadKey;
@@ -749,6 +707,7 @@ class RemoteNavigable;
 class RemoteWindow;
 class Sanitizer;
 class SanitizerConfiguration;
+class ScriptCompilation;
 class ScriptRegistry;
 class SessionHistoryEntry;
 class SharedResourceRequest;
@@ -768,7 +727,6 @@ class WindowEnvironmentSettingsObject;
 class WindowProxy;
 class Worker;
 class WorkerAgentParent;
-class WorkerDebugConsoleClient;
 class WorkerEnvironmentSettingsObject;
 class WorkerGlobalScope;
 class Worklet;
@@ -777,7 +735,6 @@ class WorkletGlobalScope;
 class WorkerLocation;
 class WorkerNavigator;
 
-using CanvasColorType = Bindings::CanvasColorType;
 using CanvasDirection = Bindings::CanvasDirection;
 using CanvasLineCap = Bindings::CanvasLineCap;
 using CanvasLineJoin = Bindings::CanvasLineJoin;
@@ -791,7 +748,6 @@ enum class SelectionDirection : u8;
 
 struct Agent;
 class ScriptAbortHandle;
-struct DeserializedTransferRecord;
 struct Environment;
 struct EnvironmentSettingsObject;
 struct NavigationParams;
@@ -837,14 +793,10 @@ enum class FfiTextCaretMovement : u8;
 
 namespace Web::Layout {
 
-class ImageProvider;
-class Box;
 class ForcedReadScope;
 class Node;
 class NodeArena;
 class NodeWithStyle;
-class TextNode;
-class Viewport;
 
 using BegunRead = RustFFI::BegunRead;
 
@@ -875,7 +827,6 @@ class MediaSession;
 namespace Web::MediaSourceExtensions {
 
 class MediaSource;
-class MediaSourceHandle;
 
 }
 
@@ -896,22 +847,9 @@ struct NotificationData;
 
 }
 
-namespace Web::LargestContentfulPaint {
-
-class LargestContentfulPaint;
-
-}
-
-namespace Web::PaintTiming {
-
-class PerformancePaintTiming;
-
-}
-
 namespace Web::Painting {
 
 class BoxViewRepaintAccess;
-class DocumentPaintState;
 
 }
 
@@ -964,7 +902,10 @@ class Selection;
 
 namespace Web::ServiceWorker {
 
+struct CacheStorageRequest;
+
 class CacheStorage;
+class Clients;
 class ServiceWorker;
 class ServiceWorkerContainer;
 class ServiceWorkerRegistration;
@@ -1000,20 +941,12 @@ namespace Web::SVG {
 
 class Path;
 class SMILTimeContainer;
-class SVGAnimatedEnumeration;
-class SVGAnimatedInteger;
-class SVGAnimatedLength;
-class SVGAnimatedLengthList;
-class SVGAnimatedNumber;
-class SVGAnimatedNumberList;
-class SVGAnimatedRect;
 class SVGAnimateElement;
 class SVGAnimateMotionElement;
 class SVGAnimationElement;
 class SVGCircleElement;
 class SVGClipPathElement;
 class SVGComponentTransferFunctionElement;
-class SVGDecodedImageData;
 class SVGDefsElement;
 class SVGDescElement;
 class SVGElement;
@@ -1033,7 +966,6 @@ class SVGFEImageElement;
 class SVGFEMorphologyElement;
 class SVGFETurbulenceElement;
 class SVGFilterElement;
-class SVGFitToViewBox;
 class SVGForeignObjectElement;
 class SVGGElement;
 class SVGGeometryElement;
@@ -1066,12 +998,6 @@ namespace Web::UIEvents {
 struct MouseEventData;
 class Touch;
 class UIEvent;
-
-}
-
-namespace Web::DOMURL {
-
-class URLSearchParams;
 
 }
 
@@ -1114,7 +1040,6 @@ class PeriodicWave;
 
 namespace Web::WebGL {
 
-struct ContextAttributes;
 class WebGL2RenderingContext;
 class WebGLRenderingContext;
 class WebGLRenderingContextBase;
@@ -1129,7 +1054,7 @@ class DOMException;
 template<typename ValueType>
 class ExceptionOr;
 
-using Promise = JS::PromiseCapability;
+class Promise;
 
 }
 

@@ -127,6 +127,7 @@ impl BoxFacts {
         layout_arena: &impl PaintableRowsRead,
         slot: NodeSlotId,
         pixel_ratio: f64,
+        force_dark: bool,
         consults_default_scroll_shift_anchors: bool,
     ) -> (Self, Option<crate::layout::used_values::FfiCssPixelRect>) {
         let default_scroll_shift_anchor = if consults_default_scroll_shift_anchors {
@@ -141,7 +142,7 @@ impl BoxFacts {
             pixel_ratio,
             default_scroll_shift_anchor,
             |layout_arena| {
-                let resolved = super::node_values::resolve_effects_data(layout_arena, slot, pixel_ratio)?;
+                let resolved = super::node_values::resolve_effects_data(layout_arena, slot, pixel_ratio, force_dark)?;
                 svg_filter_bounds = resolved.svg_filter_bounds;
                 resolved.effects
             },
@@ -155,10 +156,11 @@ impl BoxFacts {
         layout_arena: &impl PaintRead,
         slot: NodeSlotId,
         pixel_ratio: f64,
+        force_dark: bool,
     ) -> (Self, Option<crate::layout::used_values::FfiCssPixelRect>) {
         let mut svg_filter_bounds = None;
         let facts = Self::gather_with_effects(layout_arena, slot, pixel_ratio, NodeSlotId::INVALID, |layout_arena| {
-            let resolved = super::node_values::resolve_effects_data(layout_arena, slot, pixel_ratio)?;
+            let resolved = super::node_values::resolve_effects_data(layout_arena, slot, pixel_ratio, force_dark)?;
             svg_filter_bounds = resolved.svg_filter_bounds;
             resolved.effects
         });
@@ -310,6 +312,7 @@ pub(crate) struct FreshTree {
 }
 
 pub(crate) const FIND_IN_PAGE_DIM_EFFECT: EffectNodeIndex = EffectNodeIndex(1);
+pub(crate) const FIND_IN_PAGE_HOLES_EFFECT: EffectNodeIndex = EffectNodeIndex(2);
 
 pub(crate) fn create_fresh_tree_with_viewport_nodes(
     layout_arena: &impl PaintableRowsRead,
@@ -337,6 +340,13 @@ pub(crate) fn create_fresh_tree_with_viewport_nodes(
         ClipNodeIndex::NONE,
     );
     assert_eq!(find_in_page_dim_effect, FIND_IN_PAGE_DIM_EFFECT);
+    let holes = tree.append_effect(
+        EffectNodeData::layer_blending_with(CompositingAndBlendingOperator::DestinationOut),
+        find_in_page_dim_effect,
+        VISUAL_VIEWPORT_NODE_INDEX,
+        ClipNodeIndex::NONE,
+    );
+    assert_eq!(holes, FIND_IN_PAGE_HOLES_EFFECT);
     let root_context = ContextRef {
         spatial: VISUAL_VIEWPORT_NODE_INDEX,
         clip: ClipNodeIndex::NONE,

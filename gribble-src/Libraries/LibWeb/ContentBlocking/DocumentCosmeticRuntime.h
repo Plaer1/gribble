@@ -16,10 +16,6 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
-namespace JS {
-class FunctionObject;
-}
-
 namespace Web::HTML {
 class HTMLScriptElement;
 }
@@ -74,7 +70,6 @@ private:
 
     GC::Ref<DOM::Document> m_document;
     GC::Ptr<Customization::ScriptWorld> m_procedural_world;
-    GC::Ptr<JS::FunctionObject> m_procedural_cleanup_function;
     GC::Ptr<Customization::ScriptWorld> m_picker_world;
     Vector<String> m_pre_execution_script_text_includes;
     size_t m_pre_execution_script_text_bytes_checked { 0 };

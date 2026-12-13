@@ -405,6 +405,7 @@ impl FontHandle {
             0.0,
             crate::text_layout::JoiningContext::default(),
             false,
+            crate::text_layout::ShapingLanguage::default(),
         )
     }
 
@@ -570,6 +571,7 @@ unsafe extern "C" {
     fn ladybird_gfx_pending_face_font_release(font: *mut c_void);
     fn ladybird_gfx_system_fallback_font(
         code_point: u32,
+        base_font: *const c_void,
         weight: u16,
         width: u16,
         slope: u8,
@@ -702,12 +704,16 @@ struct FrozenEntry {
 /// the font that it made. The list owns it.
 struct PendingFaceFont {
     make: NonNull<c_void>,
+    /// Held while `make` runs. `make` is an `AK::Function`, whose count of the calls running in
+    /// it is not atomic, so two threads must not call it at once.
+    making: std::sync::Mutex<()>,
     font: std::sync::OnceLock<FontHandle>,
 }
 
 // SAFETY: Making a font reads the typeface that the face publishes under a lock, and makes the
-// font through `Gfx::Typeface::font()`, which takes a lock too. What `make` holds is counted
-// atomically, so it may be released on any thread.
+// font through `Gfx::Typeface::font()`, which takes a lock too. Only one thread at a time calls
+// `make`, see `making`. What `make` holds is counted atomically, so it may be released on any
+// thread.
 unsafe impl Send for PendingFaceFont {}
 // SAFETY: See the Send implementation above.
 unsafe impl Sync for PendingFaceFont {}
@@ -1004,6 +1010,14 @@ impl FrozenEntry {
         if let Some(font) = pending_font.font.get() {
             return Some(font);
         }
+        let _making = pending_font
+            .making
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // NB: Another thread may have made the font while this one waited.
+        if let Some(font) = pending_font.font.get() {
+            return Some(font);
+        }
         // SAFETY: The list owns `make`, which answers with a live font and a reference for the caller, or with null.
         let font = unsafe { ladybird_gfx_pending_face_font(pending_font.make.as_ptr()) };
         if font.is_null() {
@@ -1216,6 +1230,7 @@ impl FrozenFontList {
                             .flatten(),
                         pending_font: NonNull::new(entry.pending_font).map(|make| PendingFaceFont {
                             make,
+                            making: std::sync::Mutex::new(()),
                             font: std::sync::OnceLock::new(),
                         }),
                         wanted: std::sync::atomic::AtomicBool::new(false),
@@ -1302,10 +1317,6 @@ impl FrozenFontList {
         self.fill_generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn has_pending_faces(&self) -> bool {
-        self.entries.iter().any(|entry| entry.pending().is_some())
-    }
-
     fn invisible_variant(&self, font: &FontHandle) -> FontHandle {
         let mut variants = self
             .invisible_variants
@@ -1321,12 +1332,19 @@ impl FrozenFontList {
             .clone()
     }
 
-    fn system_fallback_font(&self, code_point: u32, presentation: EmojiPresentation) -> Option<FontHandle> {
+    fn system_fallback_font(&self, code_point: u32, presentation: EmojiPresentation, live: bool) -> Option<FontHandle> {
         let style = self.system_fallback.as_ref()?;
-        // SAFETY: The service answers with a font it transfers one reference to, or with null.
+        let base_font = if live {
+            self.live_first_available_font()
+        } else {
+            self.first_available_font()
+        };
+        // SAFETY: The first available font stays live for the call. The service answers with a font it transfers one
+        // reference to, or with null.
         let raw = unsafe {
             ladybird_gfx_system_fallback_font(
                 code_point,
+                base_font.as_raw(),
                 style.weight,
                 style.width,
                 style.slope,
@@ -1601,7 +1619,7 @@ impl FrozenFontList {
             return finish(Cow::Borrowed(font));
         }
 
-        if let Some(fallback) = self.system_fallback_font(code_point, presentation)
+        if let Some(fallback) = self.system_fallback_font(code_point, presentation, live)
             && (presentation_matches(&fallback) || (author_glyph_match.is_none() && fallback_glyph_match.is_none()))
         {
             return finish(Cow::Owned(fallback));

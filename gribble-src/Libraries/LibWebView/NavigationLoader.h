@@ -77,11 +77,13 @@ public:
     using PopulationCompletionSteps = Function<void(RefPtr<WebContentPage>)>;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
-    [[nodiscard]] bool attempt_to_populate_the_history_entrys_document(CanonicalSessionHistoryEntry&, CanonicalNavigable&, WebContentPage& population_page, Optional<WebContentPage::SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, PopulationCompletionSteps);
+    [[nodiscard]] bool attempt_to_populate_the_history_entrys_document(CanonicalSessionHistoryEntry&, CanonicalNavigable&, WebContentPage& population_page, Optional<WebContentPage::SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, StartedInBrowserUI, PopulationCompletionSteps);
     void choose_page_to_populate(WebContentPage&);
     RefPtr<NavigationParamsCreation> const& navigation_params_creation() const { return m_navigation_params_creation; }
     RefPtr<WebContentPage> const& page_to_populate() const { return m_page_to_populate; }
     RefPtr<CanonicalDocument> take_populated_document();
+    CanonicalDocument const* populated_document() const { return m_populated_document; }
+    CanonicalDocument* populated_document() { return m_populated_document; }
     // Whether the completed population left historyEntry's document null.
     bool creates_no_document() const { return !m_document_content.has_value(); }
     void cancel();
@@ -102,6 +104,7 @@ public:
         Optional<DownloadRequestContext> request_context {};
     };
     Optional<ResponseBodyForDownload> response_body_for_a_download() const;
+    WeakPtr<Requests::Request> response_body_request() const { return m_response_body_request; }
     // The end of the response's WebDriver BiDi events, which the caller takes over reporting.
     struct WebDriverBiDiResponseEnd {
         String context;
@@ -160,6 +163,7 @@ private:
     RefPtr<BrowserOwnedNavigation> m_browser_owned_navigation;
     WeakPtr<BrowsingSession> m_source_session;
     Web::HTML::NavigationPopulationRequest m_request;
+    URL::URL m_requested_url;
     Optional<NavigationPopulationResult> m_result;
     Optional<Web::HTML::NavigationDocumentContent> m_document_content;
     Optional<NavigationParams> m_inline_document_params;

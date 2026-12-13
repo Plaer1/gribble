@@ -26,6 +26,7 @@ using InfrastructureRequest = Infrastructure::Request;
 
 extern "C" {
 // Defined in Bindings/Rust/src/fetch/request.rs.
+Request* web_rust_fetch_request_create(InfrastructureRequest*, u8 guard, DOM::AbortSignal*, Infrastructure::Body*);
 InfrastructureRequest* web_rust_fetch_request_request(Request const*);
 DOM::AbortSignal* web_rust_fetch_request_signal(Request const*);
 Infrastructure::Body* web_rust_fetch_request_body(Request const*);
@@ -38,12 +39,19 @@ void web_fetch_request_reset_for_non_empty_init(InfrastructureRequest*);
 bool web_fetch_request_set_referrer_from_init(InfrastructureRequest*, HTML::EnvironmentSettingsObject*, FlatPtr referrer);
 HTTP::HeaderList* web_fetch_request_header_list(InfrastructureRequest const*);
 FlatPtr web_fetch_request_extract_mime_type(InfrastructureRequest const*);
-bool web_fetch_request_has_body(InfrastructureRequest const*);
+// NB: Matches RequestFlag in Bindings/Rust/src/fetch/infrastructure/http/requests.rs.
+enum class RequestFlag : u8 {
+    HasBody,
+    MethodIsGetOrHead,
+    MethodIsCorsSafelisted,
+    Keepalive,
+    ReloadNavigation,
+    HistoryNavigation,
+};
+bool web_fetch_request_flag(InfrastructureRequest const*, RequestFlag);
 void web_fetch_request_set_body(InfrastructureRequest*, Infrastructure::Body*);
 void web_fetch_request_method(InfrastructureRequest const*, void* bytes, void (*on_bytes)(void*, ReadonlyBytes));
 void web_fetch_request_set_method(InfrastructureRequest*, ReadonlyBytes);
-bool web_fetch_request_method_is_get_or_head(InfrastructureRequest const*);
-bool web_fetch_request_method_is_cors_safelisted(InfrastructureRequest const*);
 FlatPtr web_fetch_request_url(InfrastructureRequest const*);
 u8 web_fetch_request_destination(InfrastructureRequest const*);
 FlatPtr web_fetch_request_referrer(InfrastructureRequest const*);
@@ -59,16 +67,19 @@ u8 web_fetch_request_redirect_mode(InfrastructureRequest const*);
 void web_fetch_request_set_redirect_mode(InfrastructureRequest*, u8);
 FlatPtr web_fetch_request_integrity_metadata(InfrastructureRequest const*);
 void web_fetch_request_set_integrity_metadata(InfrastructureRequest*, FlatPtr);
-bool web_fetch_request_keepalive(InfrastructureRequest const*);
 void web_fetch_request_set_keepalive(InfrastructureRequest*, bool);
-bool web_fetch_request_reload_navigation(InfrastructureRequest const*);
-bool web_fetch_request_history_navigation(InfrastructureRequest const*);
 void web_fetch_request_set_priority(InfrastructureRequest*, u8);
 void web_fetch_request_set_use_cors_preflight(InfrastructureRequest*);
 InfrastructureRequest* web_fetch_request_clone(InfrastructureRequest const*);
 bool web_fetch_body_has_source(Infrastructure::Body*);
 Infrastructure::Body* web_fetch_body_create_with_stream(Infrastructure::Body*, Streams::ReadableStream*);
 Infrastructure::Body* web_fetch_body_clone(HTML::EnvironmentSettingsObject*, Infrastructure::Body*);
+}
+
+// https://fetch.spec.whatwg.org/#request-create
+GC::Ref<Request> Request::create(NonnullRefPtr<InfrastructureRequest> request, Headers::Guard guard, GC::Ref<DOM::AbortSignal> signal, GC::Ptr<Infrastructure::Body> body)
+{
+    return *web_rust_fetch_request_create(&request.leak_ref(), to_underlying(guard), signal.ptr(), body.ptr());
 }
 
 NonnullRefPtr<InfrastructureRequest> Request::request() const
@@ -164,6 +175,10 @@ void web_fetch_request_initialize_from(InfrastructureRequest* request, Infrastru
     //     request’s origin. The propagation of the origin is only significant for navigation requests being handled by a service worker. In this scenario a request can have an origin that is different from the current client.
     request->set_origin(input_request->origin());
 
+    // AD-HOC: Remember the destination of the request, so that a navigation request that a service worker fetches again
+    //         still gets the cookies of one.
+    request->set_original_destination(input_request->destination().has_value() ? input_request->destination() : input_request->original_destination());
+
     // referrer
     //     request’s referrer.
     request->set_referrer(input_request->referrer());
@@ -207,6 +222,7 @@ void web_fetch_request_initialize_from(InfrastructureRequest* request, Infrastru
     // URL list
     //     A clone of request’s URL list.
     request->set_url_list(input_request->url_list());
+    request->set_redirect_chain(input_request->redirect_chain());
 
     // initiator type
     //     "fetch".
@@ -240,6 +256,7 @@ void web_fetch_request_reset_for_non_empty_init(InfrastructureRequest* request)
 
     // 8. Set request’s URL list to « request’s URL ».
     // NOTE: This is done implicitly by assigning the initial URL above.
+    request->set_redirect_chain({});
 }
 
 // Steps 14.2 and 14.3 of the new Request(input, init) constructor steps.
@@ -291,9 +308,23 @@ FlatPtr web_fetch_request_extract_mime_type(InfrastructureRequest const* request
     return Utf16String::from_utf8(mime_type->serialized()).into_raw();
 }
 
-bool web_fetch_request_has_body(InfrastructureRequest const* request)
+bool web_fetch_request_flag(InfrastructureRequest const* request, RequestFlag flag)
 {
-    return !request->body().has<Empty>();
+    switch (flag) {
+    case RequestFlag::HasBody:
+        return !request->body().has<Empty>();
+    case RequestFlag::MethodIsGetOrHead:
+        return request->method().is_one_of("GET"sv, "HEAD"sv);
+    case RequestFlag::MethodIsCorsSafelisted:
+        return HTTP::is_cors_safelisted_method(request->method());
+    case RequestFlag::Keepalive:
+        return request->keepalive();
+    case RequestFlag::ReloadNavigation:
+        return request->reload_navigation();
+    case RequestFlag::HistoryNavigation:
+        return request->history_navigation();
+    }
+    VERIFY_NOT_REACHED();
 }
 
 void web_fetch_request_set_body(InfrastructureRequest* request, Infrastructure::Body* body)
@@ -309,16 +340,6 @@ void web_fetch_request_method(InfrastructureRequest const* request, void* bytes,
 void web_fetch_request_set_method(InfrastructureRequest* request, ReadonlyBytes method)
 {
     request->set_method(ByteString { method });
-}
-
-bool web_fetch_request_method_is_get_or_head(InfrastructureRequest const* request)
-{
-    return request->method().is_one_of("GET"sv, "HEAD"sv);
-}
-
-bool web_fetch_request_method_is_cors_safelisted(InfrastructureRequest const* request)
-{
-    return HTTP::is_cors_safelisted_method(request->method());
 }
 
 FlatPtr web_fetch_request_url(InfrastructureRequest const* request)
@@ -431,10 +452,15 @@ u8 web_fetch_request_mode(InfrastructureRequest const* request)
     VERIFY_NOT_REACHED();
 }
 
-void web_fetch_request_set_mode(InfrastructureRequest* request, u8 mode)
+InfrastructureRequest::Mode request_mode_from_idl_index(u8 mode)
 {
     static constexpr Array modes { InfrastructureRequest::Mode::Navigate, InfrastructureRequest::Mode::SameOrigin, InfrastructureRequest::Mode::NoCORS, InfrastructureRequest::Mode::CORS };
-    request->set_mode(modes[mode]);
+    return modes[mode];
+}
+
+void web_fetch_request_set_mode(InfrastructureRequest* request, u8 mode)
+{
+    request->set_mode(request_mode_from_idl_index(mode));
 }
 
 u8 web_fetch_request_credentials_mode(InfrastructureRequest const* request)
@@ -477,24 +503,9 @@ void web_fetch_request_set_integrity_metadata(InfrastructureRequest* request, Fl
     request->set_integrity_metadata(Utf16String::from_raw(integrity_metadata));
 }
 
-bool web_fetch_request_keepalive(InfrastructureRequest const* request)
-{
-    return request->keepalive();
-}
-
 void web_fetch_request_set_keepalive(InfrastructureRequest* request, bool keepalive)
 {
     request->set_keepalive(keepalive);
-}
-
-bool web_fetch_request_reload_navigation(InfrastructureRequest const* request)
-{
-    return request->reload_navigation();
-}
-
-bool web_fetch_request_history_navigation(InfrastructureRequest const* request)
-{
-    return request->history_navigation();
 }
 
 void web_fetch_request_set_priority(InfrastructureRequest* request, u8 priority)

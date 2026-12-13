@@ -154,6 +154,12 @@ impl Server {
                 address_selection_hint: None,
                 notify_on_cache_miss: false,
                 originating_page_id: Some(message.originating_page_id),
+                web_request: Some(WebRequestHints {
+                    resource_type: b"main_frame".to_vec(),
+                    document_url: None,
+                    document_id: None,
+                    chain_id: 0,
+                }),
             },
             (message.originating_process_id, message.originating_page_id),
         );

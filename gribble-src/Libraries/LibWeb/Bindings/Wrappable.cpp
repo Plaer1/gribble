@@ -13,7 +13,7 @@ namespace Web::Bindings {
 Wrappable::Wrappable() = default;
 
 Wrappable::Wrappable(EmbedderTypeIdIsWritten tag)
-    : JS::Cell(tag)
+    : GC::Cell(tag)
 {
 }
 
@@ -46,33 +46,11 @@ void GCAllocatedWrappable::visit_edges(GC::Cell::Visitor& visitor)
 void GCAllocatedWrappable::visit_preserved_wrapper_edges(GC::Cell::Visitor& visitor)
 {
     // NB: The wrappers that a world other than the main one preserves are ephemerons of the wrappable in the data of
-    //     the world's realm, which the Rust bindings visit.
+    //     the world, which the Rust bindings visit.
     if (main_world_wrapper_is_preserved()) {
         VERIFY(m_main_world_wrapper);
         visitor.visit(*m_main_world_wrapper);
     }
-}
-
-JS::Object& wrap(JS::Realm& realm, Wrappable& wrappable)
-{
-    return *web_bindings_wrap(&realm, &wrappable);
-}
-
-// NB: A WindowProxy is a platform object without a wrappable.
-Wrappable* wrappable_impl_from(JS::Object* object)
-{
-    auto* platform_object = object ? as_platform_object(*object) : nullptr;
-    if (!platform_object)
-        return nullptr;
-    return static_cast<Wrappable*>(platform_object->wrappable().ptr());
-}
-
-Wrappable const* wrappable_impl_from(JS::Object const* object)
-{
-    auto const* platform_object = object ? as_platform_object(*object) : nullptr;
-    if (!platform_object)
-        return nullptr;
-    return static_cast<Wrappable const*>(platform_object->wrappable().ptr());
 }
 
 }

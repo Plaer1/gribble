@@ -190,7 +190,7 @@ void LadybirdButton::paintEvent(QPaintEvent*)
     fill_color.setAlphaF((dark ? 0.16 : 0.12) * m_fill);
     auto hairline_color = fill_color;
     hairline_color.setAlphaF(Theme::has_increased_contrast() ? 0.45 : (dark ? 0.16 : 0.14));
-    auto mark_color = is_private ? QColor(0xd8c8ff) : Theme::logomark();
+    auto mark_color = is_private ? QColor(0xd8c8ff) : Theme::logomark().end;
 
     QRectF tile_rect { this->tile_rect() };
     painter.setPen(Qt::NoPen);

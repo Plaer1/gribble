@@ -8,6 +8,7 @@
 #include <AK/Optional.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/Directory.h>
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>

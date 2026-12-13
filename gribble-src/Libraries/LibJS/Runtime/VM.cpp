@@ -17,7 +17,6 @@
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Script.h>
 #include <LibJS/ScriptAndModuleABIConversions.h>
-#include <LibJS/SourceTextModule.h>
 
 namespace JS {
 
@@ -97,19 +96,7 @@ static StackTraceElement stack_trace_element_from_abi(JSDebuggerStackFrame const
     return { execution_context_from_abi(stack_frame.execution_context), source_range_from_abi(stack_frame.source_range) };
 }
 
-// The goal of a spin of the event loop, which the runtime keeps on its own stack, and which holds no cell edges.
-struct SpinGoalCondition {
-    JSGoalCondition condition;
-    void* context;
-};
-
-}
-
-GC_UNTRACED_CAPTURE(JS::SpinGoalCondition);
-
-namespace JS {
-
-// The runtime calls the VM's host hooks and its agent through these, each with the facade's VM or agent as its data.
+// The runtime calls the VM's host hooks through these, each with the facade's VM as its data.
 struct HostHookThunks {
     static VM& vm_of(void* data)
     {
@@ -140,14 +127,6 @@ struct HostHookThunks {
     static JSJobCallback* make_job_callback(void* data, JSVM*, JSObject* callable)
     {
         return cell_to_abi<JSJobCallback>(*vm_of(data).host_make_job_callback(cell_ref_from_abi<FunctionObject>(callable)));
-    }
-
-    static void spin_event_loop_until(void* data, JSVM*, JSGoalCondition goal_condition, void* goal_context)
-    {
-        auto& agent = *static_cast<Agent*>(data);
-        agent.spin_event_loop_until(GC::create_function(VM::the().heap(), GC::captures(SpinGoalCondition { goal_condition, goal_context }), [](SpinGoalCondition& goal) {
-            return goal.condition(goal.context);
-        }));
     }
 };
 
@@ -208,10 +187,10 @@ VM::~VM()
 {
     VERIFY(s_the == this);
 
-    // The hooks and the agent may hold roots, which have to go before the heap does.
+    // The hooks may hold roots, which have to go before the heap does, and the data of the embedder's agent may not
+    // outlive the VM.
     js_vm_set_agent(vm_abi(*this), nullptr);
     js_vm_set_embedder(vm_abi(*this), nullptr, nullptr);
-    m_agent = nullptr;
     clear_host_hooks();
 
     js_vm_destroy_at(vm_abi(*this));
@@ -224,6 +203,24 @@ void VM::unref() const
     VERIFY(m_reference_count > 0);
     if (--m_reference_count == 0)
         delete const_cast<VM*>(this);
+}
+
+// NB: An embedder whose Rust code owns the VM of its thread creates it with js_embedder_create_vm(), which hands out a
+//     reference to it, and gives that reference up with js_embedder_release_vm() on the same thread.
+extern "C" {
+JS_API void js_embedder_create_vm();
+JS_API void js_embedder_release_vm();
+}
+
+void js_embedder_create_vm()
+{
+    auto vm = VM::create();
+    vm->ref();
+}
+
+void js_embedder_release_vm()
+{
+    VM::the().unref();
 }
 
 void VM::install_default_host_hooks()
@@ -358,11 +355,6 @@ Vector<StackTraceElement> VM::stack_trace() const
     return stack_trace;
 }
 
-void VM::set_keeps_long_stack_traces(bool keeps_long_stack_traces)
-{
-    js_vm_set_keeps_long_stack_traces(vm_abi(*this), keeps_long_stack_traces);
-}
-
 Optional<SourceRange> VM::innermost_source_range() const
 {
     return source_range_from_abi(js_vm_innermost_source_range(vm_abi(*this)));
@@ -395,22 +387,6 @@ Completion VM::throw_engine_error(EngineErrorKind kind, Utf16String message)
 void VM::set_source_text_syntaxes(StackFrameSyntax stack_frames, NativeFunctionSourceSyntax native_functions)
 {
     js_vm_set_source_text_syntaxes(to_underlying(stack_frames), to_underlying(native_functions));
-}
-
-void VM::set_agent(OwnPtr<Agent> agent)
-{
-    m_agent = move(agent);
-    if (!m_agent) {
-        js_vm_set_agent(vm_abi(*this), nullptr);
-        return;
-    }
-
-    JSAgent abi_agent {
-        .can_block = m_agent->can_block() == Agent::CanBlock::Yes,
-        .spin_event_loop_until = HostHookThunks::spin_event_loop_until,
-        .data = m_agent.ptr(),
-    };
-    js_vm_set_agent(vm_abi(*this), &abi_agent);
 }
 
 void VM::save_execution_context_stack()

@@ -48,7 +48,11 @@ static bool query_container_is_eligible_for_axis(DOM::Element const& container, 
     auto style = container.computed_style();
     if (!style)
         return false;
-    if (box_kind_for_layout(container) == ElementBoxKind::NoBox)
+    auto box_kind = box_kind_for_layout(container);
+    if (box_kind == ElementBoxKind::NoBox)
+        return false;
+    // NB: Containment does not apply to the boxes SVG lays out inside an svg element, foreignObject included.
+    if (first_is_one_of(box_kind, ElementBoxKind::SvgGraphics, ElementBoxKind::SvgText, ElementBoxKind::SvgTextPath, ElementBoxKind::SvgForeignObject, ElementBoxKind::SvgImage, ElementBoxKind::SvgGeometry))
         return false;
 
     auto display = style->display();
@@ -59,7 +63,7 @@ static bool query_container_is_eligible_for_axis(DOM::Element const& container, 
     if (display.is_inline_outside() && display.is_flow_inside()) {
         Layout::ForcedReadScope read { container.document() };
         auto const* node = container.unsafe_layout_node(read);
-        if (!node || !node->is_atomic_inline())
+        if (!node || !Layout::RustFFI::layout_row_is_atomic_inline(node->document_host(), Layout::Node::slot_id(node)))
             return false;
     }
 
@@ -278,7 +282,7 @@ void Length::serialize(StringBuilder& builder, SerializationMode serialization_m
         return;
     }
     serialize_a_number(builder, m_value);
-    builder.append(unit_name());
+    builder.append(CSS::to_string(m_unit));
 }
 
 void Length::serialize(Utf16StringBuilder& builder, SerializationMode serialization_mode) const
@@ -296,7 +300,7 @@ void Length::serialize(Utf16StringBuilder& builder, SerializationMode serializat
         return;
     }
     serialize_a_number(builder, m_value);
-    builder.append(unit_name());
+    builder.append(CSS::to_string(m_unit));
 }
 
 Length Length::from_style_value(NonnullRefPtr<StyleValue const> const& style_value, Optional<Length> percentage_basis)

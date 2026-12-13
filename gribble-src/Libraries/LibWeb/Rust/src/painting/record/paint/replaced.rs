@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::painting::display_list::recorder::ImageBlend;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::record::trace::Observer;
 
@@ -204,15 +205,14 @@ pub(crate) fn paint_replaced_image_content<O: Observer>(
     dest_rect: FloatRect,
     image_rendering: u8,
 ) {
-    let accumulated_scale = recorder.accumulated_2d_scale_at(recorder.recorder.accumulated_visual_context().spatial);
     paint_image_content(
         recorder,
         crate::painting::record::vector_images::VectorImageSource::ReplacedContent { owner: paintable },
         content,
         dest_rect,
         image_rendering,
-        accumulated_scale,
-        libgfx_rust::CompositingAndBlendingOperator::Normal,
+        ImageBlend::NORMAL,
+        ForceDarkRole::Foreground,
     );
 }
 
@@ -444,7 +444,7 @@ pub(crate) fn paint_video_foreground<O: Observer>(recorder: &mut PaintRecorder<'
                     poster_frame,
                     dst_rect.to_float(),
                     image_rendering,
-                    libgfx_rust::CompositingAndBlendingOperator::Normal,
+                    ImageBlend::NORMAL,
                     ForceDarkRole::Foreground,
                 );
             }

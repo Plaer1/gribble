@@ -5,19 +5,14 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/HTML/NavigatorUAData.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Identity/RuntimeIdentity.h>
-#include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::HTML {
 
@@ -41,112 +36,49 @@ NavigatorUAData::NavigatorUAData(Identity::UserAgentClientHintValues values)
 
 NavigatorUAData::~NavigatorUAData() = default;
 
-static Vector<Bindings::NavigatorUABrandVersion> to_brand_versions(Vector<Identity::ClientHintBrand> const& brands)
+extern "C" bool web_navigator_ua_high_entropy_allowed(EnvironmentSettingsObject* settings);
+extern "C" void web_navigator_ua_visit_values(NavigatorUAData const*, void*, void (*)(void*, u8 field, FlatPtr value, FlatPtr version));
+
+bool web_navigator_ua_high_entropy_allowed(EnvironmentSettingsObject* settings)
 {
-    Vector<Bindings::NavigatorUABrandVersion> result;
-    result.ensure_capacity(brands.size());
-    for (auto const& brand : brands) {
-        result.unchecked_append({
-            .brand = Utf16String::from_utf8(brand.brand),
-            .version = Utf16String::from_utf8(brand.version),
-        });
+    auto& global = settings->global_object_impl();
+    if (auto* window = as_if<Window>(global))
+        return window->associated_document().is_allowed_to_use_feature(DOM::PolicyControlledFeature::ChUaHighEntropyValues);
+    if (auto* worker = as_if<WorkerGlobalScope>(global))
+        return worker->ch_ua_high_entropy_values_allowed();
+    return false;
+}
+
+void web_navigator_ua_visit_values(NavigatorUAData const* data, void* context, void (*visit)(void*, u8, FlatPtr, FlatPtr))
+{
+    auto const& values = data->values();
+    auto emit = [&](u8 field, StringView value, StringView version = {}) {
+        auto text = Utf16String::from_utf8(value);
+        auto version_text = Utf16String::from_utf8(version);
+        visit(context, field, text.raw_identity(), version_text.raw_identity());
+    };
+    for (auto const& brand : values.brands)
+        emit(0, brand.brand, brand.version);
+    for (auto const& brand : values.full_version_list) {
+        emit(1, brand.brand, brand.version);
+        if (!brand.brand.starts_with_bytes("Not"sv))
+            emit(2, brand.version);
     }
-    return result;
-}
-
-// https://wicg.github.io/ua-client-hints/#dom-navigatoruadata-brands
-Vector<Bindings::NavigatorUABrandVersion> NavigatorUAData::brands() const
-{
-    // The brands getter steps are to return this's low-entropy brands.
-    return to_brand_versions(m_values.brands);
-}
-
-// https://wicg.github.io/ua-client-hints/#dom-navigatoruadata-platform
-Utf16String NavigatorUAData::platform() const
-{
-    return Utf16String::from_utf8(m_values.platform);
-}
-
-// https://wicg.github.io/ua-client-hints/#dom-navigatoruadata-gethighentropyvalues
-GC::Ref<WebIDL::Promise> NavigatorUAData::get_high_entropy_values(JS::Realm& realm, Vector<Utf16String> const& hints) const
-{
-    // 1. Let p be a new promise created in the current realm.
-    auto promise = WebIDL::create_promise(realm);
-
-    // 3. Let uaData be a new UADataValues.
-    // 4. Set uaData["brands"] to this's brands.
-    // 5. Set uaData["mobile"] to this's mobile.
-    // 6. Set uaData["platform"] to this's platform.
-    Bindings::UADataValues ua_data;
-    ua_data.brands = to_brand_versions(m_values.brands);
-    ua_data.mobile = m_values.mobile;
-    ua_data.platform = Utf16String::from_utf8(m_values.platform);
-
-    // This permission is defined for Documents, but the API is also exposed on workers. Carry the creator document's
-    // effective permission through the serialized owner set; a shared worker requires every registered owner to allow.
-    // Unknown and empty owner state fails closed. This does not prevent a worker from sharing values it already read.
-    bool may_expose_high_entropy_values = false;
-    if (auto* window = Bindings::window_from_global_object(realm.global_object())) {
-        auto& document = window->associated_document();
-        may_expose_high_entropy_values = document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::ChUaHighEntropyValues);
-    } else if (auto* worker = Bindings::worker_global_scope_from_global_object(realm.global_object())) {
-        may_expose_high_entropy_values = worker->ch_ua_high_entropy_values_allowed();
+    if (values.form_factors.has_value()) {
+        for (auto const& factor : *values.form_factors)
+            emit(3, factor);
+    } else {
+        emit(3, values.mobile ? "Mobile"sv : "Desktop"sv);
     }
-
-    // 7. For each hint of hints, if the user agent decides to expose the hint, set uaData[hint] to its value.
-    if (may_expose_high_entropy_values) {
-        for (auto const& hint : hints) {
-            if (hint == "architecture"sv)
-                ua_data.architecture = Utf16String::from_utf8(m_values.architecture);
-            else if (hint == "bitness"sv)
-                ua_data.bitness = Utf16String::from_utf8(m_values.bitness);
-            else if (hint == "formFactors"sv) {
-                if (m_values.form_factors.has_value()) {
-                    Vector<Utf16String> form_factors;
-                    form_factors.ensure_capacity(m_values.form_factors->size());
-                    for (auto const& factor : *m_values.form_factors)
-                        form_factors.append(Utf16String::from_utf8(factor));
-                    ua_data.form_factors = move(form_factors);
-                } else {
-                    ua_data.form_factors = Vector<Utf16String> { m_values.mobile ? "Mobile"_utf16 : "Desktop"_utf16 };
-                }
-            } else if (hint == "fullVersionList"sv)
-                ua_data.full_version_list = to_brand_versions(m_values.full_version_list);
-            else if (hint == "model"sv)
-                ua_data.model = Utf16String::from_utf8(m_values.model);
-            else if (hint == "platformVersion"sv)
-                ua_data.platform_version = Utf16String::from_utf8(m_values.platform_version);
-            else if (hint == "wow64"sv)
-                ua_data.wow64 = m_values.wow64;
-            else if (hint == "uaFullVersion"sv) {
-                // The full version of the significant brand: the last one that is not GREASE.
-                for (auto const& brand : m_values.full_version_list) {
-                    if (!brand.brand.starts_with_bytes("Not"sv))
-                        ua_data.ua_full_version = Utf16String::from_utf8(brand.version);
-                }
-            }
-        }
-    }
-
-    // 8. Queue a task on the permission task source to resolve p with uaData. Even when policy
-    //    denies high-entropy values, the low-entropy-only result follows the same asynchronous path.
-    HTML::queue_global_task(HTML::Task::Source::Permissions, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(realm, promise, move(ua_data)), [](auto& realm, auto& promise, auto& ua_data) {
-        HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-        WebIDL::resolve_promise(promise, Bindings::ua_data_values_to_value(realm, ua_data));
-    }));
-
-    // 9. Return p.
-    return promise;
-}
-
-// https://wicg.github.io/ua-client-hints/#dom-navigatoruadata-tojson
-Bindings::UALowEntropyJSON NavigatorUAData::to_json() const
-{
-    Bindings::UALowEntropyJSON json;
-    json.brands = to_brand_versions(m_values.brands);
-    json.mobile = m_values.mobile;
-    json.platform = Utf16String::from_utf8(m_values.platform);
-    return json;
+    emit(4, values.platform);
+    emit(5, values.platform_version);
+    emit(6, values.architecture);
+    emit(7, values.bitness);
+    emit(8, values.model);
+    if (values.mobile)
+        emit(9, {});
+    if (values.wow64)
+        emit(10, {});
 }
 
 }

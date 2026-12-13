@@ -111,3 +111,7 @@ production libpsl.
 ## Matcher backports from adblock 0.13.6
 
 Infix hostname anchors check the label boundary at the end of the actual match. Percent signs delimit tokens in filters and requests. Fork DAT version 19 rejects indexes created with the previous tokenizer. The fork retains its entity-aware destination matching and verified deserialization.
+
+## Hash index growth from adblock 0.13.7
+
+The hash index builder tracks a newly inserted key across a capacity increase. Its caller can update that key's value through the returned slot after rehashing. The implementation and its regression test match upstream v0.13.7. Fork DAT version 20 rebuilds stored indexes that could contain values written to the wrong slot.

@@ -9,6 +9,8 @@
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Theme.h>
 
+#include <LibWebView/BrowsingSession.h>
+#include <QSignalBlocker>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 
@@ -25,6 +27,7 @@ static QPushButton* make_link(QWidget& parent, QString const& title)
 
 ForceDarkPopover::ForceDarkPopover(QWidget* parent, WebView::Settings& settings)
     : Popover(parent)
+    , WebView::SettingsObserver(settings)
     , m_settings(settings)
 {
     setAccessibleName("Force dark mode");
@@ -83,13 +86,15 @@ ForceDarkPopover::ForceDarkPopover(QWidget* parent, WebView::Settings& settings)
     m_override->addItem(QStringLiteral("Never request dark"), 0);
     m_override->setToolTip(QStringLiteral("Saved site override. This is the configured request, not whether a filter is applied to an already-dark page."));
     QObject::connect(m_override, &QComboBox::currentIndexChanged, this, [this](int) {
-        if (!m_site_supported || m_private_window || m_host.is_empty())
+        if (!m_site_supported || m_host.is_empty())
             return;
         auto decision = m_override->currentData().toInt();
-        if (decision < 0)
-            m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
+        if (decision >= 0)
+            m_settings.set_force_dark_for_host(m_host, decision == 1, m_private_window ? WebView::IsPrivate::Yes : WebView::IsPrivate::No);
+        else if (m_private_window)
+            m_settings.reset_private_force_dark_for_host(m_host);
         else
-            m_settings.set_force_dark_for_host(m_host, decision == 1);
+            m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
     });
     row_layout->addWidget(m_override);
     outer->addWidget(row);
@@ -135,13 +140,21 @@ void ForceDarkPopover::set_site(String const& host, bool site_supported, bool pr
     m_site_supported = site_supported;
     m_private_window = private_window;
     m_host_label->setText(m_host.is_empty() ? QStringLiteral("This page") : qstring_from_ak_string(m_host));
-    auto explicit_override = m_settings.content_settings().force_dark_per_host.get(m_host);
-    m_override->setCurrentIndex(!explicit_override.has_value() ? 0 : (*explicit_override ? 1 : 2));
-    m_override->setEnabled(site_supported && !private_window && !m_host.is_empty());
+    content_settings_changed();
+    m_override->setEnabled(site_supported && !m_host.is_empty());
     auto picker_enabled = site_supported && !private_window && !m_host.is_empty();
     m_background_link->setEnabled(picker_enabled);
     m_invert_link->setEnabled(picker_enabled);
     set_skin(skin_active, skin_light);
+}
+
+void ForceDarkPopover::content_settings_changed()
+{
+    auto explicit_override = m_settings.content_settings().force_dark_per_host.get(m_host);
+    if (m_private_window && m_settings.has_private_force_dark_for_host(m_host))
+        explicit_override = m_settings.force_dark_for_host(m_host, WebView::IsPrivate::Yes);
+    QSignalBlocker blocker(m_override);
+    m_override->setCurrentIndex(!explicit_override.has_value() ? 0 : (*explicit_override ? 1 : 2));
 }
 
 void ForceDarkPopover::set_skin(bool active, bool light)
@@ -150,7 +163,7 @@ void ForceDarkPopover::set_skin(bool active, bool light)
     m_skin_light = active && light;
     m_title->setText(m_skin_light ? tr("Force light mode") : tr("Force dark mode"));
     setAccessibleName(m_title->text());
-    m_icon->setPixmap(create_chrome_icon(m_skin_light ? ChromeIcon::Sun : ChromeIcon::Moon, Theme::panel().body).pixmap(QSize(16, 16), devicePixelRatioF()));
+    m_icon->setPixmap(create_chrome_icon(m_skin_light ? ChromeIcon::Sun : ChromeIcon::Moon, Theme::panel(*this).body).pixmap(QSize(16, 16), devicePixelRatioF()));
     update_status();
 }
 
@@ -160,7 +173,7 @@ void ForceDarkPopover::update_status()
     if (!m_site_supported)
         status = QStringLiteral("Force dark is available on HTTP and HTTPS pages.");
     else if (m_private_window)
-        status = QStringLiteral("This private window uses the global rule only.");
+        status = QStringLiteral("Changes in this private window are temporary.");
     else if (m_skin_active)
         status = m_skin_light ? tr("Gribble is forcing light mode on this site.") : tr("Gribble is forcing dark mode on this site.");
     else

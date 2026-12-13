@@ -12,15 +12,13 @@
 #include <LibGC/CellAllocator.h>
 #include <LibGfx/Palette.h>
 #include <LibGfx/SystemTheme.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Customization/DocumentScriptRuntime.h>
 #include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -28,7 +26,9 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
@@ -148,8 +148,7 @@ static bool has_comment(Web::DOM::Document& document, StringView comment)
 
 static GC::Ref<Web::WebIDL::CallbackType> make_reentrant_listener(Web::DOM::Document& document)
 {
-    auto& realm = document.window()->principal_realm();
-    auto function = JS::NativeFunction::create(realm, [](JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+    return Web::WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), [](Web::DOM::Event*) {
         if (s_reentrant_test_client && s_reentrant_test_client->m_runtime) {
             if (s_reentrant_test_client->m_detach_on_revoke) {
                 // The outer revoke has dropped its entry's world edge before detaching. Drop the
@@ -159,13 +158,12 @@ static GC::Ref<Web::WebIDL::CallbackType> make_reentrant_listener(Web::DOM::Docu
                 s_reentrant_test_client->m_runtime = nullptr;
                 ++s_reentrant_test_client->m_reentrant_detach_count;
                 runtime->detach();
-                return JS::js_undefined();
+                return;
             }
             auto result = s_reentrant_test_client->m_runtime->run_stage(Web::Customization::DocumentScriptRunStage::End);
             s_reentrant_test_client->m_nested_end_rejected = result.is_error();
         }
-        return JS::js_undefined(); }, 0, "attempt-reentrant-end-stage"_utf16_fly_string, GC::Ptr<JS::Realm> { &realm });
-    return GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*function, document.relevant_settings_object());
+    }));
 }
 
 }
@@ -174,14 +172,12 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
 {
     Core::EventLoop event_loop;
     ensure_font_plugin_installed();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    auto& bootstrap = Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto document = create_active_document(client);
     auto& page = *client->m_page;
-    auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
-    EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
-    EXPECT(vm.execution_context_stack().is_empty());
+    Web::HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
+    EXPECT(Web::HTML::javascript_execution_context_stack_is_empty());
     document->remove_all_children();
     document->set_url(URL::Parser::basic_parse("https://runtime.example/page"sv).release_value());
 
@@ -220,7 +216,7 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     VERIFY(client->m_runtime);
     // Keep a second page with the same installation/incarnation alive. Revocation for the first
     // page must not cross the Page boundary.
-    auto second_client = vm.heap().allocate<TestPageClient>();
+    auto second_client = GC::Heap::the().allocate<TestPageClient>();
     auto second_page_descriptor = descriptor("inactive-no-grant"sv, "document.appendChild(document.createComment('SECOND-PAGE'));"sv, Web::Customization::DocumentScriptRunStage::Idle, 0);
     second_page_descriptor.gm = R"({"data":{"installationIncarnation":"inactive-incarnation"}})"_string;
     second_client->m_descriptors.append(move(second_page_descriptor));
@@ -308,11 +304,9 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     EXPECT(has_comment(*second_document, "SECOND-PAGE"sv));
 
     auto principal_check = Web::HTML::ClassicScript::create(ByteString { "runtime-principal-check.js"sv },
-        "window.authorSawRuntimeGlobal === false && window.authorSawStartOrder === 'ABC';"_utf16,
+        "String(window.authorSawRuntimeGlobal === false && window.authorSawStartOrder === 'ABC');"_utf16,
         document->relevant_settings_object(), document->base_url());
-    auto principal_result = principal_check->run_and_rethrow_errors();
-    EXPECT(principal_result.type() != JS::Completion::Type::Throw);
-    EXPECT(principal_result.value().as_bool());
+    EXPECT(principal_check->run_for_string_result() == "true"_utf16);
 
     client->m_detach_on_revoke = true;
     client->m_runtime->revoke_installation("reentrant-revoke"sv, "reentrant-incarnation"sv);
@@ -325,12 +319,10 @@ TEST_CASE(document_script_activity_records_success_and_url_nonmatch)
 {
     Core::EventLoop event_loop;
     ensure_font_plugin_installed();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    auto& bootstrap = Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto document = create_active_document(client);
-    auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
-    EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
+    Web::HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
     document->remove_all_children();
     document->set_url(URL::Parser::basic_parse("https://runtime.example/activity"sv).release_value());
 
@@ -359,13 +351,11 @@ TEST_CASE(document_scheduler_rejects_invalid_configuration_without_partial_accep
 {
     Core::EventLoop event_loop;
     ensure_font_plugin_installed();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    auto& bootstrap = Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto document = create_active_document(client);
-    auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
-    EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
-    EXPECT(vm.execution_context_stack().is_empty());
+    Web::HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
+    EXPECT(Web::HTML::javascript_execution_context_stack_is_empty());
 
     Vector<Web::Customization::DocumentScriptDescriptor> duplicate_ids;
     duplicate_ids.append(descriptor("duplicate"sv, "globalThis.shouldNotRun = true;"sv, Web::Customization::DocumentScriptRunStage::Start, 0));
@@ -397,15 +387,13 @@ TEST_CASE(document_scheduler_uses_native_child_frame_context_for_noframes)
 {
     Core::EventLoop event_loop;
     ensure_font_plugin_installed();
-    auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
-    auto client = vm.heap().allocate<TestPageClient>();
+    auto& bootstrap = Web::Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto document = create_active_document(client);
-    auto& bootstrap_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
-    EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
-    EXPECT(vm.execution_context_stack().is_empty());
+    Web::HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
+    EXPECT(Web::HTML::javascript_execution_context_stack_is_empty());
 
-    auto iframe_element = document->create_element("iframe"_utf16_fly_string, {}).release_value();
+    auto iframe_element = MUST(Web::DOM::create_element(*document, "iframe"_utf16_fly_string, Web::Namespace::HTML));
     auto& iframe = as<Web::HTML::HTMLIFrameElement>(*iframe_element);
     MUST(document->body()->append_child(iframe));
     auto child_navigable = iframe.content_navigable();

@@ -242,7 +242,7 @@ mod tests {
             })
         };
         let original = request(themed(theme));
-        let key = |request: VectorImageRenderRequest| VectorImageKey::of_request(&request.to_ffi());
+        let key = |request: VectorImageRenderRequest| VectorImageKey::of_request(&request.to_ffi(None));
         let mut cache = VectorImageCache::default();
         let records = VectorImageRecords::empty();
         cache.keep(key(original), records.clone());

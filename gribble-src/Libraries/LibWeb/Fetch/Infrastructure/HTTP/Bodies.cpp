@@ -7,16 +7,14 @@
 
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/PromiseCapability.h>
-#include <LibWeb/Fetch/BodyInit.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/IncrementalReadLoopReadRequest.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
+#include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Streams/ReadableStream.h>
-#include <LibWeb/WebIDL/ExceptionOrUtils.h>
 
 namespace Web::Fetch::Infrastructure {
 
@@ -25,6 +23,10 @@ extern "C" {
 // Called by Bindings/Rust/src/fetch/infrastructure/http/bodies.rs.
 bool web_fetch_body_length(Body*, u64* out_length);
 Streams::ReadableStream* web_fetch_body_stream(Body*);
+Body* web_fetch_body_create(Streams::ReadableStream*, FileAPI::Blob* blob_source, ReadonlyBytes const* byte_sequence_source, bool has_length, u64 length);
+
+// Defined in Bindings/Rust/src/fetch/body_init.rs.
+Body* web_fetch_byte_sequence_as_body(Streams::ReadableStream*, ReadonlyBytes);
 }
 
 GC_DEFINE_ALLOCATOR(Body);
@@ -34,9 +36,13 @@ GC::Ref<Body> Body::create(GC::Ref<Streams::ReadableStream> stream, FetchBody fe
     return GC::Heap::the().allocate<Body>(stream, move(fetch_body), NeverSniffed {});
 }
 
-GC::Ref<Body> Body::create_over_bytes(JS::Realm& realm, Core::ImmutableBytes bytes)
+GC::Ref<Body> Body::create_over_bytes(GC::Ref<Streams::ReadableStream> stream, Core::ImmutableBytes bytes)
 {
-    auto [extracted_body, _] = safely_extract_body(realm, bytes);
+    {
+        HTML::TemporaryExecutionContext execution_context { stream->settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        stream->set_up_with_byte_reading_support();
+    }
+    auto extracted_body = byte_sequence_as_body(stream, bytes.bytes());
     auto resource_header = bytes.slice(0, min(bytes.size(), MAX_SNIFF_BYTES));
     return GC::Heap::the().allocate<Body>(extracted_body->stream(), FetchBody {}, ReadResourceHeader { move(resource_header) });
 }
@@ -119,9 +125,9 @@ GC::Ref<Body> Body::clone(HTML::EnvironmentSettingsObject& settings_object)
 }
 
 // https://fetch.spec.whatwg.org/#body-fully-read
-void Body::fully_read(JS::Realm& realm, Web::Fetch::Infrastructure::Body::ProcessBodyCallback process_body, Web::Fetch::Infrastructure::Body::ProcessBodyErrorCallback process_body_error, TaskDestination task_destination) const
+void Body::fully_read(HTML::EnvironmentSettingsObject& settings_object, Web::Fetch::Infrastructure::Body::ProcessBodyCallback process_body, Web::Fetch::Infrastructure::Body::ProcessBodyErrorCallback process_body_error, TaskDestination task_destination) const
 {
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // 1. If taskDestination is null, then set taskDestination to the result of starting a new parallel queue.
     if (task_destination.has<Empty>())
@@ -148,6 +154,7 @@ void Body::fully_read(JS::Realm& realm, Web::Fetch::Infrastructure::Body::Proces
     auto reader = m_stream->get_a_reader();
 
     if (reader.is_exception()) {
+        WebIDL::discard_exception(reader.exception());
         error_steps->function()(Streams::StreamError::Other);
         return;
     }
@@ -157,9 +164,9 @@ void Body::fully_read(JS::Realm& realm, Web::Fetch::Infrastructure::Body::Proces
 }
 
 // https://fetch.spec.whatwg.org/#body-incrementally-read
-GC::Ref<Streams::ReadableStreamDefaultReader> Body::incrementally_read(JS::Realm& realm, ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination task_destination)
+GC::Ref<Streams::ReadableStreamDefaultReader> Body::incrementally_read(HTML::EnvironmentSettingsObject& settings_object, ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination task_destination)
 {
-    HTML::TemporaryExecutionContext const execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext const execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // 1. If taskDestination is null, then set taskDestination to the result of starting a new parallel queue.
     if (task_destination.has<Empty>())
@@ -178,7 +185,7 @@ GC::Ref<Streams::ReadableStreamDefaultReader> Body::incrementally_read(JS::Realm
 GC::Ref<Streams::ReadableStreamDefaultReader> Body::incrementally_read(ProcessBodyChunkCallback process_body_chunk, ProcessEndOfBodyCallback process_end_of_body, ProcessBodyErrorCallback process_body_error, TaskDestination task_destination)
 {
     VERIFY(task_destination.has<GC::Ref<HTML::EnvironmentSettingsObject>>());
-    return incrementally_read(task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>()->realm(), move(process_body_chunk), move(process_end_of_body), move(process_body_error), move(task_destination));
+    return incrementally_read(*task_destination.get<GC::Ref<HTML::EnvironmentSettingsObject>>(), move(process_body_chunk), move(process_end_of_body), move(process_body_error), move(task_destination));
 }
 
 // https://fetch.spec.whatwg.org/#incrementally-read-loop
@@ -192,11 +199,10 @@ void Body::incrementally_read_loop(Streams::ReadableStreamDefaultReader& reader,
 }
 
 // https://fetch.spec.whatwg.org/#byte-sequence-as-a-body
-GC::Ref<Body> byte_sequence_as_body(JS::Realm& realm, ReadonlyBytes bytes)
+GC::Ref<Body> byte_sequence_as_body(GC::Ref<Streams::ReadableStream> stream, ReadonlyBytes bytes)
 {
     // To get a byte sequence bytes as a body, return the body of the result of safely extracting bytes.
-    auto [body, _] = safely_extract_body(realm, bytes);
-    return body;
+    return *web_fetch_byte_sequence_as_body(stream.ptr(), bytes);
 }
 
 void cancel_incremental_read(Streams::ReadableStreamDefaultReader& reader)
@@ -218,6 +224,16 @@ bool web_fetch_body_length(Body* body, u64* out_length)
 Streams::ReadableStream* web_fetch_body_stream(Body* body)
 {
     return body->stream().ptr();
+}
+
+Body* web_fetch_body_create(Streams::ReadableStream* stream, FileAPI::Blob* blob_source, ReadonlyBytes const* byte_sequence_source, bool has_length, u64 length)
+{
+    Optional<Core::ImmutableBytes> source;
+    if (blob_source)
+        source = MUST(blob_source->immutable_bytes());
+    else if (byte_sequence_source)
+        source = MUST(Core::ImmutableBytes::copy(*byte_sequence_source));
+    return Body::create(*stream, { move(source), has_length ? Optional<u64> { length } : Optional<u64> {} }).ptr();
 }
 
 }

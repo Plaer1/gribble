@@ -5,8 +5,8 @@
  */
 
 //! The entry points of the recorder that are written by hand: the GL functions that GLFunctions.json marks as
-//! custom, because their arguments do not serialize the way their signature suggests, and the commands that are no
-//! GL functions.
+//! custom, because their arguments do not serialize the way their signature suggests, and the built-in commands that
+//! carry a frame.
 
 use std::rc::Rc;
 
@@ -53,250 +53,6 @@ impl<T: Transport> Proxy<T> {
         count
     }
 
-    pub(crate) fn set_size(&self, width: i32, height: i32) {
-        self.record(&commands::SetDrawingBufferSize { width, height });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn read_pixels_into_pixel_pack_buffer(
-        &self,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        format: u32,
-        r#type: u32,
-        offset: i64,
-    ) {
-        self.record(&commands::ReadPixelsIntoPixelPackBuffer {
-            x,
-            y,
-            width,
-            height,
-            format,
-            r#type,
-            offset,
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn tex_image2d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        internalformat: i32,
-        width: i32,
-        height: i32,
-        border: i32,
-        format: u32,
-        r#type: u32,
-        offset: i64,
-    ) {
-        self.record(&commands::TexImage2DFromPixelUnpackBuffer {
-            target,
-            level,
-            internalformat,
-            width,
-            height,
-            border,
-            format,
-            r#type,
-            offset,
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn tex_sub_image2d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        xoffset: i32,
-        yoffset: i32,
-        width: i32,
-        height: i32,
-        format: u32,
-        r#type: u32,
-        offset: i64,
-    ) {
-        self.record(&commands::TexSubImage2DFromPixelUnpackBuffer {
-            target,
-            level,
-            xoffset,
-            yoffset,
-            width,
-            height,
-            format,
-            r#type,
-            offset,
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn tex_image3d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        internalformat: i32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        border: i32,
-        format: u32,
-        r#type: u32,
-        offset: i64,
-    ) {
-        self.record(&commands::TexImage3DFromPixelUnpackBuffer {
-            target,
-            level,
-            internalformat,
-            width,
-            height,
-            depth,
-            border,
-            format,
-            r#type,
-            offset,
-            ..commands::TexImage3DFromPixelUnpackBuffer::ZEROED
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn tex_sub_image3d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        xoffset: i32,
-        yoffset: i32,
-        zoffset: i32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        format: u32,
-        r#type: u32,
-        offset: i64,
-    ) {
-        self.record(&commands::TexSubImage3DFromPixelUnpackBuffer {
-            target,
-            level,
-            xoffset,
-            yoffset,
-            zoffset,
-            width,
-            height,
-            depth,
-            format,
-            r#type,
-            offset,
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn compressed_tex_image2d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        internalformat: u32,
-        width: i32,
-        height: i32,
-        border: i32,
-        image_size: i32,
-        offset: i64,
-    ) {
-        self.record(&commands::CompressedTexImage2DFromPixelUnpackBuffer {
-            target,
-            level,
-            internalformat,
-            width,
-            height,
-            border,
-            image_size,
-            offset,
-            ..commands::CompressedTexImage2DFromPixelUnpackBuffer::ZEROED
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn compressed_tex_sub_image2d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        xoffset: i32,
-        yoffset: i32,
-        width: i32,
-        height: i32,
-        format: u32,
-        image_size: i32,
-        offset: i64,
-    ) {
-        self.record(&commands::CompressedTexSubImage2DFromPixelUnpackBuffer {
-            target,
-            level,
-            xoffset,
-            yoffset,
-            width,
-            height,
-            format,
-            image_size,
-            offset,
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn compressed_tex_image3d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        internalformat: u32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        border: i32,
-        image_size: i32,
-        offset: i64,
-    ) {
-        self.record(&commands::CompressedTexImage3DFromPixelUnpackBuffer {
-            target,
-            level,
-            internalformat,
-            width,
-            height,
-            depth,
-            border,
-            image_size,
-            offset,
-        });
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "the arguments of the GL function")]
-    pub(crate) fn compressed_tex_sub_image3d_from_pixel_unpack_buffer(
-        &self,
-        target: u32,
-        level: i32,
-        xoffset: i32,
-        yoffset: i32,
-        zoffset: i32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        format: u32,
-        image_size: i32,
-        offset: i64,
-    ) {
-        self.record(&commands::CompressedTexSubImage3DFromPixelUnpackBuffer {
-            target,
-            level,
-            xoffset,
-            yoffset,
-            zoffset,
-            width,
-            height,
-            depth,
-            format,
-            image_size,
-            offset,
-        });
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "the arguments of the GL function, and the frame"
@@ -314,6 +70,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexImage2DFromBitmap {
             target,
@@ -329,6 +86,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexImage2DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     #[expect(
@@ -349,6 +109,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexSubImage2DFromBitmap {
             target,
@@ -365,6 +126,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexSubImage2DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     #[expect(
@@ -385,6 +149,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexImage3DFromBitmap {
             target,
@@ -401,6 +166,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexImage3DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     #[expect(
@@ -423,6 +191,7 @@ impl<T: Transport> Proxy<T> {
         if self.is_lost() {
             return;
         }
+        let sends_at_once = T::frame_shows_live_content(&frame);
         let bitmap_index = self.append_pending_frame(frame);
         self.record(&commands::TexSubImage3DFromBitmap {
             target,
@@ -441,6 +210,9 @@ impl<T: Transport> Proxy<T> {
             premultiply_alpha: upload.premultiply_alpha,
             ..commands::TexSubImage3DFromBitmap::ZEROED
         });
+        if sends_at_once {
+            self.flush_commands_or_defer();
+        }
     }
 
     /// The source is all of `source`, whatever it contains.

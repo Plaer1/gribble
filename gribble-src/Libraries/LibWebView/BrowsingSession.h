@@ -132,6 +132,8 @@ public:
     // NB: Null if the store could not be created, which leaves the session without an origin private file system.
     OwnPtr<FileSystemStore> file_system_store;
     OwnPtr<HSTSStore> hsts_store;
+    OwnPtr<ServiceWorkerStore> service_worker_store;
+    OwnPtr<ServiceWorkerCacheStore> service_worker_cache_store;
     OwnPtr<FaviconStore> favicon_store;
     OwnPtr<HistoryStore> history_store;
     OwnPtr<DashboardStore> dashboard_store;
@@ -165,6 +167,7 @@ public:
 
     // Every RequestServer of the session accepts these, including those launched after the user trusted them.
     Vector<CertificateException> trusted_certificates;
+    NonnullOwnPtr<ServiceWorkerRegistry> service_worker_registry;
 
 private:
     explicit BrowsingSession(IsPrivate, u64 session_id);

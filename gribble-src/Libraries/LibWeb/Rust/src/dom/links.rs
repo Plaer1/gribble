@@ -8,13 +8,16 @@
 //! which every node of a subtree names, and the generation of a child list that the child indices of its elements are
 //! counted in. Rust is their only writer. Each write also moves the versions of the node document's trees that the live
 //! collections follow, and the state that follows the children of a node: the count of animations associated with the
-//! elements of its shadow-including inclusive subtree, and an element's subtree name filter.
+//! elements of its shadow-including inclusive subtree, and an element's subtree name filter. The fragment parser's
+//! appends to the trees it builds before it inserts them leave out what can do nothing for those, see
+//! append_new_child_for_parser().
 //! https://dom.spec.whatwg.org/#concept-tree
 
 use super::attributes::add_to_subtree_name_filter;
 use super::child_index;
 use super::node::NodeCell;
 use super::node_core::NodePointer;
+use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 use super::tree_version;
 use crate::stage::MainThread;
@@ -118,11 +121,21 @@ pub(crate) fn change_associated_animation_count(node: NodeRef, delta: i32) {
     while let Some(node) = current {
         let count = node.associated_animation_count_in_subtree();
         count.set(count.get().wrapping_add_signed(delta));
-        current = match node.is_shadow_root() {
-            true => node.host(),
-            false => node.parent(),
-        };
+        current = node.parent_or_shadow_host();
     }
+}
+
+/// Writes the links of `node`, which has no parent, as the last child of `parent`, but for its parent link.
+/// https://dom.spec.whatwg.org/#concept-node-append
+#[inline(always)]
+fn link_last_child(parent: NodeRef, node: NodeRef) {
+    let last_child = parent.core().last_child();
+    match parent.last_child() {
+        Some(last_child) => last_child.core().set_next_sibling(Some(node.pointer())),
+        None => parent.core().set_first_child(Some(node.pointer())),
+    }
+    node.core().set_previous_sibling(last_child);
+    parent.core().set_last_child(Some(node.pointer()));
 }
 
 #[inline]
@@ -130,16 +143,7 @@ fn link_child(parent: NodeRef, node: NodeRef, child: Option<NodeRef>, roots: Sub
     assert!(node.parent().is_none(), "an inserted node has no parent");
     let node_core = node.core();
     match child {
-        // https://dom.spec.whatwg.org/#concept-node-append
-        None => {
-            let last_child = parent.core().last_child();
-            match parent.last_child() {
-                Some(last_child) => last_child.core().set_next_sibling(Some(node.pointer())),
-                None => parent.core().set_first_child(Some(node.pointer())),
-            }
-            node_core.set_previous_sibling(last_child);
-            parent.core().set_last_child(Some(node.pointer()));
-        }
+        None => link_last_child(parent, node),
         Some(child) => {
             assert!(
                 child.parent() == Some(parent),
@@ -190,23 +194,10 @@ fn unlink_child(parent: NodeRef, node: NodeRef, roots: SubtreeRoots) {
 /// Makes `root` the root of every node of `node`'s inclusive subtree, in tree order.
 /// https://dom.spec.whatwg.org/#concept-tree-root
 fn set_root_for_subtree(node: NodeRef, root: NodePointer) {
-    let mut current = node;
-    loop {
-        current.core().set_root(root);
-        if let Some(first_child) = current.first_child() {
-            current = first_child;
-            continue;
-        }
-        loop {
-            if current == node {
-                return;
-            }
-            if let Some(next_sibling) = current.next_sibling() {
-                current = next_sibling;
-                break;
-            }
-            current = current.parent().expect("a node below the subtree's root has a parent");
-        }
+    let mut current = Some(node);
+    while let Some(inclusive_descendant) = current {
+        inclusive_descendant.core().set_root(root);
+        current = inclusive_descendant.next_in_subtree(node);
     }
 }
 
@@ -220,26 +211,44 @@ fn set_root_for_subtree(node: NodeRef, root: NodePointer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_settle_subtree_roots(node: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     set_root_for_subtree(node, node.core().root());
 }
 
-/// Inserts `node` into `parent`'s children before `child`, or appends it if `child` is null, for DOM::Node.
+/// Appends `node`, a node that the fragment parser just made, which has no parent and no children, to the children of
+/// `parent`, an element that the parser made and has not inserted yet.
 ///
-/// # Safety
-///
-/// The nodes must be live, `node` must have no parent, `child` must be a child of `parent`, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_insert_child(parent: &NodeCell, node: &NodeCell, child: Option<&NodeCell>) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
-    let (parent, node, child) = (reference(parent), reference(node), child.map(reference));
-    insert_child(&mut main_thread, parent, node, child);
+/// NB: The parser builds the tree below each node it inserts before it inserts it, and nothing can reach the nodes of
+///     that tree meanwhile: no script runs, and no collection, observer, range or cache has seen them. So this writes
+///     the links and the root of `node`, and adds the subtree name filter of an element to those of `parent` and its
+///     ancestors, but leaves out the rest of insert_child(), which can do nothing for them:
+///     - Moving the node tree version and the element tree version of the node document, which the live collections
+///       follow. No collection can hold a node of the new tree, and the versions move as the parser inserts it.
+///     - Beginning a new generation of `parent`'s child list, which only an element that joins before another child
+///       does.
+///     - Adding the animations associated with the subtree of `node` to the counts of `parent` and its ancestors, as a
+///       new node without children has none.
+/// The parent must be an element that the fragment parser made and has not inserted yet, and the node one that it made,
+/// without a parent, children or associated animations.
+#[inline(always)]
+pub(crate) fn append_new_child_for_parser(parent: NodeRef, node: NodeRef) {
+    debug_assert!(parent.is_element() && !parent.is_connected());
+    debug_assert!(node.parent().is_none() && node.first_child().is_none());
+    debug_assert!(node.associated_animation_count_in_subtree().get() == 0);
+    link_last_child(parent, node);
+    let node_core = node.core();
+    node_core.set_parent(Some(parent.pointer()));
+    node_core.set_root(parent.core().root());
+    if let Some(element_core) = node.element_core() {
+        add_to_subtree_name_filter(parent, element_core.subtree_name_filter());
+    }
+}
+
+/// Makes a Text node whose data is `data`, with the node document of `parent`, and appends it to the children of
+/// `parent`, for the fragment parser, see append_new_child_for_parser().
+pub(crate) fn append_new_text_for_parser(main_thread: &mut MainThread<'_>, parent: NodeRef, data: ak::Utf16String) {
+    let text = create_text(main_thread, parent.document(), data);
+    append_new_child_for_parser(parent, text);
 }
 
 /// Adds `delta` to the count of animations associated with the shadow-including inclusive subtree of `node` and of each
@@ -251,9 +260,7 @@ pub unsafe extern "C" fn rust_dom_insert_child(parent: &NodeCell, node: &NodeCel
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_change_associated_animation_count(node: &NodeCell, delta: i32) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     change_associated_animation_count(node, delta);
 }
 
@@ -276,7 +283,7 @@ mod tests {
     }
 
     fn children(parent: NodeRef) -> Vec<NodeRef> {
-        core::iter::successors(parent.first_child(), |child| child.next_sibling()).collect()
+        parent.children().collect()
     }
 
     fn children_backwards(parent: NodeRef) -> Vec<NodeRef> {

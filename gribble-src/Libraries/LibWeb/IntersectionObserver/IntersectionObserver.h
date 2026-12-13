@@ -37,11 +37,10 @@ public:
 
 GC::Ref<WebIDL::CallbackType> create_lazy_load_intersection_observer_callback(DOM::Document&);
 
-// Margin in intersection_observer.rs: a pixel length or a percentage of [[rootMargin]] or [[scrollMargin]].
+// IntersectionObserverMargin in Rust/src/css/parser/value_parser.rs: a pixel length or a percentage of [[rootMargin]]
+// or [[scrollMargin]].
 struct Margin {
     double value { 0 };
-    // The CSS::LengthUnit of a length.
-    u8 unit { 0 };
     bool is_percentage { false };
 };
 
@@ -70,7 +69,7 @@ GC::Ptr<DOM::Node> intersection_root_node(ObserverView const&);
 
 // https://www.w3.org/TR/intersection-observer/#intersectionobserver-root-intersection-rectangle
 // An element root's box is mapped with the compositor's animations sampled at the time, where one is given.
-CSSPixelRect root_intersection_rectangle(ObserverView const&, DOM::Node& intersection_root, Layout::BegunRead const&, Optional<MonotonicTime> visual_animation_sample_time = {});
+Optional<CSSPixelRect> root_intersection_rectangle(ObserverView const&, DOM::Node& intersection_root, Layout::BegunRead const&, Optional<MonotonicTime> visual_animation_sample_time = {});
 
 // Inflates the clip rect of a scroll container by the [[scrollMargin]] of the ObserverView that the context is.
 CSSPixelRect apply_observer_scroll_margin(void const* context, CSSPixelRect clip_rect);

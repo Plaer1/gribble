@@ -30,11 +30,11 @@ dictionary UALowEntropyJSON {
 // https://wicg.github.io/ua-client-hints/#navigatoruadata
 [Exposed=(Window,Worker), SecureContext, RustBindings]
 interface NavigatorUAData {
-    readonly attribute FrozenArray<NavigatorUABrandVersion> brands;
+    [ImplementedIn=Rust] readonly attribute FrozenArray<NavigatorUABrandVersion> brands;
     readonly attribute boolean mobile;
     readonly attribute DOMString platform;
-    Promise<UADataValues> getHighEntropyValues(sequence<DOMString> hints);
-    UALowEntropyJSON toJSON();
+    [ImplementedIn=Rust] Promise<UADataValues> getHighEntropyValues(sequence<DOMString> hints);
+    [ImplementedIn=Rust] UALowEntropyJSON toJSON();
 };
 
 // https://wicg.github.io/ua-client-hints/#navigatorua

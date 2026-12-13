@@ -20,10 +20,12 @@ extern "C" {
 // Defined in Bindings/Rust/src/dom/adopted_style_sheets.rs.
 GC::ForeignCell* web_dom_create_adopted_style_sheets(HTML::EnvironmentSettingsObject&, Node&);
 void web_dom_for_each_adopted_style_sheet(GC::ForeignCell&, void* context, void (*callback)(void*, CSS::CSSStyleSheet*));
+void web_dom_clear_adopted_style_sheets(GC::ForeignCell&);
 
 // Called by Bindings/Rust/src/dom/adopted_style_sheets.rs.
 bool web_dom_adopted_style_sheet_is_constructed(CSS::CSSStyleSheet*);
 bool web_dom_adopted_style_sheet_was_constructed_for(CSS::CSSStyleSheet*, Node*);
+bool web_dom_adopted_style_sheet_is_owned_by(CSS::CSSStyleSheet*, Node*);
 void web_dom_adopted_style_sheet_attached(Node*, CSS::CSSStyleSheet*, CSS::CSSStyleSheet* before);
 void web_dom_adopted_style_sheet_detached(Node*, CSS::CSSStyleSheet*);
 void web_dom_adopted_style_sheets_changed(Node*);
@@ -52,6 +54,11 @@ void for_each_adopted_style_sheet(GC::ForeignCell& adopted_style_sheets, Functio
     });
 }
 
+void clear_adopted_style_sheets(GC::ForeignCell& adopted_style_sheets)
+{
+    web_dom_clear_adopted_style_sheets(adopted_style_sheets);
+}
+
 bool web_dom_adopted_style_sheet_is_constructed(CSS::CSSStyleSheet* style_sheet)
 {
     return style_sheet->state().constructed();
@@ -62,10 +69,19 @@ bool web_dom_adopted_style_sheet_was_constructed_for(CSS::CSSStyleSheet* style_s
     return style_sheet->state().constructor_document().ptr() == &document_or_shadow_root->document();
 }
 
+bool web_dom_adopted_style_sheet_is_owned_by(CSS::CSSStyleSheet* style_sheet, Node* document_or_shadow_root)
+{
+    return style_sheet->state().owning_documents_or_shadow_roots().contains(document_or_shadow_root);
+}
+
 void web_dom_adopted_style_sheet_attached(Node* document_or_shadow_root, CSS::CSSStyleSheet* style_sheet, CSS::CSSStyleSheet* before)
 {
     auto& state = style_sheet->state();
-    CSS::record_stylesheet_attached(state, *document_or_shadow_root, before ? &before->state() : nullptr);
+    auto* following = before ? &before->state() : nullptr;
+    // The injected author sheets of a document cascade after its adopted sheets.
+    if (auto* document = as_if<Document>(*document_or_shadow_root); !following && document)
+        following = document->style_scope().first_injected_author_style_sheet();
+    CSS::record_stylesheet_attached(state, *document_or_shadow_root, following);
     CSS::Invalidation::invalidate_style_after_adopting_style_sheet(*document_or_shadow_root, state);
 }
 

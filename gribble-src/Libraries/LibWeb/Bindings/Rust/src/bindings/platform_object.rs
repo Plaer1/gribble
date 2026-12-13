@@ -5,7 +5,7 @@
  */
 
 //! The internal methods of platform objects, https://webidl.spec.whatwg.org/#es-platform-objects, as the hooks of the
-//! host classes of their wrappers, which the generated C++ bindings name.
+//! host classes of their wrappers, which the generated bindings name.
 //!
 //! Wrappers of [Global] interfaces and of interfaces without special operations have the ordinary internal methods,
 //! but preserve the wrapper once script gives it state of its own: a new own property, another prototype or
@@ -16,76 +16,147 @@
 
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
 use std::borrow::Cow;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{
-    Gc, JSCompletion, JSHostClass, JSHostObjectHooks, JSObject, JSPropertyDescriptor, JSPropertyKey,
-    JSSetCacheMetadata, JSValue, JSValueSink, Must, Object, PrimitiveString, PropertyDescriptor, PropertyKey,
-    PropertyLookupPhase, ThrowCompletionOr, Value, Vm, append_to_sink_of_hook, completion_from_abi,
-    completion_into_abi, host_class_of, object_from_abi, property_descriptor_for_hook,
-    property_descriptor_lent_to_hook, property_key_lent_to_hook, wrappable_of,
+    ErrorKind, ErrorType, Gc, HostObject, JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_IS_PLATFORM_OBJECT,
+    JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
+    JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH, JS_HOST_CLASS_OBJECT,
+    JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY, JSCompletion, JSHostClass, JSHostObjectHooks, JSObject,
+    JSPropertyDescriptor, JSPropertyKey, JSSetCacheMetadata, JSValue, JSValueSink, Must, Object, PrimitiveString,
+    PropertyDescriptor, PropertyKey, PropertyLookupPhase, RawNativeFunctionResult, Realm, ThrowCompletionOr, Value, Vm,
+    append_to_sink_of_hook, completion_into_abi, host_class_of, lookup_phase_lent_to_hook, object_from_abi,
+    property_descriptor_for_hook, property_descriptor_lent_to_hook, property_key_lent_to_hook,
+    set_cache_metadata_lent_to_hook, wrappable_of,
 };
-use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::bindings::{self as dom_bindings, HookException};
 use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::cpp_cell::vm_of_cell;
+use crate::bindings::dom_node::throw_hook_exception;
+use crate::bindings::global_object::window_from_global_object;
+use crate::bindings::interface::define_to_string_tag;
 use crate::bindings::realm_data::wrapper_world_of;
+use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
 use crate::bindings::wrapper::{
-    finalize_platform_object, preserve_wrapper, preserve_wrapper_after_adding_an_own_property,
-    web_bindings_preserve_identity_of_platform_object,
+    preserve_wrapper, preserve_wrapper_after_adding_an_own_property, web_bindings_preserve_identity_of_platform_object,
+    wrap_wrappable_in_realm,
 };
+use crate::html::named_items::{document_named_item_value, window_named_item_value};
 
-/// Reads the value of an indexed property, if the index is a supported property index.
-type IndexedPropertyGetter = unsafe extern "C" fn(wrapper: *mut JSObject, index: u32, out_value: *mut JSValue) -> bool;
+/// Reads the value of an indexed property of a wrapper, if the index is a supported property index. The special
+/// operations of the interfaces implemented in Rust are the entry points that the generated bindings define for them.
+pub(crate) type IndexedPropertyGetter =
+    unsafe extern "C" fn(wrapper: *mut c_void, index: u32, out_value: &mut JSValue) -> bool;
 /// Reads the value of a named property, if the name, an AK::Utf16FlyString, is a supported property name.
-type NamedPropertyGetter = unsafe extern "C" fn(wrapper: *mut JSObject, name: usize, out_value: *mut JSValue) -> bool;
-type IndexedPropertySetter = unsafe extern "C" fn(wrapper: *mut JSObject, index: u32, value: JSValue) -> JSCompletion;
-type NamedPropertySetter = unsafe extern "C" fn(wrapper: *mut JSObject, name: usize, value: JSValue) -> JSCompletion;
+pub(crate) type NamedPropertyGetter =
+    unsafe extern "C" fn(wrapper: *mut c_void, name: usize, out_value: &mut JSValue) -> bool;
+pub(crate) type IndexedPropertySetter =
+    unsafe extern "C" fn(wrapper: *mut c_void, index: u32, value: JSValue) -> RawNativeFunctionResult;
+pub(crate) type NamedPropertySetter =
+    unsafe extern "C" fn(wrapper: *mut c_void, name: usize, value: JSValue) -> RawNativeFunctionResult;
 /// Deletes a named property; its normal completion is false if the steps indicated that the deletion failed.
-type NamedPropertyDeleter = unsafe extern "C" fn(wrapper: *mut JSObject, name: usize) -> JSCompletion;
+pub(crate) type NamedPropertyDeleter =
+    unsafe extern "C" fn(wrapper: *mut c_void, name: usize) -> RawNativeFunctionResult;
 /// Calls `append` with each supported property name, an AK::Utf16FlyString whose reference it transfers.
-type SupportedPropertyNames =
-    unsafe extern "C" fn(wrapper: *mut JSObject, names: *mut c_void, append: unsafe extern "C" fn(*mut c_void, usize));
+pub(crate) type SupportedPropertyNames =
+    unsafe extern "C" fn(wrapper: *mut c_void, names: *mut c_void, append: unsafe extern "C" fn(*mut c_void, usize));
+/// The special operations of the interfaces implemented in C++, which take the wrapped implementation object, a
+/// Bindings::Wrappable. The getters return the Bindings::Wrappable that is the value of the property, or null if the
+/// index is not a supported property index or the property has no value.
+pub(crate) type WrappableIndexedPropertyGetter =
+    unsafe extern "C" fn(wrappable: *mut c_void, index: u32) -> *mut c_void;
+pub(crate) type WrappableNamedPropertyGetter = unsafe extern "C" fn(wrappable: *mut c_void, name: usize) -> *mut c_void;
+/// Sets the indexed property to the nullable Element, a Bindings::Wrappable or null, that the value converts to, or
+/// puts what the steps threw into the slot of the exception and returns false.
+pub(crate) type WrappableIndexedPropertySetter =
+    unsafe extern "C" fn(wrappable: *mut c_void, index: u32, value: *mut c_void, exception: *mut HookException) -> bool;
 
 /// What the internal methods of a legacy platform object need to know about the interfaces it implements, accumulated
-/// over its interface's inheritance chain, as LibWeb/Bindings/PlatformObject.h declares it. A wrapper's host class
-/// points at it through its user data, which is null for wrappers that are not legacy platform objects.
+/// over its interface's inheritance chain, which the generated bindings define for each such wrapper. A wrapper's host
+/// class points at it through its user data, which is null for wrappers that are not legacy platform objects.
 ///
 /// The functions perform the special operations of the interfaces on the wrapped implementation object. Each one comes
 /// from the nearest interface in the chain that declares the operation, and is null if none does.
-#[repr(C)]
-struct LegacyPlatformObjectInfo {
-    supports_indexed_properties: bool,
-    supports_named_properties: bool,
-    has_indexed_property_setter: bool,
-    has_named_property_setter: bool,
-    has_named_property_deleter: bool,
-    has_legacy_unenumerable_named_properties_interface_extended_attribute: bool,
-    has_legacy_override_built_ins_interface_extended_attribute: bool,
-    has_global_interface_extended_attribute: bool,
-    indexed_property_setter_has_identifier: bool,
-    named_property_setter_has_identifier: bool,
-    named_property_deleter_has_identifier: bool,
+pub(crate) struct LegacyPlatformObjectInfo {
+    pub(crate) supports_indexed_properties: bool,
+    pub(crate) supports_named_properties: bool,
+    pub(crate) has_indexed_property_setter: bool,
+    pub(crate) has_named_property_setter: bool,
+    pub(crate) has_named_property_deleter: bool,
+    pub(crate) has_legacy_unenumerable_named_properties_interface_extended_attribute: bool,
+    pub(crate) has_legacy_override_built_ins_interface_extended_attribute: bool,
+    pub(crate) has_global_interface_extended_attribute: bool,
+    pub(crate) indexed_property_setter_has_identifier: bool,
+    pub(crate) named_property_setter_has_identifier: bool,
+    pub(crate) named_property_deleter_has_identifier: bool,
 
-    item_value: Option<IndexedPropertyGetter>,
-    named_item_value: Option<NamedPropertyGetter>,
+    pub(crate) item_value: Option<IndexedPropertyGetter>,
+    pub(crate) named_item_value: Option<NamedPropertyGetter>,
 
     // The steps to set the value of a new or an existing indexed property, for an indexed property setter declared
     // without an identifier, and the method steps of one declared with an identifier.
-    set_value_of_new_indexed_property: Option<IndexedPropertySetter>,
-    set_value_of_existing_indexed_property: Option<IndexedPropertySetter>,
-    set_value_of_indexed_property: Option<IndexedPropertySetter>,
+    pub(crate) set_value_of_new_indexed_property: Option<IndexedPropertySetter>,
+    pub(crate) set_value_of_existing_indexed_property: Option<IndexedPropertySetter>,
+    pub(crate) set_value_of_indexed_property: Option<IndexedPropertySetter>,
 
     // The same for the named property setter.
-    set_value_of_new_named_property: Option<NamedPropertySetter>,
-    set_value_of_existing_named_property: Option<NamedPropertySetter>,
-    set_value_of_named_property: Option<NamedPropertySetter>,
+    pub(crate) set_value_of_new_named_property: Option<NamedPropertySetter>,
+    pub(crate) set_value_of_existing_named_property: Option<NamedPropertySetter>,
+    pub(crate) set_value_of_named_property: Option<NamedPropertySetter>,
 
-    delete_value: Option<NamedPropertyDeleter>,
+    pub(crate) delete_value: Option<NamedPropertyDeleter>,
 
-    supported_property_names: Option<SupportedPropertyNames>,
+    pub(crate) supported_property_names: Option<SupportedPropertyNames>,
+
+    pub(crate) wrappable_item: Option<WrappableIndexedPropertyGetter>,
+    pub(crate) wrappable_named_item: Option<WrappableNamedPropertyGetter>,
+    pub(crate) wrappable_set_value_of_new_indexed_property: Option<WrappableIndexedPropertySetter>,
+    pub(crate) wrappable_set_value_of_existing_indexed_property: Option<WrappableIndexedPropertySetter>,
 }
+
+impl LegacyPlatformObjectInfo {
+    /// The information of an interface that declares none of the special operations, which the generated bindings
+    /// fill in from.
+    pub(crate) const NONE: Self = Self {
+        supports_indexed_properties: false,
+        supports_named_properties: false,
+        has_indexed_property_setter: false,
+        has_named_property_setter: false,
+        has_named_property_deleter: false,
+        has_legacy_unenumerable_named_properties_interface_extended_attribute: false,
+        has_legacy_override_built_ins_interface_extended_attribute: false,
+        has_global_interface_extended_attribute: false,
+        indexed_property_setter_has_identifier: false,
+        named_property_setter_has_identifier: false,
+        named_property_deleter_has_identifier: false,
+        item_value: None,
+        named_item_value: None,
+        set_value_of_new_indexed_property: None,
+        set_value_of_existing_indexed_property: None,
+        set_value_of_indexed_property: None,
+        set_value_of_new_named_property: None,
+        set_value_of_existing_named_property: None,
+        set_value_of_named_property: None,
+        delete_value: None,
+        supported_property_names: None,
+        wrappable_item: None,
+        wrappable_named_item: None,
+        wrappable_set_value_of_new_indexed_property: None,
+        wrappable_set_value_of_existing_indexed_property: None,
+    };
+}
+
+// SAFETY: The information is constant data that lives as long as the process, which no thread writes.
+unsafe impl Sync for LegacyPlatformObjectInfo {}
+
+/// The engine flags of every platform object's host class, but those of the interfaces implemented in Rust without
+/// special operations, whose implementation is no Bindings::Wrappable.
+pub(crate) const PLATFORM_OBJECT_HOST_CLASS_FLAGS: u32 = JS_HOST_CLASS_IS_PLATFORM_OBJECT
+    | JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY
+    | JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH;
 
 unsafe extern "C" {
     /// The error data of the DOMException.
@@ -103,15 +174,11 @@ unsafe extern "C" {
     /// Whether the name, an AK::Utf16FlyString, is a supported property name of an implementation object of LibWeb's
     /// C++, given as its Bindings::Wrappable.
     fn web_bindings_wrappable_is_supported_property_name(wrappable: *mut c_void, name: usize) -> bool;
-
-    /// The host class of Window's named properties object, which lives for as long as the program runs.
-    static web_bindings_window_properties_host_class: *const JSHostClass;
 }
 
 /// The hooks of wrappers with the ordinary internal methods.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals, reason = "C++ names the hooks by this symbol")]
-pub static web_bindings_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
+#[allow(non_upper_case_globals, reason = "the hooks keep the names that C++ gave them")]
+pub(crate) static web_bindings_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
     get_prototype_of: None,
     set_prototype_of: Some(set_prototype_of),
     is_extensible: None,
@@ -125,15 +192,13 @@ pub static web_bindings_platform_object_hooks: JSHostObjectHooks = JSHostObjectH
     own_property_keys: None,
     is_cacheable_for_inherited_property: None,
     error_data: None,
-    finalize: Some(finalize_platform_object),
     get_indexed_value: None,
     preserve_identity: Some(web_bindings_preserve_identity_of_platform_object),
 };
 
 /// The hooks of the wrappers of DOMExceptions.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals, reason = "C++ names the hooks by this symbol")]
-pub static web_bindings_dom_exception_wrapper_hooks: JSHostObjectHooks = JSHostObjectHooks {
+#[allow(non_upper_case_globals, reason = "the hooks keep the names that C++ gave them")]
+pub(crate) static web_bindings_dom_exception_wrapper_hooks: JSHostObjectHooks = JSHostObjectHooks {
     error_data: Some(dom_exception_error_data),
     ..web_bindings_platform_object_hooks
 };
@@ -148,17 +213,15 @@ unsafe extern "C" fn dom_exception_error_data(wrapper: *mut JSObject) -> *mut c_
 }
 
 /// The hooks of the wrappers of [Global] interfaces, whose prototype their host class flags make immutable.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals, reason = "C++ names the hooks by this symbol")]
-pub static web_bindings_global_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
+#[allow(non_upper_case_globals, reason = "the hooks keep the names that C++ gave them")]
+pub(crate) static web_bindings_global_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
     set_prototype_of: None,
     ..web_bindings_platform_object_hooks
 };
 
 /// The hooks of the wrappers that are legacy platform objects.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals, reason = "C++ names the hooks by this symbol")]
-pub static web_bindings_legacy_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
+#[allow(non_upper_case_globals, reason = "the hooks keep the names that C++ gave them")]
+pub(crate) static web_bindings_legacy_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
     get_prototype_of: None,
     set_prototype_of: Some(set_prototype_of),
     is_extensible: None,
@@ -172,15 +235,13 @@ pub static web_bindings_legacy_platform_object_hooks: JSHostObjectHooks = JSHost
     own_property_keys: Some(legacy_platform_object_own_property_keys),
     is_cacheable_for_inherited_property: Some(legacy_platform_object_is_cacheable_for_inherited_property),
     error_data: None,
-    finalize: Some(finalize_platform_object),
     get_indexed_value: None,
     preserve_identity: Some(web_bindings_preserve_identity_of_platform_object),
 };
 
 /// The hooks of the wrappers that are legacy platform objects that support indexed properties.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals, reason = "C++ names the hooks by this symbol")]
-pub static web_bindings_indexed_legacy_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
+#[allow(non_upper_case_globals, reason = "the hooks keep the names that C++ gave them")]
+pub(crate) static web_bindings_indexed_legacy_platform_object_hooks: JSHostObjectHooks = JSHostObjectHooks {
     get_indexed_value: Some(indexed_legacy_platform_object_get_indexed_value),
     ..web_bindings_legacy_platform_object_hooks
 };
@@ -191,7 +252,7 @@ pub static web_bindings_indexed_legacy_platform_object_hooks: JSHostObjectHooks 
 ///
 /// `wrapper` must be a live wrapper that the runtime lent the hook.
 #[inline(always)]
-unsafe fn wrapper_and_vm<'a>(wrapper: *mut JSObject) -> (Gc<Object>, &'a Vm) {
+pub(crate) unsafe fn wrapper_and_vm<'a>(wrapper: *mut JSObject) -> (Gc<Object>, &'a Vm) {
     // SAFETY: Guaranteed by the caller.
     unsafe {
         (
@@ -214,10 +275,18 @@ fn legacy_platform_object_info_of(wrapper: Gc<Object>) -> &'static LegacyPlatfor
     unsafe { &*info }
 }
 
+/// The name of the class of the wrapper, for messages.
+fn interface_name_of_wrapper(wrapper: Gc<Object>) -> String {
+    let host_class = host_class_of(&wrapper).expect("a wrapper is a host object");
+    // SAFETY: The name of a host class is a static string of the length.
+    let name = unsafe { ak::slice_from_raw_parts(host_class.name.cast::<u8>(), host_class.name_length) };
+    String::from_utf8_lossy(name).into_owned()
+}
+
 /// The wrapper's pointer, as the special operations take it.
 #[inline(always)]
-fn wrapper_into_abi(wrapper: Gc<Object>) -> *mut JSObject {
-    wrapper.as_ptr().cast::<JSObject>()
+fn wrapper_into_abi(wrapper: Gc<Object>) -> *mut c_void {
+    wrapper.as_ptr().cast::<c_void>()
 }
 
 /// The property name that a key stands for, which is a String. A string key lends its own fly string.
@@ -235,23 +304,56 @@ fn declared_special_operation<SpecialOperation>(special_operation: Option<Specia
     special_operation.expect("the interface declares the special operation")
 }
 
+/// The wrapper, in the realm of the given wrapper, of the Bindings::Wrappable that a special operation of an interface
+/// implemented in C++ handed up.
+fn wrap_property_value(wrapper: Gc<Object>, value: NonNull<c_void>) -> Value {
+    // SAFETY: The special operation hands up a live Bindings::Wrappable.
+    Value::from_object(unsafe { wrap_wrappable_in_realm(Vm::of_this_thread(), wrapper.shape().realm(), value) })
+}
+
+/// The Bindings::Wrappable that the indexed property getter of an interface implemented in C++ hands up for the index,
+/// if it is a supported property index.
+fn wrappable_item(getter: WrappableIndexedPropertyGetter, wrapper: Gc<Object>, index: u32) -> Option<NonNull<c_void>> {
+    let wrappable = wrappable_of(&wrapper).expect("the wrapper of an interface implemented in C++ has a wrappable");
+    // SAFETY: The wrapper keeps the object that it wraps alive.
+    NonNull::new(unsafe { getter(wrappable.as_ptr(), index) })
+}
+
 fn item_value(info: &LegacyPlatformObjectInfo, wrapper: Gc<Object>, index: u32) -> Option<Value> {
+    if let Some(getter) = info.wrappable_item {
+        return wrappable_item(getter, wrapper, index).map(|value| wrap_property_value(wrapper, value));
+    }
     let item_value = info.item_value?;
     let mut value = Value::UNDEFINED.to_raw();
     // SAFETY: The wrapper is live, and the getter writes the value if it returns true.
-    unsafe { item_value(wrapper_into_abi(wrapper), index, &raw mut value) }.then(|| {
+    unsafe { item_value(wrapper_into_abi(wrapper), index, &mut value) }.then(|| {
         // SAFETY: The getter wrote a live value.
         unsafe { Value::from_raw(value) }
     })
 }
 
 fn named_item_value(info: &LegacyPlatformObjectInfo, wrapper: Gc<Object>, name: &Utf16FlyString) -> Value {
+    if let Some(getter) = info.wrappable_named_item {
+        let wrappable = wrappable_of(&wrapper).expect("the wrapper of an interface implemented in C++ has a wrappable");
+        // SAFETY: The wrapper keeps the object that it wraps alive, and the name is live.
+        return match NonNull::new(unsafe { getter(wrappable.as_ptr(), name.raw_identity()) }) {
+            Some(value) => wrap_property_value(wrapper, value),
+            None => Value::UNDEFINED,
+        };
+    }
     let Some(named_item_value) = info.named_item_value else {
+        // NB: The named properties of a document are found here, as for no other interface implemented in C++.
+        if let Some(document) = wrappable_of(&wrapper).filter(|wrappable| {
+            // SAFETY: The wrapper keeps the object that it wraps alive.
+            unsafe { dom_bindings::node_class_id_of_wrappable(*wrappable) }.is_a(NodeClassId::Document)
+        }) {
+            return document_named_item_value(wrapper.shape().realm(), document, name);
+        }
         return Value::UNDEFINED;
     };
     let mut value = Value::UNDEFINED.to_raw();
     // SAFETY: The wrapper and the name are live, and the getter writes the value if it returns true.
-    if unsafe { named_item_value(wrapper_into_abi(wrapper), name.raw_identity(), &raw mut value) } {
+    if unsafe { named_item_value(wrapper_into_abi(wrapper), name.raw_identity(), &mut value) } {
         // SAFETY: The getter wrote a live value.
         return unsafe { Value::from_raw(value) };
     }
@@ -329,6 +431,9 @@ fn is_supported_property_name(info: &LegacyPlatformObjectInfo, wrapper: Gc<Objec
 }
 
 fn is_supported_property_index(info: &LegacyPlatformObjectInfo, wrapper: Gc<Object>, index: u32) -> bool {
+    if let Some(getter) = info.wrappable_item {
+        return wrappable_item(getter, wrapper, index).is_some();
+    }
     item_value(info, wrapper, index).is_some()
 }
 
@@ -398,14 +503,12 @@ fn is_named_property_exposed_on_object(
     let mut prototype = wrapper.internal_get_prototype_of(vm)?;
 
     // 5. While prototype is not null:
-    // SAFETY: LibWeb defines the host class, which lives for as long as the program runs.
-    let window_properties_host_class = unsafe { web_bindings_window_properties_host_class };
     while let Some(object) = prototype {
         // 1. If prototype is not a named properties object, and prototype has an own property named P, then return
         //    false.
         // NB: Window's is the only named properties object.
-        let is_named_properties_object =
-            host_class_of(&object).is_some_and(|host_class| core::ptr::eq(host_class, window_properties_host_class));
+        let is_named_properties_object = host_class_of(&object)
+            .is_some_and(|host_class| core::ptr::eq(host_class, &raw const WINDOW_PROPERTIES_HOST_CLASS));
         if !is_named_properties_object && object.has_own_property(vm, property_key)? {
             return Ok(false);
         }
@@ -418,27 +521,117 @@ fn is_named_property_exposed_on_object(
     Ok(true)
 }
 
-/// The named property visibility algorithm for Window's named properties object, which the generated C++ bindings
-/// define, on the wrapper of the Window.
-///
-/// # Safety
-///
-/// `wrapper` must be the live wrapper of a Window, and `property_key` a key that the caller keeps alive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_is_named_property_exposed_on_object(
-    wrapper: *mut JSObject,
+/// The hooks of Window's named properties object, https://webidl.spec.whatwg.org/#named-properties-object
+static WINDOW_PROPERTIES_HOOKS: JSHostObjectHooks = JSHostObjectHooks {
+    get_prototype_of: None,
+    set_prototype_of: None,
+    is_extensible: None,
+    prevent_extensions: Some(window_properties_prevent_extensions),
+    get_own_property: Some(window_properties_get_own_property),
+    define_own_property: Some(window_properties_define_own_property),
+    has_property: None,
+    get: None,
+    set: None,
+    delete_property: Some(window_properties_delete_property),
+    own_property_keys: None,
+    is_cacheable_for_inherited_property: None,
+    error_data: None,
+    get_indexed_value: None,
+    preserve_identity: None,
+};
+
+// https://webidl.spec.whatwg.org/#named-properties-object-setprototypeof
+// NB: Only a ShadowRealm's global prototype chain is mutable, so [[SetPrototypeOf]] is always SetImmutablePrototype, which
+//     the class flag gives the object.
+static WINDOW_PROPERTIES_HOST_CLASS: JSHostClass = JSHostClass::new(
+    JS_HOST_CLASS_OBJECT,
+    "WindowProperties",
+    None,
+    (&raw const WINDOW_PROPERTIES_HOOKS).cast(),
+    JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS
+        | JS_HOST_CLASS_IMMUTABLE_PROTOTYPE
+        | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE
+        | JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH,
+);
+
+/// Creates Window's named properties object in the realm, https://webidl.spec.whatwg.org/#named-properties-object, with
+/// the interface prototype object of the interface Window inherits from as its prototype.
+pub(crate) fn create_window_named_properties_object(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> Gc<Object> {
+    // SAFETY: The class is of kind JS_HOST_CLASS_OBJECT, and the object has neither a wrappable nor host data.
+    let named_properties_object =
+        unsafe { HostObject::create(vm, realm, &WINDOW_PROPERTIES_HOST_CLASS, Some(prototype), None, None) }
+            .upcast::<Object>();
+    define_to_string_tag(vm, named_properties_object, "WindowProperties");
+    named_properties_object
+}
+
+// https://webidl.spec.whatwg.org/#named-properties-object-getownproperty
+unsafe extern "C" fn window_properties_get_own_property(
+    named_properties_object: *mut JSObject,
     property_key: JSPropertyKey,
+    out: *mut JSPropertyDescriptor,
 ) -> JSCompletion {
-    // SAFETY: Guaranteed by the caller.
-    let ((wrapper, vm), property_key) = unsafe { (wrapper_and_vm(wrapper), property_key_lent_to_hook(&property_key)) };
-    let info = legacy_platform_object_info_of(wrapper);
-    completion_into_abi(is_named_property_exposed_on_object(
-        vm,
-        info,
-        wrapper,
-        property_key,
-        NameIsSupported::No,
-    ))
+    // SAFETY: The runtime lends the hook a live object of its class and a key, and a descriptor to write to.
+    let ((named_properties_object, vm), property_key) = unsafe {
+        (
+            wrapper_and_vm(named_properties_object),
+            property_key_lent_to_hook(&property_key),
+        )
+    };
+    let descriptor = window_properties_get_own_property_steps(vm, named_properties_object, property_key);
+    if let Ok(descriptor) = &descriptor {
+        // SAFETY: The runtime passes a descriptor to write to.
+        unsafe { out.write(property_descriptor_for_hook(descriptor.as_ref())) };
+    }
+    completion_into_abi(descriptor.map(|_| ()))
+}
+
+fn window_properties_get_own_property_steps(
+    vm: &Vm,
+    named_properties_object: Gc<Object>,
+    property_key: &PropertyKey,
+) -> ThrowCompletionOr<Option<PropertyDescriptor>> {
+    let realm = named_properties_object.shape().realm();
+    let window_wrapper = realm.global_object();
+    let info = legacy_platform_object_info_of(window_wrapper);
+    if is_named_property_exposed_on_object(vm, info, window_wrapper, property_key, NameIsSupported::No)? {
+        let window = window_from_global_object(window_wrapper)
+            .expect("the global object of the realm of Window's named properties object is a Window");
+        let window = NonNull::new(window.as_ptr()).expect("a Window is a cell");
+        let value = window_named_item_value(realm, window, &property_key_to_utf16_fly_string(property_key));
+        verify_value_is_of_world_of_realm(vm, realm, value, "the named property of", &|| "Window".into());
+        // NB: Window is [LegacyUnenumerableNamedProperties].
+        return Ok(Some(PropertyDescriptor {
+            value: Some(value),
+            writable: Some(true),
+            enumerable: Some(false),
+            configurable: Some(true),
+            ..Default::default()
+        }));
+    }
+
+    named_properties_object.ordinary_get_own_property(vm, property_key)
+}
+
+// https://webidl.spec.whatwg.org/#named-properties-object-defineownproperty
+unsafe extern "C" fn window_properties_define_own_property(
+    _: *mut JSObject,
+    _: JSPropertyKey,
+    _: *mut JSPropertyDescriptor,
+    _: *const JSPropertyDescriptor,
+) -> JSCompletion {
+    completion_into_abi(Ok(false))
+}
+
+// https://webidl.spec.whatwg.org/#named-properties-object-delete
+unsafe extern "C" fn window_properties_delete_property(_: *mut JSObject, _: JSPropertyKey) -> JSCompletion {
+    completion_into_abi(Ok(false))
+}
+
+// https://webidl.spec.whatwg.org/#named-properties-object-preventextensions
+// NB: Failing keeps the named properties object extensible.
+unsafe extern "C" fn window_properties_prevent_extensions(_: *mut JSObject) -> JSCompletion {
+    completion_into_abi(Ok(false))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -483,6 +676,9 @@ fn legacy_platform_object_indexed_or_named_property(
 
         // 2. If index is a supported property index, then:
         if let Some(value) = item_value(info, wrapper, index) {
+            verify_value_is_of_world_of_realm(vm, wrapper.shape().realm(), value, "the indexed property of", &|| {
+                interface_name_of_wrapper(wrapper)
+            });
             // 1. Let operation be the operation used to declare the indexed property getter.
             // 2. Let value be an uninitialized variable.
             // 3. If operation was defined without an identifier, then set value to the result of performing the steps
@@ -521,6 +717,9 @@ fn legacy_platform_object_indexed_or_named_property(
             // 4. Otherwise, operation was defined with an identifier. Set value to the result of performing the method
             //    steps of operation with O as this and « P » as the argument values.
             let value = named_item_value(info, wrapper, &property_name);
+            verify_value_is_of_world_of_realm(vm, wrapper.shape().realm(), value, "the named property of", &|| {
+                interface_name_of_wrapper(wrapper)
+            });
 
             // 5. Let desc be a newly created Property Descriptor with no fields.
             // 6. Set desc.[[Value]] to the result of converting value to an ECMAScript value.
@@ -572,6 +771,36 @@ fn invoke_indexed_property_setter(
     // 2. Let creating be true if index is not a supported property index, and false otherwise.
     let creating = !is_supported_property_index(info, wrapper, index);
 
+    // NB: The indexed property setters of the interfaces implemented in C++ take a nullable Element.
+    if let (Some(set_value_of_new_indexed_property), Some(set_value_of_existing_indexed_property)) = (
+        info.wrappable_set_value_of_new_indexed_property,
+        info.wrappable_set_value_of_existing_indexed_property,
+    ) {
+        // 3. Let operation be the operation used to declare the indexed property setter.
+        // 4. Let T be the type of the second argument of operation.
+        // 5. Let value be the result of converting V to an IDL value of type T.
+        let value = nullable_element_of_value(value)?;
+
+        // 6. If operation was defined without an identifier, then:
+        //    1. If creating is true, then perform the steps listed in the interface description to set the value of a
+        //       new indexed property with index as the index and value as the value.
+        //    2. Otherwise, creating is false. Perform the steps listed in the interface description to set the value
+        //       of an existing indexed property with index as the index and value as the value.
+        let setter = if creating {
+            set_value_of_new_indexed_property
+        } else {
+            set_value_of_existing_indexed_property
+        };
+        let wrappable = wrappable_of(&wrapper).expect("the wrapper of an interface implemented in C++ has a wrappable");
+        let mut exception = HookException::new();
+        // SAFETY: The wrapper keeps the object that it wraps alive, the value is a live element or null, and the slot
+        //         outlives the call.
+        if !unsafe { setter(wrappable.as_ptr(), index, value, &raw mut exception) } {
+            return Err(throw_hook_exception(wrapper.shape().realm(), &mut exception));
+        }
+        return Ok(());
+    }
+
     // FIXME: We do not have this information at this point, so converting the value is left as an exercise to the
     //        generated special operations of the interface.
     // 3. Let operation be the operation used to declare the indexed property setter.
@@ -598,7 +827,31 @@ fn invoke_indexed_property_setter(
     };
 
     // SAFETY: The wrapper and the value are live.
-    completion_from_abi(unsafe { setter(wrapper_into_abi(wrapper), index, value.to_raw()) }).map(|_| ())
+    unsafe { setter(wrapper_into_abi(wrapper), index, value.to_raw()) }
+        .into_completion()
+        .map(|_| ())
+}
+
+/// The nullable Element that the value of an indexed property of an interface implemented in C++ converts to: the
+/// Bindings::Wrappable of the element, or null.
+fn nullable_element_of_value(value: Value) -> ThrowCompletionOr<*mut c_void> {
+    if value.is_nullish() {
+        return Ok(core::ptr::null_mut());
+    }
+    let element = value
+        .is_object()
+        .then(|| value.as_object())
+        .and_then(|object| wrappable_of(&object))
+        .filter(|wrappable| {
+            // SAFETY: The wrapper keeps the object that it wraps alive.
+            unsafe { dom_bindings::node_class_id_of_wrappable(*wrappable) }.is_a(NodeClassId::Element)
+        });
+    match element {
+        Some(element) => Ok(element.as_ptr()),
+        None => {
+            Vm::of_this_thread().throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"Element"])
+        }
+    }
 }
 
 /// https://webidl.spec.whatwg.org/#invoke-named-setter
@@ -637,13 +890,14 @@ fn invoke_named_property_setter(
     };
 
     // SAFETY: The wrapper, the name and the value are live.
-    completion_from_abi(unsafe { setter(wrapper_into_abi(wrapper), property_name.raw_identity(), value.to_raw()) })
+    unsafe { setter(wrapper_into_abi(wrapper), property_name.raw_identity(), value.to_raw()) }
+        .into_completion()
         .map(|_| ())
 }
 
 /// OrdinaryDefineOwnProperty, after which a wrapper that gained an own property keeps its identity: the expando stays
 /// alive as long as the wrappable does.
-fn ordinary_define_own_property_and_preserve_wrapper_if_needed(
+pub(crate) fn ordinary_define_own_property_and_preserve_wrapper_if_needed(
     vm: &Vm,
     wrapper: Gc<Object>,
     property_key: &PropertyKey,
@@ -700,7 +954,7 @@ unsafe fn define_own_property_arguments(
 /// and recreated anymore.
 pub(crate) fn preserve_identity_of_wrapper(wrapper: Gc<Object>) {
     // SAFETY: The wrapper is live.
-    unsafe { web_bindings_preserve_identity_of_platform_object(wrapper_into_abi(wrapper)) };
+    unsafe { web_bindings_preserve_identity_of_platform_object(wrapper_into_abi(wrapper).cast()) };
 }
 
 unsafe extern "C" fn set_prototype_of(wrapper: *mut JSObject, prototype: *mut JSObject) -> JSCompletion {
@@ -777,18 +1031,30 @@ unsafe extern "C" fn legacy_platform_object_set(
     property_key: JSPropertyKey,
     value: JSValue,
     receiver: JSValue,
-    _: *mut JSSetCacheMetadata,
-    _: u8,
+    cache_metadata: *mut JSSetCacheMetadata,
+    phase: u8,
 ) -> JSCompletion {
-    // SAFETY: The runtime lends the hook a live wrapper of its class, a key, a value and a receiver.
-    let ((wrapper, vm), property_key, value, receiver) = unsafe {
+    // SAFETY: The runtime lends the hook a live wrapper of its class, a key, a value and a receiver, and its cache
+    //         metadata.
+    let ((wrapper, vm), property_key, value, receiver, cache_metadata) = unsafe {
         (
             wrapper_and_vm(wrapper),
             property_key_lent_to_hook(&property_key),
             Value::from_raw(value),
             Value::from_raw(receiver),
+            set_cache_metadata_lent_to_hook(cache_metadata),
         )
     };
+
+    // OPTIMIZATION: An interface that supports no named properties has indexed properties only, which a key that is
+    //               no array index cannot name. For such a key each of the object's internal methods is the ordinary
+    //               one, so this is OrdinarySet, and the runtime can keep what it finds for the next set at the same
+    //               place.
+    if !legacy_platform_object_info_of(wrapper).supports_named_properties && !property_key.is_number() {
+        let phase = lookup_phase_lent_to_hook(phase);
+        return completion_into_abi(wrapper.ordinary_set(vm, property_key, value, receiver, cache_metadata, phase));
+    }
+
     completion_into_abi(legacy_platform_object_set_steps(
         vm,
         wrapper,
@@ -1009,7 +1275,7 @@ fn legacy_platform_object_delete_steps(
         let delete_value = declared_special_operation(info.delete_value);
         // SAFETY: The wrapper and the name are live.
         let deletion_result =
-            completion_from_abi(unsafe { delete_value(wrapper_into_abi(wrapper), property_name.raw_identity()) })?;
+            unsafe { delete_value(wrapper_into_abi(wrapper), property_name.raw_identity()) }.into_completion()?;
         if deletion_result.to_raw() == Value::FALSE.to_raw() {
             return Ok(false);
         }
@@ -1139,7 +1405,11 @@ unsafe extern "C" fn indexed_legacy_platform_object_get_indexed_value(
     index: u32,
 ) -> JSCompletion {
     // SAFETY: The runtime lends the hook a live wrapper of its class.
-    let (wrapper, _) = unsafe { wrapper_and_vm(wrapper) };
+    let (wrapper, vm) = unsafe { wrapper_and_vm(wrapper) };
     let info = legacy_platform_object_info_of(wrapper);
-    completion_into_abi(Ok(item_value(info, wrapper, index).unwrap_or(Value::EMPTY)))
+    let value = item_value(info, wrapper, index).unwrap_or(Value::EMPTY);
+    verify_value_is_of_world_of_realm(vm, wrapper.shape().realm(), value, "the indexed property of", &|| {
+        interface_name_of_wrapper(wrapper)
+    });
+    completion_into_abi(Ok(value))
 }

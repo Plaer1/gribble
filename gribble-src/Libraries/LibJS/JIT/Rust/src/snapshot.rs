@@ -76,6 +76,9 @@ pub struct ExecutableSnapshot {
     pub frames_read_private_environment_from_function: bool,
     /// The same, for the variable environment, which is the function's `[[Environment]]`.
     pub frames_read_variable_environment_from_function: bool,
+    /// Whether the code makes no array for its rest parameter, which only its one `CallWithRestArguments` reads, to
+    /// pass the arguments of its frame on (see `ExecutableData::rest_parameter_is_only_forwarded` in the runtime).
+    pub rest_parameter_is_only_forwarded: bool,
     /// A copy of the assembled bytecode, exactly as the interpreter runs it.
     pub bytecode: List<u8>,
     /// The address of the executable's own bytecode on the main thread
@@ -98,6 +101,8 @@ pub struct ExecutableSnapshot {
     /// The interpreter's property lookup caches, indexed like
     /// `Executable::property_lookup_caches`.
     pub property_caches: List<PropertyCacheSnapshot>,
+    /// Address of the first cache word in the executable's fixed table on the main thread.
+    pub property_caches_address: u64,
     /// The `Executable` cell itself.
     pub cell: CellId,
     /// The function object of an inlining candidate; `None` for index 0.
@@ -397,6 +402,8 @@ pub mod arith_feedback {
     /// does not include there.
     pub const BOOLEAN: u8 = 1 << 7;
     pub const NON_NUMERIC: u8 = STRING | BIG_INT | OTHER | OBJECT_PAIR | BOOLEAN;
+    /// Operands that strict equality compares by their bits.
+    pub const IDENTITY_COMPARABLE: u8 = OTHER | OBJECT_PAIR | BOOLEAN;
 }
 
 /// `value_feedback` bits: the types of the values an instruction produced.
@@ -594,6 +601,10 @@ pub struct ForwardedCallSnapshot {
     pub bound_this: u64,
     pub bound_arguments_start: u32,
     pub bound_argument_count: u32,
+    /// `target`, if it is a raw native function, for calls forwarded through
+    /// `Function.prototype.call`, which JIT code can make directly if it has
+    /// an `entry` (see `Op::CallNative`).
+    pub native_call: Option<NativeCallTarget>,
 }
 
 impl ForwardedCallSnapshot {
@@ -895,8 +906,12 @@ pub enum Intrinsic {
     FunctionPrototypeApply,
     /// `Function.prototype.call`.
     FunctionPrototypeCall,
+    /// `Array.isArray`.
+    ArrayIsArray,
     /// `Array.prototype.push`.
     ArrayPrototypePush,
+    /// `Array.prototype.shift`.
+    ArrayPrototypeShift,
     /// `Array.prototype.slice`.
     ArrayPrototypeSlice,
     /// `Array.prototype.splice`.
@@ -1079,6 +1094,13 @@ impl Intrinsic {
                 reads: Locations::NAMED,
                 writes: Locations::NAMED_SLOTS,
             }),
+            Intrinsic::ArrayPrototypeShift => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::ELEMENTS_AND_COUNTS.union(Locations::SHAPES),
+                writes: Locations::ELEMENTS_AND_COUNTS,
+            }),
             // NB: The helpers decline for receivers that are no Map, which
             //     the slow path throws for.
             Intrinsic::MapPrototypeGet | Intrinsic::MapPrototypeHas => Some(HelperCall {
@@ -1236,6 +1258,8 @@ pub struct RuntimeInfo {
     /// the frame of a raw native function that threw, and returns a slow
     /// path control word for the exception.
     pub raw_native_exception: u64,
+    /// How the raw native functions that code calls give it their completion.
+    pub raw_native_result: RawNativeResult,
     /// `ExecutionContext* libjs_jit_push_inlined_call_frames(VM*,
     /// ExecutionContext* frame, u32 site, u64 frame_pointer)`: pushes the
     /// frames of the inlined calls of the `SiteKind::Call` `site` of
@@ -1279,6 +1303,9 @@ pub struct RuntimeInfo {
     /// iterator method is `%Array.prototype.values%` and whose iterators have
     /// the builtin `next` method; the empty value otherwise.
     pub open_array_iteration: u64,
+    /// `u64 libjs_jit_open_property_iteration(VM*, u64 receiver)`: the
+    /// receiver's cached key snapshot or the empty value.
+    pub open_property_iteration: u64,
     /// The builtin `%ArrayIteratorPrototype%.next` of the realm of the
     /// compiled code, if `%ArrayIteratorPrototype%` holds it. Code that
     /// embeds it must list it in `CompiledCode::embedded_cells`.
@@ -1324,6 +1351,18 @@ pub struct RuntimeInfo {
     pub offsets: RuntimeOffsets,
     pub layout: RuntimeLayout,
     pub dynamic_calls: DynamicCallLayout,
+}
+
+/// How a raw native function gives its caller its `ThrowCompletionOr<Value>`: the value or the exception, and in the
+/// low byte of a second word whether it is an exception.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RawNativeResult {
+    /// The function takes the VM and returns the two words in the two return registers.
+    #[default]
+    Registers,
+    /// The function takes a pointer to the two words, which it fills in, and then the VM, by the C calling convention
+    /// of the host.
+    Memory,
 }
 
 /// What generic calls need to call any ECMAScript function the way the
@@ -1541,8 +1580,9 @@ impl ObjectAllocationInfo {
 /// no fast path. Where there is no local free cell or the heap wants to
 /// collect garbage, JIT code calls
 /// `PrimitiveString* slow_path(VM*, PrimitiveString* lhs, PrimitiveString* rhs)`
-/// instead, which returns the rope string; if `slow_path` is 0, the
-/// interpreter's slow path concatenates the strings.
+/// instead. This returns the concatenation and also handles short strings
+/// missing from the fly string cache. If `slow_path` is 0, the interpreter
+/// concatenates the strings.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RopeAllocationInfo {
     /// The `GC::CellAllocator` of rope strings.
@@ -2263,15 +2303,18 @@ pub struct RuntimeLayout {
     pub builtin_math_tan: u8,
     pub builtin_math_pow: u8,
     pub builtin_math_random: u8,
+    /// The VM's empty string as a tagged value, or 0 for code without one.
+    pub empty_string: u64,
     /// The strings `typeof` results in, as values, or all 0 for code
     /// without them.
     pub typeof_strings: TypeofStrings,
     /// The address of the VM's cache of strings with fly string storage
     /// (cell pointers, or null), or 0 for code without one. The string with
-    /// the storage word `w` is at index `u64_hash(w) & fly_string_cache_mask`
-    /// if it is there, where `u64_hash` is the MurmurHash3 64-bit finalizer.
+    /// the storage word `w` is at index
+    /// `w.wrapping_mul(fly_string_hash_multiplier) >> fly_string_hash_shift` if present.
     pub fly_string_cache: u64,
-    pub fly_string_cache_mask: u32,
+    pub fly_string_hash_multiplier: u64,
+    pub fly_string_hash_shift: u8,
     /// The address of the VM's cache of the concatenations that became
     /// property keys, or 0 for code without one. Its entries are
     /// `key_concatenation_cache_entry_size` bytes, and have the two strings
@@ -2334,6 +2377,8 @@ pub struct RuntimeLayout {
     /// `GeneratorObject::pending_completion_type` (u32): the type of that
     /// completion, as `GetCompletionFields` writes it.
     pub generator_object_pending_completion_type: u32,
+    /// The class (pointer) of `ProxyObject`s, which has no subclasses.
+    pub proxy_object_class: u64,
     /// `DeclarativeEnvironment::binding_count` (u32).
     pub declarative_environment_binding_values_size: u32,
     /// `Environment::inline_binding_capacity` (u8), zero if the binding values are not in the cell.
@@ -2407,8 +2452,6 @@ pub struct RuntimeLayout {
     pub property_iterator_fast_path_none: u8,
     /// `ObjectPropertyIteratorFastPath::PackedIndexed`.
     pub property_iterator_fast_path_packed_indexed: u8,
-    /// The pointer to the first `PropertyLookupCache` of an `Executable`.
-    pub executable_property_lookup_caches: u32,
     /// Masks the tag bits off `PropertyLookupCache::data`, leaving the pointer to its most recently used entry.
     pub property_lookup_cache_data_pointer_mask: u64,
     /// `PropertyLookupCache::Entry::type` (u32).
@@ -2456,10 +2499,11 @@ pub struct RuntimeLayout {
     pub object_methods_is_cacheable_for_property_absence: u32,
     /// The entries of the VM's keyed property lookup cache, which remembers
     /// lookups of names on shapes for keyed accesses whose own caches do not
-    /// have them, or 0 if JIT code does not look in it. The entry for a name
-    /// whose identity (the storage word of its fly string) is `name` on a
-    /// shape is the one at the top `keyed_lookup_cache_index_bits` bits of
-    /// `(shape as u32 ^ name as u32) * property_lookup_cache_megamorphic_hash_multiplier`.
+    /// have them, or 0 if JIT code does not look in it. The primary slot
+    /// uses the top `keyed_lookup_cache_index_bits` bits of the product of
+    /// the hash multiplier and the shape address XORed with both halves of
+    /// the fly string identity. Each pair is aligned to twice the entry size,
+    /// so XORing the slot address with the entry size selects the other slot.
     pub keyed_lookup_cache_entries: u64,
     /// The entries of the VM's keyed property store cache, laid out and
     /// found like those of its keyed property lookup cache, whose
@@ -2499,8 +2543,6 @@ pub struct RuntimeLayout {
     pub property_lookup_cache_entry_size: u32,
     /// `PropertyLookupCache::Entry::key` (u64): the encoded key Value of a keyed access's entry.
     pub property_lookup_cache_entry_key: u32,
-    /// `PropertyLookupCache::data` of a keyed access that saw too many keys to cache.
-    pub property_lookup_cache_keyed_generic: u64,
     /// `PropertyLookupCache::Entry::new_shape` (cell pointer): the shape an
     /// `AddOwnProperty` entry transitions to.
     pub property_lookup_cache_entry_new_shape: u32,

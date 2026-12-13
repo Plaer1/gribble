@@ -26,11 +26,9 @@ public:
 
     virtual ~NavigatorUAData() override;
 
-    Vector<Bindings::NavigatorUABrandVersion> brands() const;
     bool mobile() const { return m_values.mobile; }
-    Utf16String platform() const;
-    GC::Ref<WebIDL::Promise> get_high_entropy_values(JS::Realm&, Vector<Utf16String> const& hints) const;
-    Bindings::UALowEntropyJSON to_json() const;
+    Utf16String platform() const { return Utf16String::from_utf8(m_values.platform); }
+    Identity::UserAgentClientHintValues const& values() const { return m_values; }
 
 private:
     explicit NavigatorUAData(Identity::UserAgentClientHintValues);

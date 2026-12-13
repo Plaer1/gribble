@@ -822,7 +822,7 @@ FormStateObservation::StructuralRoster FormStateObservation::observe_structure_i
 
             if (auto* option = as_if<HTMLOptionElement>(element); option && nearest_select_control != SIZE_MAX) {
                 auto select_slot = control_select_slots[nearest_select_control];
-                if (select_slot == SIZE_MAX || option_cached_nearest_ancestor_select(*option) != select_elements[select_slot].ptr()) {
+                if (select_slot == SIZE_MAX || !DOM::RustFFI::rust_html_option_belongs_to_select(option, select_elements[select_slot].ptr())) {
                     clear_and_fail(Status::Unsupported, UnsupportedReason::UnsupportedFormControl);
                     return result;
                 }

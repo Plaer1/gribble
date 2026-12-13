@@ -195,7 +195,7 @@ void HistoryExecutor::traverse_the_history_by_delta(int delta, DOM::Document& so
         });
 }
 
-void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> target_navigable, NonnullRefPtr<SessionHistoryEntry> target_entry, RefPtr<SessionHistoryEntry> entry_to_replace, HistoryHandlingBehavior history_handling, UserNavigationInvolvement user_involvement, Optional<SessionHistoryEntryPersistedState> previous_entry_persisted_state)
+void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> target_navigable, NonnullRefPtr<SessionHistoryEntry> target_entry, RefPtr<SessionHistoryEntry> entry_to_replace, HistoryHandlingBehavior history_handling, UserNavigationInvolvement user_involvement, Optional<SessionHistoryEntryPersistedState> previous_entry_persisted_state, SameDocumentNavigationKind kind)
 {
     if (target_navigable->has_been_destroyed())
         return;
@@ -216,6 +216,7 @@ void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> 
         .previous_entry_persisted_state = move(previous_entry_persisted_state),
         .history_handling = history_handling,
         .user_involvement = user_involvement,
+        .kind = kind,
     };
 
     request_history_operation(
@@ -233,9 +234,14 @@ void HistoryExecutor::run_ui_beforeunload_check(Vector<CrossProcessId> navigable
 {
     GC::Ptr<LocalTraversableNavigable> traversable;
     RefPtr<SessionHistoryEntry> target_entry;
-    if (target_entry_descriptor.has_value()) {
-        traversable = as<LocalTraversableNavigable>(*m_page->local_traversable());
-        target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+    // NB: The UI process asks for the traverse navigate event of the page it records as hosting the traversable. The
+    //     traversable can already be another process's here, a remote navigable, and then this page runs the check for
+    //     its own documents only.
+    if (target_entry_descriptor.has_value() && m_page->has_top_level_traversable()) {
+        if (auto* local_traversable = as_if<LocalTraversableNavigable>(*m_page->top_level_traversable())) {
+            traversable = local_traversable;
+            target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+        }
     }
 
     Vector<GC::Root<LocalNavigable>> navigables;
@@ -449,11 +455,15 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
             switch (navigation_type.value()) {
             case Bindings::NavigationType::Reload:
                 // - "reload": Assert: targetEntry's document state's reload pending is true.
-                VERIFY(target_entry->document_state()->reload_pending());
+                // AD-HOC: A reload applies the current step to every navigable, so one whose document does not show
+                //         its entry for that step yet, as when a traversal before the reload has not finished, changes
+                //         too, without reload pending.
                 break;
             case Bindings::NavigationType::Traverse:
                 // - "traverse": Assert: targetEntry's document state's ever populated is true.
-                VERIFY(target_entry->document_state()->ever_populated());
+                // AD-HOC: document.open() on an initial about:blank clears its is initial about:blank without
+                //         populating its entry, so the next navigation pushes a new entry rather than replacing it,
+                //         and traversing back reaches an entry that was never populated.
                 break;
             case Bindings::NavigationType::Replace:
                 // FIXME: Add ever populated check
@@ -696,17 +706,30 @@ Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor
                 navigable->notify_navigation_observers_navigation_complete();
         });
 
+        auto target_entry_document_is_displayed_document = target_entry->document_state()->document_id() == displayed_document->unique_id();
+        auto target_entry_document_is_new = !resolved_document->latest_entry();
+
         // 4. If targetEntry's document is equal to displayedDocument, then perform updateDocument.
-        if (target_entry->document_state()->document_id() == displayed_document->unique_id()) {
+        if (target_entry_document_is_displayed_document) {
             update_document->function()();
         }
         // 5. Otherwise, queue a global task on the navigation and traversal task source given targetEntry's document's relevant global object to perform updateDocument
-        else {
-            queue_global_task(Task::Source::NavigationAndTraversal, relevant_global_object(*resolved_document), update_document);
+        // AD-HOC: For a new document, perform updateDocument in this task instead, below. The document is active from
+        //         here on, so script in another document, such as its parent's, can reach its navigation API, which has
+        //         entries and events enabled and has to have its entries by then. Its own scripts still wait for a task:
+        //         The parser starts in one.
+        //         Spec issue: https://github.com/whatwg/html/issues/13424
+        else if (!target_entry_document_is_new) {
+            queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*resolved_document), update_document);
         }
 
         // 6. Increment completedChangeJobs.
         on_complete->function()(move(activated_navigable_state), move(previous_entry_persisted_state));
+
+        // NB: This follows step 6, which tells the UI process that this process hosts the navigable, so the UI process
+        //     accepts the events updateDocument reports for it.
+        if (!target_entry_document_is_displayed_document && target_entry_document_is_new)
+            update_document->function()();
     });
 
     return DequeuedChangingNavigableContinuation { continuation, after_potential_unload };

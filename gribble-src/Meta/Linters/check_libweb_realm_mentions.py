@@ -36,52 +36,9 @@ CHECKED_SUFFIXES = {
 # the same change. If it goes up, justify the architecture change here.
 ALLOWED_REALM_MENTIONS = {
     "CSS": (
-        4,
-        6,
+        0,
+        0,
         "CSS Typed OM, parser-facing reification, style-value JS materialization, and setlike/maplike glue",
-    ),
-    "DOM": (
-        2,
-        5,
-        "Node helpers use callback/materialization realms; "
-        "the exports for the Rust bindings of Document and Event return a WindowProxy or wrap event targets in the "
-        "realm of the this value",
-    ),
-    "Fetch": (
-        13,
-        31,
-        "Fetch bodies, headers, requests, responses, response views, and controllers still materialize JS values/streams; "
-        "a fetch controller keeps the realm that started its fetch, in which its agent runs the rest of a response's "
-        "handover; BodyStreamPullSource creates body streams and materializes their pulls and errors on the consumer side, "
-        "each in its stream's realm; Body.textStream() creates its empty stream or streaming decoder in the receiver's "
-        "realm; the Rust XMLHttpRequest extracts bodies in its relevant realm",
-    ),
-    "FileAPI": (2, 5, "Blob glue still creates streams and buffers in selected realms"),
-    "HTML": (
-        30,
-        71,
-        "HTML algorithms still contain structured serialization, including canvas, navigation transfer/reconstruction, worker/worklet, and event realm use; window postMessage glue supplies principal realms and routes remote messages; "
-        "the C++ glue of the Rust structured serialization creates platform objects and SharedArrayBuffers in a given realm; "
-        "the C++ glue of the Rust Storage and of the Rust events creates them in a given realm; "
-        "and the exports for the Rust bindings of the global scopes wrap objects in the realm of the call",
-    ),
-    "ServiceWorker": (1, 1, "the C++ glue of the Rust caches fetches a request in the realm of the cache"),
-    "Streams": (2, 3, "the C++ facade of the Rust streams creates streams and promises in caller-selected realms"),
-    "WebAssembly": (2, 3, "the C++ glue of the Rust WebAssembly JS API creates module records in a given realm"),
-    "WebAudio": (1, 1, "the AudioWorklet creates its global scope in a new realm"),
-    "WebGL": (4, 7, "WebGL contexts are created in the realm of their canvas, and their events in it"),
-    "WebRTC": (
-        16,
-        26,
-        "peer connections and senders resolve promises and fire events in their relevant realm, encoded frames are "
-        "constructed and deserialized in the worker's realm, and the realm is passed to the Rust exports that create "
-        "data channels, events and stats reports",
-    ),
-    "XHR": (
-        1,
-        3,
-        "XHR/FormData/FileReader-style paths still materialize JS values and events; the Rust XMLHttpRequest creates "
-        "its body and its fetch in its relevant realm",
     ),
 }
 

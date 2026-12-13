@@ -32,6 +32,7 @@ pub mod infra;
 pub mod layout_vector;
 pub mod layout_vector_ffi;
 pub mod mime_sniff;
+pub mod web_extensions;
 pub mod page_appearance;
 pub mod page_appearance_ffi;
 pub mod radial_geometry;

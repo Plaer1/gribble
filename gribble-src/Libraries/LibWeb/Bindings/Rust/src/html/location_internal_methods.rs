@@ -17,11 +17,8 @@ use libjs_rust::api::{
     property_key_lent_to_hook, set_cache_metadata_lent_to_hook, wrappable_of,
 };
 
-use crate::bindings::cpp_cell::vm_of_cell;
-use crate::bindings::wrapper::{
-    finalize_platform_object, preserve_wrapper_after_adding_an_own_property,
-    web_bindings_preserve_identity_of_platform_object,
-};
+use crate::bindings::platform_object::{ordinary_define_own_property_and_preserve_wrapper_if_needed, wrapper_and_vm};
+use crate::bindings::wrapper::web_bindings_preserve_identity_of_platform_object;
 use crate::html::cross_origin::{
     CrossOriginObject, cross_origin_get, cross_origin_get_own_property_helper, cross_origin_own_property_keys,
     cross_origin_property_fallback, cross_origin_security_error, cross_origin_set,
@@ -32,10 +29,9 @@ unsafe extern "C" {
     fn web_html_location_is_same_origin(location: *mut c_void) -> bool;
 }
 
-/// The hooks of the host class of the wrappers of Location objects, which the generated C++ bindings name.
-#[unsafe(no_mangle)]
-#[allow(non_upper_case_globals, reason = "C++ names the hooks by this symbol")]
-pub static web_html_location_wrapper_hooks: JSHostObjectHooks = JSHostObjectHooks {
+/// The hooks of the host class of the wrappers of Location objects, which the generated bindings name.
+#[allow(non_upper_case_globals, reason = "the hooks keep the name that C++ gave them")]
+pub(crate) static web_html_location_wrapper_hooks: JSHostObjectHooks = JSHostObjectHooks {
     get_prototype_of: Some(get_prototype_of),
     set_prototype_of: Some(set_prototype_of),
     is_extensible: Some(is_extensible),
@@ -49,26 +45,9 @@ pub static web_html_location_wrapper_hooks: JSHostObjectHooks = JSHostObjectHook
     own_property_keys: Some(own_property_keys),
     is_cacheable_for_inherited_property: None,
     error_data: None,
-    finalize: Some(finalize_platform_object),
     get_indexed_value: None,
     preserve_identity: Some(web_bindings_preserve_identity_of_platform_object),
 };
-
-/// The wrapper that a hook runs on, and the VM.
-///
-/// # Safety
-///
-/// `wrapper` must be the live wrapper of a Location object that the runtime lent the hook.
-#[inline(always)]
-unsafe fn wrapper_and_vm<'a>(wrapper: *mut JSObject) -> (Gc<Object>, &'a Vm) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        (
-            object_from_abi(wrapper),
-            vm_of_cell(wrapper.cast_const().cast::<c_void>()),
-        )
-    }
-}
 
 /// IsPlatformObjectSameOrigin(this).
 #[inline(always)]
@@ -217,27 +196,6 @@ unsafe extern "C" fn define_own_property(
     completion_into_abi(result)
 }
 
-/// OrdinaryDefineOwnProperty, after which a wrapper that gained an own property keeps its identity, as it does for
-/// every other platform object.
-fn ordinary_define_own_property_and_preserve_wrapper_if_needed(
-    vm: &Vm,
-    wrapper: Gc<Object>,
-    property_key: &PropertyKey,
-    property_descriptor: &mut PropertyDescriptor,
-    precomputed_get_own_property: Option<Option<PropertyDescriptor>>,
-) -> ThrowCompletionOr<bool> {
-    let own_property = match precomputed_get_own_property {
-        Some(own_property) => own_property,
-        None => wrapper.ordinary_get_own_property(vm, property_key)?,
-    };
-    let already_had_own_property = own_property.is_some();
-    let result = wrapper.ordinary_define_own_property(vm, property_key, property_descriptor, Some(&own_property))?;
-    if result && !already_had_own_property {
-        preserve_wrapper_after_adding_an_own_property(vm, wrapper);
-    }
-    Ok(result)
-}
-
 // 7.10.5.7 [[Get]] ( P, Receiver ), https://html.spec.whatwg.org/multipage/history.html#location-get
 unsafe extern "C" fn get(
     wrapper: *mut JSObject,
@@ -340,15 +298,14 @@ unsafe extern "C" fn own_property_keys(wrapper: *mut JSObject, keys: *mut JSValu
     completion_into_abi(Ok(()))
 }
 
-/// The steps that set up a new Location object, after its wrapper has its unforgeable attributes, for the generated
-/// C++ bindings, which create the wrapper.
+/// The steps that set up a new Location object, after its wrapper has its unforgeable attributes, which the bindings
+/// run as they create the wrapper.
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface
 ///
 /// # Safety
 ///
 /// `wrapper` must be the live wrapper of a Location object that was just created.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_initialize_location_object(wrapper: *mut JSObject) {
+pub(crate) unsafe fn initialize_location_object(wrapper: *mut JSObject) {
     // SAFETY: Guaranteed by the caller.
     let (wrapper, vm) = unsafe { wrapper_and_vm(wrapper) };
     let realm = wrapper.shape().realm();

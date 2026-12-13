@@ -10,7 +10,6 @@
 #include <LibCore/Timer.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -251,7 +250,7 @@ void MediaStreamTrack::set_muted(bool muted)
     // 3. If newState is true let eventName be mute, otherwise unmute.
     // 4. Fire an event named eventName on track.
     dispatch_event(DOM::Event::create(muted ? HTML::EventNames::mute : HTML::EventNames::unmute,
-        HighResolutionTime::current_high_resolution_time(HTML::current_global_object())));
+        HighResolutionTime::current_high_resolution_time(HTML::current_settings_object())));
 }
 
 void MediaStreamTrack::end()
@@ -260,7 +259,7 @@ void MediaStreamTrack::end()
         return;
     stop();
     dispatch_event(DOM::Event::create(HTML::EventNames::ended,
-        HighResolutionTime::current_high_resolution_time(HTML::current_global_object())));
+        HighResolutionTime::current_high_resolution_time(HTML::current_settings_object())));
 }
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-clone
@@ -362,10 +361,10 @@ MediaTrackSettings const& MediaStreamTrack::get_settings() const
 }
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-applyconstraints
-GC::Ref<WebIDL::Promise> MediaStreamTrack::apply_constraints(JS::Object const& relevant_global_object, Optional<MediaTrackConstraints> constraints)
+void MediaStreamTrack::apply_constraints(Optional<MediaTrackConstraints> constraints, GC::Ref<WebIDL::Promise> promise)
 {
     apply_constraints_impl(move(constraints));
-    return WebIDL::create_resolved_promise_for(relevant_global_object, JS::js_undefined());
+    WebIDL::resolve_promise(promise);
 }
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-applyconstraints

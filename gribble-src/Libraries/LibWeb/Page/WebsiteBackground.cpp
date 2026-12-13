@@ -5,19 +5,16 @@
 
 #include <AK/CharacterTypes.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/JsonValue.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/Resource.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
-#include <LibJS/Runtime/FunctionObject.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Bindings/ImageBitmap.h>
 #include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/ImageBitmap.h>
+#include <LibWeb/HTML/DecodedImageData.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Page/WebsiteBackground.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
@@ -30,87 +27,108 @@ GC_DEFINE_ALLOCATOR(WebsiteBackground);
 
 static constexpr auto emoji_asset_root = "resource://ladybird/about-pages/newtab/emoji-assets/"sv;
 
-static JS::Value load_emoji_image(JS::Realm& realm, DOM::Document& document, GC::Weak<Customization::ScriptWorld> world, StringView file)
+extern "C" bool web_run_page_customization_bootstrap(HTML::ClassicScript&, GC::Cell&, bool is_picker);
+extern "C" void web_resolve_background_emoji_bytes(WebIDL::Promise&, u8 const*, size_t);
+
+extern "C" void web_load_background_emoji(GC::Function<void(Utf16String, WebIDL::Promise&)>& callback, FlatPtr file, WebIDL::Promise& promise);
+
+extern "C" void web_load_background_emoji(GC::Function<void(Utf16String, WebIDL::Promise&)>& callback, FlatPtr file, WebIDL::Promise& promise)
+{
+    callback.function()(Utf16String::adopt_raw(file), promise);
+}
+
+static void load_emoji_image(DOM::Document& document, GC::Weak<Customization::ScriptWorld> world, StringView file, WebIDL::Promise& promise)
 {
     if (file.starts_with("pack/"sv) && file.ends_with(".webp"sv) && file.length() > 10) {
         auto seed = file.substring_view(5, file.length() - 10).to_number<u32>(TrimWhitespace::No);
-        if (!seed.has_value())
-            return JS::js_null();
-        auto bytes = Appearance::bundled_emoji_pack_image(*seed);
-        if (bytes.is_empty() || bytes.size() > 256 * KiB)
-            return JS::js_null();
-        auto copy = ByteBuffer::copy(bytes);
-        if (copy.is_error())
-            return JS::js_null();
-        return JS::Value(JS::ArrayBuffer::create(realm, copy.release_value()));
+        if (seed.has_value()) {
+            auto bytes = Appearance::bundled_emoji_pack_image(*seed);
+            if (!bytes.is_empty() && bytes.size() <= 256 * KiB) {
+                web_resolve_background_emoji_bytes(promise, bytes.data(), bytes.size());
+                return;
+            }
+        }
+        return WebIDL::resolve_promise_with_null(promise);
     }
     if (!file.starts_with("twemoji/"sv) || !file.ends_with(".svg"sv) || file.length() <= 12 || file.length() > 96)
-        return JS::js_null();
+        return WebIDL::resolve_promise_with_null(promise);
     for (auto character : file.substring_view(8, file.length() - 12)) {
         if (!is_ascii_hex_digit(character) && character != '-')
-            return JS::js_null();
+            return WebIDL::resolve_promise_with_null(promise);
     }
     auto uri = MUST(String::formatted("{}{}", emoji_asset_root, file));
     auto url = URL::Parser::basic_parse(uri.bytes_as_string_view());
     auto resource = Core::Resource::load_from_uri(uri);
     if (!url.has_value() || resource.is_error() || !resource.value()->is_file()
         || resource.value()->data().is_empty() || resource.value()->data().size() > 256 * KiB)
-        return JS::js_null();
+        return WebIDL::resolve_promise_with_null(promise);
 
-    auto promise = WebIDL::create_promise(realm);
-    SVG::SVGDecodedImageData::decode(document.page(), *url, resource.value()->data())
-        ->when_resolved([root = GC::make_root(promise), world](auto& image) {
+    SVG::decode_svg_image(document.page(), *url, resource.value()->data())
+        ->when_resolved([root = GC::Root { promise }, world](auto& image) {
             if (!world || world->is_detached())
                 return;
-            auto& realm = WebIDL::promise_realm(*root);
-            HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+            HTML::TemporaryExecutionContext context(WebIDL::promise_relevant_settings_object(*root), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
             auto frame = image->default_frame({ 128, 128 });
-            if (!frame.has_value()) {
-                WebIDL::resolve_promise(*root, JS::js_null());
-                return;
-            }
-            auto bitmap = HTML::ImageBitmap::create(move(frame));
-            WebIDL::resolve_promise(realm, *root, bitmap);
+            if (!frame.has_value())
+                return WebIDL::resolve_promise_with_null(*root);
+            WebIDL::resolve_promise(*root, HTML::ImageBitmap::create(move(frame)));
         })
-        .when_rejected([root = GC::make_root(promise), world](Error&) {
+        .when_rejected([root = GC::Root { promise }, world](Error&) {
             if (!world || world->is_detached())
                 return;
-            auto& realm = WebIDL::promise_realm(*root);
-            HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            WebIDL::resolve_promise(*root, JS::js_null());
+            HTML::TemporaryExecutionContext context(WebIDL::promise_relevant_settings_object(*root), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+            WebIDL::resolve_promise_with_null(*root);
         });
-    return JS::Value(promise->promise());
 }
 
 static ErrorOr<Utf16String> load_renderer_source()
 {
     StringBuilder source;
-    source.append("(function () {\n'use strict';\n"sv);
+    source.append("let gribbleWebsiteController; (loadEmojiAsset) => {\n'use strict';\n"sv);
     // These side-effect-free modules are shared with browser pages. Their dependencies are
     // included explicitly so neither the module loader nor website CSP needs special access.
-    for (auto uri : {
-             "resource://ladybird/about-pages/background-controls.js"sv,
-             "resource://ladybird/about-pages/newtab/emoji-catalog.js"sv,
-             "resource://ladybird/about-pages/newtab/effects.js"sv,
-             "resource://ladybird/about-pages/website-background.js"sv,
-         }) {
+    struct Module {
+        StringView file;
+        StringView exports;
+        StringView import_path;
+    };
+    static constexpr Module modules[] = {
+        { "background-controls.js"sv, "getBackgroundControls, normalizeBackgroundControls"sv, "../background-controls.js"sv },
+        { "newtab/emoji-catalog.js"sv, "STANDARD_EMOJI_FILES"sv, "./emoji-catalog.js"sv },
+        { "newtab/graphics/background-scale.js"sv, "backgroundBackingScale"sv, "./graphics/background-scale.js"sv },
+        { "newtab/graphics/kene-pulse.js"sv, "pulseGain"sv, "./graphics/kene-pulse.js"sv },
+        { "newtab/graphics/kene-tail-batch.js"sv, "createKeneTailBatch, traceKeneRange"sv, "./graphics/kene-tail-batch.js"sv },
+        { "newtab/graphics/lcars-status-sweep.js"sv, "createLcarsStatusSweep"sv, "./graphics/lcars-status-sweep.js"sv },
+        { "newtab/graphics/drift-sprites.js"sv, "nativeDriftSprite, nativeEmojiSprite, rasterGem"sv, "./graphics/drift-sprites.js"sv },
+        { "newtab/graphics/matrix-glyphs.js"sv, "createMatrixGlyphCache"sv, "./graphics/matrix-glyphs.js"sv },
+        { "newtab/graphics/theme-defaults.js"sv, "themeAppearanceDefaults, themeControlDefaults"sv, "./graphics/theme-defaults.js"sv },
+        { "newtab/effects.js"sv, "OPEN_CLANK_EFFECT_PATTERNS, createDashboardEffect"sv, {} },
+        { "website-background.js"sv, "createWebsiteBackground"sv, {} },
+    };
+    Vector<String> available_imports;
+    for (auto const& module : modules) {
+        auto uri = TRY(String::formatted("resource://ladybird/about-pages/{}", module.file));
         auto resource = TRY(Core::Resource::load_from_uri(uri));
         if (!resource->is_file())
             return Error::from_string_literal("Missing bundled background script");
+        source.appendff("const {{ {} }} = (() => {{\n", module.exports);
         for (auto line : StringView { resource->data() }.split_view('\n', SplitBehavior::KeepEmpty)) {
             line = line.trim("\r"sv, TrimMode::Right);
-            if (line == "import { getBackgroundControls, normalizeBackgroundControls } from '../background-controls.js';"sv
-                || line == "import { STANDARD_EMOJI_FILES, SYSTEM_EMOJI_GLYPHS } from './emoji-catalog.js';"sv)
+            if (line.starts_with("import "sv)) {
+                if (!available_imports.contains_slow(line))
+                    return Error::from_string_literal("Unexpected import in the bundled background renderer");
                 continue;
-            if (line.starts_with("import "sv))
-                return Error::from_string_literal("Unexpected import in the bundled background renderer");
+            }
             if (line.starts_with("export "sv))
                 line = line.substring_view(7);
             source.append(line);
             source.append('\n');
         }
+        source.appendff("return {{ {} }};\n}})();\n", module.exports);
+        if (!module.import_path.is_empty())
+            available_imports.append(TRY(String::formatted("import {{ {} }} from '{}';", module.exports, module.import_path)));
     }
-    source.append("return createWebsiteBackground;\n})()"sv);
+    source.append("gribbleWebsiteController = createWebsiteBackground(loadEmojiAsset);\n}"sv);
     return Utf16String::from_utf8(source.string_view());
 }
 
@@ -124,36 +142,24 @@ ErrorOr<GC::Ref<WebsiteBackground>> WebsiteBackground::create(DOM::Document& doc
         return Error::from_string_literal("Could not create an isolated world for the website background");
     auto world = world_result.release_value();
     ArmedScopeGuard detach_on_failure = [&] { world->detach(); };
-    auto completion = TRY(world->run(source->value().utf16_view()));
-    if (completion.is_abrupt() || !completion.value().is_function())
-        return Error::from_string_literal("Could not load the bundled website background");
-    auto& factory = completion.value().as_function();
-    auto* realm = factory.realm();
-    if (!realm)
-        return Error::from_string_literal("The website background has no realm");
-    HTML::TemporaryExecutionContext context(*realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-
-    auto load_emoji = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(
-        realm->heap(), GC::captures(GC::Weak<DOM::Document> { document }, GC::Weak<Customization::ScriptWorld> { *world }),
-        [](GC::Weak<DOM::Document>& document, GC::Weak<Customization::ScriptWorld>& world, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-            if (!document || !document->is_fully_active() || !world || world->is_detached() || !vm.argument(0).is_string())
-                return JS::js_null();
-            auto file = TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
-            return load_emoji_image(*vm.current_realm(), *document, world, file);
+    auto script = TRY(world->create_script(source->value().utf16_view()));
+    auto load_emoji = GC::create_function<void(Utf16String, WebIDL::Promise&)>(
+        document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, GC::Weak<Customization::ScriptWorld> { *world }),
+        [](auto& document, auto& world, Utf16String file, WebIDL::Promise& promise) {
+            if (!document || !document->is_fully_active() || !world || world->is_detached())
+                return WebIDL::resolve_promise_with_null(promise);
+            load_emoji_image(*document, world, file.to_utf8(), promise);
         });
-    auto load_emoji_asset = JS::NativeFunction::create(*realm, load_emoji, 1, "loadEmojiAsset"_utf16_fly_string);
-    auto controller = JS::call(realm->vm(), factory, JS::js_undefined(), JS::Value(load_emoji_asset));
-    if (controller.is_error() || !controller.value().is_function())
+    HTML::TemporaryExecutionContext execution_context { document.relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    if (!web_run_page_customization_bootstrap(script, load_emoji, false))
         return Error::from_string_literal("Could not start the website background");
     detach_on_failure.disarm();
-    auto controller_value = controller.release_value();
-    return GC::Heap::the().allocate<WebsiteBackground>(document, *world, controller_value.as_function());
+    return GC::Heap::the().allocate<WebsiteBackground>(document, *world);
 }
 
-WebsiteBackground::WebsiteBackground(DOM::Document& document, Customization::ScriptWorld& world, JS::FunctionObject& controller)
+WebsiteBackground::WebsiteBackground(DOM::Document& document, Customization::ScriptWorld& world)
     : m_document(document)
     , m_world(world)
-    , m_controller(controller)
 {
 }
 
@@ -162,19 +168,18 @@ void WebsiteBackground::visit_edges(Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_document);
     visitor.visit(m_world);
-    visitor.visit(m_controller);
 }
 
 bool WebsiteBackground::call_controller(StringView action, String const& preferences, bool low_motion)
 {
     if (m_world->is_detached())
         return false;
-    auto& realm = *m_controller->realm();
-    HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-    auto result = JS::call(realm.vm(), *m_controller, JS::js_undefined(),
-        JS::Value(JS::PrimitiveString::create(realm.vm(), Utf16String::from_utf8(action))),
-        JS::Value(JS::PrimitiveString::create(realm.vm(), Utf16String::from_utf8(preferences))), JS::Value(low_motion));
-    return !result.is_error() && result.value().is_boolean() && result.value().as_bool();
+    auto source = String::formatted("String(gribbleWebsiteController({}, {}, {}))", JsonValue(action).serialized(), JsonValue(preferences).serialized(), low_motion ? "true"sv : "false"sv);
+    if (source.is_error())
+        return false;
+    auto script_source = Utf16String::from_utf8(source.value());
+    auto result = m_world->run_for_string_result(script_source.utf16_view());
+    return !result.is_error() && result.value().has_value() && result.value()->utf16_view() == u"true"sv;
 }
 
 bool WebsiteBackground::configure(String preferences, bool low_motion)

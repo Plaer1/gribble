@@ -28,6 +28,7 @@ ladybird_test("TestFullscreenDebounce.cpp" UI/Qt
 
 set(TEST_SOURCES
     TestBackingStoreRelease.cpp
+    TestBookmarkStore.cpp
     TestBookmarkStackImport.cpp
     TestBookmarkStoreBulk.cpp
     TestBookmarkStackPlan.cpp
@@ -41,6 +42,7 @@ set(TEST_SOURCES
     TestNativeTextEditingLineEdit.cpp
     TestNativeWindowContainerFocus.cpp
     TestPermissionPromptPopover.cpp
+    TestPopoverScrolling.cpp
     TestProcessManagerWindow.cpp
     TestScreenshotSelectionOverlay.cpp
     TestScreenshotViewer.cpp
@@ -51,6 +53,7 @@ set(TEST_SOURCES
     TestStringUtils.cpp
     TestWebCompatReportReview.cpp
     TestWebContentViewInputMethod.cpp
+    TestWheelInput.cpp
     TestWindowControlButton.cpp
     TestWindowCloseCoordinator.cpp
 )

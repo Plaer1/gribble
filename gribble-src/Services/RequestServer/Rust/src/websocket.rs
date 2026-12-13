@@ -11,6 +11,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use libhttp_rust::cookie::parse_cookie;
 use libhttp_rust::header::Header;
 use libhttp_rust::proxy::Proxy;
 use libipc_rust::wire::{ByteString, File};
@@ -24,17 +25,43 @@ use crate::aia::AiaCollector;
 use crate::client::Client;
 use crate::curl::{self, Easy, Multi, StringList};
 use crate::curl_sys::*;
-use crate::ipc_types::{Core_AnonymousBuffer, request_client};
-use crate::request::{port_or_default, url_without_credentials};
+use crate::ipc_types::{
+    Core_AnonymousBuffer, HTTP_Cookie_PartitionContext, HTTP_Cookie_SameSiteContext, HTTP_Header,
+    Requests_NetworkError, URL_URL, request_client, request_server_control_client,
+};
+use crate::request::{
+    WebRequestDecision, curl_code_to_network_error, port_or_default, to_wire_cookie, url_without_credentials,
+};
 use crate::server::{Server, Transfer};
 use crate::socket::{Socket, WatchedSocket};
 use crate::tls;
+use crate::websocket_web_request::{
+    WebSocketWebRequest, WebSocketWebRequestStep, response_headers_of, to_wire_headers,
+};
 
 const CONNECT_TIMEOUT_IN_SECONDS: c_long = 90;
+
+/// The values of the Set-Cookie headers among the headers.
+fn set_cookies_of(headers: &[Header]) -> Vec<Vec<u8>> {
+    headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(b"Set-Cookie"))
+        .map(|header| header.value.clone())
+        .collect()
+}
 
 /// A message of at least this many bytes goes to the client through shared memory, since a single IPC message can't
 /// carry more than `libipc_rust::MAX_MESSAGE_PAYLOAD_SIZE`.
 pub const SHARED_MEMORY_THRESHOLD: usize = 16 * 1024 * 1024;
+
+/// What the cookies set by the answer to an opening handshake are stored with.
+pub struct CookieContext {
+    pub url: URL_URL,
+    /// The path of the URL, which a cookie without a Path attribute gets its default path from.
+    pub path: String,
+    pub partition_context: Option<HTTP_Cookie_PartitionContext>,
+    pub same_site_context: HTTP_Cookie_SameSiteContext,
+}
 
 /// What a WebSocket is opened with.
 pub struct OpenParameters {
@@ -48,6 +75,10 @@ pub struct OpenParameters {
     pub proxy: Option<Proxy>,
     /// The CURLOPT_RESOLVE entry for the URL's host, unless a proxy resolves it.
     pub resolve_entry: Option<String>,
+    /// Present if the opening handshake carries the user's cookies, and the server's answer may then set some.
+    pub cookie_context: Option<CookieContext>,
+    /// What the webRequest listeners of extensions see of the WebSocket, unless the browser itself opens it.
+    pub web_request: Option<WebSocketWebRequest>,
 }
 
 pub struct WebSocket {
@@ -67,8 +98,19 @@ pub struct WebSocket {
     has_more_to_write: Rc<Notify>,
     /// The server's response to the opening handshake, up to the end of its headers.
     handshake_response: RefCell<Vec<u8>>,
+    cookie_context: Option<CookieContext>,
+    /// The request to store the cookies that the server's answer set, and the socket that the connection goes on with
+    /// once they are stored.
+    cookie_storage: RefCell<Option<(u64, Socket)>>,
     io_task: RefCell<Option<JoinHandle<()>>>,
     closing_handshake_timer: RefCell<Option<JoinHandle<()>>>,
+    web_request: RefCell<Option<WebSocketWebRequest>>,
+    /// The headers of the server's response to the opening handshake, as the webRequest listeners of extensions see
+    /// them.
+    web_request_response_headers: RefCell<Vec<HTTP_Header>>,
+    /// While the webRequest listeners of extensions decide what they make of the server's response: the ID of their
+    /// decision, the socket that the connection goes on with, and the response.
+    web_request_response: RefCell<Option<(u64, Socket, Vec<u8>)>>,
     this: Weak<WebSocket>,
 }
 
@@ -180,6 +222,8 @@ impl WebSocket {
             originating_page_id,
             proxy,
             resolve_entry,
+            cookie_context,
+            web_request,
         } = parameters;
 
         let host = url.serialized_host().unwrap_or_default().to_owned();
@@ -207,8 +251,13 @@ impl WebSocket {
             pending_write: RefCell::default(),
             has_more_to_write: Rc::default(),
             handshake_response: RefCell::default(),
+            cookie_context,
+            cookie_storage: RefCell::default(),
             io_task: RefCell::default(),
             closing_handshake_timer: RefCell::default(),
+            web_request: RefCell::new(web_request),
+            web_request_response_headers: RefCell::default(),
+            web_request_response: RefCell::default(),
             this: this.clone(),
         });
 
@@ -256,7 +305,10 @@ impl WebSocket {
         }
 
         let mut curl_headers = StringList::new();
-        curl_headers.append([b"Origin: ", origin.as_slice()].concat());
+        // NB: Only a webRequest listener of an extension takes the Origin header away.
+        if !origin.is_empty() {
+            curl_headers.append([b"Origin: ", origin.as_slice()].concat());
+        }
         // NB: libcurl sends this key instead of generating one, so that the protocol can check the server's response
         //     against it.
         let key = websocket.protocol.borrow_mut().opening_handshake_key().to_owned();
@@ -320,8 +372,81 @@ impl WebSocket {
     }
 
     pub fn close(&self, code: u16, reason: &[u8]) {
+        self.stop_web_request();
         self.protocol.borrow_mut().close(code, reason);
         self.pump();
+    }
+
+    /// Tells the UI process that the client stopped the request of the opening handshake, unless its end was reported
+    /// already. A handshake whose response was accepted may still wait for its cookies to be stored before it opens.
+    pub fn stop_web_request(&self) {
+        self.report_web_request_finish(None, true);
+        // NB: The connection does not go on with what the listeners decide about the response.
+        self.web_request_response.borrow_mut().take();
+    }
+
+    /// Tells the UI process, once, that the request of the opening handshake finished, if the webRequest listeners of
+    /// extensions see it: with the accepting response, a network error, or because the client stopped it.
+    fn report_web_request_finish(&self, network_error: Option<Requests_NetworkError>, was_stopped: bool) {
+        let mut web_request = self.web_request.borrow_mut();
+        let Some(web_request) = web_request.as_mut() else {
+            return;
+        };
+        let awaited_web_request_id = self
+            .web_request_response
+            .borrow()
+            .as_ref()
+            .map_or(0, |(web_request_id, _, _)| *web_request_id);
+        let response_headers = if network_error.is_none() && !was_stopped {
+            self.web_request_response_headers.take()
+        } else {
+            Vec::new()
+        };
+        web_request.report_finish(
+            &self.server,
+            self.performance_origin.0,
+            response_headers,
+            network_error,
+            was_stopped,
+            awaited_web_request_id,
+        );
+    }
+
+    /// Goes on with what the webRequest listeners of extensions decided about the server's response.
+    pub fn notify_web_request_decided(&self, decision: WebRequestDecision) {
+        let response = self
+            .web_request_response
+            .borrow_mut()
+            .take_if(|(web_request_id, _, _)| *web_request_id == decision.web_request_id);
+        let Some((_, socket, handshake_response)) = response else {
+            return;
+        };
+        if let Some(web_request) = self.web_request.borrow_mut().as_mut() {
+            web_request.note_extension_request_id(decision.extension_request_id);
+            if decision.cancel {
+                // NB: The UI process reports a request that a listener canceled itself.
+                web_request.did_cancel();
+            }
+        }
+        if decision.cancel {
+            drop(socket);
+            return self.transport_failed();
+        }
+        // INTEROP: A listener cannot redirect the opening handshake of a WebSocket, as in other browsers.
+        // NB: The cookies that are stored are those of the headers that the listeners left, as for other requests.
+        let set_cookies = match decision.headers {
+            Some(headers) => {
+                let set_cookies = headers
+                    .iter()
+                    .filter(|header| header.name.0.eq_ignore_ascii_case(b"Set-Cookie"))
+                    .map(|header| header.value.0.clone())
+                    .collect();
+                *self.web_request_response_headers.borrow_mut() = headers;
+                set_cookies
+            }
+            None => set_cookies_of(&response_headers_of(&handshake_response)),
+        };
+        self.handshake_response_arrived(handshake_response, &set_cookies, socket);
     }
 
     // NB: The caller has not stored the WebSocket yet, and the client must only hear of the failure after it has.
@@ -338,13 +463,56 @@ impl WebSocket {
     pub fn connect_finished(&self, result: c_int) {
         let socket = (result == CURLE_OK).then(|| self.upgraded_socket()).flatten();
         let Some(socket) = socket else {
+            let network_error = if result == CURLE_OK {
+                Requests_NetworkError::Unknown
+            } else {
+                curl_code_to_network_error(result)
+            };
+            self.report_web_request_finish(Some(network_error), false);
             return self.transport_failed();
         };
 
         let handshake_response = self.handshake_response.take();
+        if let Some(web_request) = self.web_request.borrow_mut().as_mut() {
+            let response_headers = response_headers_of(&handshake_response);
+            *self.web_request_response_headers.borrow_mut() = to_wire_headers(&response_headers);
+            let client_id = self.performance_origin.0;
+            if let Some(web_request_id) = web_request.ask(
+                &self.server,
+                client_id,
+                WebSocketWebRequestStep::HeadersReceived,
+                &response_headers,
+            ) {
+                self.server
+                    .wait_for_websocket_web_request_decision(web_request_id, client_id, self.id);
+                *self.web_request_response.borrow_mut() = Some((web_request_id, socket, handshake_response));
+                return;
+            }
+        }
+        let set_cookies = set_cookies_of(&response_headers_of(&handshake_response));
+        self.handshake_response_arrived(handshake_response, &set_cookies, socket);
+    }
+
+    /// Goes on with the server's response to the opening handshake, and the values of the Set-Cookie headers to store.
+    fn handshake_response_arrived(&self, handshake_response: Vec<u8>, set_cookies: &[Vec<u8>], socket: Socket) {
         self.protocol
             .borrow_mut()
             .transport_connected_and_received_handshake_response(&handshake_response);
+
+        // https://fetch.spec.whatwg.org/#concept-http-network-fetch
+        // 17. If includeCredentials is true, then the user agent should parse and store response `Set-Cookie` headers
+        //     given request and response.
+        // NB: The client learns that the connection is open only once they are stored, so that it finds them there.
+        if self.ready_state() == ReadyState::Open
+            && let Some(store_request_id) = self.store_cookies_from(set_cookies)
+        {
+            *self.cookie_storage.borrow_mut() = Some((store_request_id, socket));
+            return;
+        }
+        self.start_io(socket);
+    }
+
+    fn start_io(&self, socket: Socket) {
         self.pump();
         if self.easy.borrow().is_none() {
             return;
@@ -354,6 +522,49 @@ impl WebSocket {
         //     waits.
         let io_task = tokio::task::spawn_local(Self::run(self.this.clone(), socket));
         *self.io_task.borrow_mut() = Some(io_task);
+    }
+
+    /// Asks the UI process to store the cookies that the values of the Set-Cookie headers set. Returns the ID of the
+    /// storage request, unless there is nothing to store.
+    fn store_cookies_from(&self, set_cookies: &[Vec<u8>]) -> Option<u64> {
+        let context = self.cookie_context.as_ref()?;
+        let client = self.client.upgrade()?;
+        let cookies: Vec<_> = set_cookies
+            .iter()
+            .filter_map(|value| {
+                let value = std::str::from_utf8(value).ok()?;
+                parse_cookie(&context.path, value.trim_matches([' ', '\t']))
+            })
+            .map(to_wire_cookie)
+            .collect();
+        if cookies.is_empty() || !self.server.has_control_connection() {
+            return None;
+        }
+
+        let store_request_id = self.server.allocate_response_storage_request_id();
+        let is_sent = self.server.post_to_control(
+            request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
+                client_id: client.id,
+                request_id: self.id,
+                store_request_id,
+                url: context.url.clone(),
+                partition_context: context.partition_context.clone(),
+                same_site_context: context.same_site_context,
+                cookies,
+                hsts_policy: None,
+            },
+        );
+        is_sent.then_some(store_request_id)
+    }
+
+    pub fn notify_stored_cookies(&self, store_request_id: u64) {
+        let storage = self
+            .cookie_storage
+            .borrow_mut()
+            .take_if(|(id, _)| *id == store_request_id);
+        if let Some((_, socket)) = storage {
+            self.start_io(socket);
+        }
     }
 
     /// Returns a socket for the connection, if the server accepted the opening handshake.
@@ -578,7 +789,10 @@ impl WebSocket {
                     subprotocol: ByteString(subprotocol),
                 },
             ),
-            Event::Open => post_with(client.as_ref(), WebsocketConnected { websocket_id }),
+            Event::Open => {
+                self.report_web_request_finish(None, false);
+                post_with(client.as_ref(), WebsocketConnected { websocket_id });
+            }
             Event::Message(message) => {
                 // NB: Large messages can exceed the limit of an IPC message, and need shared memory.
                 if message.data.len() < SHARED_MEMORY_THRESHOLD {
@@ -627,13 +841,18 @@ impl WebSocket {
                     message_byte_count,
                 },
             ),
-            Event::Error(error) => post_with(
-                client.as_ref(),
-                WebsocketErrored {
-                    websocket_id,
-                    message: error as i32,
-                },
-            ),
+            Event::Error(error) => {
+                // NB: An error before the connection opened failed the opening handshake, which the protocol may have
+                //     refused.
+                self.report_web_request_finish(Some(Requests_NetworkError::Unknown), false);
+                post_with(
+                    client.as_ref(),
+                    WebsocketErrored {
+                        websocket_id,
+                        message: error as i32,
+                    },
+                );
+            }
             Event::Close {
                 code,
                 reason,

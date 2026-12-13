@@ -6,15 +6,14 @@
 
 #pragma once
 
-#include <AK/OwnPtr.h>
 #include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
+#include <LibGC/Weak.h>
 #include <LibGC/WeakHashMap.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibGC/WeakInlines.h>
-#include <LibGC/Weak.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -23,6 +22,10 @@
 
 namespace Web::Bindings {
 
+// The identity of one observable world of wrappers. Each Window has one realm per world: its principal realm in the main
+// world, and in a world other than the main one a realm that the Rust bindings create the first time script of that
+// world needs it, see Bindings/Rust/src/bindings/world_realms.rs. An object has one wrapper per world, in the realm that
+// its relevant global object has in the world. See Documentation/WrapperArchitecture.md.
 class WEB_API WrapperWorld final : public GC::Cell {
     GC_CELL(WrapperWorld, GC::Cell);
     GC_DECLARE_ALLOCATOR(WrapperWorld);
@@ -39,25 +42,32 @@ public:
     bool register_mutation_observer(DOM::MutationObserver&);
     void unregister_mutation_observer(DOM::MutationObserver&);
     void disconnect_mutation_observers();
-    void set_realm(JS::Realm&);
 
     [[nodiscard]] Type type() const { return m_type; }
     [[nodiscard]] bool is_main_world() const { return m_type == Type::Main; }
 
+    // NB: The cell that the Rust bindings keep for a world other than the main one, which only they read and write.
+    GC::Ptr<GC::Cell> bindings_data() const { return m_bindings_data; }
+    void set_bindings_data(GC::Ref<GC::Cell> bindings_data) { m_bindings_data = bindings_data; }
+
 private:
+    virtual void visit_edges(Visitor&) override;
+
     // NB: The wrappers that a world remembers are in the Rust bindings
     //     (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs): the main world's in a slot of each wrappable, and
-    //     any other world's in the data of its realm, as a world other than the main one has one realm.
-    Type m_type { Type::Main };
+    //     any other world's in the bindings data of the world, which every realm of the world shares.
     bool m_detached { false };
     bool m_tracks_mutation_observers { false };
-    GC::Weak<JS::Realm> m_realm;
     Vector<GC::Weak<DOM::MutationObserver>> m_mutation_observers;
+    Type m_type { Type::Main };
+    GC::Ptr<GC::Cell> m_bindings_data;
 };
 
-WEB_API bool has_cached_isolated_wrapper(JS::Realm&, Wrappable&);
-WEB_API WrapperWorld& host_defined_wrapper_world(JS::Realm&);
-WEB_API WrapperWorld const& host_defined_wrapper_world(JS::Realm const&);
+// NB: Whether the cell is of the principal realm of the window: the realm itself, or an object whose shape has it.
+WEB_API bool is_of_principal_realm_of_window(GC::Cell const&, HTML::Window const&);
+// NB: Whether the cell is an object that holds the other cell as its host data, as the wrapper of an object that is
+//     implemented in Rust does.
+WEB_API bool is_wrapper_with_host_data(GC::Cell const&, GC::Cell const& host_data);
 
 template<typename T>
 class WrapperWorldWeakValueCache {
@@ -93,35 +103,6 @@ public:
 
 private:
     GC::WeakHashMap<WrapperWorld, T> m_values;
-};
-
-template<typename Key, typename Value>
-class WrapperWorldWeakValueCacheMap {
-public:
-    // Returned cache references stay valid across rehashes (the caches live behind
-    // an OwnPtr), but callers must not hold one across later calls into this map:
-    // cache_for() and for_each() prune dead keys and may remove the referenced entry.
-    [[nodiscard]] WrapperWorldWeakValueCache<Value>& cache_for(Key& key)
-    {
-        return *m_entries.ensure(key, [] { return make<WrapperWorldWeakValueCache<Value>>(); });
-    }
-
-    template<typename Callback>
-    void for_each(Callback callback)
-    {
-        // The callback must not reenter this map through cache_for() or
-        // for_each(); pruning or insertion would invalidate this iteration.
-        m_entries.for_each_live_value([&](auto& cache) { callback(*cache); });
-    }
-
-    void clear() { m_entries.clear(); }
-
-private:
-    // The per-key cache is held behind an OwnPtr so this map can be embedded as a
-    // member with only a forward declaration of Value (e.g. WindowProxy in
-    // BrowsingContext). Value only needs to be complete where cache_for() is
-    // instantiated and where this map is destroyed.
-    GC::WeakHashMap<Key, NonnullOwnPtr<WrapperWorldWeakValueCache<Value>>> m_entries;
 };
 
 }

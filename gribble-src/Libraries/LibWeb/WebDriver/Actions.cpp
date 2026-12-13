@@ -171,7 +171,8 @@ static CSSPixelPoint get_parent_offset(HTML::BrowsingContext const& browsing_con
             return offset;
 
         // 6. Let containerRect be the result of calling getBoundingClientRect() of containerElement.
-        auto container_rect = container_element->get_bounding_client_rect();
+        CSSPixelRect container_rect;
+        DOM::RustFFI::rust_dom_element_bounding_client_rect(container_element.ptr(), &container_rect);
 
         CSSPixels border_left_width = 0;
         CSSPixels border_top_width = 0;
@@ -1554,8 +1555,8 @@ public:
             queue_next_tick->function()();
             return;
         }
-        auto& realm = HTML::relevant_realm(*document);
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        auto& settings_object = document->relevant_settings_object();
+        HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         GC::RootVector<GC::Ref<WebIDL::Promise>> scroll_promises;
         for (auto& navigable : HTML::all_local_navigables()) {
             if (&navigable.page() == &m_browsing_context->page() && !navigable.has_been_destroyed())
@@ -1565,7 +1566,7 @@ public:
             queue_next_tick->function()();
             return;
         }
-        WebIDL::wait_for_all(realm, scroll_promises, queue_next_tick, queue_next_tick);
+        WebIDL::wait_for_all(settings_object, scroll_promises, queue_next_tick, queue_next_tick);
     }
 
 private:

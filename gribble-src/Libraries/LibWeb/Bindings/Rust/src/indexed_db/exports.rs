@@ -16,12 +16,12 @@ use libwebcommon_rust::indexed_db::backend::inspection::{
     InspectedRecord, Inspection, InspectionResult, InspectionStatus,
 };
 
-use crate::bindings::CallContext;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::cell_into_abi;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::lent_string::LentUtf16String;
+use crate::bindings::world::with_call_context;
 use crate::html::structured_serialize::{structured_deserialize_for_storage, structured_serialize_for_storage};
 use crate::indexed_db::client;
 use crate::indexed_db::cpp::DomException;
@@ -152,15 +152,15 @@ fn status_of(result: Option<InspectionResult>) -> InspectionStatus {
 ///
 /// # Safety
 ///
-/// The VM and the realm must be live, and `on_database` must not keep what it borrows.
+/// The settings object must be live, and `on_database` must not keep what it borrows.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_indexed_db_inspect_databases(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     ctx: *mut c_void,
     on_database: unsafe extern "C" fn(*mut c_void, usize, u64, *const usize, usize),
 ) {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     for database in databases(vm, realm) {
         let names: Vec<Utf16String> = database
             .object_stores
@@ -187,17 +187,17 @@ pub unsafe extern "C" fn web_rust_indexed_db_inspect_databases(
 ///
 /// # Safety
 ///
-/// The VM and the realm must be live, the name lent, and the callbacks must not keep what they borrow.
+/// The settings object must be live, the name lent, and the callbacks must not keep what they borrow.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_indexed_db_inspect_object_stores(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     database_name: LentUtf16String<'_>,
     ctx: *mut c_void,
     on_object_store: unsafe extern "C" fn(*mut c_void, usize, *const KeyPathAbi, bool),
     on_index: unsafe extern "C" fn(*mut c_void, usize, *const KeyPathAbi, bool, bool),
 ) -> bool {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let database_name = name_from(&database_name.to_utf16_string());
     let Some(database) = databases(vm, realm)
         .into_iter()
@@ -243,18 +243,18 @@ fn records(vm: &Vm, realm: Gc<Realm>, database: Name, store: Name) -> Vec<Inspec
 ///
 /// # Safety
 ///
-/// The VM and the realm must be live, the names lent, and the callbacks must not keep the bytes.
+/// The settings object must be live, the names lent, and the callbacks must not keep the bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_indexed_db_inspect_records(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     database_name: LentUtf16String<'_>,
     object_store_name: LentUtf16String<'_>,
     ctx: *mut c_void,
     on_record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
     on_record_value: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
 ) {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let (database, store) = (
         name_from(&database_name.to_utf16_string()),
         name_from(&object_store_name.to_utf16_string()),
@@ -279,11 +279,12 @@ pub unsafe extern "C" fn web_rust_indexed_db_inspect_records(
         }
         let value = match &generated_key_path {
             Some(key_path) => with_temporary_execution_context_and_callbacks(realm, || {
-                let cx = CallContext::new(vm, realm);
-                let serialized: StorageSerializationRecord = Rc::from(record.value.as_slice());
-                deserialize_a_stored_record(&cx, &serialized).ok().and_then(|value| {
-                    inject_a_generated_key(&cx, value, key_path, &record.key);
-                    structured_serialize_for_storage(&cx, value).ok()
+                with_call_context(vm, realm, |cx| {
+                    let serialized: StorageSerializationRecord = Rc::from(record.value.as_slice());
+                    deserialize_a_stored_record(cx, &serialized).ok().and_then(|value| {
+                        inject_a_generated_key(cx, value, key_path, &record.key);
+                        structured_serialize_for_storage(cx, value).ok()
+                    })
                 })
             })
             .unwrap_or_else(|| record.value.clone()),
@@ -298,10 +299,11 @@ pub unsafe extern "C" fn web_rust_indexed_db_inspect_records(
 /// The JSON serialization of the value of a record that the bytes of a storage record hold, or "<unserializable>".
 fn serialize_record_value(vm: &Vm, realm: Gc<Realm>, bytes: &[u8]) -> String {
     with_temporary_execution_context_and_callbacks(realm, || {
-        let cx = CallContext::new(vm, realm);
-        structured_deserialize_for_storage(&cx, bytes)
-            .ok()
-            .and_then(|value| serialize_a_javascript_value_to_a_json_string(vm, realm, value).ok())
+        with_call_context(vm, realm, |cx| {
+            structured_deserialize_for_storage(cx, bytes)
+                .ok()
+                .and_then(|value| serialize_a_javascript_value_to_a_json_string(vm, realm, value).ok())
+        })
     })
     .unwrap_or_else(|| "<unserializable>".to_string())
 }
@@ -310,14 +312,14 @@ fn serialize_record_value(vm: &Vm, realm: Gc<Realm>, bytes: &[u8]) -> String {
 ///
 /// # Safety
 ///
-/// The VM and the realm must be live, and the name lent.
+/// The settings object must be live, and the name lent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_indexed_db_delete_database_for_inspection(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     database_name: LentUtf16String<'_>,
 ) -> InspectionStatus {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let database = name_from(&database_name.to_utf16_string());
     status_of(inspect(vm, realm, Inspection::DeleteDatabase { database }))
 }
@@ -326,15 +328,15 @@ pub unsafe extern "C" fn web_rust_indexed_db_delete_database_for_inspection(
 ///
 /// # Safety
 ///
-/// The VM and the realm must be live, and the names lent.
+/// The settings object must be live, and the names lent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_indexed_db_clear_object_store_for_inspection(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     database_name: LentUtf16String<'_>,
     object_store_name: LentUtf16String<'_>,
 ) -> InspectionStatus {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let (database, store) = (
         name_from(&database_name.to_utf16_string()),
         name_from(&object_store_name.to_utf16_string()),
@@ -346,17 +348,17 @@ pub unsafe extern "C" fn web_rust_indexed_db_clear_object_store_for_inspection(
 ///
 /// # Safety
 ///
-/// The VM and the realm must be live, and the names lent.
+/// The settings object must be live, and the names lent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_indexed_db_delete_record_for_inspection(
-    realm: Gc<Realm>,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     database_name: LentUtf16String<'_>,
     object_store_name: LentUtf16String<'_>,
     ctx: *mut c_void,
     matches: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
 ) -> InspectionStatus {
-    // SAFETY: The caller passes a live realm.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    let vm = settings.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let (database, store) = (
         name_from(&database_name.to_utf16_string()),
         name_from(&object_store_name.to_utf16_string()),

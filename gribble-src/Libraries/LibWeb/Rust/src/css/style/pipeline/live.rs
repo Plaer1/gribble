@@ -1272,6 +1272,11 @@ impl Live {
                             for reader in readers {
                                 self.hints.add(reader, RESTYLE_SELF);
                             }
+                            // A style() query read the attributes of this element as a container: the elements below
+                            // it that read their containers read them anew.
+                            if state.style_queries_read_attributes_of(node) {
+                                self.hints.add(node, CONTAINERS_MOVED);
+                            }
                         }
                         LocalFeatureKey::CustomState(state) => {
                             add_trigger(by_element, node, Trigger::CustomState(state));
@@ -1303,8 +1308,10 @@ impl Live {
                 }
             }
         }
+        // An element's own declarations change the cascade. Selectors that read the attribute
+        // itself get their own invalidation hints, which may still ask us to rematch.
         for &node in &transaction.declarations {
-            self.hints.add(node, RESTYLE_SELF);
+            self.hints.mark(node, RESTYLE_SELF | RECOMPUTE_SELF);
         }
         for &(node, input) in &transaction.style_inputs {
             // No selector reads a font: an element whose font environment moved, and nothing else
@@ -1978,6 +1985,7 @@ impl Live {
                         .into_iter()
                         .all(|name| name.is_none() || untested(Trigger::Attribute(name)))
                         && self.attribute_readers(state, node).next().is_none()
+                        && !state.style_queries_read_attributes_of(node)
                 }
                 LocalFeatureKey::CustomState(custom_state) => untested(Trigger::CustomState(custom_state)),
                 LocalFeatureKey::Emptiness => untested(Trigger::Emptiness),
@@ -3994,7 +4002,18 @@ impl<'a> Follower<'a> {
                     }
                 }
             }
-            ReachCombinator::HostOfBackingElement => reached.extend(tree.shadow_host_of(node)),
+            // The elements of the host's shadow tree that back its pseudo-elements.
+            ReachCombinator::HostOfBackingElement => {
+                reached.extend(
+                    tree.shadow_root_of(node)
+                        .into_iter()
+                        .flat_map(|root| tree.preorder(root).skip(1))
+                        .filter(|&element| {
+                            tree.facts(element)
+                                .is_some_and(|facts| tree.backing_pseudo_kind(facts).is_some())
+                        }),
+                );
+            }
             ReachCombinator::Child
             | ReachCombinator::Descendant
             | ReachCombinator::NextSibling
@@ -4378,19 +4397,7 @@ impl<'a> Follower<'a> {
                 }
                 any(self, &mut hosts.into_iter())
             }
-            ReachCombinator::HostOfBackingElement => {
-                let backing: SmallVec<[StyleNodeID; 4]> = projection
-                    .shadow_root_of(element)
-                    .into_iter()
-                    .flat_map(|root| projection.preorder(root).skip(1))
-                    .filter(|&node| {
-                        projection
-                            .facts(node)
-                            .is_some_and(|facts| projection.backing_pseudo_kind(facts).is_some())
-                    })
-                    .collect();
-                any(self, &mut backing.into_iter())
-            }
+            ReachCombinator::HostOfBackingElement => any(self, &mut projection.shadow_host_of(element).into_iter()),
             ReachCombinator::Subtree | ReachCombinator::ParentSubtree => {
                 unreachable!("the end of a chain has nothing left of it")
             }

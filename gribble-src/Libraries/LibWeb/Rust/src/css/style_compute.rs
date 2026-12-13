@@ -17,7 +17,6 @@
 
 use crate::css::computed_values::GroupValuesWriter;
 use crate::css::css_string::CssString;
-use crate::css::ffi_support::FfiUtf16View;
 use crate::css::ffi_support::OwnedBox;
 use crate::css::style_value::{
     CalculatedPayload, ColorSchemePayload, ContentPayload, CounterPayload, CounterStylePayload, FunctionPayload,
@@ -180,6 +179,11 @@ pub(crate) fn em_length_unit() -> u8 {
     *EM.get_or_init(|| LENGTH_UNIT_NAMES.iter().position(|&name| name == "em").unwrap() as u8)
 }
 
+pub(crate) fn ex_length_unit() -> u8 {
+    static EX: OnceLock<u8> = OnceLock::new();
+    *EX.get_or_init(|| LENGTH_UNIT_NAMES.iter().position(|&name| name == "ex").unwrap() as u8)
+}
+
 pub(crate) fn none_keyword() -> u16 {
     keyword::NONE
 }
@@ -305,6 +309,13 @@ pub(crate) fn length_unit_is_container_relative(unit: u8) -> bool {
     matches!(
         length_unit_kinds().get(unit as usize),
         Some(LengthUnitKind::ContainerRelative { .. })
+    )
+}
+
+pub(crate) fn length_unit_is_absolute(unit: u8) -> bool {
+    matches!(
+        length_unit_kinds().get(unit as usize),
+        Some(LengthUnitKind::Px | LengthUnitKind::Absolute { .. })
     )
 }
 
@@ -636,32 +647,10 @@ pub extern "C" fn rust_compute_font_width(absolutized_value: &StyleValueData) ->
     compute_font_width(absolutized_value).into()
 }
 
-/// The font size the `<absolute-size>` `keyword` maps to for a default font size of
-/// `default_font_size_raw`, both in raw CSS pixels. Any other keyword maps to the default size.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_absolute_size_font_mapping(keyword: u16, default_font_size_raw: i32) -> i32 {
-    absolute_size_font_mapping(keyword, CssPixels::from_raw(default_font_size_raw))
-        .map_or(default_font_size_raw, |size| size.raw_value())
-}
-
-/// The <absolute-size> keyword that the rules for parsing a legacy font size give for `input`, which Editing reads font
-/// sizes with as the size attribute of a font element maps to a font size, in `keyword`, or false where they give none.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_legacy_font_size(input: FfiUtf16View<'_>, keyword: &mut u16) -> bool {
-    let Some(font_size) = input
-        .to_utf16()
-        .and_then(|units| crate::html::presentational_hints::parse_legacy_font_size(&units))
-    else {
-        return false;
-    };
-    *keyword = font_size;
-    true
-}
-
 /// https://drafts.csswg.org/css-fonts-4/#absolute-size-mapping
 /// An <absolute-size> keyword refers to an entry in a table of font sizes computed and kept by
 /// the user agent. See 2.5.1 Absolute Size Keyword Mapping Table.
-fn absolute_size_font_mapping(keyword: u16, default_font_size: CssPixels) -> Option<CssPixels> {
+pub(crate) fn absolute_size_font_mapping(keyword: u16, default_font_size: CssPixels) -> Option<CssPixels> {
     let entry = |numerator: i64, denominator: i64| {
         Some(
             (default_font_size * CssPixels::from_integer(numerator))
@@ -814,8 +803,7 @@ fn compute_font_size(
 
 /// Computes the font-size property from its absolutized value. The font size
 /// inputs are raw CSSPixels values.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_compute_font_size(
+pub(crate) fn rust_compute_font_size(
     absolutized_value: &StyleValueData,
     computed_math_depth: i32,
     inherited_font_size_raw: i32,
@@ -1469,6 +1457,13 @@ pub(crate) fn collect_unfixed_random_sharings_in_value(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_style_value_is_computationally_independent(data: &StyleValueData) -> bool {
     value_is_computationally_independent(data).expect("computational independence requested for an unsupported value")
+}
+
+/// Whether the color a value resolves to depends on where it applies: on the element's currentcolor or its color scheme.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_style_value_color_depends_on_context(data: &StyleValueData) -> bool {
+    crate::css::style_value::value_depends_on_current_color(data)
+        || crate::css::style_value::value_depends_on_color_scheme(data)
 }
 
 // The computed value of the math-depth value is determined as follows:
@@ -2733,6 +2728,23 @@ fn compute_animation_name(value: &StyleValueData) -> Option<StyleValueArc> {
     }))
 }
 
+/// These conversions only need the value itself, after resolving any relative lengths.
+#[allow(clippy::arc_with_non_send_sync)]
+fn normalize_absolutized_value(property: u16, data: &StyleValueData) -> Option<StyleValueArc> {
+    use crate::css::property_metadata::property_id as prop;
+    match (property, data) {
+        (prop::TRANSFORM_ORIGIN, _) => compute_transform_origin(data),
+        (prop::STROKE_DASHARRAY, _) => stroke_dasharray_numbers_as_lengths(data),
+        (prop::STROKE_DASHOFFSET | prop::STROKE_WIDTH, StyleValueData::Number { value }) => {
+            Some(StyleValueArc::new(StyleValueData::Length {
+                value: *value,
+                unit: px_length_unit(),
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// https://drafts.csswg.org/css-transforms/#transform-origin-property
 /// top and left compute to 0%, center computes to 50%, and bottom and right
 /// compute to 100%. A None return means the value is already computed.
@@ -3292,12 +3304,14 @@ pub(crate) fn property_disables_native_appearance(property_id: u16) -> bool {
 // native appearance for widgets, then that widget is rendered as a devolved widget.
 pub(crate) fn has_author_value_disabling_native_appearance(
     store: &impl crate::css::cascaded_properties::CascadedValues,
+    undeclared_by_revert: &[u16],
 ) -> bool {
     PROPERTIES_DISABLING_NATIVE_APPEARANCE.iter().any(|&property_id| {
-        matches!(
-            store.winning_origin(property_id),
-            Some(CascadeOrigin::Author | CascadeOrigin::AuthorPresentationalHint)
-        )
+        !undeclared_by_revert.contains(&property_id)
+            && matches!(
+                store.winning_origin(property_id),
+                Some(CascadeOrigin::Author | CascadeOrigin::AuthorPresentationalHint)
+            )
     })
 }
 
@@ -4230,35 +4244,16 @@ pub(crate) unsafe fn drive_property_computation(
                 (_, prop::STROKE_DASHOFFSET | prop::STROKE_WIDTH)
                     if matches!(value_data, StyleValueData::Number { .. }) =>
                 {
-                    let StyleValueData::Number { value } = value_data else {
-                        unreachable!("the guard accepted only numbers");
-                    };
-                    NativeValue::Px(*value)
+                    NativeValue::StyleValue(normalize_absolutized_value(inherited_property_id, value_data).unwrap())
                 }
-                (None, prop::STROKE_DASHARRAY) if matches!(value_data, StyleValueData::ValueList { .. }) => {
+                (None, prop::TRANSFORM_ORIGIN | prop::STROKE_DASHARRAY) => {
                     let resolution_context =
-                        length_resolution_context.expect("a dash list must run with a resolution context");
+                        length_resolution_context.expect("list computation requires a length resolution context");
                     match absolutize_for_rule(value_data, resolution_context, current_effective_color_scheme, results) {
-                        Absolutized::Unchanged => match stroke_dasharray_numbers_as_lengths(value_data) {
-                            Some(value) => NativeValue::StyleValue(value),
-                            None => NativeValue::Unchanged,
-                        },
-                        Absolutized::Changed(value) => match stroke_dasharray_numbers_as_lengths(value.data()) {
-                            Some(computed) => NativeValue::StyleValue(computed),
-                            None => NativeValue::StyleValue(value.into_arc()),
-                        },
-                    }
-                }
-                (None, prop::TRANSFORM_ORIGIN) => {
-                    let resolution_context =
-                        length_resolution_context.expect("transform-origin requires a length resolution context");
-                    match absolutize_for_rule(value_data, resolution_context, current_effective_color_scheme, results) {
-                        Absolutized::Unchanged => match compute_transform_origin(value_data) {
-                            Some(value) => NativeValue::StyleValue(value),
-                            None => NativeValue::Unchanged,
-                        },
+                        Absolutized::Unchanged => normalize_absolutized_value(inherited_property_id, value_data)
+                            .map_or(NativeValue::Unchanged, NativeValue::StyleValue),
                         Absolutized::Changed(value) => {
-                            let computed = compute_transform_origin(value.data());
+                            let computed = normalize_absolutized_value(inherited_property_id, value.data());
                             NativeValue::StyleValue(computed.unwrap_or_else(|| value.into_arc()))
                         }
                     }
@@ -4700,9 +4695,9 @@ fn longhand_computes_directly(property_id: u16) -> bool {
     if property_id == prop::BACKGROUND_IMAGE || BACKGROUND_LAYER_LONGHANDS.contains(&property_id) {
         return true;
     }
-    // A line's width computes to its length snapped as a border width, which the direct
-    // computation does as the drive does; what its style makes of it is the groups' to say.
-    if is_line_width(property_id) {
+    // Direct computation snaps line widths and normalizes transform-origin keywords
+    // after resolving lengths.
+    if is_line_width(property_id) || property_id == prop::TRANSFORM_ORIGIN {
         return true;
     }
     if property_has_dedicated_compute_rule(property_id) || computes_in_font_phases(property_id) {
@@ -4712,9 +4707,6 @@ fn longhand_computes_directly(property_id: u16) -> bool {
         property_id,
         // The drive computes these with rules of their own.
         prop::TEXT_EMPHASIS_POSITION
-            | prop::STROKE_DASHOFFSET
-            | prop::STROKE_WIDTH
-            | prop::STROKE_DASHARRAY
             | prop::BORDER_SPACING
             | prop::BORDER_SHAPE
             | prop::OFFSET_ROTATE
@@ -4752,11 +4744,11 @@ fn is_line_width(property_id: u16) -> bool {
 }
 
 /// The engine: what a thread absolutized each computationally independent value to, and whether that
-/// resolved a viewport-relative length, by the value's identity and the color scheme it absolutized
-/// under, or none for a value that is not independent. Elements declaring the same value then hold
-/// the same computed value.
+/// resolved a viewport-relative length, by value identity, color scheme and inline axis. Logical viewport
+/// units resolve against different dimensions in horizontal and vertical writing modes. A value
+/// that is not independent maps to None.
 pub(crate) type AbsolutizedValues = crate::fast_hash::FastMap<
-    crate::css::style::pointer_key::PointerKey<RetainedStyleValueData, u8>,
+    crate::css::style::pointer_key::PointerKey<RetainedStyleValueData, (Option<u8>, bool)>,
     Option<(RetainedStyleValueData, bool)>,
 >;
 
@@ -4852,9 +4844,9 @@ pub(crate) fn compute_declared_values<'a>(
             std::borrow::Cow::Borrowed(value)
         } else {
             // The color property absolutizes against the inherited color, which no key holds.
-            let scheme = scheme.unwrap_or(u8::MAX);
+            let inputs = (scheme, length.subject_inline_axis_is_horizontal);
             let memoized = (property_id != prop::COLOR)
-                .then(|| absolutized.get(&crate::css::style::pointer_key::PointerLookup::new(value, scheme)))
+                .then(|| absolutized.get(&crate::css::style::pointer_key::PointerLookup::new(value, inputs)))
                 .flatten();
             match memoized {
                 Some(Some((computed, resolved_viewport_relative_length))) => {
@@ -4881,7 +4873,7 @@ pub(crate) fn compute_declared_values<'a>(
                     if property_id != prop::COLOR && memoized.is_none() && computed.pointer() != value.pointer() {
                         let independent = value_is_computationally_independent(data) == Some(true);
                         absolutized.insert(
-                            crate::css::style::pointer_key::PointerKey::new(value, scheme),
+                            crate::css::style::pointer_key::PointerKey::new(value, inputs),
                             independent.then(|| (computed.clone(), resolved_viewport_relative_length)),
                         );
                     }
@@ -4889,6 +4881,9 @@ pub(crate) fn compute_declared_values<'a>(
                 }
             }
         };
+        if let Some(normalized) = normalize_absolutized_value(property_id, computed.data()) {
+            computed = std::borrow::Cow::Owned(RetainedStyleValueData::from_arc(normalized));
+        }
         // The physical longhand a logical alias's value computes as.
         let physical = match table_row_bits(property_id) & LOGICAL_ALIAS_BIT != 0 {
             true => {
@@ -5089,6 +5084,7 @@ pub(crate) fn font_value_computes_natively(property_id: u16, data: &StyleValueDa
         | prop::FONT_KERNING
         | prop::FONT_LANGUAGE_OVERRIDE
         | prop::FONT_OPTICAL_SIZING
+        | prop::FONT_PALETTE
         | prop::FONT_SYNTHESIS_SMALL_CAPS
         | prop::FONT_SYNTHESIS_STYLE
         | prop::FONT_SYNTHESIS_WEIGHT

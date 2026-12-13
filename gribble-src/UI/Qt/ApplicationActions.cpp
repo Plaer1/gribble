@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/Environment.h>
 #include <LibURL/InternalURLs.h>
 #include <LibWebCommon/CSS/PreferredContrast.h>
@@ -14,6 +15,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ChromeLayout.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/StringUtils.h>
@@ -191,6 +193,7 @@ void Application::add_global_application_actions(QWidget& parent)
     parent.addAction(m_focus_location_action);
     parent.addAction(m_navigate_back_action);
     parent.addAction(m_navigate_forward_action);
+    parent.addAction(m_navigate_home_action);
     parent.addAction(m_reload_action);
     parent.addAction(m_reload_bypassing_cache_action);
     parent.addAction(m_find_in_page_action);
@@ -205,7 +208,7 @@ void Application::add_global_application_actions(QWidget& parent)
 void Application::create_application_actions(PageOptions const& options)
 {
     m_bookmarks_menu = &m_bookmarks->create_menu(*m_application_menu_owner);
-    m_history_menu = new QMenu("Hi&story", m_application_menu_owner);
+    m_history_menu = ChromeStyle::create_width_limited_menu("Hi&story", *m_application_menu_owner);
     m_inspect_menu = new QMenu("&Inspect", m_application_menu_owner);
     m_debug_menu = new QMenu("Debu&g", m_application_menu_owner);
     m_help_menu = new QMenu("&Help", m_application_menu_owner);
@@ -306,6 +309,16 @@ void Application::create_application_actions(PageOptions const& options)
 
     m_navigate_forward_action = make_action("Forward"sv, on_active_view([](auto& view) { view.traverse_the_history_by_delta(+1); }));
     m_navigate_forward_action->setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Forward));
+
+    m_navigate_home_action = make_action("Home"sv, on_active_view([](auto& view) {
+        view.load_from_user_input(Application::settings().new_tab_page_url());
+        view.setFocus();
+    }));
+#if defined(AK_OS_MACOS)
+    m_navigate_home_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_H));
+#else
+    m_navigate_home_action->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Home));
+#endif
 
     m_reload_action = make_action("Reload"sv, on_active_view([](auto& view) {
         view.reload(WebView::BypassCache::No);
@@ -549,7 +562,7 @@ void Application::create_history_actions()
     history_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
 #endif
 
-    auto* clear_data_action = add_menu_action(*m_history_menu, "Clear Browsing Data"sv, [this]() {
+    auto* clear_data_action = add_menu_action(*m_history_menu, "Clear Browsing Data…"sv, [this]() {
         auto url = URL::about_settings();
         url.set_fragment("clearBrowsingData"sv);
         activate_or_open_tab_with_url(url);
@@ -561,7 +574,7 @@ void Application::create_history_actions()
     clear_data_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Delete));
 #endif
 
-    add_history_navigation_actions(*m_history_menu, *m_navigate_back_action, *m_navigate_forward_action);
+    add_history_navigation_actions(*m_history_menu, *m_navigate_back_action, *m_navigate_forward_action, *m_navigate_home_action);
 
     QObject::connect(m_history_menu, &QMenu::aboutToShow, m_history_menu, [this]() {
         auto* tab = active_tab();
@@ -678,19 +691,15 @@ void Application::create_debug_actions(PageOptions const& options)
         HubConnection::the().async_set_blocks_pop_ups(blocks);
     })->setObjectName("COMMAND_TOGGLE_POPUP_BLOCKING");
 
-#if defined(LADYBIRD_HAS_UPDATE_CHECK) || defined(AK_OS_LINUX)
     m_debug_menu->addSeparator();
-#endif
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     add_menu_action(*m_debug_menu, "Simulate Available Update"sv, []() {
         HubConnection::the().async_check_for_updates(WebView::UpdateCheckTrigger::Debug);
     });
 #endif
-#if defined(AK_OS_LINUX)
-    add_menu_action(*m_debug_menu, "Simulate Replaced Installation"sv, [this]() {
+    add_menu_action(*m_debug_menu, "Simulate Restart After Update"sv, [this]() {
         offer_restart_after_update();
     });
-#endif
 }
 
 void Application::create_help_actions()
@@ -719,7 +728,7 @@ void Application::create_help_actions()
     update_review_crash_reports_action();
     m_help_menu->addSeparator();
 
-    add_menu_action(*m_help_menu, "About Ladybird"sv, [this]() {
+    add_menu_action(*m_help_menu, "About " BROWSER_NAME ""sv, [this]() {
         activate_or_open_tab_with_url(URL::about_version());
     })->setObjectName("COMMAND_OPEN_ABOUT");
 

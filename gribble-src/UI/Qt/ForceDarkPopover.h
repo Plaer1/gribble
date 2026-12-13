@@ -16,7 +16,8 @@
 namespace Ladybird {
 
 // Compact Force dark control that hangs from the address field's moon chip.
-class ForceDarkPopover final : public Popover {
+class ForceDarkPopover final : public Popover
+    , private WebView::SettingsObserver {
     Q_OBJECT
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -32,6 +33,7 @@ public:
     Function<void()> on_pick_invert;
 
 private:
+    virtual void content_settings_changed() override;
     void update_status();
 
     QLabel* m_icon { nullptr };

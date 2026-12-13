@@ -26,6 +26,7 @@
 #include <AK/Utf8View.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Font/FontDatabase.h>
+#include <LibGfx/Font/FontStyleMapping.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/NamedTimelines.h>
 #include <LibWeb/Animations/RecordHandles.h>
@@ -53,24 +54,14 @@
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FrequencyStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PendingSubstitutionStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/RatioStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ShorthandStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
 #include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
-#include <LibWeb/CSS/StyleValues/UnresolvedStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/Document.h>
@@ -232,7 +223,7 @@ void StyleComputer::register_style_node(StyleNodeID style_node_id, DOM::Node& no
     if (auto* svg_element = as_if<SVG::SVGElement>(node))
         Layout::publish_svg_attribute_facts(*svg_element);
     else if (auto* mathml_element = as_if<MathML::MathMLElement>(node))
-        Layout::publish_math_attribute_facts(*mathml_element);
+        DOM::RustFFI::rust_mathml_publish_attribute_facts(mathml_element->document().layout_node_arena().host(), mathml_element);
 }
 
 static void ensure_slot(auto& nodes, u32 index)
@@ -300,25 +291,65 @@ GC::Ptr<DOM::Node> StyleComputer::node_for_style_node(StyleNodeID style_node_id)
     return m_text_style_nodes[index];
 }
 
+// Whether the root a scope numbered no longer holds it here. An adopted root gives its scope up, and the document it
+// moved to numbers it again, perhaps with this number.
+static bool tree_scope_is_retired(DOM::Document const& document, TreeScopeID tree_scope, DOM::ShadowRoot const* shadow_root)
+{
+    return !shadow_root || &shadow_root->document() != &document || shadow_root->style_engine_tree_scope() != tree_scope;
+}
+
 TreeScopeID StyleComputer::allocate_tree_scope(DOM::ShadowRoot& shadow_root)
 {
-    m_shadow_roots_by_tree_scope.append(shadow_root);
-    return TreeScopeID { static_cast<u32>(m_shadow_roots_by_tree_scope.size()) };
+    // OPTIMIZATION: A page that keeps making and dropping shadow roots, such as the user-agent shadow tree of each form
+    //               control in a list it renders again, numbers a scope for each. The entries of the retired ones are
+    //               dropped once they could make up half of the table, which keeps every walk over it proportional to
+    //               the roots alive in it, at a constant cost per scope numbered.
+    if (m_numbered_tree_scopes.size() >= max<size_t>(64, 2 * m_tree_scopes_after_last_prune)) {
+        m_numbered_tree_scopes.remove_all_matching([&](NumberedTreeScope const& entry) {
+            return tree_scope_is_retired(document(), entry.tree_scope, entry.shadow_root.ptr().ptr());
+        });
+        m_tree_scopes_after_last_prune = m_numbered_tree_scopes.size();
+    }
+
+    // NB: A number is never given out twice, not even once the root it numbered is gone.
+    VERIFY(m_last_tree_scope.value() < NumericLimits<u32>::max());
+    m_last_tree_scope = TreeScopeID { m_last_tree_scope.value() + 1 };
+    m_numbered_tree_scopes.append({ m_last_tree_scope, GC::Weak<DOM::ShadowRoot> { shadow_root } });
+    return m_last_tree_scope;
 }
 
 DOM::ShadowRoot* StyleComputer::shadow_root_for_tree_scope(TreeScopeID tree_scope) const
 {
-    if (tree_scope == TreeScopeID {} || tree_scope.value() > m_shadow_roots_by_tree_scope.size())
+    auto const* entry = binary_search(m_numbered_tree_scopes, tree_scope, nullptr, [](TreeScopeID needle, NumberedTreeScope const& entry) {
+        if (needle.value() < entry.tree_scope.value())
+            return -1;
+        if (needle.value() > entry.tree_scope.value())
+            return 1;
+        return 0;
+    });
+    if (!entry)
         return nullptr;
-    auto shadow_root = m_shadow_roots_by_tree_scope[tree_scope.value() - 1].ptr();
-    // An adopted root gives its scope up, and the document it moved to numbers it again, perhaps with this number.
-    if (!shadow_root || &shadow_root->document() != &document() || shadow_root->style_engine_tree_scope() != tree_scope)
+    auto shadow_root = entry->shadow_root.ptr();
+    if (tree_scope_is_retired(document(), tree_scope, shadow_root.ptr()))
         return nullptr;
     return shadow_root.ptr();
 }
 
+size_t StyleComputer::index_of_first_numbered_tree_scope_after(TreeScopeID tree_scope, size_t index_of_tree_scope) const
+{
+    // NB: Where the table was not pruned since the scope was found at the index, the next scope follows it.
+    if (index_of_tree_scope < m_numbered_tree_scopes.size() && m_numbered_tree_scopes[index_of_tree_scope].tree_scope == tree_scope)
+        return index_of_tree_scope + 1;
+    size_t index = 0;
+    while (index < m_numbered_tree_scopes.size() && m_numbered_tree_scopes[index].tree_scope.value() <= tree_scope.value())
+        ++index;
+    return index;
+}
+
 void StyleComputer::prepare_elements_for_style_computation()
 {
+    HTML::ForbidScript forbid_script { HTML::main_thread_event_loop() };
+
     for (;;) {
         auto elements = m_style_engine.take_elements_awaiting_preparation_for_style_computation();
         if (elements.is_empty())
@@ -878,9 +909,9 @@ static void collect_aspect_ratio_from_dimension_values(Vector<PresentationalHint
     auto aspect_ratio = CSS::StyleValueList::create(
         CSS::StyleValueVector {
             CSS::KeywordStyleValue::create(CSS::Keyword::Auto),
-            CSS::RatioStyleValue::create(
-                CSS::NumberStyleValue::create(*width),
-                CSS::NumberStyleValue::create(*height)),
+            StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_create_ratio(
+                StyleValueFFI::rust_style_value_retain(CSS::NumberStyleValue::create(*width)->rust_style_value_data()),
+                StyleValueFFI::rust_style_value_retain(CSS::NumberStyleValue::create(*height)->rust_style_value_data()))),
         },
         CSS::StyleValueList::Separator::Space);
     properties.append({ CSS::PropertyID::AspectRatio, RustStyleValueHandle::retained(aspect_ratio->rust_style_value_data()) });
@@ -932,8 +963,8 @@ RequiredInvalidationAfterStyleChange StyleComputer::run_transition_step_for_inst
     if (starts_from_starting_style)
         before_change = starting_style(read, abstract_element);
 
-    // The engine holds the starting style it answered until the step has read it.
-    bool const holds_starting_style = starts_from_starting_style && before_change;
+    // The engine holds the starting style it answered for an element until the step has read it.
+    bool const holds_starting_style = starts_from_starting_style && before_change && !pseudo_element.has_value();
     ScopeGuard release_starting_style = [&] {
         if (holds_starting_style)
             StyleEngineFFI::style_engine_release_starting_style(m_style_engine.host(), element.style_node_id());
@@ -1060,7 +1091,7 @@ RefPtr<ComputedStyleWorkingSet> StyleComputer::start_needed_transitions(Layout::
     if (!event_loop.running_rendering_task() && !event_loop.has_rendering_update_in_flight_of(document())) {
         auto generation = document().transition_generation();
         if (!m_style_change_event_time_outside_rendering.has_value() || m_style_change_event_time_generation != generation) {
-            m_style_change_event_time_outside_rendering = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*m_document));
+            m_style_change_event_time_outside_rendering = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*m_document));
             m_style_change_event_time_generation = generation;
         }
         style_change_event_time = max(style_change_event_time, *m_style_change_event_time_outside_rendering);
@@ -1130,10 +1161,6 @@ RefPtr<ComputedStyleWorkingSet> StyleComputer::start_needed_transitions(Layout::
 // parent's after-change style, as the after-change style does.
 InstalledStyle StyleComputer::starting_style(Layout::BegunRead const& read, DOM::AbstractElement abstract_element) const
 {
-    // FIXME: Compute the starting style of pseudo-elements.
-    if (abstract_element.pseudo_element().has_value())
-        return {};
-
     // An element that is not rendered after the change has no starting style.
     if (has_flag(abstract_element.installed_style().dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
         return {};
@@ -1143,7 +1170,16 @@ InstalledStyle StyleComputer::starting_style(Layout::BegunRead const& read, DOM:
     // FIXME: Size container queries inside @starting-style read the containers as the last layout sized them. Where
     //        this update resizes a container, a later pass of the epoch should start the transitions again from the
     //        starting style the new size gives.
-    auto answer = m_style_engine.answer_record_demand(read, abstract_element.element().style_node_id(), StyleEngine::RecordDemand::ElementStartingStyle);
+    auto const node = abstract_element.element().style_node_id();
+    if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
+        auto demanded = StyleEngine::demanded_pseudo_element(*pseudo_element);
+        if (!demanded.has_value())
+            return {};
+        // The engine holds the pseudo-element's starting style until its next read of the pseudo-element.
+        auto answer = StyleEngineFFI::style_engine_answer_pseudo_element_record_demand(m_style_engine.host(), &read, node.value(), to_underlying(StyleEngine::PseudoElementRecordDemand::StartingStyle), to_underlying(*demanded), 0);
+        return InstalledStyle { answer.record.host_record };
+    }
+    auto answer = m_style_engine.answer_record_demand(read, node, StyleEngine::RecordDemand::ElementStartingStyle);
     return InstalledStyle { answer.record.host_record };
 }
 
@@ -1604,28 +1640,6 @@ u64 StyleComputer::style_environment_version_for_sharing() const
     return document().style_environment_version() ^ (m_viewport_environment_version << 32);
 }
 
-NonnullRefPtr<StyleValue const> StyleComputer::compute_font_size(NonnullRefPtr<StyleValue const> const& absolutized_value, int computed_math_depth, Optional<DOM::AbstractElement> const& inheritance_parent, CSSPixels initial_font_size)
-{
-    auto inherited_font_size = inheritance_parent.has_value() && inheritance_parent->has_style()
-        ? inheritance_parent->computed_style()->font_size()
-        : initial_font_size;
-
-    auto inherited_math_depth = inheritance_parent.has_value() && inheritance_parent->has_style()
-        ? inheritance_parent->computed_style()->math_depth()
-        : InitialValues::math_depth();
-
-    // The size keyword tables and the math scaling rules live in the Rust style computation core.
-    auto result = ComputedValuesFFI::rust_compute_font_size(absolutized_value->rust_style_value_data(), computed_math_depth, inherited_font_size.raw_value(), inherited_math_depth, default_user_font_size().raw_value());
-    if (result.handled) {
-        if (result.unchanged)
-            return absolutized_value;
-        return LengthStyleValue::create(Length::make_px(result.value));
-    }
-
-    VERIFY(absolutized_value->is_calculated());
-    return LengthStyleValue::create(absolutized_value->as_calculated().resolve_length({ .percentage_basis = Length::make_px(inherited_font_size) }).value());
-}
-
 // The FontStyleKeyword discriminants cross the boundary as the mapped keyword code; pin them.
 static_assert(to_underlying(FontStyleKeyword::Normal) == 0);
 static_assert(to_underlying(FontStyleKeyword::Italic) == 1);
@@ -1639,12 +1653,29 @@ NonnullRefPtr<StyleValue const> StyleComputer::compute_font_style(NonnullRefPtr<
     // the keyword specified, plus angle in degrees if specified
 
     // The keyword-to-font-style-keyword mapping lives in the Rust style computation core.
-    // NB: We always parse as a FontStyleStyleValue, but StylePropertyMap is able to set a KeywordStyleValue directly.
+    // NB: We always parse as a font-style value, but StylePropertyMap is able to set a keyword value directly.
     auto computation = ComputedValuesFFI::rust_compute_font_style(absolutized_value->rust_style_value_data());
     if (computation.is_keyword)
-        return FontStyleStyleValue::create(static_cast<FontStyleKeyword>(computation.font_style_keyword));
+        return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_create_font_style(computation.font_style_keyword, nullptr));
 
     return absolutized_value;
+}
+
+int StyleComputer::font_slope(StyleValue const& computed_font_style)
+{
+    // FIXME: Implement `left`, `right`, and `oblique <angle>`
+    switch (static_cast<FontStyleKeyword>(computed_font_style.rust_style_value_data()->font_style.font_style)) {
+    case FontStyleKeyword::Italic:
+        static int italic_slope = Gfx::name_to_slope("Italic"sv);
+        return italic_slope;
+    case FontStyleKeyword::Oblique:
+        static int oblique_slope = Gfx::name_to_slope("Oblique"sv);
+        return oblique_slope;
+    case FontStyleKeyword::Normal:
+    default:
+        static int normal_slope = Gfx::name_to_slope("Normal"sv);
+        return normal_slope;
+    }
 }
 
 NonnullRefPtr<StyleValue const> StyleComputer::compute_font_weight(NonnullRefPtr<StyleValue const> const& absolutized_value, Optional<DOM::AbstractElement> const& inheritance_parent)

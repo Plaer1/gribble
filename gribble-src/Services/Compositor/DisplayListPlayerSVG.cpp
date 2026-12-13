@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <AK/Base64.h>
 #include <AK/FixedArray.h>
 #include <AK/Math.h>
@@ -1967,11 +1968,43 @@ void DisplayListPlayerSVG::play_command(DrawVideoFrame const& command)
     emit_bitmap_image(*bitmap, command.dst_rect.to_type<float>(), {}, Gfx::CompositingAndBlendingOperator::Normal);
 }
 
+// The recorder may fold a background blend group with a solid backdrop into its image or gradient.
+// Give that blend its own destination so it cannot blend against earlier page content.
+auto DisplayListPlayerSVG::isolate_backdrop(Optional<Color> const& color, Gfx::FloatRect const& rect)
+{
+    auto& out = current_output();
+    auto start = out.length();
+    if (color.has_value()) {
+        out.append("<g style=\"isolation:isolate\">"sv);
+        if (matrix_has_perspective(current_state().ctm)) {
+            if (auto path = projected_rect_svg_path(current_state().ctm, rect); path.has_value()) {
+                out.appendff("<path d=\"{}\"", *path);
+                append_color_attrs(out, "fill"sv, *color);
+                out.append("/>"sv);
+            }
+        } else {
+            out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"", svg_num(rect.x()), svg_num(rect.y()), svg_num(rect.width()), svg_num(rect.height()));
+            append_current_transform_attr(out);
+            append_color_attrs(out, "fill"sv, *color);
+            out.append("/>"sv);
+        }
+    }
+    return ScopeGuard([&out, start, content_start = out.length()] {
+        if (start == content_start)
+            return;
+        if (out.length() == content_start)
+            out.trim(content_start - start);
+        else
+            out.append("</g>"sv);
+    });
+}
+
 void DisplayListPlayerSVG::play_command(DrawScaledDecodedImageFrame const& command)
 {
     if (command.dst_rect.is_empty())
         return;
 
+    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, command.dst_rect);
     if (command.src_rect.has_value() || matrix_has_perspective(current_state().ctm)) {
         auto const* registered = try_image_frame(command.frame_id);
         if (!registered)
@@ -2012,6 +2045,7 @@ void DisplayListPlayerSVG::play_command(DrawRepeatedDecodedImageFrame const& com
     auto clip = command.clip_rect.to_type<float>();
 
     if (!command.repeat.x && !command.repeat.y) {
+        auto backdrop = isolate_backdrop(command.isolated_backdrop_color, tile_rect.intersected(clip));
         auto clip_id = define_clip_path_rect(clip, {}, current_state().ctm);
         float sx = tile_rect.width() / static_cast<float>(image_def->width);
         float sy = tile_rect.height() / static_cast<float>(image_def->height);
@@ -2044,6 +2078,7 @@ void DisplayListPlayerSVG::play_command(DrawRepeatedDecodedImageFrame const& com
         fill_rect.set_height(tile_rect.height());
     }
     fill_rect.intersect(clip);
+    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, fill_rect);
     emit_filled_rect_with_url(fill_rect, pattern_id, command.compositing_and_blending_operator);
 }
 
@@ -2122,6 +2157,7 @@ void DisplayListPlayerSVG::play_command(DrawRepeatedTile const& command)
         fill_rect.set_height(command.dst_rect.height());
     }
     fill_rect.intersect(clip);
+    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, fill_rect);
     emit_filled_rect_with_url(fill_rect, pattern_id, command.compositing_and_blending_operator);
 }
 
@@ -2171,6 +2207,7 @@ void DisplayListPlayerSVG::play_command(PaintLinearGradient const& command)
         return;
 
     auto rect = command.gradient_rect.to_type<float>();
+    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, rect);
     auto length = Gfx::calculate_gradient_length<float>(rect.size(), command.gradient_angle);
     auto rect_center = rect.center();
     auto start = rect_center.translated(0, (0.5f - command.first_stop_position) * length);
@@ -2217,6 +2254,7 @@ void DisplayListPlayerSVG::play_command(PaintRadialGradient const& command)
         return;
 
     auto rect = command.rect.to_type<float>();
+    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, rect);
     auto center = command.center.translated(command.rect.location()).to_type<float>();
     auto size = command.size.to_type<float>();
     float radius = size.height();
@@ -2270,6 +2308,7 @@ void DisplayListPlayerSVG::play_command(PaintConicGradient const& command)
     if (static_cast<size_t>(rect.width()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION || static_cast<size_t>(rect.height()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION)
         return;
 
+    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, rect.to_type<float>());
     auto bitmap_or_error = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size());
     if (bitmap_or_error.is_error())
         return;
@@ -2594,7 +2633,6 @@ void DisplayListPlayerSVG::play_command(FillPath const& command)
     if (command.should_anti_alias == Gfx::ShouldAntiAlias::No)
         out.append(" shape-rendering=\"crispEdges\""sv);
     append_current_transform_attr(out);
-    append_blend_style_attr(out, command.compositing_and_blending_operator);
     out.append("/>"sv);
 }
 

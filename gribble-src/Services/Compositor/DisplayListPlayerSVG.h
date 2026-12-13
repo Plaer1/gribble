@@ -153,6 +153,7 @@ private:
     bool check_output_budget(size_t additional_bytes = 0);
 
     StringBuilder& current_output();
+    auto isolate_backdrop(Optional<Color> const&, Gfx::FloatRect const&);
     StateFrame& current_state() { return m_state_stack.last(); }
     StateFrame const& current_state() const { return m_state_stack.last(); }
 

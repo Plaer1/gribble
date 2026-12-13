@@ -8,11 +8,6 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonParser.h>
 #include <AK/JsonValue.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/FunctionObject.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/ContentBlocking/CosmeticScripts.h>
 #include <LibWeb/ContentBlocking/DocumentCosmeticRuntime.h>
 #include <LibWeb/Customization/ScriptWorld.h>
@@ -26,6 +21,14 @@
 namespace Web::ContentBlocking {
 
 GC_DEFINE_ALLOCATOR(DocumentCosmeticRuntime);
+
+extern "C" bool web_run_page_customization_bootstrap(HTML::ClassicScript&, GC::Cell&, bool is_picker);
+extern "C" bool web_commit_cosmetic_picker(GC::Function<bool(Utf16String)>& callback, FlatPtr selector);
+
+extern "C" bool web_commit_cosmetic_picker(GC::Function<bool(Utf16String)>& callback, FlatPtr selector)
+{
+    return callback.function()(Utf16String::adopt_raw(selector));
+}
 
 static constexpr size_t maximum_picked_selector_bytes = 1024;
 static constexpr size_t maximum_pre_execution_script_text_filters = 32;
@@ -45,7 +48,6 @@ void DocumentCosmeticRuntime::visit_edges(Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_document);
     visitor.visit(m_procedural_world);
-    visitor.visit(m_procedural_cleanup_function);
     visitor.visit(m_picker_world);
 }
 
@@ -68,16 +70,10 @@ void DocumentCosmeticRuntime::detach()
 
 void DocumentCosmeticRuntime::stop_procedural_filters()
 {
-    if (m_procedural_cleanup_function) {
-        if (auto* realm = m_procedural_cleanup_function->realm()) {
-            HTML::TemporaryExecutionContext context(*realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            Vector<JS::Value, 0> arguments;
-            (void)JS::call(realm->vm(), *m_procedural_cleanup_function, JS::js_undefined(), arguments.span());
-        }
-        m_procedural_cleanup_function = nullptr;
-    }
-    if (m_procedural_world)
+    if (m_procedural_world) {
+        (void)m_procedural_world->run("if (typeof gribbleProceduralCleanup === 'function') gribbleProceduralCleanup();"sv);
         m_procedural_world->detach();
+    }
     m_procedural_world = nullptr;
 }
 
@@ -91,48 +87,6 @@ static bool document_accepts_content_blocking(DOM::Document& document)
     if (url.scheme() != "http"sv && url.scheme() != "https"sv)
         return false;
     return document.content_blocking_enabled();
-}
-
-// Evaluates a function expression in the isolated world and calls it there with the given arguments.
-template<typename MakeArguments>
-static ErrorOr<void> call_in_world(Customization::ScriptWorld& world, StringView function_source, MakeArguments make_arguments)
-{
-    auto source = Utf16String::from_utf8(function_source);
-    auto completion = TRY(world.run(source.utf16_view()));
-    if (completion.is_abrupt() || !completion.value().is_function())
-        return Error::from_string_literal("Isolated world script did not evaluate to a function");
-    auto& function = completion.value().as_function();
-    auto* realm = function.realm();
-    if (!realm)
-        return Error::from_string_literal("Isolated world function has no realm");
-    HTML::TemporaryExecutionContext context(*realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-    auto arguments = make_arguments(*realm);
-    auto result = JS::call(realm->vm(), function, JS::js_undefined(), arguments.span());
-    if (result.is_error())
-        return Error::from_string_literal("Isolated world function threw");
-    return {};
-}
-
-template<typename MakeArguments>
-static ErrorOr<GC::Ptr<JS::FunctionObject>> call_in_world_returning_function(Customization::ScriptWorld& world, StringView function_source, MakeArguments make_arguments)
-{
-    auto source = Utf16String::from_utf8(function_source);
-    auto completion = TRY(world.run(source.utf16_view()));
-    if (completion.is_abrupt() || !completion.value().is_function())
-        return Error::from_string_literal("Isolated world script did not evaluate to a function");
-    auto& function = completion.value().as_function();
-    auto* realm = function.realm();
-    if (!realm)
-        return Error::from_string_literal("Isolated world function has no realm");
-    HTML::TemporaryExecutionContext context(*realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-    auto arguments = make_arguments(*realm);
-    auto result = JS::call(realm->vm(), function, JS::js_undefined(), arguments.span());
-    if (result.is_error())
-        return Error::from_string_literal("Isolated world evaluator did not return a cleanup function");
-    auto result_value = result.release_value();
-    if (!result_value.is_function())
-        return Error::from_string_literal("Isolated world evaluator did not return a cleanup function");
-    return GC::Ptr<JS::FunctionObject> { &result_value.as_function() };
 }
 
 void DocumentCosmeticRuntime::start_for_document(DOM::Document& document)
@@ -207,17 +161,14 @@ void DocumentCosmeticRuntime::start_for_document(DOM::Document& document)
             return;
         }
         runtime.m_procedural_world = world.release_value();
-        auto result = call_in_world_returning_function(*runtime.m_procedural_world, procedural_filter_evaluator_source, [&](JS::Realm& realm) {
-            Vector<JS::Value, 1> arguments;
-            arguments.append(JS::PrimitiveString::create(realm.vm(), Utf16String::from_utf8(resources.procedural_filters_json)));
-            return arguments;
-        });
-        if (result.is_error()) {
-            dbgln("Content blocker procedural filter evaluator did not start: {}", result.error());
+        auto source = MUST(String::formatted("const gribbleProceduralCleanup = ({})({}); if (typeof gribbleProceduralCleanup !== 'function') throw new Error('Missing procedural cleanup');",
+            procedural_filter_evaluator_source, JsonValue(resources.procedural_filters_json).serialized()));
+        auto script_source = Utf16String::from_utf8(source);
+        auto result = runtime.m_procedural_world->run(script_source.utf16_view());
+        if (result.is_error() || !result.value()) {
+            dbgln("Content blocker procedural filter evaluator did not start");
             runtime.m_procedural_world->detach();
             runtime.m_procedural_world = nullptr;
-        } else {
-            runtime.m_procedural_cleanup_function = result.release_value();
         }
     }
 }
@@ -321,26 +272,17 @@ ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& docum
     runtime.m_picker_world = world.release_value();
 
     // The commit primitive works once and only while this picker's document is still the one it was started on.
-    auto make_commit = [&](JS::Realm& realm) {
-        auto behavior = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(realm.heap(), GC::captures(GC::Weak<DOM::Document> { document }, on_picked, mode, false), [](GC::Weak<DOM::Document>& document, GC::Ref<GC::Function<bool(PickerMode, String const&)>>& on_picked, PickerMode& mode, bool& used, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-            if (used || !document || document->has_been_destroyed() || !document->is_fully_active())
-                return JS::Value(false);
-            auto selector = TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
-            // Reuse the cosmetic-filter validator for every mode: it checks the selector is
-            // plain, bounded, valid CSS on an http(s) document.
+    auto commit = GC::create_function<bool(Utf16String)>(document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, GC::Weak<Customization::ScriptWorld> { *runtime.m_picker_world }, on_picked, mode, false),
+        [](auto& document, auto& world, auto& on_picked, auto& mode, bool& used, Utf16String source) {
+            if (used || !document || document->has_been_destroyed() || !document->is_fully_active() || !world || world->is_detached())
+                return false;
+            auto selector = source.to_utf8();
             auto filter = filter_for_picked_selector(*document, selector);
-            if (filter.is_error()) {
-                dbgln("Element picker rejected a selector: {}", filter.error());
-                return JS::Value(false);
-            }
+            if (filter.is_error())
+                return false;
             used = true;
-            // Pick stores the host-scoped cosmetic rule; Background/Invert store the bare selector.
-            auto const& stored = (mode == PickerMode::Pick) ? filter.value() : selector;
-            return JS::Value(on_picked->function()(mode, stored));
+            return on_picked->function()(mode, mode == PickerMode::Pick ? filter.value() : selector);
         });
-        return JS::NativeFunction::create(realm, behavior, 1, "commit"_utf16_fly_string);
-    };
-
     auto mode_string = "pick"_utf16;
     switch (mode) {
     case PickerMode::Pick:
@@ -357,14 +299,20 @@ ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& docum
         break;
     }
 
-    return call_in_world(*runtime.m_picker_world, element_picker_source, [&](JS::Realm& realm) {
-        Vector<JS::Value, 4> arguments;
-        arguments.append(JS::Value(make_commit(realm)));
-        arguments.append(JS::PrimitiveString::create(realm.vm(), mode_string));
-        arguments.append(browser_ui_font_family.has_value() ? JS::Value(JS::PrimitiveString::create(realm.vm(), Utf16String::from_utf8(browser_ui_font_family.value()))) : JS::js_null());
-        arguments.append(browser_ui_font_size.has_value() ? JS::Value(static_cast<double>(browser_ui_font_size.value())) : JS::js_null());
-        return arguments;
-    });
+    JsonArray arguments;
+    arguments.must_append(mode_string.to_utf8());
+    arguments.must_append(browser_ui_font_family.has_value() ? JsonValue(*browser_ui_font_family) : JsonValue {});
+    arguments.must_append(browser_ui_font_size.has_value() ? JsonValue(*browser_ui_font_size) : JsonValue {});
+    auto source = TRY(String::formatted("(commit) => ({})(commit, ...{})", element_picker_source, arguments.serialized()));
+    auto script_source = Utf16String::from_utf8(source);
+    auto script = TRY(runtime.m_picker_world->create_script(script_source.utf16_view()));
+    HTML::TemporaryExecutionContext context { document.relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    if (!web_run_page_customization_bootstrap(script, commit, true)) {
+        runtime.m_picker_world->detach();
+        runtime.m_picker_world = nullptr;
+        return Error::from_string_literal("Element picker bootstrap failed");
+    }
+    return {};
 }
 
 }

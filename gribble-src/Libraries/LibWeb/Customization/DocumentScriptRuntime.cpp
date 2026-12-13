@@ -241,7 +241,7 @@ ErrorOr<void> DocumentScriptRuntime::run_stage(DocumentScriptRunStage stage)
             for (auto const& require_source : require_sources.value()) {
                 auto require_text = Utf16String::from_utf8(require_source.bytes_as_string_view());
                 auto require_completion = entry.world->run(require_text);
-                if (require_completion.is_error() || require_completion.value().type() == JS::Completion::Type::Throw) {
+                if (require_completion.is_error() || !require_completion.value()) {
                     require_failed = true;
                     break;
                 }
@@ -258,7 +258,7 @@ ErrorOr<void> DocumentScriptRuntime::run_stage(DocumentScriptRunStage stage)
             append_diagnostic(entry.installation_id, entry.revision, stage, "world-run-refused"sv);
             continue;
         }
-        if (completion.value().type() == JS::Completion::Type::Throw)
+        if (!completion.value())
             append_diagnostic(entry.installation_id, entry.revision, stage, "script-threw"sv);
         else
             append_diagnostic(entry.installation_id, entry.revision, stage, "script-ran"sv);

@@ -17,9 +17,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/Root.h>
 #include <LibHTTP/Cache/Utilities.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/ScriptCompilation.h>
-#include <LibJS/SourceCode.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -33,30 +30,22 @@
 #include <LibWeb/HTML/HTMLScriptElement.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
-#include <LibWeb/HTML/Scripting/CompiledScriptCache.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/Scripting/ModuleScript.h>
+#include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/ThreadPoolWork.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
 
-namespace Web::HTML {
-
-struct OffThreadCompiledProgram {
-    JS::ParsedProgram parsed {};
-    JS::CompiledProgram compiled {};
-};
-
-}
-
-// NB: A parsed or compiled program is held outside of the GC heap.
-GC_UNTRACED_CAPTURE(Web::HTML::OffThreadCompiledProgram);
+// NB: A compilation is held outside of the GC heap.
+GC_UNTRACED_CAPTURE(Web::HTML::ScriptCompilation);
 
 namespace Web::HTML {
 
@@ -72,7 +61,7 @@ static ByteBuffer take_body_bytes_as_byte_buffer(Fetch::Infrastructure::FetchAlg
 
 // The key that a script compiled from a response is stored under, if the rules of HTTP caching let a cache store the
 // response, and the request has a partition to store it in.
-static Optional<CompiledScriptCacheKey> compiled_script_cache_key(Fetch::Infrastructure::Request const& request, URL::URL const& url, u32 status_code, HTTP::HeaderList const& response_headers, JS::ProgramType type, size_t line_number_offset)
+static Optional<ScriptCompilation::CacheKey> compiled_script_cache_key(Fetch::Infrastructure::Request const& request, URL::URL const& url, u32 status_code, HTTP::HeaderList const& response_headers)
 {
     if (!Fetch::Fetching::http_memory_cache_enabled() || request.cache_mode() == HTTP::CacheMode::NoStore)
         return {};
@@ -83,77 +72,39 @@ static Optional<CompiledScriptCacheKey> compiled_script_cache_key(Fetch::Infrast
     if (!partition.has_value())
         return {};
 
-    return CompiledScriptCacheKey {
+    return ScriptCompilation::CacheKey {
         .partition = partition.release_value(),
-        .url_without_fragment = HTTP::serialize_url_for_cache_storage(url),
-        .program_type = type,
-        .line_number_offset = line_number_offset,
+        .url_without_fragment = Utf16String::from_utf8(HTTP::serialize_url_for_cache_storage(url)),
     };
 }
 
 // Submit parsing and top-level bytecode generation to the thread pool, then bounce back to the main thread via
 // deferred_invoke once the worker is done, and on to a task of the settings object's global there. Syntax errors still
-// come back as a ParsedProgram so the main thread can report them through the same Script/ModuleScript construction
-// paths; successful programs come back as CompiledProgram artifacts whose GC-backed Executable materialization must
-// still happen on the main thread.
-// With a cache key, a program that the cache of compiled scripts has for the source code skips all of this, and
-// otherwise the program goes there before anything runs it.
-static void compile_off_thread(EnvironmentSettingsObject& settings_object, Utf16String source_filename, Utf16String source_text, JS::ProgramType type, size_t line_number_offset, Optional<CompiledScriptCacheKey> cache_key, GC::Ref<GC::Function<void(OffThreadCompiledProgram, NonnullRefPtr<JS::SourceCode const>)>> on_compiled)
+// come back in the compilation so the main thread can report them through the same Script/ModuleScript construction
+// paths; successful programs still need to be turned into records on the main thread.
+// A compilation that found its program in the cache of compiled scripts skips all of this.
+static void compile_off_thread(EnvironmentSettingsObject& settings_object, ScriptCompilation compilation, GC::Ref<GC::Function<void(ScriptCompilation)>> on_compiled)
 {
     // The script runs in a task of the settings object's global, so never beside a rendering update in flight that holds
     // back the tasks of its document, and the microtasks it queues (e.g. promise reactions from react_to_promise during
     // module linking) are drained after it.
-    auto run_callback = [settings_object = GC::make_root(settings_object), on_compiled = GC::make_root(on_compiled), source_filename = move(source_filename), cache_key](OffThreadCompiledProgram result, Utf16String source_text, RefPtr<JS::SourceCode const> source_code_to_share) mutable {
-        auto source_code = source_code_to_share
-            ? JS::SourceCode::create_sharing_code(move(source_filename), *source_code_to_share)
-            : JS::SourceCode::create(move(source_filename), move(source_text));
-        // NB: The record that the task creates holds the source code, and so does every function of it.
-        if (cache_key.has_value() && result.compiled)
-            CompiledScriptCache::the().note_linked(*cache_key, *source_code);
-        queue_global_task(Task::Source::Networking, settings_object->global_object(), GC::create_function(GC::Heap::the(), GC::captures(on_compiled, move(source_code), move(result)), [](auto& on_compiled, auto& source_code, auto& result) {
-            on_compiled->function()(move(result), move(source_code));
+    auto run_callback = [settings_object = GC::make_root(settings_object), on_compiled = GC::make_root(on_compiled)](ScriptCompilation compilation) mutable {
+        compilation.finish();
+        queue_global_task(Task::Source::Networking, *settings_object, GC::create_function(GC::Heap::the(), GC::captures(on_compiled, move(compilation)), [](auto& on_compiled, auto& compilation) {
+            on_compiled->function()(move(compilation));
         }));
     };
 
-    // NB: Text that the cache has no entry for is fingerprinted on the thread pool, beside its compilation.
-    if (cache_key.has_value() && CompiledScriptCache::the().contains(*cache_key)) {
-        if (auto hit = CompiledScriptCache::the().find(*cache_key, CompiledScriptFingerprint::of(source_text)); hit.has_value()) {
-            run_callback(OffThreadCompiledProgram { .compiled = move(hit->program) }, move(source_text), move(hit->source_code_to_share));
-            return;
-        }
+    if (!compilation.needs_compiling()) {
+        run_callback(move(compilation));
+        return;
     }
 
-    struct OffThreadCompilation {
-        OffThreadCompiledProgram result;
-        Utf16String source_text;
-        Optional<CompiledScriptFingerprint> fingerprint;
+    auto compile = [compilation = move(compilation)]() mutable {
+        compilation.compile();
+        return move(compilation);
     };
-
-    auto compile = [source_text = move(source_text), type, line_number_offset, wants_fingerprint = cache_key.has_value()]() mutable {
-        OffThreadCompiledProgram result { .parsed = JS::ParsedProgram::parse(source_text, type, line_number_offset) };
-        if (result.parsed && !result.parsed.has_errors())
-            result.compiled = JS::CompiledProgram::compile(move(result.parsed));
-        Optional<CompiledScriptFingerprint> fingerprint;
-        if (wants_fingerprint && result.compiled)
-            fingerprint = CompiledScriptFingerprint::of(source_text);
-        return OffThreadCompilation { .result = move(result), .source_text = move(source_text), .fingerprint = move(fingerprint) };
-    };
-    Platform::run_on_thread_pool<OffThreadCompilation>(move(compile),
-        [cache_key = move(cache_key), run_callback = move(run_callback)](OffThreadCompilation compilation) mutable {
-            auto result = move(compilation.result);
-            RefPtr<JS::SourceCode const> source_code_to_share;
-            if (cache_key.has_value() && result.compiled) {
-                // NB: Another load of the script may have stored it while this one compiled.
-                if (auto hit = CompiledScriptCache::the().find(*cache_key, *compilation.fingerprint); hit.has_value()) {
-                    result.compiled = move(hit->program);
-                    source_code_to_share = move(hit->source_code_to_share);
-                } else {
-                    CompiledScriptCache::the().store(cache_key.release_value(), *compilation.fingerprint, result.compiled);
-                }
-            }
-
-            run_callback(move(result), move(compilation.source_text), move(source_code_to_share));
-        });
+    Platform::run_on_thread_pool<ScriptCompilation>(move(compile), move(run_callback));
 }
 
 GC_DEFINE_ALLOCATOR(FetchContext);
@@ -173,11 +124,18 @@ ScriptFetchOptions default_script_fetch_options()
     };
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier
-WebIDL::ExceptionOr<URL::URL> resolve_module_specifier(Optional<Script&> referring_script, Utf16View specifier)
-{
-    auto& vm = JS::VM::the();
+extern "C" {
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/module_loading.rs.
+GC::Cell* web_html_module_map_of_world_realm(GC::Cell& world_realm);
+void web_html_set_module_map_of_world_realm(GC::Cell& world_realm, GC::Cell& module_map);
 
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs.
+GC::Cell* web_html_world_realm_of_script(Script&);
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier
+WebIDL::ExceptionOr<URL::URL> resolve_module_specifier(Optional<Script&> referring_script, Utf16View specifier, GC::Ptr<GC::Cell> world_realm)
+{
     // 1. Let settingsObject and baseURL be null.
     GC::Ptr<EnvironmentSettingsObject> settings_object;
     Optional<URL::URL> base_url;
@@ -193,7 +151,7 @@ WebIDL::ExceptionOr<URL::URL> resolve_module_specifier(Optional<Script&> referri
     // 3. Otherwise:
     else {
         // 1. Assert: there is a current realm.
-        VERIFY(vm.current_realm());
+        // NB: current_settings_object() asserts this.
 
         // 2. Set settingsObject to the current settings object.
         settings_object = current_settings_object();
@@ -202,11 +160,16 @@ WebIDL::ExceptionOr<URL::URL> resolve_module_specifier(Optional<Script&> referri
         base_url = settings_object->api_base_url();
     }
 
+    // INTEROP: Script of a wrapper world other than the main one, such as the content script of an extension, resolves
+    //          its specifiers without the import maps of the page, which only govern the page's own script, and they do
+    //          not add to the page's resolved module set.
+    auto const is_of_another_world = world_realm != nullptr;
+
     // 4. Let importMap be an empty import map.
     ImportMap import_map;
 
     // 5. If settingsObject's global object implements Window, then set importMap to settingsObject's global object's import map.
-    if (auto* window = window_from_global_object(settings_object->global_object()))
+    if (auto* window = as_if<HTML::Window>(settings_object->global_object_impl()); window && !is_of_another_world)
         import_map = window->import_map();
 
     // 6. Let serializedBaseURL be baseURL, serialized.
@@ -251,7 +214,8 @@ WebIDL::ExceptionOr<URL::URL> resolve_module_specifier(Optional<Script&> referri
     // 13. If result is not null, then:
     if (result.has_value()) {
         // 1. Add module to resolved module set given settingsObject, serializedBaseURL, normalizedSpecifier, and asURL.
-        add_module_to_resolved_module_set(*settings_object, serialized_base_url, normalized_specifier, as_url);
+        if (!is_of_another_world)
+            add_module_to_resolved_module_set(*settings_object, serialized_base_url, normalized_specifier, as_url);
 
         // 2. Return result.
         return result.release_value();
@@ -278,7 +242,7 @@ FlatPtr web_html_module_script_base_url(Script& script)
 bool web_html_resolve_module_specifier(Script& script, FlatPtr specifier, FlatPtr* result)
 {
     auto specifier_string = Utf16String::from_raw(specifier);
-    auto url = resolve_module_specifier(script, specifier_string.utf16_view());
+    auto url = resolve_module_specifier(script, specifier_string.utf16_view(), web_html_world_realm_of_script(script));
     if (url.is_exception()) {
         auto exception = url.exception();
         auto& simple_exception = exception.get<WebIDL::SimpleException>();
@@ -295,12 +259,10 @@ bool web_html_resolve_module_specifier(Script& script, FlatPtr specifier, FlatPt
 extern "C" {
 bool web_html_global_object_is_worklet_or_service_worker_global_scope(EnvironmentSettingsObject&);
 EnvironmentSettingsObject* web_html_script_settings_object(Script&);
-void web_html_script_set_error_to_rethrow(Script&, JSValue error);
 void web_html_run_on_fetch_script_complete(GC::Function<void(GC::Ptr<Script>)>&, Script*);
 void web_html_fetch_descendants_of_and_link_a_module_script(ModuleScript&, FetchContext&, EnvironmentSettingsObject& callback_settings, GC::Function<void(GC::Ptr<Script>)>& on_complete);
-u8 web_html_validate_module_request(Script* referencing_script, EnvironmentSettingsObject&, FlatPtr specifier, FlatPtr module_type, FlatPtr* error_message);
-bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSettingsObject&, FetchContext* load_state, FlatPtr specifier, FlatPtr module_type, GC::Cell& load, FlatPtr* error_message);
-void web_html_module_script_parse_error_and_record(Script&, JSValue* parse_error, void** record);
+u8 web_html_validate_module_request(Script* referencing_script, EnvironmentSettingsObject&, GC::Cell* world_realm, FlatPtr specifier, FlatPtr module_type, FlatPtr* error_message);
+bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSettingsObject&, GC::Cell* world_realm, FetchContext* load_state, FlatPtr specifier, FlatPtr module_type, GC::Cell& load, FlatPtr* error_message);
 
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/module_loading.rs.
 void web_html_finish_loading_imported_module(GC::Cell& load, Script* module_script);
@@ -309,19 +271,13 @@ void web_html_finish_loading_imported_module(GC::Cell& load, Script* module_scri
 // Whether the global object of the settings object implements WorkletGlobalScope or ServiceWorkerGlobalScope.
 bool web_html_global_object_is_worklet_or_service_worker_global_scope(EnvironmentSettingsObject& settings_object)
 {
-    auto const* global_object = Bindings::wrappable_impl_from(&settings_object.global_object());
-    return global_object && (global_object->implements_interface("WorkletGlobalScope"_string) || global_object->implements_interface("ServiceWorkerGlobalScope"_string));
+    auto const& global_object = settings_object.global_object_impl();
+    return global_object.implements_interface("WorkletGlobalScope"_string) || global_object.implements_interface("ServiceWorkerGlobalScope"_string);
 }
 
 EnvironmentSettingsObject* web_html_script_settings_object(Script& script)
 {
     return &script.settings_object();
-}
-
-// Sets the fetch context's [[ErrorToRethrow]] to the error if it is null.
-void web_html_script_set_error_to_rethrow(Script& script, JSValue error)
-{
-    script.set_error_to_rethrow(JS::HostABI::value_from_abi(error));
 }
 
 void web_html_run_on_fetch_script_complete(GC::Function<void(GC::Ptr<Script>)>& on_complete, Script* script)
@@ -347,13 +303,13 @@ static FlatPtr type_error_message(WebIDL::Exception const& exception)
 // referencingScript (or null), settingsObject, and moduleRequest's [[Specifier]] and module type, which the caller
 // lends. Returns 1 if resolving the module specifier throws and 2 if the module type is not
 // allowed, writing the message of the TypeError to throw as a string that the caller owns, and 0 otherwise.
-u8 web_html_validate_module_request(Script* referencing_script, EnvironmentSettingsObject& settings_object, FlatPtr specifier, FlatPtr module_type_string, FlatPtr* error_message)
+u8 web_html_validate_module_request(Script* referencing_script, EnvironmentSettingsObject& settings_object, GC::Cell* world_realm, FlatPtr specifier, FlatPtr module_type_string, FlatPtr* error_message)
 {
     auto module_specifier = Utf16FlyString::from_raw(specifier);
 
     // 2. Resolve a module specifier given referencingScript and moduleRequest.[[Specifier]], catching any
     //    exceptions. If they throw an exception, let resolutionError be the thrown exception.
-    auto maybe_exception = resolve_module_specifier(optional_script(referencing_script), module_specifier.view());
+    auto maybe_exception = resolve_module_specifier(optional_script(referencing_script), module_specifier.view(), world_realm);
 
     // 3. If the previous step threw an exception, then:
     if (maybe_exception.is_exception()) {
@@ -379,7 +335,8 @@ u8 web_html_validate_module_request(Script* referencing_script, EnvironmentSetti
 // referencingScript (or null), settingsObject, loadState (or null), moduleRequest's [[Specifier]] and module type as
 // for web_html_validate_module_request(), and the cell that onSingleFetchComplete is given. Returns false, writing
 // the message of the TypeError to throw as a string that the caller owns, if resolving the module specifier throws.
-bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSettingsObject& settings_object, FetchContext* load_state, FlatPtr specifier, FlatPtr module_type, GC::Cell& load, FlatPtr* error_message)
+// The module script is of world_realm, a realm of a wrapper world other than the main one, if not null.
+bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSettingsObject& settings_object, GC::Cell* world_realm, FetchContext* load_state, FlatPtr specifier, FlatPtr module_type, GC::Cell& load, FlatPtr* error_message)
 {
     auto module_specifier = Utf16FlyString::from_raw(specifier);
 
@@ -400,7 +357,7 @@ bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSetti
 
     // 8. Let url be the result of resolving a module specifier given referencingScript and moduleRequest.[[Specifier]],
     //    catching any exceptions. If they throw an exception, let resolutionError be the thrown exception.
-    auto url = resolve_module_specifier(optional_script(referencing_script), module_specifier.view());
+    auto url = resolve_module_specifier(optional_script(referencing_script), module_specifier.view(), world_realm);
 
     // 9. If the previous step threw an exception, then:
     if (url.is_exception()) {
@@ -409,7 +366,7 @@ bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSetti
     }
 
     // 10. Let fetchOptions be the result of getting the descendant script fetch options given originalFetchOptions, url, and settingsObject.
-    auto fetch_options = get_descendant_script_fetch_options(original_fetch_options, url.value(), settings_object);
+    auto fetch_options = get_descendant_script_fetch_options(original_fetch_options, url.value(), settings_object, world_realm);
 
     // 11. Let destination be "script".
     auto destination = Fetch::Infrastructure::Request::Destination::Script;
@@ -438,17 +395,8 @@ bool web_html_fetch_imported_module(Script* referencing_script, EnvironmentSetti
     // 16. Fetch a single imported module script given url, fetchClient, destination, fetchOptions, settingsObject, fetchReferrer,
     //     moduleRequest, and onSingleFetchComplete as defined below.
     //     If loadState is not undefined and loadState.[[PerformFetch]] is not null, pass loadState.[[PerformFetch]] along as well.
-    fetch_single_imported_module_script(url.release_value(), fetch_client, destination, fetch_options, settings_object, fetch_referrer, Utf16String::from_raw(module_type), perform_fetch, on_single_fetch_complete);
+    fetch_single_imported_module_script(url.release_value(), fetch_client, destination, fetch_options, settings_object, fetch_referrer, Utf16String::from_raw(module_type), perform_fetch, on_single_fetch_complete, world_realm);
     return true;
-}
-
-// The parse error of the script, a module script, and its record (null if it has none).
-void web_html_module_script_parse_error_and_record(Script& script, JSValue* parse_error, void** record)
-{
-    *parse_error = JS::HostABI::value_to_abi(script.parse_error());
-    *record = as<ModuleScript>(script).record().visit(
-        [](Empty) -> void* { return nullptr; },
-        [](auto& module) -> void* { return module.ptr(); });
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#resolving-an-imports-match
@@ -574,13 +522,15 @@ void set_up_module_script_request(Fetch::Infrastructure::Request& request, Scrip
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#get-the-descendant-script-fetch-options
-ScriptFetchOptions get_descendant_script_fetch_options(ScriptFetchOptions const& original_options, URL::URL const& url, EnvironmentSettingsObject& settings_object)
+ScriptFetchOptions get_descendant_script_fetch_options(ScriptFetchOptions const& original_options, URL::URL const& url, EnvironmentSettingsObject& settings_object, GC::Ptr<GC::Cell> world_realm)
 {
     // 1. Let newOptions be a copy of originalOptions.
     auto new_options = original_options;
 
     // 2. Let integrity be the result of resolving a module integrity metadata with url and settingsObject.
-    auto integrity = resolve_a_module_integrity_metadata(url, settings_object);
+    // INTEROP: The integrity metadata of the page's import map, like the rest of the import map, does not govern the
+    //          modules that script of a wrapper world other than the main one imports.
+    auto integrity = world_realm ? Utf16String {} : resolve_a_module_integrity_metadata(url, settings_object);
 
     // 3. Set newOptions's integrity metadata to integrity.
     new_options.integrity_metadata = integrity;
@@ -597,7 +547,7 @@ Utf16String resolve_a_module_integrity_metadata(URL::URL const& url, Environment
 {
     // 1. Let map be settingsObject's global object's import map.
     // NB: Only a Window's import map is ever modified from the initial empty one.
-    auto const* window = window_from_global_object(settings_object.global_object());
+    auto const* window = as_if<HTML::Window>(settings_object.global_object_impl());
     if (!window)
         return {};
 
@@ -609,8 +559,6 @@ Utf16String resolve_a_module_integrity_metadata(URL::URL const& url, Environment
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
 void fetch_classic_script(URL::URL const& url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions options, CORSSettingAttribute cors_setting, Utf16String character_encoding, OnFetchScriptComplete on_complete)
 {
-    auto& realm = settings_object.realm();
-
     // 1. Let request be the result of creating a potential-CORS request given url, "script", and CORS setting.
     auto request = create_potential_CORS_request(url, Fetch::Infrastructure::Request::Destination::Script, cors_setting);
 
@@ -678,24 +626,22 @@ void fetch_classic_script(URL::URL const& url, EnvironmentSettingsObject& settin
         auto filename = request->url().to_byte_string();
         auto source_filename = utf16_string_from_url_ascii(filename.view());
 
-        auto cache_key = compiled_script_cache_key(request, request->url(), response->status(), response->header_list(), JS::ProgramType::Script, 1);
+        auto cache_key = compiled_script_cache_key(request, request->url(), response->status(), response->header_list());
+        auto compilation = ScriptCompilation::start(move(source_filename), move(source_text), ScriptCompilation::Type::ClassicScript, 1, move(cache_key));
 
-        compile_off_thread(settings_object, move(source_filename), move(source_text), JS::ProgramType::Script, 1, move(cache_key),
-            GC::create_function(GC::Heap::the(), GC::captures(move(response_url), move(filename), muted_errors, on_complete, settings_object), [](URL::URL& response_url, ByteString& filename, ClassicScript::MutedErrors muted_errors, OnFetchScriptComplete& on_complete, EnvironmentSettingsObject& settings_object, OffThreadCompiledProgram result, NonnullRefPtr<JS::SourceCode const> source_code) {
-                auto script = result.compiled
-                    ? ClassicScript::create_from_pre_compiled(move(filename), source_code, settings_object, move(response_url), move(result.compiled), muted_errors)
-                    : ClassicScript::create_from_pre_parsed(move(filename), source_code, settings_object, move(response_url), move(result.parsed), muted_errors);
+        compile_off_thread(settings_object, move(compilation),
+            GC::create_function(GC::Heap::the(), GC::captures(move(response_url), move(filename), muted_errors, on_complete, settings_object), [](URL::URL& response_url, ByteString& filename, ClassicScript::MutedErrors muted_errors, OnFetchScriptComplete& on_complete, EnvironmentSettingsObject& settings_object, ScriptCompilation compilation) {
+                auto script = ClassicScript::create_from_compilation(move(filename), move(compilation), settings_object, move(response_url), muted_errors);
                 on_complete->function()(script);
             }));
     });
 
-    Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-script
 WebIDL::ExceptionOr<void> fetch_classic_worker_script(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete)
 {
-    auto& realm = settings_object.realm();
     // 1. Let request be a new request whose URL is url, client is fetchClient, destination is destination, initiator type is "other",
     //    mode is "same-origin", credentials mode is "same-origin", parser metadata is "not-parser-inserted",
     //    and whose use-URL-credentials flag is set.
@@ -760,7 +706,7 @@ WebIDL::ExceptionOr<void> fetch_classic_worker_script(URL::URL const& url, Fetch
     else {
         Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
         fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-        Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+        Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
     }
     return {};
 }
@@ -777,8 +723,6 @@ struct ImportedScriptResponseHolder : RefCounted<ImportedScriptResponseHolder> {
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
 WebIDL::ExceptionOr<GC::Ref<ClassicScript>> fetch_a_classic_worker_imported_script(URL::URL const& url, HTML::EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch)
 {
-    auto& realm = settings_object.realm();
-
     // 1. Let response be null.
     // 2. Let bodyBytes be null.
     auto holder = make_ref_counted<ImportedScriptResponseHolder>();
@@ -810,7 +754,7 @@ WebIDL::ExceptionOr<GC::Ref<ClassicScript>> fetch_a_classic_worker_imported_scri
     else {
         Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::SyncAccumulate };
         fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-        Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes);
+        Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes);
     }
 
     // 5. Pause until response is not null.
@@ -925,6 +869,17 @@ Fetch::Infrastructure::Request::Destination fetch_destination_from_module_type(F
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+// The module map of the realm that a Window has in a wrapper world other than the main one, which the first module
+// script of that realm creates.
+static ModuleMap& module_map_of_world_realm(GC::Cell& world_realm)
+{
+    if (auto* module_map = web_html_module_map_of_world_realm(world_realm))
+        return static_cast<ModuleMap&>(*module_map);
+    auto module_map = GC::Heap::the().allocate<ModuleMap>();
+    web_html_set_module_map_of_world_realm(world_realm, *module_map);
+    return *module_map;
+}
+
 void fetch_single_module_script(URL::URL const& url,
     FetchClient const& fetch_client,
     Fetch::Infrastructure::Request::Destination destination,
@@ -934,10 +889,9 @@ void fetch_single_module_script(URL::URL const& url,
     Optional<Utf16String> const& module_type_of_module_request,
     TopLevelModule is_top_level,
     PerformTheFetchHook perform_fetch,
-    OnFetchScriptComplete on_complete)
+    OnFetchScriptComplete on_complete,
+    GC::Ptr<GC::Cell> world_realm)
 {
-    auto& realm = settings_object.realm();
-
     // 1. Let moduleType be "javascript-or-wasm".
     Utf16String module_type = "javascript-or-wasm"_utf16;
 
@@ -953,7 +907,9 @@ void fetch_single_module_script(URL::URL const& url,
     VERIFY(module_type_allowed(settings_object, module_type));
 
     // 4. Let moduleMap be settingsObject's module map.
-    auto& module_map = settings_object.module_map();
+    // INTEROP: A module script of a wrapper world other than the main one is of the module map of the realm that the
+    //          Window has in that world, so that the module instances of a world are its own.
+    auto& module_map = world_realm ? module_map_of_world_realm(*world_realm) : settings_object.module_map();
 
     // 5. If moduleMap[(url, moduleType)] is a module script, run onComplete given
     //    moduleMap[(url, moduleType)], and return.
@@ -996,10 +952,23 @@ void fetch_single_module_script(URL::URL const& url,
     // 12. Set up the module script request given request and options.
     set_up_module_script_request(request, options);
 
+    // INTEROP: The page's policies do not govern the fetch of a module that script of a wrapper world other than the
+    //          main one imports, as they do not govern what that script compiles: its request has a copy of the page's
+    //          policy container without the Content Security Policy and the integrity policies. No service worker of
+    //          the page handles the fetch either.
+    if (world_realm) {
+        auto policy_container = settings_object.policy_container()->clone();
+        policy_container->csp_list = {};
+        policy_container->integrity_policy = {};
+        policy_container->report_only_integrity_policy = {};
+        request->set_policy_container(move(policy_container));
+        request->set_service_workers_mode(Fetch::Infrastructure::Request::ServiceWorkersMode::None);
+    }
+
     // 13. If performFetch was given, run performFetch with request, isTopLevel, and with processResponseConsumeBody as defined below.
     //     Otherwise, fetch request with processResponseConsumeBody set to processResponseConsumeBody as defined below.
     //     In both cases, let processResponseConsumeBody given response response and null, failure, or a byte sequence bodyBytes be the following algorithm:
-    auto process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(request, module_map, url, module_type, settings_object, options), [](NonnullRefPtr<Fetch::Infrastructure::Request>& request, ModuleMap& module_map, URL::URL& url, Utf16String& module_type, EnvironmentSettingsObject& settings_object, ScriptFetchOptions& options, GC::Ref<Fetch::Infrastructure::ResponseView> response, Fetch::Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
+    auto process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(request, module_map, url, module_type, settings_object, options, world_realm), [](NonnullRefPtr<Fetch::Infrastructure::Request>& request, ModuleMap& module_map, URL::URL& url, Utf16String& module_type, EnvironmentSettingsObject& settings_object, ScriptFetchOptions& options, GC::Ptr<GC::Cell>& world_realm, GC::Ref<Fetch::Infrastructure::ResponseView> response, Fetch::Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
         auto internal_response = response->unsafe_response();
 
         // 1. If any of the following are true:
@@ -1035,9 +1004,8 @@ void fetch_single_module_script(URL::URL const& url,
         //     to the result of creating a WebAssembly module script given bodyBytes, settingsObject, response's URL, and
         //     options.
         if (mime_type.has_value() && mime_type->essence() == "application/wasm"sv && module_type == "javascript-or-wasm"sv) {
-            module_script = ModuleScript::create_a_webassembly_module_script(url.to_byte_string(), take_body_bytes_as_byte_buffer(body_bytes), settings_object, response->url().value_or({})).release_value_but_fixme_should_propagate_errors();
-            if (module_script)
-                module_script->set_fetch_options(options);
+            module_script = ModuleScript::create_a_webassembly_module_script(url.to_byte_string(), take_body_bytes_as_byte_buffer(body_bytes), settings_object, response->url().value_or({}), world_realm);
+            module_script->set_fetch_options(options);
         }
 
         // 7. Otherwise
@@ -1048,7 +1016,7 @@ void fetch_single_module_script(URL::URL const& url,
             // 2. If moduleType is "text", then set moduleScript to the result of creating a text module script given
             //    sourceText and settingsObject.
             if (module_type == "text"sv) {
-                module_script = ModuleScript::create_a_text_module_script(url.to_byte_string(), source_text.utf16_view(), settings_object).release_value_but_fixme_should_propagate_errors();
+                module_script = ModuleScript::create_a_text_module_script(url.to_byte_string(), source_text, settings_object, world_realm);
             }
 
             // 3. If mimeType is a JavaScript MIME type and moduleType is "javascript-or-wasm", then set moduleScript to
@@ -1060,16 +1028,14 @@ void fetch_single_module_script(URL::URL const& url,
                 auto module_type_string = module_type;
                 auto source_filename = utf16_string_from_url_ascii(url_string.view());
 
-                auto cache_key = compiled_script_cache_key(request, url, internal_response->status(), internal_response->header_list(), JS::ProgramType::Module, 0);
+                auto cache_key = compiled_script_cache_key(request, url, internal_response->status(), internal_response->header_list());
+                auto compilation = ScriptCompilation::start(move(source_filename), move(source_text), ScriptCompilation::Type::Module, 0, move(cache_key));
 
-                compile_off_thread(settings_object, move(source_filename), move(source_text), JS::ProgramType::Module, 0, move(cache_key),
-                    GC::create_function(GC::Heap::the(), GC::captures(url, move(url_string), move(response_url), move(module_type_string), options, settings_object), [](URL::URL& url, ByteString& url_string, URL::URL& response_url, Utf16String& module_type_string, ScriptFetchOptions& options, EnvironmentSettingsObject& settings_object, OffThreadCompiledProgram result, NonnullRefPtr<JS::SourceCode const> source_code) {
-                        auto module_script = result.compiled
-                            ? ModuleScript::create_from_pre_compiled(url_string, source_code, settings_object, move(response_url), move(result.compiled)).release_value_but_fixme_should_propagate_errors()
-                            : ModuleScript::create_from_pre_parsed(url_string, source_code, settings_object, move(response_url), move(result.parsed)).release_value_but_fixme_should_propagate_errors();
-                        if (module_script)
-                            module_script->set_fetch_options(options);
-                        settings_object.module_map().complete_fetch(url, module_type_string, module_script);
+                compile_off_thread(settings_object, move(compilation),
+                    GC::create_function(GC::Heap::the(), GC::captures(url, move(url_string), move(response_url), move(module_type_string), options, settings_object, module_map, world_realm), [](URL::URL& url, ByteString& url_string, URL::URL& response_url, Utf16String& module_type_string, ScriptFetchOptions& options, EnvironmentSettingsObject& settings_object, ModuleMap& module_map, GC::Ptr<GC::Cell>& world_realm, ScriptCompilation compilation) {
+                        auto module_script = ModuleScript::create_from_compilation(url_string, move(compilation), settings_object, move(response_url), world_realm);
+                        module_script->set_fetch_options(options);
+                        module_map.complete_fetch(url, module_type_string, module_script);
                     }));
                 return;
             }
@@ -1077,13 +1043,13 @@ void fetch_single_module_script(URL::URL const& url,
             // 4. If the MIME type essence of mimeType is "text/css" and moduleType is "css", then set moduleScript to
             //    the result of creating a CSS module script given sourceText and settingsObject.
             if (mime_type.has_value() && mime_type->essence() == "text/css"sv && module_type == "css"sv) {
-                module_script = ModuleScript::create_a_css_module_script(url.to_byte_string(), source_text.utf16_view(), settings_object).release_value_but_fixme_should_propagate_errors();
+                module_script = ModuleScript::create_a_css_module_script(url.to_byte_string(), source_text, settings_object, world_realm);
             }
 
             // 5. If mimeType is a JSON MIME type and moduleType is "json", then set moduleScript to the result of
             //    creating a JSON module script given sourceText and settingsObject.
             if (mime_type.has_value() && mime_type->is_json() && module_type == "json"sv) {
-                module_script = ModuleScript::create_a_json_module_script(url.to_byte_string(), source_text.utf16_view(), settings_object).release_value_but_fixme_should_propagate_errors();
+                module_script = ModuleScript::create_a_json_module_script(url.to_byte_string(), source_text, settings_object, world_realm);
             }
         }
 
@@ -1102,7 +1068,7 @@ void fetch_single_module_script(URL::URL const& url,
     } else {
         Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
         fetch_algorithms_input.process_response_consume_body = process_response_consume_body;
-        Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+        Fetch::Fetching::fetch(settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
     }
 }
 
@@ -1133,7 +1099,7 @@ void fetch_modulepreload_module_script_graph(URL::URL const& url, Fetch::Infrast
         on_complete->function()(result);
 
         // 2. Assert: settingsObject's global object implements Window.
-        VERIFY(window_from_global_object(settings_object.global_object()));
+        VERIFY(as_if<HTML::Window>(settings_object.global_object_impl()));
 
         // 3. If result is not null, optionally fetch the descendants of and link result given settingsObject,
         //    destination, and an empty algorithm.
@@ -1160,10 +1126,10 @@ void fetch_modulepreload_module_script_graph(URL::URL const& url, Fetch::Infrast
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
-void fetch_inline_module_script_graph(ByteString const& filename, Utf16View source_text, URL::URL const& base_url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, size_t source_line_number, OnFetchScriptComplete on_complete)
+void fetch_inline_module_script_graph(ByteString const& filename, Utf16String source_text, URL::URL const& base_url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions const& options, size_t source_line_number, OnFetchScriptComplete on_complete)
 {
     // 1. Let script be the result of creating a JavaScript module script using sourceText, settingsObject, baseURL, and options.
-    auto script = ModuleScript::create_a_javascript_module_script(filename, source_text, settings_object, base_url, source_line_number, ScriptRegistry::IsInlineSource::Yes).release_value_but_fixme_should_propagate_errors();
+    auto script = ModuleScript::create_a_javascript_module_script(filename, move(source_text), settings_object, base_url, source_line_number, ScriptRegistry::IsInlineSource::Yes);
     script->set_fetch_options(options);
 
     // 2. Fetch the descendants of and link script, given settingsObject, "script", and onComplete.
@@ -1179,7 +1145,8 @@ void fetch_single_imported_module_script(URL::URL const& url,
     Fetch::Infrastructure::Request::ReferrerType referrer,
     Utf16String const& module_type,
     PerformTheFetchHook perform_fetch,
-    OnFetchScriptComplete on_complete)
+    OnFetchScriptComplete on_complete,
+    GC::Ptr<GC::Cell> world_realm)
 {
     // 1. Assert: moduleRequest.[[Attributes]] does not contain any Record entry such that entry.[[Key]] is not "type",
     //    because we only asked for "type" attributes in HostGetSupportedImportAttributes.
@@ -1195,7 +1162,7 @@ void fetch_single_imported_module_script(URL::URL const& url,
 
     // 4. Fetch a single module script given url, fetchClient, destination, options, settingsObject, referrer, moduleRequest, false,
     //    and onComplete. If performFetch was given, pass it along as well.
-    fetch_single_module_script(url, fetch_client, destination, options, settings_object, referrer, module_type, TopLevelModule::No, perform_fetch, on_complete);
+    fetch_single_module_script(url, fetch_client, destination, options, settings_object, referrer, module_type, TopLevelModule::No, perform_fetch, on_complete, world_realm);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script

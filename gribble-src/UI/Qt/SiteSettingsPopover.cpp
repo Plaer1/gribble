@@ -6,6 +6,7 @@
 
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
+#include <UI/Qt/Menu.h>
 #include <UI/Qt/SiteSettingsPopover.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
@@ -51,10 +52,10 @@ static QLabel* create_icon(QWidget& parent)
 }
 
 // A page's favicon for the heading of the popover, or a globe for a page without one.
-static QPixmap heading_favicon_pixmap(QIcon const& favicon, qreal device_pixel_ratio)
+static QPixmap heading_favicon_pixmap(QIcon const& favicon, QWidget const& widget)
 {
-    auto const& icon = favicon.isNull() ? create_chrome_icon(ChromeIcon::Globe, Theme::panel().muted) : favicon;
-    return icon.pixmap(QSize(16, 16), device_pixel_ratio);
+    auto const& icon = favicon.isNull() ? create_chrome_icon(ChromeIcon::Globe, Theme::panel(widget).muted) : favicon;
+    return icon.pixmap(QSize(16, 16), widget.devicePixelRatioF());
 }
 
 static QPushButton* create_link(QWidget& parent, QString const& text)
@@ -211,22 +212,30 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     m_autoplay_button->setCursor(Qt::PointingHandCursor);
     autoplay_row->addWidget(m_autoplay_button);
     QObject::connect(m_autoplay_button, &QPushButton::clicked, this, [this] {
-        QMenu menu(this);
-        auto* use_default = menu.addAction("Use global rule");
+        auto const& autoplay = m_settings.autoplay_settings();
+        auto site_policy = autoplay.site_filters.get(m_origin);
+        auto* menu = new QMenu(this);
+
         for (auto policy : { Web::HTML::AutoplayPolicy::AllowAudioAndVideo, Web::HTML::AutoplayPolicy::BlockAudio, Web::HTML::AutoplayPolicy::BlockAudioAndVideo }) {
-            auto* action = menu.addAction(autoplay_policy_name(policy));
-            action->setData(static_cast<int>(policy));
+            auto* action = menu->addAction(autoplay_policy_name(policy));
+            action->setCheckable(true);
+            action->setChecked(site_policy == policy);
+            QObject::connect(action, &QAction::triggered, this, [this, policy] {
+                m_settings.add_autoplay_site_filter(m_origin, policy);
+                update_autoplay();
+            });
         }
-        auto site_policy = m_settings.autoplay_settings().site_filters.get(m_origin);
+
+        auto* use_default = menu->addAction(qformatted("Default ({})", autoplay_policy_name(autoplay.policy)));
+        use_default->setCheckable(true);
         use_default->setChecked(!site_policy.has_value());
-        auto* chosen = menu.exec(m_autoplay_button->mapToGlobal(QPoint(0, m_autoplay_button->height())));
-        if (chosen == use_default)
+        QObject::connect(use_default, &QAction::triggered, this, [this] {
             m_settings.remove_autoplay_site_filter(m_origin);
-        else if (chosen)
-            m_settings.add_autoplay_site_filter(m_origin, static_cast<Web::HTML::AutoplayPolicy>(chosen->data().toInt()));
-        update_autoplay();
+            update_autoplay();
+        });
+
+        show_value_menu(*menu, *m_autoplay_button);
     });
-    autoplay_row->addWidget(m_autoplay_button);
     layout->addLayout(autoplay_row);
 
     add_separator(*m_site_page, *layout, 6, 6);
@@ -241,7 +250,9 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
         if (!m_site_specific_settings_available)
             return;
         m_settings.remove_autoplay_site_filter(m_origin);
-        if (!m_is_private)
+        if (m_is_private)
+            m_settings.reset_private_force_dark_for_host(m_host);
+        else
             m_settings.reset_host_setting(WebView::HostSetting::ForceDark, m_host);
         update_autoplay();
         if (on_reset_permissions)
@@ -324,7 +335,7 @@ void SiteSettingsPopover::set_site(Site site)
     // NB: Loopback hosts are potentially trustworthy even over plain HTTP, as in the location bar.
     m_security_label->setVisible(site.origin.scheme() != "https"sv && !site.origin.host().is_loopback_or_localhost());
 
-    m_favicon->setPixmap(heading_favicon_pixmap(site.favicon, devicePixelRatioF()));
+    m_favicon->setPixmap(heading_favicon_pixmap(site.favicon, *this));
 
     if (m_site_specific_settings_available)
         set_permissions(site.permissions);
@@ -342,7 +353,7 @@ void SiteSettingsPopover::set_page_without_site(QString const& title, QString co
     m_no_site_title->ensurePolished();
     m_no_site_title->setText(m_no_site_title->fontMetrics().elidedText(title, Qt::ElideRight, NO_SITE_TITLE_WIDTH));
     m_no_site_explanation->setText(explanation);
-    m_no_site_favicon->setPixmap(heading_favicon_pixmap(favicon, devicePixelRatioF()));
+    m_no_site_favicon->setPixmap(heading_favicon_pixmap(favicon, *this));
 
     // NB: The page shown before is hidden first, so that the popover never has to fit two pages at once.
     m_site_page->hide();
@@ -353,7 +364,6 @@ void SiteSettingsPopover::set_page_without_site(QString const& title, QString co
 // A permission the user never decided and the page never asked for has no row.
 void SiteSettingsPopover::set_permissions(Vector<WebView::SitePermissionRow> const& permissions)
 {
-    // The rows go once the event loop is back: a change made from a row's menu arrives from a button in that row.
     auto* rows_layout = m_permission_rows->layout();
     while (auto* item = rows_layout->takeAt(0)) {
         if (auto* widget = item->widget()) {
@@ -383,15 +393,15 @@ void SiteSettingsPopover::set_permissions(Vector<WebView::SitePermissionRow> con
         button->setObjectName(QStringLiteral("LadybirdSiteSettingsPermission-%1").arg(qstring_from_ak_string(Web::Permissions::to_string(permission.name))));
         button->setText(permission_decision_name(permission.decision));
         QObject::connect(button, &QPushButton::clicked, this, [this, button, name = permission.name, decision = permission.decision, one_time_grant_is_live = permission.one_time_grant_is_live] {
-            QMenu menu(this);
-            Vector<QAction*> actions;
-            Vector<Optional<WebView::PermissionDecision>> choices;
+            auto* menu = new QMenu(this);
             auto add_choice = [&](QString const& text, Optional<WebView::PermissionDecision> choice) {
-                auto* action = menu.addAction(text);
+                auto* action = menu->addAction(text);
                 action->setCheckable(true);
                 action->setChecked(choice == decision);
-                actions.append(action);
-                choices.append(choice);
+                QObject::connect(action, &QAction::triggered, this, [this, name, choice] {
+                    if (on_permission_change)
+                        on_permission_change(name, choice);
+                });
             };
             add_choice("Allow", WebView::PermissionDecision::Allow);
             // A one-time grant can be kept while it lasts, but not given from here.
@@ -399,9 +409,7 @@ void SiteSettingsPopover::set_permissions(Vector<WebView::SitePermissionRow> con
                 add_choice("Allow this time", WebView::PermissionDecision::AllowOnce);
             add_choice("Ask", {});
             add_choice("Block", WebView::PermissionDecision::Block);
-            auto* chosen = menu.exec(button->mapToGlobal(QPoint(0, button->height())));
-            if (auto index = actions.find_first_index(chosen); index.has_value() && on_permission_change)
-                on_permission_change(name, choices[*index]);
+            show_value_menu(*menu, *button);
         });
         row_layout->addWidget(button);
         rows_layout->addWidget(row);
@@ -456,13 +464,18 @@ void SiteSettingsPopover::content_settings_changed()
     update_reset_link();
 }
 
+void SiteSettingsPopover::show_value_menu(QMenu& menu, QPushButton& button)
+{
+    replace_context_menu(m_value_menu, menu).popup(button.mapToGlobal(QPoint(0, button.height())));
+}
+
 void SiteSettingsPopover::update_autoplay()
 {
     auto const& autoplay = m_settings.autoplay_settings();
     auto name = autoplay_policy_name(autoplay.site_filters.get(m_origin).value_or(autoplay.policy));
     m_autoplay_button->setText(m_site_specific_settings_available ? name : QStringLiteral("Unavailable"));
     m_autoplay_button->setEnabled(m_site_specific_settings_available);
-    m_autoplay_button->setIcon(create_chrome_icon(ChromeIcon::ChevronDown, Theme::panel().muted));
+    m_autoplay_button->setIcon(create_chrome_icon(ChromeIcon::ChevronDown, Theme::panel(*this).muted));
     update_reset_link();
 }
 
@@ -472,7 +485,7 @@ void SiteSettingsPopover::update_reset_link()
     if (!m_reset_permissions_link)
         return;
     auto const& autoplay = m_settings.autoplay_settings();
-    auto has_force_dark_choice = m_site_specific_settings_available && !m_is_private && m_settings.content_settings().force_dark_per_host.contains(m_host);
+    auto has_force_dark_choice = m_is_private ? m_settings.has_private_force_dark_for_host(m_host) : m_settings.content_settings().force_dark_per_host.contains(m_host);
     m_reset_permissions_link->setEnabled(m_site_specific_settings_available && (m_has_decided_permissions || autoplay.site_filters.contains(m_origin) || has_force_dark_choice));
 }
 
@@ -486,7 +499,7 @@ void SiteSettingsPopover::update_chrome_style(QPalette const& palette)
 
 void SiteSettingsPopover::update_icons()
 {
-    auto const& panel = Theme::panel();
+    auto const& panel = Theme::panel(*this);
     for (auto& permission : m_permissions) {
         permission.icon->setPixmap(create_chrome_icon(permission_icon(permission.name), panel.body).pixmap(QSize(16, 16), devicePixelRatioF()));
         permission.button->setIcon(create_chrome_icon(ChromeIcon::ChevronDown, panel.muted));

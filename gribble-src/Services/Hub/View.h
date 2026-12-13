@@ -34,9 +34,11 @@ public:
         WebView::TabRestoreDisposition tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
         String restore_failure_message;
         bool scales_frames_to_fit { false };
+        bool is_extension_popup { false };
     };
 
     explicit View(InitialState);
+    virtual ~View() override;
 
     ErrorOr<void> initialize(Optional<WebView::CanonicalTraversable&>);
     InitialState initial_state_for_related_view() const;
@@ -72,10 +74,14 @@ public:
     void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
     void did_install_backing_stores_in_ui();
 
+    // Whether the view is that of a tab, rather than of a window that is part of one.
+    bool is_tab() const { return m_is_tab; }
+
     using ViewImplementation::rect_fitting_frame;
     using ViewImplementation::set_page_background_color_to_system_canvas;
 
 private:
+    void release_pending_navigation_source();
     // ^WebView::ViewImplementation
     virtual void prepare_page_for_navigable(WebView::WebContentPage&) override;
     virtual Core::AnonymousBuffer system_theme() override { return m_system_theme; }

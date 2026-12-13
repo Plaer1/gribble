@@ -283,10 +283,11 @@ pub(super) struct PassContext<'a> {
     /// The font inputs of the document element's record from before the pass, which elements
     /// resolve root-relative lengths against unless the pass styles the document element.
     pub(super) held_root_font: Option<RootFontInputs>,
-    /// The element whose starting style the pass computes, which the rules inside `@starting-style` apply to.
+    /// The element whose starting style the pass computes, or the element and the kind of its pseudo-element whose
+    /// starting style it computes, which the rules inside `@starting-style` apply to.
     /// https://drafts.csswg.org/css-transitions-2/#starting-style
-    pub(super) starting_style_of: Option<StyleNodeID>,
-    /// Whether a rule inside `@starting-style` applies to that element.
+    pub(super) starting_style_of: Option<(StyleNodeID, Option<u8>)>,
+    /// Whether a rule inside `@starting-style` applies to that element or pseudo-element.
     pub(super) matched_starting_style_rule: std::sync::atomic::AtomicBool,
     /// The font inputs of the document element where the pass styled it, which every element
     /// after it resolves root-relative lengths against.
@@ -914,7 +915,13 @@ impl<'a> Scratch<'a> {
             .shadow_root_of(node)
             .map(|_| context.records.matches_of(node).cloned());
         let facts = state.projection.facts(node);
+        // An element standing for its shadow host's pseudo-element is styled from the host's
+        // rules, which no other element's style tells.
+        let backed = state.backed_host_pseudo_element(node);
+        // NB: The entries such an element is restyled for are the host's, which its own matches
+        //     cannot answer.
         let rematched = context.keeps_matches
+            && backed.is_none()
             && match (facts, reasons) {
                 (Some(_), Some(reasons)) => self.test_reasons(context, node, reasons),
                 _ => false,
@@ -943,9 +950,6 @@ impl<'a> Scratch<'a> {
                 }
             }
         }
-        // An element standing for its shadow host's pseudo-element is styled from the host's
-        // rules, which no other element's style tells.
-        let backed = state.backed_host_pseudo_element(node);
         let key = facts
             .filter(|_| backed.is_none() && context.uses_caches)
             .and_then(|facts| super::sharing::key_of(state, context.index, context.records, node, facts));
@@ -1219,7 +1223,7 @@ impl<'a> Scratch<'a> {
                 match last {
                     Some((last_gate, holds)) if last_gate == gate => holds,
                     _ => {
-                        let verdict = gate_verdict(context, gate, host, true);
+                        let verdict = gate_verdict(context, gate, host, Some(kind));
                         let holds = verdict.matches;
                         self.container_reads.get_or_insert_default().add_reads(verdict);
                         last = Some((gate, holds));
@@ -1600,7 +1604,7 @@ impl<'a> Scratch<'a> {
                     computed.value_facts,
                     computed.custom_property_reads,
                     computed.reads,
-                    self.cascade.animation_name_scope,
+                    self.cascade.declaration_scopes(),
                 ),
                 computed.groups.adopt_sharing(&[
                     context
@@ -1663,7 +1667,7 @@ impl<'a> Scratch<'a> {
             return;
         }
         // A rule's entries for one target are adjacent, and decide alike.
-        let mut last: Option<(ContainerGateID, bool)> = None;
+        let mut last: Option<(ContainerGateID, u8, bool)> = None;
         let reads = &mut self.container_reads;
         self.applied.retain(|matched| {
             let Some(gate) = index.gate_of_entry(matched.entry) else {
@@ -1674,9 +1678,10 @@ impl<'a> Scratch<'a> {
                 return true;
             }
             match last {
-                Some((last_gate, holds)) if last_gate == gate => holds,
+                Some((last_gate, last_kind, holds)) if last_gate == gate && last_kind == matched.pseudo_kind => holds,
                 _ => {
-                    let verdict = gate_verdict(context, gate, node, is_pseudo_element);
+                    let pseudo_kind = is_pseudo_element.then_some(matched.pseudo_kind);
+                    let verdict = gate_verdict(context, gate, node, pseudo_kind);
                     let holds = verdict.matches;
                     if holds && index.gate(gate).in_starting_style {
                         context
@@ -1684,7 +1689,7 @@ impl<'a> Scratch<'a> {
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     reads.get_or_insert_default().add_reads(verdict);
-                    last = Some((gate, holds));
+                    last = Some((gate, matched.pseudo_kind, holds));
                     holds
                 }
             }
@@ -1817,6 +1822,7 @@ impl<'a> Scratch<'a> {
                 winners: &self.cascade.winners,
                 custom_winners: &self.cascade.custom_winners,
                 animation_name_scope: self.cascade.animation_name_scope,
+                position_try_fallbacks_scope: self.cascade.position_try_fallbacks_scope,
             };
             if let Some((record, conditions)) =
                 context
@@ -2039,7 +2045,7 @@ impl<'a> Scratch<'a> {
                     computed.value_facts,
                     computed.custom_property_reads,
                     computed.reads,
-                    self.cascade.animation_name_scope,
+                    self.cascade.declaration_scopes(),
                 ),
                 computed.groups.adopt_sharing(&[
                     parent
@@ -2086,6 +2092,7 @@ impl<'a> Scratch<'a> {
                     winners: &self.cascade.winners,
                     custom_winners: &self.cascade.custom_winners,
                     animation_name_scope: self.cascade.animation_name_scope,
+                    position_try_fallbacks_scope: self.cascade.position_try_fallbacks_scope,
                 };
                 cache.insert(state, node, declared, picked_key, conditions, record.clone(), lookups);
             }
@@ -2191,6 +2198,7 @@ impl<'a> Scratch<'a> {
             return None;
         }
         let (parent_store, parent_held) = records.custom_stores_of(parent)?;
+        let tree_scope = state.projection.tree_scope(node);
         let matches = match self.gated {
             true => &self.applied,
             false => &self.matches,
@@ -2213,7 +2221,9 @@ impl<'a> Scratch<'a> {
                 adjustment_facts: state.projection.adjustment_facts(node),
                 language: facts.language(),
                 directionality: facts.directionality(),
-                tree_scope: state.projection.tree_scope(node),
+                scope_depth: state.tree_scope_depth(tree_scope),
+                scope_unlayered_rank: state.rules.layer_rank(tree_scope, CascadeLayerID::UNLAYERED),
+                font_feature_values_scope: state.font_feature_values_scope(node),
                 counter_style_environment: state.counter_style_environment_identity_of(node),
             },
             parent_record,
@@ -2239,6 +2249,7 @@ impl<'a> Scratch<'a> {
         }
         let state = context.state;
         let facts = state.projection.facts(node)?;
+        let tree_scope = state.projection.tree_scope(node);
         let records = context.records;
         // NB: Only where these are absent is what `inherited` names held by `inherited.record`, which
         //     the entry holds to keep those addresses from going to others.
@@ -2266,7 +2277,9 @@ impl<'a> Scratch<'a> {
                 adjustment_facts: state.projection.adjustment_facts(node),
                 language: facts.language(),
                 directionality: facts.directionality(),
-                tree_scope: state.projection.tree_scope(node),
+                scope_depth: state.tree_scope_depth(tree_scope),
+                scope_unlayered_rank: state.rules.layer_rank(tree_scope, CascadeLayerID::UNLAYERED),
+                font_feature_values_scope: state.font_feature_values_scope(node),
                 counter_style_environment: state.counter_style_environment_identity_of(node),
             },
             inherited.record,
@@ -2517,12 +2530,13 @@ fn gate_verdict(
     context: &PassContext<'_>,
     gate: ContainerGateID,
     subject: StyleNodeID,
-    subject_is_pseudo_element: bool,
+    pseudo_kind: Option<u8>,
 ) -> ContainerVerdict {
     let gate = context.index.gate(gate);
-    if gate.in_starting_style && (subject_is_pseudo_element || context.starting_style_of != Some(subject)) {
+    if gate.in_starting_style && context.starting_style_of != Some((subject, pseudo_kind)) {
         return ContainerVerdict::default();
     }
+    let subject_is_pseudo_element = pseudo_kind.is_some();
     let conditions = &gate.containers[..];
     if conditions.is_empty() {
         return ContainerVerdict {

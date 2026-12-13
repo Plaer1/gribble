@@ -8,15 +8,10 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
-#include <LibJS/Runtime/JSONObject.h>
-#include <LibJS/Runtime/PrimitiveString.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/FetchClient.h>
 #include <LibWeb/Identity/RuntimeIdentity.h>
 #include <LibFetch/Loader/LoaderConfig.h>
@@ -96,7 +91,7 @@ RefPtr<SharedDocumentIdentity const> identity_for_environment(HTML::EnvironmentS
 
     // A document's identity follows its top-level document, as a switcher applies its choice to the whole tab.
     auto const& top_level_url = settings.top_level_creation_url.has_value() ? *settings.top_level_creation_url : settings.creation_url;
-    auto identity = identity_for_top_level_url(Bindings::principal_host_defined_page(settings.realm()), top_level_url);
+    auto identity = identity_for_top_level_url(settings.page(), top_level_url);
 
     if (!key.is_empty())
         identities.set(key, identity);
@@ -110,7 +105,7 @@ void forget_environment_identity(HTML::EnvironmentSettingsObject const& settings
         environment_identities().remove(key);
 }
 
-RefPtr<SharedDocumentIdentity const> identity_for_request(JS::Realm& realm, Fetch::Infrastructure::Request& request)
+RefPtr<SharedDocumentIdentity const> identity_for_request(HTML::EnvironmentSettingsObject& settings_object, Fetch::Infrastructure::Request& request)
 {
     // A top-level navigation loads a new document, which presents the identity of the URL being loaded.
     if (request.mode() == Fetch::Infrastructure::Request::Mode::Navigate && request.destination() == Fetch::Infrastructure::Request::Destination::Document) {
@@ -119,7 +114,7 @@ RefPtr<SharedDocumentIdentity const> identity_for_request(JS::Realm& realm, Fetc
 
         // Cache null too: native identity is an explicit resolution, not a signal to re-evaluate a later redirect URL.
         auto identity = identity_resolver()
-            ? identity_for_top_level_url(Bindings::principal_host_defined_page(realm), request.current_url())
+            ? identity_for_top_level_url(settings_object.page(), request.current_url())
             : nullptr;
         request.set_document_identity(identity);
         return identity;
@@ -138,7 +133,7 @@ RefPtr<SharedDocumentIdentity const> identity_for_request(JS::Realm& realm, Fetc
     // A client another process hosts is known by its snapshot.
     if (auto const& snapshot = request.client_snapshot()) {
         auto const& top_level_url = snapshot->environment.top_level_creation_url.has_value() ? *snapshot->environment.top_level_creation_url : snapshot->environment.creation_url;
-        return identity_for_top_level_url(Bindings::principal_host_defined_page(realm), top_level_url);
+        return identity_for_top_level_url(settings_object.page(), top_level_url);
     }
     return nullptr;
 }
@@ -157,20 +152,14 @@ NavigatorCompatibilityMode navigator_compatibility_mode(SharedDocumentIdentity c
     return ResourceLoader::navigator_compatibility_mode();
 }
 
-NavigatorCompatibilityMode navigator_compatibility_mode_for_realm(JS::Realm& realm)
+NavigatorCompatibilityMode navigator_compatibility_mode_for_environment(HTML::EnvironmentSettingsObject& settings)
 {
-    if (!realm.host_defined())
-        return ResourceLoader::navigator_compatibility_mode();
-    auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(const_cast<JS::Realm const&>(realm)));
     auto identity = identity_for_environment(settings);
     return navigator_compatibility_mode(identity.ptr());
 }
 
-bool exposes_user_agent_data_for_realm(JS::Realm& realm)
+bool exposes_user_agent_data_for_environment(HTML::EnvironmentSettingsObject& settings)
 {
-    if (!realm.host_defined())
-        return true;
-    auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(const_cast<JS::Realm const&>(realm)));
     auto identity = identity_for_environment(settings);
     if (!identity)
         return user_agent_client_hints(nullptr, Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, settings)).has_value();
@@ -182,50 +171,30 @@ bool exposes_user_agent_data_for_realm(JS::Realm& realm)
     return user_agent_client_hints(identity.ptr(), user_agent).has_value();
 }
 
-bool exposes_navigator_scalar_for_realm(JS::Realm& realm, NavigatorScalarProperty property)
+bool exposes_navigator_scalar_for_environment(HTML::EnvironmentSettingsObject& settings, NavigatorScalarProperty property)
 {
-    if (!realm.host_defined())
-        return true;
-    auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(const_cast<JS::Realm const&>(realm)));
     auto identity = identity_for_environment(settings);
     return !identity || !identity->identity.deletes_navigator_property(property);
 }
 
-void apply_custom_navigator_properties_to_realm_prototype(JS::Realm& realm, JS::Object& prototype)
+extern "C" void web_navigator_for_each_custom_property(HTML::EnvironmentSettingsObject*, void*, void (*)(void*, FlatPtr key, NavigatorCustomPropertyAction, FlatPtr value));
+
+void web_navigator_for_each_custom_property(HTML::EnvironmentSettingsObject* settings, void* context, void (*visit)(void*, FlatPtr, NavigatorCustomPropertyAction, FlatPtr))
 {
-    if (!realm.host_defined())
-        return;
-    auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(realm));
-    auto identity = identity_for_environment(settings);
+    auto identity = identity_for_environment(*settings);
     if (!identity)
         return;
-
     for (auto const& property : identity->identity.navigator_custom_properties) {
-        auto key = Utf16FlyString::from_utf8(property.property);
-        if (property.action == NavigatorCustomPropertyAction::Delete) {
-            (void)MUST(prototype.internal_delete(JS::PropertyKey { key }));
-            continue;
-        }
-        JS::Value value;
-        if (property.action == NavigatorCustomPropertyAction::Empty) {
-            value = JS::PrimitiveString::create(realm.vm(), Utf16String {});
-        } else {
-            // Parsing the bounded serialized JSON uses the target realm's native JSON parser. With no reviver,
-            // `__proto__` remains an own data property and no page-provided code can run.
-            auto serialized = Utf16String::from_utf8(property.value.serialized());
-            HTML::TemporaryExecutionContext execution_context(realm);
-            value = MUST(JS::JSONObject::parse_json(realm.vm(), serialized.utf16_view(), nullptr));
-        }
-        // This is an own data property on this realm's Navigator prototype, not assignment through __proto__ or a page script.
-        prototype.define_direct_property(key, value, JS::Attribute::Enumerable | JS::Attribute::Configurable);
+        auto key = Utf16String::from_utf8(property.property);
+        Utf16String value;
+        if (property.action == NavigatorCustomPropertyAction::Set)
+            value = Utf16String::from_utf8(property.value.serialized());
+        visit(context, key.raw_identity(), property.action, value.raw_identity());
     }
 }
 
-bool has_explicit_navigator_scalar_for_realm(JS::Realm& realm, NavigatorScalarProperty property)
+bool has_explicit_navigator_scalar_for_environment(HTML::EnvironmentSettingsObject& settings, NavigatorScalarProperty property)
 {
-    if (!realm.host_defined())
-        return false;
-    auto& settings = const_cast<HTML::EnvironmentSettingsObject&>(Bindings::principal_host_defined_environment_settings_object(const_cast<JS::Realm const&>(realm)));
     auto identity = identity_for_environment(settings);
     return identity && identity->identity.navigator_override(property).has_value();
 }

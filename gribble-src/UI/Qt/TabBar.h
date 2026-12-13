@@ -220,6 +220,7 @@ private:
         int count { 0 };
         int columns { 1 };
         int tile_width { 0 };
+        int row_pitch { 0 };
         int height { 0 };
         // While the sidebar opens or closes, the tiles move between their grid in the open sidebar, at 0, and the
         // collapsed sidebar's one column, at 1, whose rows are this wide.
@@ -531,6 +532,7 @@ private:
     bool toolbar_is_in_sidebar() const;
     int vertical_tabs_header_spacing() const;
     int minimum_vertical_tabs_expanded_width() const;
+    int vertical_tabs_expanded_width() const;
 
     void finish_deferred_tab_insert_batch();
     void handle_current_tab_changed(int index);
@@ -542,6 +544,7 @@ private:
     void place_all_tabs_and_sidebar_toggle();
     void update_all_tabs_button_host();
     void place_sidebar_toggle_in_corner();
+    int sidebar_first_footer_button_x() const;
     void place_toolbar_sidebar_buttons();
     void float_sidebar_buttons_while_toggling();
     bool slides_page_with_toggling_sidebar() const;
@@ -619,6 +622,8 @@ private:
     LadybirdButton* m_ladybird_button { nullptr };
     ChromeHeaderButton* m_vertical_tabs_toggle_button { nullptr };
     bool m_show_sidebar_button { true };
+    // NB: The home button widens the navigation buttons that the open sidebar holds when everything is in it.
+    bool m_show_home_button { false };
     QToolButton* m_minimize_window_button { nullptr };
     QToolButton* m_maximize_window_button { nullptr };
     QToolButton* m_close_window_button { nullptr };
@@ -691,6 +696,7 @@ private:
     bool m_is_updating_chrome_style { false };
     bool m_tab_updates_deferred { false };
     int m_vertical_tabs_expanded_width { 0 };
+    int m_sidebar_footer_width { 0 };
     int m_vertical_tabs_resize_start_global_x { 0 };
     int m_vertical_tabs_resize_start_width { 0 };
 };

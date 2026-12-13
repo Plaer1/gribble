@@ -50,19 +50,7 @@ public:
     [[nodiscard]] bool uses_document_style_sheets() const { return m_uses_document_style_sheets; }
     void set_uses_document_style_sheets(bool value) { m_uses_document_style_sheets = value; }
 
-    WebIDL::ExceptionOr<Utf16String> inner_html() const;
-    WebIDL::ExceptionOr<void> set_inner_html(Utf16View, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> = nullptr);
-
-    WebIDL::ExceptionOr<void> set_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
-    WebIDL::ExceptionOr<void> append_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
-    WebIDL::ExceptionOr<void> prepend_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
-
-    WebIDL::ExceptionOr<Utf16String> get_html(HTMLSerializationOptions const&) const;
-
     GC::Ptr<Element> active_element();
-
-    Element const* element_from_point(double x, double y);
-    GC::RootVector<GC::Ref<Element>> elements_from_point(double x, double y);
 
     CSS::StyleSheetList& style_sheets();
     CSS::StyleSheetList const& style_sheets() const;

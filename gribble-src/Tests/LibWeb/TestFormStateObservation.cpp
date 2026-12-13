@@ -6,13 +6,14 @@
 
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Palette.h>
-#include <LibJS/Script.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Host.h>
 #include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
+#include <LibWeb/Bindings/Testing.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/FileAPI/File.h>
@@ -75,7 +76,6 @@ public:
 GC_DEFINE_ALLOCATOR(TestPageClient);
 
 struct Fixture {
-    GC::Ref<JS::Realm> realm;
     GC::Ref<TestPageClient> client;
     GC::Ref<Page> page;
     GC::Ref<HTML::LocalTraversableNavigable> traversable;
@@ -90,8 +90,8 @@ static Fixture make_fixture()
         return true;
     }();
     VERIFY(font_installed);
-    auto realm = Bindings::create_a_principal_javascript_realm();
-    auto client = Bindings::main_thread_vm().heap().allocate<TestPageClient>();
+    auto& bootstrap = Bindings::create_a_window_for_testing();
+    auto client = GC::Heap::the().allocate<TestPageClient>();
     auto page = Page::create(client);
     client->m_page = page.ptr();
     auto traversable = HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
@@ -99,7 +99,16 @@ static Fixture make_fixture()
     auto document = GC::Ref { *traversable->active_document() };
     if (!document->body())
         MUST(document->populate_with_html_head_and_body());
-    return { realm, client, page, traversable, document };
+    HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
+    return { client, page, traversable, document };
+}
+
+// Exercise IDL setters in the document realm so the controls acquire their normal dirty flags.
+static void edit_control(DOM::Element& control, Utf16String const& script)
+{
+    auto& settings = control.document().relevant_settings_object();
+    Bindings::define_global_for_testing(settings, "testControl"_utf16_fly_string, control);
+    VERIFY(Bindings::evaluate_script_for_testing(settings, script).type != Bindings::ScriptResultForTesting::Type::Throw);
 }
 
 static FormStateObservation::ExpectedDocument expected_document(DOM::Document const& document)
@@ -119,26 +128,26 @@ TEST_CASE(dirty_and_reverted_text_and_checkedness_are_observed_without_serializi
     auto& document = *fixture.document;
     auto input_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& input = as<HTMLInputElement>(*input_node);
-    input.set_default_value("initial"_utf16);
+    input.set_attribute_value("value"_utf16_fly_string, "initial"_utf16);
     MUST(input.set_value("changed"_utf16));
     MUST(input.set_value("initial"_utf16));
     MUST(document.body()->append_child(input_node));
 
     auto checkbox_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& checkbox = as<HTMLInputElement>(*checkbox_node);
-    checkbox.set_type("checkbox"_utf16);
-    checkbox.set_checked(true);
+    checkbox.set_attribute_value("type"_utf16_fly_string, "checkbox"_utf16);
+    edit_control(checkbox, "testControl.checked = true"_utf16);
     MUST(document.body()->append_child(checkbox_node));
 
     auto radio_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& radio = as<HTMLInputElement>(*radio_node);
-    radio.set_type("radio"_utf16);
-    radio.set_checked(true);
+    radio.set_attribute_value("type"_utf16_fly_string, "radio"_utf16);
+    edit_control(radio, "testControl.checked = true"_utf16);
     MUST(document.body()->append_child(radio_node));
 
     auto textarea_node = MUST(DOM::create_element(document, "textarea"_utf16_fly_string, Namespace::HTML));
     auto& textarea = as<HTMLTextAreaElement>(*textarea_node);
-    MUST(textarea.set_range_text("draft"_utf16, 0, 0));
+    edit_control(textarea, "testControl.setRangeText('draft', 0, 0)"_utf16);
     MUST(document.body()->append_child(textarea_node));
 
     auto observation = FormStateObservation::observe(document, document.id());
@@ -165,20 +174,20 @@ TEST_CASE(single_pass_form_candidate_captures_dirty_text_radio_group_and_select_
 
     auto text_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& text = as<HTMLInputElement>(*text_node);
-    text.set_default_value("default"_utf16);
+    text.set_attribute_value("value"_utf16_fly_string, "default"_utf16);
     MUST(text.set_value("private candidate"_utf16));
     MUST(text.set_value("default"_utf16));
     MUST(document.body()->append_child(text_node));
 
     auto radio_a_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& radio_a = as<HTMLInputElement>(*radio_a_node);
-    radio_a.set_type("radio"_utf16);
+    radio_a.set_attribute_value("type"_utf16_fly_string, "radio"_utf16);
     radio_a.set_attribute_value("name"_utf16_fly_string, "choice"_utf16);
-    radio_a.set_checked(true);
+    edit_control(radio_a, "testControl.checked = true"_utf16);
     MUST(document.body()->append_child(radio_a_node));
     auto radio_b_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& radio_b = as<HTMLInputElement>(*radio_b_node);
-    radio_b.set_type("radio"_utf16);
+    radio_b.set_attribute_value("type"_utf16_fly_string, "radio"_utf16);
     radio_b.set_attribute_value("name"_utf16_fly_string, "choice"_utf16);
     MUST(document.body()->append_child(radio_b_node));
 
@@ -246,7 +255,7 @@ TEST_CASE(form_candidate_rejects_sensitive_state_atomically)
     MUST(document.body()->append_child(input_node));
     auto password_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& password = as<HTMLInputElement>(*password_node);
-    password.set_type("password"_utf16);
+    password.set_attribute_value("type"_utf16_fly_string, "password"_utf16);
     MUST(password.set_value("do not expose"_utf16));
     MUST(document.body()->append_child(password_node));
 
@@ -261,7 +270,7 @@ TEST_CASE(form_candidate_preflights_value_length_and_textarea_newline_normalizat
     auto& document = *fixture.document;
     auto textarea_node = MUST(DOM::create_element(document, "textarea"_utf16_fly_string, Namespace::HTML));
     auto& textarea = as<HTMLTextAreaElement>(*textarea_node);
-    MUST(textarea.set_range_text("a\r\nb"_utf16, 0, 0));
+    edit_control(textarea, "testControl.setRangeText('a\\r\\nb', 0, 0)"_utf16);
     MUST(document.body()->append_child(textarea_node));
     auto preflight_length = textarea.api_value_length_without_allocation();
     EXPECT_EQ(preflight_length, textarea.value().length_in_code_units());
@@ -299,7 +308,7 @@ TEST_CASE(activity_summary_reports_only_status_and_dirty_bit)
     auto password_fixture = make_fixture();
     auto password_node = MUST(DOM::create_element(*password_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
     auto& password = as<HTMLInputElement>(*password_node);
-    password.set_type("password"_utf16);
+    password.set_attribute_value("type"_utf16_fly_string, "password"_utf16);
     MUST(password.set_value("password secret"_utf16));
     MUST(password_fixture.document->body()->append_child(password_node));
     auto protected_summary = FormStateObservation::observe_activity(*password_fixture.document, password_fixture.document->id(), {});
@@ -342,7 +351,7 @@ TEST_CASE(password_file_and_contenteditable_state_fail_closed_without_values)
     auto& document = *fixture.document;
     auto password_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& password = as<HTMLInputElement>(*password_node);
-    password.set_type("password"_utf16);
+    password.set_attribute_value("type"_utf16_fly_string, "password"_utf16);
     MUST(password.set_value("private-secret"_utf16));
     MUST(document.body()->append_child(password_node));
     auto observation = FormStateObservation::observe(document, document.id());
@@ -353,7 +362,7 @@ TEST_CASE(password_file_and_contenteditable_state_fail_closed_without_values)
     auto file_fixture = make_fixture();
     auto file_node = MUST(DOM::create_element(*file_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
     auto& file = as<HTMLInputElement>(*file_node);
-    file.set_type("file"_utf16);
+    file.set_attribute_value("type"_utf16_fly_string, "file"_utf16);
     auto selected_files = FileAPI::FileList::create();
     selected_files->add_file(FileAPI::File::create({}, "private-path-name.txt"_utf16, "text/plain"_utf16));
     file.set_files(selected_files);
@@ -380,14 +389,19 @@ TEST_CASE(password_and_file_sensitivity_survive_type_changes_cloning_and_reset)
     auto password_fixture = make_fixture();
     auto password_node = MUST(DOM::create_element(*password_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
     auto& password = as<HTMLInputElement>(*password_node);
-    password.set_type("password"_utf16);
+    password.set_attribute_value("type"_utf16_fly_string, "password"_utf16);
     MUST(password.set_value("sensitive-value"_utf16));
-    password.set_type("text"_utf16);
+    password.set_attribute_value("type"_utf16_fly_string, "text"_utf16);
 
     auto password_clone_node = MUST(password.clone_node());
     auto& password_clone = as<HTMLInputElement>(*password_clone_node);
-    password_clone.set_type("text"_utf16);
-    DOM::RustFFI::rust_html_run_reset_algorithm(&password_clone);
+    password_clone.set_attribute_value("type"_utf16_fly_string, "text"_utf16);
+    edit_control(password_clone, R"({
+        const form = document.createElement("form");
+        form.appendChild(testControl);
+        form.reset();
+        testControl.remove();
+    })"_utf16);
     MUST(password_fixture.document->body()->append_child(password_clone_node));
     auto password_observation = FormStateObservation::observe(*password_fixture.document, password_fixture.document->id());
     EXPECT_EQ(password_observation.status, FormStateObservation::Status::Unsupported);
@@ -397,11 +411,11 @@ TEST_CASE(password_and_file_sensitivity_survive_type_changes_cloning_and_reset)
     auto file_fixture = make_fixture();
     auto file_node = MUST(DOM::create_element(*file_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
     auto& file = as<HTMLInputElement>(*file_node);
-    file.set_type("file"_utf16);
+    file.set_attribute_value("type"_utf16_fly_string, "file"_utf16);
     auto selected_files = FileAPI::FileList::create();
     selected_files->add_file(FileAPI::File::create({}, "private-path-name.txt"_utf16, "text/plain"_utf16));
     file.set_files(selected_files);
-    file.set_type("text"_utf16);
+    file.set_attribute_value("type"_utf16_fly_string, "text"_utf16);
     MUST(file_fixture.document->body()->append_child(file_node));
     auto file_observation = FormStateObservation::observe(*file_fixture.document, file_fixture.document->id());
     EXPECT_EQ(file_observation.status, FormStateObservation::Status::Unsupported);
@@ -447,10 +461,8 @@ TEST_CASE(form_associated_custom_elements_are_unsupported)
 {
     auto fixture = make_fixture();
     auto& document = *fixture.document;
-    auto script_or_error = JS::Script::parse("customElements.define('x-observed-control', class extends HTMLElement { static formAssociated = true; }); document.body.appendChild(document.createElement('x-observed-control'));"_utf16, document.window()->principal_realm());
-    VERIFY(!script_or_error.is_error());
-    auto completion = Bindings::main_thread_vm().run(script_or_error.value());
-    VERIFY(!completion.is_throw_completion());
+    auto script = HTML::ClassicScript::create("form-observation.js"sv, "customElements.define('x-observed-control', class extends HTMLElement { static formAssociated = true; }); document.body.appendChild(document.createElement('x-observed-control'));"_utf16, document.relevant_settings_object(), document.base_url());
+    VERIFY(script->run());
 
     auto observation = FormStateObservation::observe(document, document.id());
     EXPECT_EQ(observation.status, FormStateObservation::Status::Unsupported);
@@ -483,7 +495,7 @@ TEST_CASE(structural_roster_radio_groups_respect_actual_form_owners)
     auto add_radio = [&](DOM::Element& form, Utf16String id) {
         auto radio = MUST(DOM::create_element(*fixture.document, "input"_utf16_fly_string, Namespace::HTML));
         auto& input = as<HTMLInputElement>(*radio);
-        input.set_type("radio"_utf16);
+        input.set_attribute_value("type"_utf16_fly_string, "radio"_utf16);
         input.set_attribute_value("name"_utf16_fly_string, "choice"_utf16);
         input.set_attribute_value("id"_utf16_fly_string, id);
         MUST(form.append_child(radio));
@@ -517,7 +529,7 @@ TEST_CASE(structural_roster_contains_supported_controls_and_option_witnesses_wit
 
     auto input_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
     auto& input = as<HTMLInputElement>(*input_node);
-    input.set_default_value("private-current-value"_utf16);
+    input.set_attribute_value("value"_utf16_fly_string, "private-current-value"_utf16);
     MUST(input.set_value("private-current-value"_utf16));
     input.set_attribute_value("name"_utf16_fly_string, "query"_utf16);
     MUST(document.body()->append_child(input_node));
@@ -608,7 +620,7 @@ TEST_CASE(structural_roster_rejects_sensitive_controls_and_fails_atomically_on_l
 {
     auto password_fixture = make_fixture();
     auto password_node = MUST(DOM::create_element(*password_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
-    as<HTMLInputElement>(*password_node).set_type("password"_utf16);
+    as<HTMLInputElement>(*password_node).set_attribute_value("type"_utf16_fly_string, "password"_utf16);
     MUST(password_fixture.document->body()->append_child(password_node));
     auto password_roster = FormStateObservation::observe_structure(*password_fixture.document, expected_document(*password_fixture.document));
     EXPECT_EQ(password_roster.status, FormStateObservation::Status::Unsupported);
@@ -617,7 +629,7 @@ TEST_CASE(structural_roster_rejects_sensitive_controls_and_fails_atomically_on_l
 
     auto file_fixture = make_fixture();
     auto file_node = MUST(DOM::create_element(*file_fixture.document, "input"_utf16_fly_string, Namespace::HTML));
-    as<HTMLInputElement>(*file_node).set_type("file"_utf16);
+    as<HTMLInputElement>(*file_node).set_attribute_value("type"_utf16_fly_string, "file"_utf16);
     MUST(file_fixture.document->body()->append_child(file_node));
     auto file_roster = FormStateObservation::observe_structure(*file_fixture.document, expected_document(*file_fixture.document));
     EXPECT_EQ(file_roster.status, FormStateObservation::Status::Unsupported);
@@ -762,7 +774,7 @@ TEST_CASE(sensitive_autocomplete_is_checked_for_textarea_and_select)
     auto textarea_node = MUST(DOM::create_element(*textarea_fixture.document, "textarea"_utf16_fly_string, Namespace::HTML));
     auto& textarea = as<HTMLTextAreaElement>(*textarea_node);
     textarea.set_attribute_value("autocomplete"_utf16_fly_string, "section-a CC-HONORIFIC-PREFIX"_utf16);
-    MUST(textarea.set_range_text("private-textarea-value"_utf16, 0, 0));
+    edit_control(textarea, "testControl.setRangeText('private-textarea-value', 0, 0)"_utf16);
     MUST(textarea_fixture.document->body()->append_child(textarea_node));
     auto textarea_observation = FormStateObservation::observe(*textarea_fixture.document, textarea_fixture.document->id());
     EXPECT_EQ(textarea_observation.status, FormStateObservation::Status::Unsupported);
@@ -883,7 +895,7 @@ TEST_CASE(hidden_and_button_like_input_types_fail_closed)
         auto& document = *fixture.document;
         auto input_node = MUST(DOM::create_element(document, "input"_utf16_fly_string, Namespace::HTML));
         auto& input = as<HTMLInputElement>(*input_node);
-        input.set_type(type);
+        input.set_attribute_value("type"_utf16_fly_string, type);
         MUST(input.set_value("mutable-control-value"_utf16));
         MUST(document.body()->append_child(input_node));
 
@@ -918,7 +930,7 @@ TEST_CASE(structural_input_type_support_is_an_explicit_reviewed_allowlist)
     for (auto const& type : supported_types) {
         auto fixture = make_fixture();
         auto input_node = MUST(DOM::create_element(*fixture.document, "input"_utf16_fly_string, Namespace::HTML));
-        as<HTMLInputElement>(*input_node).set_type(type);
+        as<HTMLInputElement>(*input_node).set_attribute_value("type"_utf16_fly_string, type);
         MUST(fixture.document->body()->append_child(input_node));
         auto roster = FormStateObservation::observe_structure(*fixture.document, expected_document(*fixture.document));
         EXPECT_EQ(roster.status, FormStateObservation::Status::Complete);

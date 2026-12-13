@@ -2259,40 +2259,7 @@ pub fn plan_json(input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::ffi::c_void;
     use serde_json::json;
-
-    #[unsafe(no_mangle)]
-    extern "C" fn url_rust_registrable_domain(
-        _domain: *const u8,
-        _domain_length: usize,
-        _context: *mut c_void,
-        _on_success: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    ) {
-        // Standalone Rust tests do not link LibURL's C++ PublicSuffixData implementation.
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn url_rust_file_scheme_urls_have_tuple_origins() -> bool {
-        false
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn url_rust_blob_url_entry_ref(_entry: *const c_void) {}
-
-    #[unsafe(no_mangle)]
-    extern "C" fn url_rust_blob_url_entry_unref(_entry: *const c_void) {}
-
-    #[unsafe(no_mangle)]
-    extern "C" fn unicode_rust_idna_to_ascii(
-        _domain: *const u16,
-        _domain_length: usize,
-        _options: *const c_void,
-        _context: *mut c_void,
-        _on_success: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    ) {
-        // URL parser tests here use ASCII hosts and do not exercise IDNA.
-    }
 
     fn call(value: Value) -> Value {
         serde_json::from_slice(&plan_json(&serde_json::to_vec(&value).unwrap())).unwrap()
