@@ -262,6 +262,9 @@ fn run_microtask(vm: &Vm, microtask: Microtask) {
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
 fn run_promise_job(vm: &Vm, job: &PromiseJob) {
+    if job.realm.is_some_and(|realm| crate::bindings::realm_data::realm_is_detached(vm, realm)) {
+        return;
+    }
     let job_settings = job.realm.map(|realm| settings_object_of_realm(vm, realm));
 
     // NB: The dummy execution context has to be kept up here to keep it alive for the duration of the function.

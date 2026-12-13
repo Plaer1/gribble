@@ -39,7 +39,6 @@ unsafe extern "C" {
     fn web_bindings_callback_associated_realm(callback: *mut c_void) -> *mut c_void;
 
     /// Whether the settings object is that of a Window whose associated Document is not fully active.
-    fn web_bindings_wrapper_world_is_detached(world: *mut c_void) -> bool;
     fn web_bindings_is_settings_object_of_inactive_window(settings_object: *mut c_void) -> bool;
 }
 
@@ -166,11 +165,8 @@ impl CallbackType {
         refuse_from_inactive_window: bool,
     ) -> Result<CppEnvironmentSettingsObject, Exception> {
         // Let relevant settings be realm’s settings object.
-        if let Some(world) = crate::bindings::realm_data::wrapper_world_if_set_up(vm, realm) {
-            // SAFETY: The realm owns its wrapper world for the duration of the call.
-            if !world.is_main_world() && unsafe { web_bindings_wrapper_world_is_detached(world.as_ptr()) } {
-                return Err(Exception::type_error("Cannot run a callback from a detached world"));
-            }
+        if crate::bindings::realm_data::realm_is_detached(vm, realm) {
+            return Err(Exception::type_error("Cannot run a callback from a detached world"));
         }
         let relevant_settings = settings_object_of_realm(vm, realm);
 

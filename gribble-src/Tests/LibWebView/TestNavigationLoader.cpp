@@ -82,8 +82,7 @@ TEST_CASE(response_document_uses_last_response_url_after_redirects)
     auto final_url = URL::Parser::basic_parse("https://example.com/"sv).release_value();
     Web::HTML::NavigationPopulationRequest request {};
     request.history_entry.url = initial_url;
-    auto session = WebView::BrowsingSession::create(WebView::IsPrivate::No);
-    auto loader = WebView::NavigationLoader::create(*session, move(request), {});
+    auto loader = WebView::NavigationLoader::create(move(request));
     auto params = navigation_params_for(initial_url);
     auto response = Web::Fetch::Infrastructure::Response::create();
     response->set_url_list({ initial_url, final_url });

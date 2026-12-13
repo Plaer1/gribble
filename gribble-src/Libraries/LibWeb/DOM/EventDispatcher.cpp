@@ -8,6 +8,7 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/Optional.h>
 #include <AK/TypeCasts.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -60,6 +61,11 @@ static Optional<Utf16FlyString> legacy_event_type_for_event_type(Utf16FlyString 
 static void run_listener(Event& event, DOMEventListener& listener, bool invocation_target_in_shadow_tree, bool& legacy_output_did_listeners_throw)
 {
     auto& callback = listener.callback->callback();
+    auto& callback_realm = callback.associated_realm();
+    if (callback_realm.host_defined() && Bindings::host_defined_wrapper_world(callback_realm).is_detached()) {
+        event.current_target()->remove_an_event_listener(listener);
+        return;
+    }
 
     // 6. Let targetGlobal be event's currentTarget's node document's relevant global object if event's currentTarget
     //    is a node; otherwise event's currentTarget's relevant global object.

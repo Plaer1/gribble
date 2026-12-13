@@ -190,6 +190,9 @@ ViewImplementation::~ViewImplementation()
     on_dismiss_passkey_prompt = nullptr;
     on_request_pin = nullptr;
     on_show_passkey_message = nullptr;
+    if (auto* identity_service = m_session->identity_service_if_initialized())
+        identity_service->forget_tab(view_id());
+
     answer_pending_console_input_completions();
     TabPerformanceMonitor::forget_view(view_id());
     // Leave the views before the permission manager hears: a one-time grant that ends with this view has it revoke

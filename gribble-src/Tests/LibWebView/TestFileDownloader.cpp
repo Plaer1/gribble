@@ -1099,6 +1099,8 @@ private:
         timed_out = false;
         timeout->restart();
         Core::EventLoop::current().spin_until([&] { return timed_out || final_finished; });
+        if (timed_out)
+            warnln("Final consumer received {} of {} body bytes and server finish was {}", final_tail.size(), body_size - sniff_size, final_request->is_finished());
         VERIFY(!timed_out);
         VERIFY(!final_error.has_value());
         VERIFY(final_tail.size() == body_size - sniff_size);
@@ -1664,7 +1666,7 @@ void expect_leased_request_is_torn_down_when_transferred_after_finishing(TestHtt
     auto adopted_request = [&] {
         if (export_response) {
             auto exported = MUST(request_client.export_request(*request));
-            VERIFY(request->ref_count() == 1);
+            // RequestTransferred releases the old request asynchronously after the export reply.
             return request_client.import_request(move(exported));
         }
         return request_client.adopt_request(request_client.request_server_client_id(), request->id(), Requests::RequestClient::TransferLease::No, request_client.request_server_client_id());
@@ -1692,7 +1694,7 @@ void expect_leased_request_is_torn_down_when_transferred_after_finishing(TestHtt
     });
     timeout->start();
 
-    Core::EventLoop::current().spin_until([&] { return ((export_response || stopped) && adopted_request_finished && request->ref_count() == 1) || timed_out; });
+    Core::EventLoop::current().spin_until([&] { return (stopped && adopted_request_finished && request->ref_count() == 1) || timed_out; });
     VERIFY(!timed_out);
     VERIFY(!finished);
     VERIFY(delivered_size == expected_body_size);

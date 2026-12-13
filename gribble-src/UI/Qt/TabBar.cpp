@@ -5396,14 +5396,6 @@ void TabWidget::set_vertical_tabs_expanded(bool expanded)
     m_vertical_tabs_toggle_animation->start();
 }
 
-static void set_picture_opacity(QWidget& picture, qreal opacity)
-{
-    auto& effect = static_cast<QGraphicsOpacityEffect&>(*picture.graphicsEffect());
-    effect.setOpacity(opacity);
-    // QWidget::render() draws a child whose graphics effect is fully opaque at twice its offset in the target.
-    effect.setEnabled(opacity < 1);
-}
-
 // The toggle follows the moving sidebar edge while the real control is between layouts.
 // A native page needs an opaque native strip to keep the moving image visible.
 void TabWidget::float_sidebar_buttons_while_toggling()

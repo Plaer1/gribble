@@ -419,17 +419,19 @@ static ErrorOr<int> exercise_window_recovery(Application& application, bool rest
             if (!rect.has_value())
                 return Error::from_string_literal("A tab row was absent from the native strip");
             QPointF global = rect->center();
-            QPointF local = strip.mapFromGlobal(global.toPoint());
+            auto* viewport = strip.viewport();
+            QPointF local = viewport->mapFromGlobal(global.toPoint());
             QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
-            QApplication::sendEvent(&strip, &press);
+            QApplication::sendEvent(viewport, &press);
             QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
-            QApplication::sendEvent(&strip, &release);
+            QApplication::sendEvent(viewport, &release);
         }
         auto selected = stack_strip.selected_tab_ids();
         if (selected.size() != 3)
             return Error::from_string_literal("Ctrl-click did not select all three native tabs");
         TRY(model.create_stack({ .id = outer, .window_id = window_id, .name = "Outer"_string }));
-        TRY(model.create_stack_with_tabs({ .id = inner, .window_id = window_id, .parent_stack = outer, .name = "Inner"_string }, { ids[0], ids[1] }));
+        TRY(model.create_stack_with_tabs({ .id = inner, .window_id = window_id, .name = "Inner"_string }, { ids[0], ids[1] }));
+        TRY(model.move_items({ WebView::ModelItemId::stack(inner) }, window_id, outer, 0));
         if (!tiled->tab_widget().tile_tabs_evenly(selected, ids[0]))
             return Error::from_string_literal("Failed to tile the three selected tab IDs");
     }

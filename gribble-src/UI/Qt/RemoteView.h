@@ -96,6 +96,7 @@ public:
     Hub::HibernationStatus hibernation_status() const { return m_state.hibernation_status; }
     String const& hibernation_status_message() const { return m_state.hibernation_status_message; }
     bool candidate_wake_retry_ready() const { return m_state.candidate_wake_retry_ready && m_state.tab_restore_disposition == WebView::TabRestoreDisposition::FailedClosed; }
+    void destroy_hub_view();
     bool retire_hub_view_preserving_identity();
     bool retire_candidate_wake_for_retry();
     void fast_forward_to_next_page();

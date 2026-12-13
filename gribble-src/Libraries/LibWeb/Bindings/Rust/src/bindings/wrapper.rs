@@ -485,6 +485,15 @@ fn identity_hash(cell: Gc<CellHeader>) -> u32 {
     hasher.0
 }
 
+/// Whether the given isolated realm already has a wrapper for the given live wrappable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_bindings_has_cached_isolated_wrapper(realm: *mut c_void, wrappable: NonNull<c_void>) -> bool {
+    // SAFETY: The caller holds the live realm and wrappable for this query.
+    let (vm, realm) = unsafe { realm_argument(realm) };
+    let cell = unsafe { cell_header(wrappable) };
+    realm_data(vm, realm).world_wrappers.wrapper_for(cell).is_some()
+}
+
 /// Releases all preserved wrappers when a customization realm detaches.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_bindings_clear_world_wrappers(realm: *mut c_void) {

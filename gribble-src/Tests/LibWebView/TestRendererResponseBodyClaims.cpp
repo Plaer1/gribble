@@ -222,7 +222,7 @@ public:
         : m_view(view)
         , m_url(move(url))
         , m_navigation_id(Utf16String::from_utf8(generate_random_uuid()))
-        , m_loader(WebView::NavigationLoader::create(view.page().client().session(), population_request_for(view, m_url, m_navigation_id)))
+        , m_loader(WebView::NavigationLoader::create(population_request_for(view, m_url, m_navigation_id)))
     {
         view.traversable().set_ongoing_navigation({
             .url = m_url,
@@ -277,7 +277,7 @@ public:
     void move_response_body_to(WebView::HeadlessWebView const& host_view)
     {
         Optional<bool> moved;
-        m_loader->move_response_body_to(host_view.page().client(), [&](bool succeeded) { moved = succeeded; });
+        m_loader->move_response_body_to(host_view.page().client().request_server_site_bindings(), [&](bool succeeded) { moved = succeeded; });
         Core::EventLoop::current().spin_until([&] { return moved.has_value(); });
         VERIFY(*moved);
     }

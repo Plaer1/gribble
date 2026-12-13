@@ -121,6 +121,21 @@ set(TEST_SOURCES
     TestCustomizationValueBroker.cpp
     TestCustomizationStore.cpp
     TestCustomizationURLMatcher.cpp
+    TestIdentityProfile.cpp
+    TestIdentityPolicy.cpp
+    TestGoogleIdentityConfiguration.cpp
+    TestGoogleConfigurationImport.cpp
+    TestRayConfigurationImport.cpp
+    TestIdentityNativeTemplate.cpp
+    TestIdentityNavigatorOverrides.cpp
+    TestIdentityPolicyConfigurationCodec.cpp
+    TestIdentityPolicyStore.cpp
+    TestIdentityDocumentResolver.cpp
+    TestUserCSSMetadata.cpp
+    TestUserCSSSections.cpp
+    TestGestureSettings.cpp
+    TestMouseSettings.cpp
+    TestStorageWriteBarrier.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
     TestDownloadPlanner.cpp

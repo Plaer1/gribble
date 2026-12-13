@@ -134,6 +134,7 @@ set(SOURCES
     IndexedDBRegistry.cpp
     IndexedDBStore.cpp
     StorageAreaRegistry.cpp
+    StorageWriteBarrier.cpp
     StorageJar.cpp
     SystemDescription.cpp
     SystemProbeClient.cpp

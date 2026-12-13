@@ -197,7 +197,7 @@ static bool principal_assertion_succeeds(Web::DOM::Document& document, StringVie
     auto source = MUST(String::formatted("if (!({})) throw new Error('customization test assertion failed');", condition));
     auto script = Web::HTML::ClassicScript::create(ByteString { "customization-assertion.js"sv },
         Utf16String::from_utf8(source.bytes_as_string_view()), document.relevant_settings_object(), document.base_url());
-    return script->run().type() != JS::Completion::Type::Throw;
+    return script->run_and_rethrow_errors().type() != JS::Completion::Type::Throw;
 }
 
 static String value_broadcast(StringView origin_id, u64 request_id, StringView stored_value, u32 revision = 1, StringView incarnation = "incarnation-a"sv, StringView key = "key"sv)
@@ -329,7 +329,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
             ];
         })();)~~~"_utf16);
     VERIFY(!modern_dom_run.is_error());
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*modern_dom_world, "JSON.stringify(modernDOMResult) === JSON.stringify([true, true, true, true, true, true])"sv));
 
     auto legacy_dom_world_result = Web::Customization::ScriptWorld::create(*document);
@@ -408,7 +408,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_injection_count, 1u);
     EXPECT(client->m_hook_calls >= 2);
 
-    auto div = document->create_element("div"_utf16_fly_string, Web::Bindings::ElementCreationOptions {}).release_value();
+    auto div = document->create_element("div"_utf16_fly_string, {}).release_value();
     auto hook_calls_before_fragment = client->m_hook_calls;
     auto fragment = Web::HTML::HTMLParser::parse_html_fragment(div, "<b>fragment</b>"_utf16);
     VERIFY(!fragment.is_exception());
@@ -446,7 +446,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 2u);
     auto promise_failure = value_response(client->m_gm_requests[1].request_id, false);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "value-token-a"sv, ""sv, promise_failure);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*client->m_world, "promiseWriteRejected && GM_getValue('key') === 'committed' && valueEvents.length === 4"sv));
 
     // Same-key writes are optimistic to the script but serialized over the native boundary.
@@ -503,7 +503,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT(world_assertion_succeeds(*client->m_world, "bulkVisibleTogether && bulkEvents.length === 2"sv));
     auto bulk_failure = value_response(client->m_gm_requests[6].request_id, false);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "value-token-a"sv, ""sv, bulk_failure);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*client->m_world, "bulkRejected && GM_getValue('bulk-a') === undefined && GM_getValue('bulk-b') === undefined && bulkEvents.length === 4"sv));
 
     // A reentrant listener writes another key while a successful batch is notifying.
@@ -540,7 +540,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, ""sv, "value-test"sv, atomic_sibling_broadcast);
     EXPECT(world_assertion_succeeds(*client->m_value_sibling_world, "GM_getValue('bulk-a') === 3 && GM_getValue('bulk-b') === 4 && batchRemoteObservations.length === 2 && batchRemoteObservations.every(values => values[0] === 3 && values[1] === 4)"sv));
     EXPECT(world_assertion_succeeds(*client->m_world, "bulkEvents.length === 6 && GM_getValue('bulk-a') === 3 && GM_getValue('bulk-b') === 4"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT_EQ(client->m_gm_requests.size(), 9u);
     EXPECT_EQ(client->m_gm_requests[8].operation, "setValue"sv);
     EXPECT(world_assertion_succeeds(*client->m_world, "bulkResolved && GM_getValue('reentrant-after-bulk') === 5"sv));
@@ -565,14 +565,14 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 12u);
     EXPECT_EQ(client->m_gm_requests[11].operation, "setValues"sv);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "value-token-a"sv, ""sv, value_response(client->m_gm_requests[11].request_id, true));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*client->m_world, "oneItemBulkDone && GM_getValue('one-item-bulk') === 10"sv));
     auto bulk_delete = client->m_world->run("globalThis.bulkDeleteDone = false; GM.deleteValues(['one-item-bulk']).then(() => { bulkDeleteDone = true; });"_utf16);
     VERIFY(!bulk_delete.is_error());
     EXPECT_EQ(client->m_gm_requests.size(), 13u);
     EXPECT_EQ(client->m_gm_requests[12].operation, "deleteValues"sv);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "value-token-a"sv, ""sv, value_response(client->m_gm_requests[12].request_id, true));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*client->m_world, "bulkDeleteDone && GM_getValue('one-item-bulk') === undefined"sv));
 
     auto legacy_bulk = client->m_world->run("GM_setValues({ 'legacy-bulk-a': true, 'legacy-bulk-b': false }); globalThis.legacyBulkVisible = GM_getValue('legacy-bulk-a') === true && GM_getValue('legacy-bulk-b') === false;"_utf16);
@@ -613,7 +613,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 5u);
     EXPECT_EQ(client->m_gm_requests[4].operation, "setValue"sv);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "value-token-a"sv, ""sv, value_response(client->m_gm_requests[4].request_id, true));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*client->m_world, "firstOverlapDone && secondOverlapDone && GM_getValue('overlap-a') === 1 && GM_getValue('overlap-b') === 3 && GM_getValue('overlap-c') === 2 && GM_getValue('independent-first') === 1 && GM_getValue('independent-second') === 2"sv));
 
     client->m_gm_requests.clear();
@@ -653,7 +653,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 2u);
     auto delayed_revoke = R"( { "installationIncarnation" : "incarnation-a", "type" : "revoke" } )"sv;
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, ""sv, "value-test"sv, delayed_revoke);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(client->m_world->run("GM_getValue('key')"_utf16).is_error());
     EXPECT_EQ(client->m_gm_requests.size(), 2u);
 
@@ -689,7 +689,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     auto page_forged_marker = Web::HTML::ClassicScript::create(ByteString { "forged-marker.js"sv },
         "let forgedMarker = document.createElement('div'); forgedMarker.id = 'page-forged-marker'; forgedMarker.setAttribute('data-ladybird-customization', 'value-test'); document.body.appendChild(forgedMarker);"_utf16,
         document->relevant_settings_object(), document->base_url());
-    EXPECT(page_forged_marker->run().type() != JS::Completion::Type::Throw);
+    EXPECT(page_forged_marker->run_and_rethrow_errors().type() != JS::Completion::Type::Throw);
     auto add_owned_nodes = client->m_value_reinstalled_world->run(R"~~~(
         customElements.define('x-gm-revoke-reentry', class extends HTMLElement {
             disconnectedCallback() {
@@ -743,7 +743,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(html_clipboard_payload.get_string("data"sv).value(), "clipboard-data"sv);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "clipboard-token"sv, ""sv,
         value_response(client->m_gm_requests[2].request_id, true));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*clipboard_world, "clipboardResolved === true"sv));
 
     auto clipboard_failure_request = clipboard_world->run("globalThis.clipboardRejected = false; GM.setClipboard('clipboard-failure', 'text').then(() => {}, () => { clipboardRejected = true; });"_utf16);
@@ -753,7 +753,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(plain_clipboard_payload.get_string("mimeType"sv).value(), "text/plain"sv);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "clipboard-token"sv, ""sv,
         value_response(client->m_gm_requests[3].request_id, false));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*clipboard_world, "clipboardRejected === true"sv));
 
     auto unsupported_clipboard_format = clipboard_world->run(R"~~~(
@@ -764,7 +764,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     )~~~"_utf16);
     VERIFY(!unsupported_clipboard_format.is_error());
     VERIFY(unsupported_clipboard_format.value().type() != JS::Completion::Type::Throw);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*clipboard_world, "unsupportedClipboardFormatRejected === true"sv));
     EXPECT_EQ(client->m_gm_requests.size(), 4u);
 
@@ -776,7 +776,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     )~~~"_utf16);
     VERIFY(!mismatched_clipboard_format.is_error());
     VERIFY(mismatched_clipboard_format.value().type() != JS::Completion::Type::Throw);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*clipboard_world, "mismatchedClipboardFormatRejected === true"sv));
     EXPECT_EQ(client->m_gm_requests.size(), 4u);
 
@@ -830,21 +830,21 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     auto principal_observer = Web::HTML::ClassicScript::create(ByteString { "principal-observer.js"sv },
         "window.__principalObserverCallbackCount = 0; window.__principalObserver = new MutationObserver(() => ++window.__principalObserverCallbackCount); window.__principalObserver.observe(document, { childList: true });"_utf16,
         document->relevant_settings_object(), document->base_url());
-    EXPECT(principal_observer->run().type() != JS::Completion::Type::Throw);
+    EXPECT(principal_observer->run_and_rethrow_errors().type() != JS::Completion::Type::Throw);
     MUST(document->append_child(GC::Ref<Web::DOM::Node> { *document->create_comment("extension-observer-initial-mutation"_utf16) }));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(principal_assertion_succeeds(*document,
         "window.__extensionObserverCallbackCount === 1 && window.__principalObserverCallbackCount === 1 && window.__extensionObserverQuotaPassed === true && window.__extensionObserverSlotReused === true"sv));
 
     MUST(document->append_child(GC::Ref<Web::DOM::Node> { *document->create_comment("extension-observer-queued-mutation"_utf16) }));
     observer_world->detach();
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     // Disconnect must discard the queued extension-world record, while the principal observer still
     // receives this mutation. Split the checks to distinguish a detached callback from lost delivery.
     EXPECT(principal_assertion_succeeds(*document,
         "(window.__extensionObserverCallbackCount === 1 && window.__principalObserverCallbackCount === 2) || (() => { throw new Error('after queued-record checkpoint: extension=' + window.__extensionObserverCallbackCount + ', principal=' + window.__principalObserverCallbackCount); })()"sv));
     MUST(document->append_child(GC::Ref<Web::DOM::Node> { *document->create_comment("extension-observer-future-mutation"_utf16) }));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     // Future mutations remain visible to the principal observer, but no callback from the detached world runs.
     EXPECT(principal_assertion_succeeds(*document,
         "(window.__extensionObserverCallbackCount === 1 && window.__principalObserverCallbackCount === 3) || (() => { throw new Error('after future-mutation checkpoint: extension=' + window.__extensionObserverCallbackCount + ', principal=' + window.__principalObserverCallbackCount); })()"sv));
@@ -887,7 +887,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT(document->is_fully_active());
     auto head_node = MUST(Web::DOM::create_element(*document, "head"_utf16_fly_string, Web::Namespace::HTML));
     MUST(html_node->append_child(head_node));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(principal_assertion_succeeds(*document,
         "window.__gmOwnedForeignDocument.getElementById('inactive-owned-node') === null && ![...document.querySelectorAll('style')].some(style => style.textContent.includes('inactive-pending-style'))"sv));
     EXPECT(inactive_cleanup_world->run("GM_addElement('div');"_utf16).is_error());
@@ -920,7 +920,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
         });)~~~"_utf16);
     VERIFY(!start_notification.is_error());
     VERIFY(start_notification.value().type() != JS::Completion::Type::Throw);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*notification_world,
         "notificationResult === true && notificationClickCount === 1 && notificationDoneValues.length === 1 && notificationDoneValues[0] === true && notificationHost.isConnected === false"sv));
 
@@ -941,7 +941,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
         removableNotificationPromise.then(result => { globalThis.removableNotificationResult = result; });)~~~"_utf16);
     VERIFY(!start_removed_notification.is_error());
     VERIFY(start_removed_notification.value().type() != JS::Completion::Type::Throw);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*notification_world,
         "removeReturnedPromise === true && removeOperationSettled === true && removableNotificationResult === false && removedNotificationDoneCount === 1 && removableNotificationHost.isConnected === false"sv));
 
@@ -955,7 +955,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     VERIFY(start_revoked_notification.value().type() != JS::Completion::Type::Throw);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "notification-test-token"sv, "notification-test"sv,
         R"({"type":"revoke","installationIncarnation":"notification-test-incarnation"})"sv);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(principal_assertion_succeeds(*document,
         "window.__revokedNotificationDoneCount === 0 && window.__revokedNotificationHost.isConnected === false && window.__revokedNotificationResult === false"sv));
 
@@ -973,7 +973,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 1u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(client->m_gm_requests[0].request_id, "eyJmaXh0dXJlIjp0cnVlLCJjb3VudCI6N30="sv, "application/json; charset=utf-8"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "jsonResponse.response.fixture === true && jsonResponse.response.count === 7 && jsonResponse.responseText === null"sv));
 
     auto charset_json_request = xhr_world->run("globalThis.charsetJsonResponse = null; GM.xmlHttpRequest({url: 'https://fixture.invalid/charset-json', responseType: 'json'}).then(value => { charsetJsonResponse = value; });"_utf16);
@@ -981,7 +981,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 2u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(client->m_gm_requests[1].request_id, "eyJsYWJlbCI6ImNhZsOpIn0="sv, "application/json; charset=windows-1252"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "charsetJsonResponse.response.label === 'café' && charsetJsonResponse.responseText === null"sv));
 
     auto charset_text_request = xhr_world->run("globalThis.charsetTextResponse = null; GM.xmlHttpRequest({url: 'https://fixture.invalid/charset-text', responseType: 'text'}).then(value => { charsetTextResponse = value; });"_utf16);
@@ -989,7 +989,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 3u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(client->m_gm_requests[2].request_id, "eyJsYWJlbCI6ImNhZsOpIn0="sv, "application/json; charset=windows-1252"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "charsetTextResponse.responseText === '{\"label\":\"cafÃ©\"}' && charsetTextResponse.response === '{\"label\":\"cafÃ©\"}'"sv));
 
     auto malformed_json_request = xhr_world->run("globalThis.malformedJsonResponse = undefined; GM.xmlHttpRequest({url: 'https://fixture.invalid/malformed-json', responseType: 'json'}).then(value => { malformedJsonResponse = value; });"_utf16);
@@ -997,7 +997,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 4u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(client->m_gm_requests[3].request_id, "eyJmaXh0dXJlIjo="sv, "application/json"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "malformedJsonResponse.response === null && malformedJsonResponse.responseText === null"sv));
 
     auto binary_request = xhr_world->run("globalThis.binaryResponse = null; GM.xmlHttpRequest({url: 'https://fixture.invalid/binary', responseType: 'arraybuffer'}).then(value => { binaryResponse = value; });"_utf16);
@@ -1005,7 +1005,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 5u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(client->m_gm_requests[4].request_id, "AA9//w=="sv, "application/octet-stream"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "Array.from(new Uint8Array(binaryResponse.response)).join(',') === '0,15,127,255' && binaryResponse.responseText === null"sv));
 
     auto blob_request = xhr_world->run("globalThis.blobResponse = null; GM.xmlHttpRequest({url: 'https://fixture.invalid/blob', responseType: 'blob'}).then(value => { blobResponse = value; });"_utf16);
@@ -1013,7 +1013,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 6u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(client->m_gm_requests[5].request_id, "AA9//w=="sv, "application/octet-stream"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "blobResponse.response.size === 4 && blobResponse.response.type === 'application/octet-stream' && blobResponse.responseText === null"sv));
 
     auto legacy_mutable_options = xhr_world->run(R"~~~(
@@ -1036,7 +1036,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 8u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_terminal_event(client->m_gm_requests[7].request_id, "abort"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "noBodyJsonResponse.response === null && noBodyJsonResponse.responseText === null"sv));
 
     auto no_body_text = xhr_world->run("globalThis.noBodyTextResponse = undefined; GM.xmlHttpRequest({url: 'https://fixture.invalid/no-body-text', responseType: 'text'}).catch(value => { noBodyTextResponse = value; });"_utf16);
@@ -1044,7 +1044,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT_EQ(client->m_gm_requests.size(), 9u);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_terminal_event(client->m_gm_requests[8].request_id, "error"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "noBodyTextResponse.response === '' && noBodyTextResponse.responseText === ''"sv));
 
     auto xhr_state2_request = xhr_world->run(R"~~~(
@@ -1066,7 +1066,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     EXPECT(world_assertion_succeeds(*xhr_world, "JSON.stringify(xhrState2Values) === JSON.stringify([[1, 0, '', '', '', 0, 0], [2, 200, 'https://fixture.invalid/final', 'x-fixture: ready\\r\\ncontent-length: 4\\r\\n', '', 0, 4]])"sv));
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(state2_request_id, "eA=="sv, "text/plain"sv));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "xhrState2Result.responseText === 'x'"sv));
 
     client->m_world->detach();

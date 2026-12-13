@@ -1917,6 +1917,12 @@ void WindowToolbar::update_field_panel()
 
     // NB: The slot keeps the field's place in the toolbar.
     auto margins_at_rest = field_margins_at_rest();
+    // The actual address field is hosted in an overlay. Give its toolbar slot the same
+    // minimum width so the spacers collapse before the text and controls overlap.
+    auto minimum_width = m_arrangement == ToolbarArrangement::Row && m_location_edit
+        ? m_location_edit_layout->minimumSize().width()
+        : 0;
+    m_field_slot->setMinimumWidth(minimum_width);
     auto field_height = m_location_edit_container->sizeHint().height() - m_location_edit_layout->contentsMargins().top() - m_location_edit_layout->contentsMargins().bottom();
     m_field_slot->setFixedHeight(field_height + margins_at_rest.top() + margins_at_rest.bottom());
     if (!m_field_slot->isVisible()) {

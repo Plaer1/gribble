@@ -214,15 +214,7 @@ bool RemoteView::retire_hub_view_preserving_identity()
     if (!m_state.logical_tab_identity.has_value() || !m_state.logical_tab_identity->is_valid()
         || m_hub_view_destroy_requested || m_hibernation_operation_nonce != 0 || m_hibernation_begin_in_flight)
         return false;
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    HubConnection::the().async_destroy_view(m_view_id);
-#else
-    Hub::Application::the().destroy_view(m_view_id);
-    m_view = nullptr;
-#endif
-    // This retires only the failed Hub view. The native tab identity and the exact Hibernated journal
-    // candidate remain owned by their stores; explicit tab close uses the separate forget operation.
-    m_hub_view_destroy_requested = true;
+    destroy_hub_view();
     return true;
 }
 
@@ -381,21 +373,27 @@ void RemoteView::fail_closed_identity_binding(String message)
     m_state.restore_failure_message = move(message);
     update_view_actions();
 
+    destroy_hub_view();
+}
+
+void RemoteView::destroy_hub_view()
+{
+    if (!m_view_id || exchange(m_hub_view_destroy_requested, true))
+        return;
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    HubConnection::the().async_destroy_view(m_view_id);
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_destroy_view(m_view_id);
 #else
     Hub::Application::the().destroy_view(m_view_id);
     m_view = nullptr;
 #endif
-    m_hub_view_destroy_requested = true;
 }
 
 RemoteView::~RemoteView()
 {
     if (m_view_id != 0) {
         s_views.remove(m_view_id);
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_destroy_view(m_view_id);
+        destroy_hub_view();
     }
 
     // NB: The Hub answers nothing for a view that is gone, so whoever still waits on this one is answered here, once

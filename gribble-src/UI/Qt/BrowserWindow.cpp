@@ -118,6 +118,7 @@
 
 namespace Ladybird {
 
+static constexpr int MENU_BAR_LEADING_ROOM = 8;
 static constexpr int LADYBIRD_MENU_WIDTH = 280;
 static constexpr int WINDOW_CORNER_RADIUS = 6;
 static constexpr int WINDOW_RESIZE_BORDER_WIDTH = 6;
@@ -7239,6 +7240,44 @@ void BrowserWindow::update_tab_button_icons()
     m_tabs_container->update();
 }
 
+void BrowserWindow::create_menu_bar_window_controls()
+{
+    if constexpr (!use_native_macos_window_controls()) {
+        auto window_control_buttons = create_window_control_buttons(*m_application_menu_bar, "LadybirdMenuBarWindowControls", { 16, 16 }, { 34, 30 });
+        m_menu_bar_window_controls = window_control_buttons.container;
+        m_menu_bar_minimize_window_button = window_control_buttons.minimize;
+        m_menu_bar_maximize_window_button = window_control_buttons.maximize;
+        m_menu_bar_close_window_button = window_control_buttons.close;
+        auto on_left = window_controls_on_left();
+        if (!on_left)
+            m_application_menu_bar->setCornerWidget(m_menu_bar_window_controls, Qt::TopRightCorner);
+
+        // NB: A menu bar insets its corner widgets by its leading padding, so the room before the first menu comes from
+        //     a corner widget of its own, and the window controls can reach the window's edge.
+        auto* leading_room = new QWidget(m_application_menu_bar);
+        auto* leading_room_layout = new QHBoxLayout(leading_room);
+        leading_room_layout->setContentsMargins(on_left ? 0 : MENU_BAR_LEADING_ROOM, 0, 0, 0);
+        if (on_left) {
+            leading_room_layout->setSpacing(0);
+            leading_room_layout->addWidget(m_menu_bar_window_controls);
+            leading_room_layout->addSpacing(MENU_BAR_LEADING_ROOM);
+        }
+        m_application_menu_bar->setCornerWidget(leading_room, Qt::TopLeftCorner);
+
+        connect(m_menu_bar_minimize_window_button, &QToolButton::clicked, this, [this] {
+            showMinimized();
+        });
+        connect(m_menu_bar_maximize_window_button, &QToolButton::clicked, this, [this] {
+            toggle_window_maximized();
+        });
+        connect(m_menu_bar_close_window_button, &QToolButton::clicked, this, [this] {
+            close();
+        });
+
+        update_menu_bar_window_control_icons();
+    }
+}
+
 void BrowserWindow::handle_menu_bar_event(QWidget& widget, QEvent& event)
 {
     switch (event.type()) {
@@ -7271,7 +7310,7 @@ void BrowserWindow::handle_menu_bar_event(QWidget& widget, QEvent& event)
 
         if (m_menu_bar_temporarily_visible) {
             QTimer::singleShot(0, this, &BrowserWindow::hide_temporary_menu_bar);
-        } else if (menuBar()->isHidden()) {
+        } else if (m_application_menu_bar->isHidden()) {
             // Qt has already chosen the recipient of this release. Focus the bar before it routes the next key.
             reveal_menu_bar_temporarily();
         }
@@ -7282,12 +7321,12 @@ void BrowserWindow::handle_menu_bar_event(QWidget& widget, QEvent& event)
     case QEvent::MouseButtonPress:
     case QEvent::MouseButtonDblClick:
         m_alt_key_pressed_alone = false;
-        if (m_menu_bar_temporarily_visible && &widget != menuBar() && !menuBar()->isAncestorOf(&widget))
+        if (m_menu_bar_temporarily_visible && &widget != m_application_menu_bar && !m_application_menu_bar->isAncestorOf(&widget))
             QTimer::singleShot(0, this, &BrowserWindow::hide_temporary_menu_bar);
         break;
 
     case QEvent::FocusOut:
-        if (m_menu_bar_temporarily_visible && &widget == menuBar() && static_cast<QFocusEvent const&>(event).reason() != Qt::PopupFocusReason)
+        if (m_menu_bar_temporarily_visible && &widget == m_application_menu_bar && static_cast<QFocusEvent const&>(event).reason() != Qt::PopupFocusReason)
             QTimer::singleShot(0, this, &BrowserWindow::hide_temporary_menu_bar);
         break;
 
@@ -7298,7 +7337,7 @@ void BrowserWindow::handle_menu_bar_event(QWidget& widget, QEvent& event)
 
 void BrowserWindow::reveal_menu_bar_temporarily()
 {
-    if (!isActiveWindow() || isFullScreen() || QApplication::activePopupWidget() || !menuBar()->isHidden() || menuBar()->isNativeMenuBar())
+    if (!isActiveWindow() || isFullScreen() || QApplication::activePopupWidget() || !m_application_menu_bar->isHidden() || m_application_menu_bar->isNativeMenuBar())
         return;
 
     m_focus_before_menu_bar = focusWidget();
@@ -7317,7 +7356,7 @@ void BrowserWindow::hide_temporary_menu_bar()
     if (!exchange(m_menu_bar_temporarily_visible, false))
         return;
 
-    if (auto previous_focus = exchange(m_focus_before_menu_bar, {}); previous_focus && previous_focus->window() == this && focusWidget() == menuBar())
+    if (auto previous_focus = exchange(m_focus_before_menu_bar, {}); previous_focus && previous_focus->window() == this && focusWidget() == m_application_menu_bar)
         previous_focus->setFocus(Qt::MenuBarFocusReason);
 
     update_menu_bar_visibility();
@@ -7325,34 +7364,38 @@ void BrowserWindow::hide_temporary_menu_bar()
 
 void BrowserWindow::update_menu_bar_visibility()
 {
-    auto show_menu_bar = show_menu_bar_option_available() && (Application::settings().appearance().show_menu_bar || m_menu_bar_temporarily_visible);
-
-    // Update the controls first so the menu bar measures its corner widgets with the controls visible when shown.
+    if (!m_application_menu_bar)
+        return;
+    auto show_menu_bar = !show_menu_bar_option_available() || Application::settings().appearance().show_menu_bar || m_menu_bar_temporarily_visible;
+    auto show_menu_controls = show_menu_bar && uses_client_side_decorations() && !isFullScreen() && m_menu_bar_window_controls;
     if (m_menu_bar_window_controls)
-        m_menu_bar_window_controls->setVisible(show_menu_bar && uses_client_side_decorations());
-
-    menuBar()->setVisible(show_menu_bar);
-
-    // A full-screen window has no window controls of its own on display, so the chrome leaves no room for them.
-    m_tabs_container->set_window_controls_visible(!show_menu_bar && has_chrome_in_titlebar() && !isFullScreen());
+        m_menu_bar_window_controls->setVisible(show_menu_controls);
+    if constexpr (show_menu_bar_option_available())
+        m_tabs_container->set_embedded_menu_bar(m_application_menu_bar, show_menu_bar);
+    else
+        m_application_menu_bar->setVisible(show_menu_bar);
+    m_tabs_container->set_window_controls_visible(!show_menu_controls && has_chrome_in_titlebar() && !isFullScreen());
 }
 
 void BrowserWindow::update_menu_bar_window_control_icons()
 {
     if (!m_menu_bar_minimize_window_button || !m_menu_bar_maximize_window_button || !m_menu_bar_close_window_button)
         return;
-    auto show_menu_bar = !show_menu_bar_option_available() || Application::settings().appearance().show_menu_bar;
-    if constexpr (show_menu_bar_option_available())
-        m_tabs_container->set_embedded_menu_bar(m_application_menu_bar, show_menu_bar);
-    else
-        m_application_menu_bar->setVisible(show_menu_bar);
 
-    // NB: A full-screen window has no window controls of its own on display, so the chrome leaves no room for them.
-    m_tabs_container->set_window_controls_visible(has_chrome_in_titlebar() && !isFullScreen());
+    auto is_maximized = this->isMaximized();
+    m_menu_bar_minimize_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowMinimize, Theme::chrome_palette(*this)));
+    m_menu_bar_maximize_window_button->setIcon(create_chrome_icon(is_maximized ? ChromeIcon::WindowRestore : ChromeIcon::WindowMaximize, Theme::chrome_palette(*this)));
+    m_menu_bar_maximize_window_button->setToolTip(is_maximized ? "Restore" : "Maximize");
+    m_menu_bar_close_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowClose, Theme::chrome_palette(*this)));
 }
 
 void BrowserWindow::window_control_buttons_changed()
 {
+    // A menu bar measures its corner widgets only when they are set, shown or hidden.
+    if (m_menu_bar_window_controls) {
+        for (auto corner : { Qt::TopLeftCorner, Qt::TopRightCorner })
+            m_application_menu_bar->setCornerWidget(m_application_menu_bar->cornerWidget(corner), corner);
+    }
     m_tabs_container->window_control_buttons_changed();
 }
 
@@ -8443,6 +8486,7 @@ void BrowserWindow::changeEvent(QEvent* event)
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange) {
         update_chrome_style();
         update_tab_button_icons();
+        update_menu_bar_window_control_icons();
     } else if (event->type() == QEvent::WindowStateChange) {
         if (isFullScreen()) {
             m_alt_key_pressed_alone = false;
@@ -8450,6 +8494,7 @@ void BrowserWindow::changeEvent(QEvent* event)
         }
         update_menu_bar_visibility();
         update_tab_button_icons();
+        update_menu_bar_window_control_icons();
         update_window_border();
         report_session_window_geometry();
 
@@ -9360,7 +9405,8 @@ WebView::TabHibernationPolicy::Reason BrowserWindow::evaluate_hibernation(WebVie
         // Before the first response the history is empty or still points to about:blank.
         // Saving that history would reopen a blank page instead of retrying the requested GET.
         if (initial_url.has_value() && (snapshot.entries.is_empty()
-                || (snapshot_result.eligible() && snapshot.entries.size() == 1 && snapshot.entries[0].url == URL::about_blank()
+                || (snapshot.entries.size() == 1 && snapshot.entries[0].url == URL::about_blank()
+                    && !snapshot.entries[0].document_state.resource.has<Web::HTML::POSTResource>()
                     && snapshot.entries[0].document_state.nested_histories.is_empty()))) {
             if (snapshot_out)
                 snapshot_out->clear();
@@ -9487,7 +9533,6 @@ bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, Hibern
         auto title = source_tab->document_title();
         if (title.isEmpty())
             title = qstring_from_ak_string(url.serialize());
-        VERIFY(history.has_value());
         window->session().update_tab_state({ .tab_id = id, .history = AK::move(history), .url = url });
         if (auto metadata_result = window->session().tab_model().set_tab_metadata(id, ak_string_from_qstring(source_tab->document_title()), url); metadata_result.is_error()) {
             source_tab->set_hibernation_fenced(false);
@@ -9514,6 +9559,9 @@ bool BrowserWindow::begin_hibernation_operation(WebView::SessionTabId id, Hibern
         if (request == HibernationRequest::Manual && source_tab->is_loading())
             source_tab->view().stop_loading();
         auto finish_page_close = source_tab->prepare_for_window_close();
+        // A deferred row may be activated before Qt deletes its old widget. Release the
+        // Hub binding first so the new view can claim the same logical identity.
+        source_tab->view().destroy_hub_view();
         auto replace_host = [&] {
             DeferredTab deferred {
                 .session_tab_id = id,

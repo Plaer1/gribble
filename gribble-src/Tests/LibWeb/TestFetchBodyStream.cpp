@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/BodyLimits.h>
 #include "FetchTestDocument.h"
 #include <AK/RefCounted.h>
 #include <AK/Time.h>

@@ -147,7 +147,7 @@ TEST_CASE(customization_sheets_are_attached_to_the_user_origin_in_stable_order)
     document->set_url(URL::Parser::basic_parse("https://styles.example/"sv).release_value());
     fixture.page->set_user_style("div { color: red; }"_utf16);
     auto advertisement = MUST(DOM::create_element(*document, "div"_utf16_fly_string, Namespace::HTML));
-    advertisement->set_attribute("class"_fly_string, "advertisement"_utf16);
+    advertisement->set_attribute_value("class"_utf16_fly_string, "advertisement"_utf16);
     MUST(document->body()->append_child(advertisement));
     auto& content_blocker = ContentBlocker::the();
     Vector<String> empty_blocking_rules;
@@ -534,7 +534,7 @@ TEST_CASE(document_png_budget_rejects_whole_installation_without_phantom_charge)
     auto& document = *fixture.document;
     document.set_url(URL::Parser::basic_parse("https://example.test/"sv).release_value());
     auto target = MUST(DOM::create_element(document, "div"_utf16_fly_string, Namespace::HTML));
-    target->set_attribute("class"_fly_string, "budget-probe"_utf16);
+    target->set_attribute_value("class"_utf16_fly_string, "budget-probe"_utf16);
     MUST(document.body()->append_child(target));
     auto baseline_count = collect_non_author_stylesheets(document).size();
 
@@ -611,7 +611,7 @@ TEST_CASE(document_png_budget_counts_only_matching_sections_and_resets_per_docum
     auto first_fixture = create_document();
     first_fixture.document->set_url(URL::Parser::basic_parse("https://other.test/page"sv).release_value());
     auto first_target = MUST(DOM::create_element(*first_fixture.document, "div"_utf16_fly_string, Namespace::HTML));
-    first_target->set_attribute("class"_fly_string, "section-budget-probe"_utf16);
+    first_target->set_attribute_value("class"_utf16_fly_string, "section-budget-probe"_utf16);
     MUST(first_fixture.document->body()->append_child(first_target));
     auto prepared = MUST(Customization::PreparedUserStyleSet::create(move(styles)));
     prepared->apply_to_document(*first_fixture.document);
@@ -623,7 +623,7 @@ TEST_CASE(document_png_budget_counts_only_matching_sections_and_resets_per_docum
     auto second_fixture = create_document();
     second_fixture.document->set_url(URL::Parser::basic_parse("https://other.test/page"sv).release_value());
     auto second_target = MUST(DOM::create_element(*second_fixture.document, "div"_utf16_fly_string, Namespace::HTML));
-    second_target->set_attribute("class"_fly_string, "section-budget-probe"_utf16);
+    second_target->set_attribute_value("class"_utf16_fly_string, "section-budget-probe"_utf16);
     MUST(second_fixture.document->body()->append_child(second_target));
     prepared->apply_to_document(*second_fixture.document);
     second_fixture.document->update_style();
@@ -638,7 +638,7 @@ TEST_CASE(document_png_budget_winner_uses_style_cascade_order_not_snapshot_order
     auto& document = *fixture.document;
     document.set_url(URL::Parser::basic_parse("https://example.test/"sv).release_value());
     auto target = MUST(DOM::create_element(document, "div"_utf16_fly_string, Namespace::HTML));
-    target->set_attribute("class"_fly_string, "order-budget-probe"_utf16);
+    target->set_attribute_value("class"_utf16_fly_string, "order-budget-probe"_utf16);
     MUST(document.body()->append_child(target));
 
     auto make_source = [](StringView color, StringView marker) {

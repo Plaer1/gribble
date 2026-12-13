@@ -16,6 +16,12 @@ set(TEST_SOURCES
     TestBlobBytes.cpp
     TestContentBlockerSelectorCandidate.cpp
     TestDynamicContentBlockingIntegration.cpp
+    TestPackagedScriptletCatalog.cpp
+    TestCustomizationScriptWorld.cpp
+    TestCustomizationDocumentScriptRuntime.cpp
+    TestCustomizationDocumentLifecycle.cpp
+    TestCustomizationUserStyleSheets.cpp
+    TestCustomizationTimers.cpp
     TestCSSDecodeBytes.cpp
     TestCSSIDSpeed.cpp
     TestCSSPropertyList.cpp

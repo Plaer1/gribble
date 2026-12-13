@@ -55,6 +55,7 @@ private:
     Vector<GC::Weak<DOM::MutationObserver>> m_mutation_observers;
 };
 
+WEB_API bool has_cached_isolated_wrapper(JS::Realm&, Wrappable&);
 WEB_API WrapperWorld& host_defined_wrapper_world(JS::Realm&);
 WEB_API WrapperWorld const& host_defined_wrapper_world(JS::Realm const&);
 

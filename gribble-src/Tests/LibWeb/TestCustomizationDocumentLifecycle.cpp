@@ -218,7 +218,7 @@ TEST_CASE(document_write_parser_replacement_does_not_requery_or_repeat_start)
     auto check_replacement = [&] {
         auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "window.documentWriteReplacementRan === true;"_utf16,
             document->relevant_settings_object(), document->base_url());
-        auto result = check->run();
+        auto result = check->run_and_rethrow_errors();
         return result.type() != JS::Completion::Type::Throw && result.value().is_boolean() && result.value().as_bool();
     };
     EXPECT(wait_until(event_loop, check_replacement));
@@ -227,7 +227,7 @@ TEST_CASE(document_write_parser_replacement_does_not_requery_or_repeat_start)
     EXPECT(count_comment(*document, "S"sv) == 0);
     auto check = Web::HTML::ClassicScript::create(ByteString { "document-write-check.js"sv }, "window.documentWriteReplacementRan === true;"_utf16,
         document->relevant_settings_object(), document->base_url());
-    auto result = check->run();
+    auto result = check->run_and_rethrow_errors();
     EXPECT(result.type() != JS::Completion::Type::Throw);
     EXPECT(result.value().is_boolean() && result.value().as_bool());
     (void)event_loop;

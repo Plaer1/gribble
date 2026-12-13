@@ -148,7 +148,7 @@ def launch_fixture(executable, profile, config, server_port, mode, extra_environ
     if extra_environment:
         environment.update(extra_environment)
     return subprocess.Popen(
-        [executable, "--disable-same-origin-tab-sharing", f"--profile-path={profile}"],
+        [executable, f"--profile-path={profile}"],
         env=environment,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -458,7 +458,7 @@ def main():
                 run_http_failure_mode(sys.argv[1], profile, config, server)
                 return
             process = subprocess.Popen(
-                [sys.argv[1], "--disable-same-origin-tab-sharing", f"--profile-path={profile}"],
+                [sys.argv[1], f"--profile-path={profile}"],
                 env=environment,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,

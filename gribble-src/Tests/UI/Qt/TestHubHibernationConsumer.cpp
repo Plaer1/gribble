@@ -255,6 +255,17 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                               harness->expect(false, "server did not receive the first GET"sv);
                               return;
                           }
+                          auto pending = background->pending_initial_get_for_hibernation();
+                          auto snapshot = background->view().session_history_snapshot();
+                          outln("HIBERNATION_LOADING_HISTORY: pending={} entries={} first={}", pending.has_value(), snapshot.entries.size(),
+                              snapshot.entries.is_empty() ? String {} : snapshot.entries.first().url.serialize());
+                          auto reason = window.hibernation_eligibility(id, BrowserWindow::HibernationRequest::Manual);
+                          outln("HIBERNATION_LOADING_ADMISSION: {} foreground_pid={} background_pid={}",
+                              WebView::TabHibernationPolicy::reason_description(reason), window.current_tab()->view().web_content_pid(), background->view().web_content_pid());
+                          QObject::connect(window.statusBar(), &QStatusBar::messageChanged, &window, [](QString const& message) {
+                              outln("HIBERNATION_BATCH_STATUS: {}", ak_string_from_qstring(message));
+                              std::fflush(stdout);
+                          });
                           window.hibernate_background_tabs();
                       } });
         steps.append({ "activate the deferred tab with its original URL", [&] {

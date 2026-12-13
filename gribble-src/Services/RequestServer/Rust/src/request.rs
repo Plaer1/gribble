@@ -322,7 +322,7 @@ struct RequestPipe {
     reader: UnwatchedPipeEnd,
     // NB: The write end is registered with the runtime up front, so that waiting for the client to read cannot fail
     //     later.
-    writer: Rc<PipeEnd>,
+    writer: Option<Rc<PipeEnd>>,
 }
 
 impl RequestPipe {
@@ -330,7 +330,7 @@ impl RequestPipe {
         let (reader, writer) = pipe::body()?;
         Ok(Self {
             reader,
-            writer: Rc::new(writer.watch(Interest::WRITABLE)?),
+            writer: Some(Rc::new(writer.watch(Interest::WRITABLE)?)),
         })
     }
 }
@@ -2274,7 +2274,9 @@ impl Request {
             return self.fail_with(Requests_NetworkError::CacheReadFailed);
         };
 
-        let writer = &pipe.writer;
+        let Some(writer) = pipe.writer.as_ref() else {
+            return self.fail_with(Requests_NetworkError::CacheReadFailed);
+        };
         match cache_entry_reader
             .send_without_blocking(|file, offset, length| writer.transfer_file(file, offset, length))
         {
@@ -2288,7 +2290,7 @@ impl Request {
                 self.fail_with(Requests_NetworkError::CacheReadFailed);
             }
             SendProgress::WouldBlock => {
-                let (this, writer) = (self.this.clone(), pipe.writer.clone());
+                let (this, writer) = (self.this.clone(), writer.clone());
                 tokio::task::spawn_local(async move {
                     if writer.wait_until_writable().await.is_err() {
                         return;
@@ -2849,6 +2851,14 @@ impl Request {
         }
     }
 
+    // A transfer lease retains the reader for adoption after completion. Close the writer so a
+    // consumer that adopts a partially read body can observe EOF on the remaining bytes.
+    fn close_response_body_writer(&mut self) {
+        if let Some(pipe) = &mut self.client_request_pipe {
+            pipe.writer.take();
+        }
+    }
+
     fn handle_complete_state(&mut self) {
         if self.delivers_response_to_client() {
             let curl_result_code = self.curl_result_code.expect("a request that completes has a result");
@@ -2881,6 +2891,7 @@ impl Request {
             // Finalize the disk cache entry before notifying the client that the request is complete, so that a large
             // body can be handed over as a file from the cache.
             self.close_disk_cache_entry(DiskCacheEntryOutcome::Complete);
+            self.close_response_body_writer();
 
             if self.export.is_some() {
                 self.write_export_result();
@@ -2939,6 +2950,7 @@ impl Request {
     fn handle_error_state(&mut self) {
         // A transfer lease can keep this request alive long after it has failed.
         self.close_disk_cache_entry(DiskCacheEntryOutcome::Incomplete);
+        self.close_response_body_writer();
         self.response_body_state = ResponseBodyState::Failed;
         self.finish_response_body_prefix_reads();
 
@@ -3296,7 +3308,7 @@ impl Request {
 
     /// Writes as much of the response as the client has room for, and the rest once the client has read some of it.
     fn write_queued_bytes_without_blocking(&mut self) -> std::io::Result<()> {
-        let Some(pipe) = &self.client_request_pipe else {
+        let Some(writer) = self.client_request_pipe.as_ref().and_then(|pipe| pipe.writer.as_ref()) else {
             return Ok(());
         };
 
@@ -3308,7 +3320,7 @@ impl Request {
             let bytes = self.response_buffer.front();
             let byte_count = bytes.len();
 
-            let written = match pipe.writer.write(bytes) {
+            let written = match writer.write(bytes) {
                 Ok(written) => written,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => 0,
                 Err(error) => return Err(error),
@@ -3345,11 +3357,11 @@ impl Request {
         if std::mem::replace(&mut self.is_waiting_for_client_to_read, true) {
             return;
         }
-        let Some(pipe) = &self.client_request_pipe else {
+        let Some(writer) = self.client_request_pipe.as_ref().and_then(|pipe| pipe.writer.as_ref()) else {
             return;
         };
 
-        let (this, writer) = (self.this.clone(), pipe.writer.clone());
+        let (this, writer) = (self.this.clone(), writer.clone());
         tokio::task::spawn_local(async move {
             // NB: If the wait failed, the write below fails too, and reports why.
             let _ = writer.wait_until_writable().await;

@@ -25,6 +25,13 @@ WrapperWorld::WrapperWorld(Type type)
 WrapperWorld::~WrapperWorld() = default;
 
 extern "C" void web_bindings_clear_world_wrappers(JS::Realm*);
+extern "C" bool web_bindings_has_cached_isolated_wrapper(JS::Realm*, Wrappable*);
+bool has_cached_isolated_wrapper(JS::Realm& realm, Wrappable& wrappable)
+{
+    VERIFY(!host_defined_wrapper_world(realm).is_main_world());
+    return web_bindings_has_cached_isolated_wrapper(&realm, &wrappable);
+}
+
 extern "C" bool web_bindings_wrapper_world_is_detached(WrapperWorld*);
 
 bool web_bindings_wrapper_world_is_detached(WrapperWorld* world)

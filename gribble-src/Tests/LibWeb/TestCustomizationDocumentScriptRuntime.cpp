@@ -210,7 +210,7 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     auto reset_reentrant_client = ScopeGuard([&] { s_reentrant_test_client = nullptr; });
     auto callback = make_reentrant_listener(*document);
     auto listener = Web::DOM::IDLEventListener::create(*callback);
-    document->add_event_listener_without_options("runtime-reentrant"_utf16_fly_string, *listener);
+    document->add_event_listener("runtime-reentrant"_utf16_fly_string, listener, {});
 
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document,
         "<!doctype html><script>window.authorSawRuntimeGlobal = typeof privateRuntimeMarker !== 'undefined'; window.authorSawStartOrder = ''; for (let i = 0; i < document.childNodes.length; ++i) { const node = document.childNodes[i]; if (node.nodeType === 8) window.authorSawStartOrder += node.data; } if (window.authorSawRuntimeGlobal || window.authorSawStartOrder !== 'ABC') throw new Error('document-start scheduler ordering/isolation failed');</script>"sv,
@@ -310,7 +310,7 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     auto principal_check = Web::HTML::ClassicScript::create(ByteString { "runtime-principal-check.js"sv },
         "window.authorSawRuntimeGlobal === false && window.authorSawStartOrder === 'ABC';"_utf16,
         document->relevant_settings_object(), document->base_url());
-    auto principal_result = principal_check->run();
+    auto principal_result = principal_check->run_and_rethrow_errors();
     EXPECT(principal_result.type() != JS::Completion::Type::Throw);
     EXPECT(principal_result.value().as_bool());
 
@@ -405,7 +405,7 @@ TEST_CASE(document_scheduler_uses_native_child_frame_context_for_noframes)
     EXPECT(vm.pop_execution_context() == &bootstrap_settings.realm_execution_context());
     EXPECT(vm.execution_context_stack().is_empty());
 
-    auto iframe_element = document->create_element("iframe"_utf16_fly_string, Web::Bindings::ElementCreationOptions {}).release_value();
+    auto iframe_element = document->create_element("iframe"_utf16_fly_string, {}).release_value();
     auto& iframe = as<Web::HTML::HTMLIFrameElement>(*iframe_element);
     MUST(document->body()->append_child(iframe));
     auto child_navigable = iframe.content_navigable();

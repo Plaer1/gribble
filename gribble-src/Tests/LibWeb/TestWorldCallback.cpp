@@ -21,12 +21,18 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/IDLEventListener.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/LocalTraversableNavigable.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 static void install_test_host_defined(JS::Realm& realm, Web::Bindings::WrapperWorld::Type world_type, JS::Realm& principal_realm)
 {
     auto wrapper_world = realm.heap().allocate<Web::Bindings::WrapperWorld>(world_type);
+    wrapper_world->set_realm(realm);
     realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(*wrapper_world, principal_realm));
 }
 
@@ -75,6 +81,15 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
     Web::Platform::FontPlugin::install(font_plugin);
     auto bootstrap_realm = Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
+    // Dispatch checks the listener Window's active Document. The bare test realm
+    // has no Document, so use the principal realm of a real active traversable.
+    auto& page = Web::Bindings::principal_host_defined_page(*bootstrap_realm);
+    auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
+    page.set_top_level_traversable(traversable);
+    auto principal_realm = GC::Ref { traversable->active_document()->window()->principal_realm() };
+    auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
+    vm.push_execution_context(principal_settings.realm_execution_context());
+
     auto extension_execution_context = create_extension_realm(vm);
     auto& extension_realm = *extension_execution_context->realm();
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
@@ -106,6 +121,15 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
     auto listener = Web::DOM::IDLEventListener::create(*callback);
     event_target->add_event_listener("world-callback-test"_utf16_fly_string, listener, {});
 
+    auto principal_listener_call = make_ref_counted<ListenerCall>();
+    auto principal_callback_function = JS::NativeFunction::create(*principal_realm, GC::create_function(GC::Heap::the(), GC::captures(principal_listener_call), [](auto& principal_listener_call, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+        ++principal_listener_call->count;
+        return JS::js_undefined(); }), 1, "principal-listener"_utf16_fly_string, GC::Ptr<JS::Realm> { principal_realm.ptr() });
+    EXPECT(principal_callback_function->realm() == principal_realm.ptr());
+    auto principal_callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*principal_callback_function, principal_settings);
+    auto principal_listener = Web::DOM::IDLEventListener::create(*principal_callback);
+    event_target->add_event_listener("world-callback-test"_utf16_fly_string, principal_listener, {});
+
     auto event = Web::DOM::Event::create("world-callback-test"_utf16_fly_string, 0);
     EXPECT(event_target->dispatch_event(*event));
     EXPECT_EQ(listener_call->count, 1u);
@@ -118,21 +142,21 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
         return JS::js_undefined(); }), 0);
     auto detached_callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*detached_callback_function, extension_realm);
     auto detached_listener = Web::DOM::IDLEventListener::create(*detached_callback);
-    detached_target->add_event_listener_without_options("world-callback-test"_utf16_fly_string, *detached_listener);
+    detached_target->add_event_listener("world-callback-test"_utf16_fly_string, detached_listener, {});
 
     auto& wrapper_world = Web::Bindings::host_defined_wrapper_world(extension_realm);
-    EXPECT(!wrapper_world.wrapper_for(*detached_target, extension_realm));
+    EXPECT(!Web::Bindings::has_cached_isolated_wrapper(extension_realm, *detached_target));
     wrapper_world.detach();
 
-    auto event_after_detach = Web::DOM::Event::create("world-callback-test"_fly_string, 0);
+    auto event_after_detach = Web::DOM::Event::create("world-callback-test"_utf16_fly_string, 0);
     EXPECT(event_target->dispatch_event(*event_after_detach));
     EXPECT_EQ(listener_call->count, 1u);
     EXPECT_EQ(principal_listener_call->count, 2u);
-    auto event_for_detached_target = Web::DOM::Event::create("world-callback-test"_fly_string, 0);
+    auto event_for_detached_target = Web::DOM::Event::create("world-callback-test"_utf16_fly_string, 0);
     EXPECT(detached_target->dispatch_event(*event_for_detached_target));
     EXPECT(!detached_target_listener_call->value);
     EXPECT(!detached_target->has_event_listener("world-callback-test"_utf16_fly_string));
-    EXPECT(!wrapper_world.wrapper_for(*detached_target, extension_realm));
+    EXPECT(!Web::Bindings::has_cached_isolated_wrapper(extension_realm, *detached_target));
 
     auto* popped_extension_execution_context = vm.pop_execution_context();
     EXPECT(popped_extension_execution_context == extension_execution_context.ptr());
@@ -151,7 +175,7 @@ TEST_CASE(promise_jobs_preserve_null_realm_forwarding_and_skip_detached_world)
     auto principal_completion = vm.run(*principal_script.value());
     VERIFY(!principal_completion.is_throw_completion());
 
-    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(vm, Web::HTML::CrossOriginIsolationMode::None, nullptr, nullptr);
+    auto extension_execution_context = create_extension_realm(vm);
     auto& extension_realm = *extension_execution_context->realm();
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
     vm.push_execution_context(*extension_execution_context);
@@ -169,7 +193,7 @@ TEST_CASE(promise_jobs_preserve_null_realm_forwarding_and_skip_detached_world)
 
     // The first empty reaction has no handler and therefore a null realm. It forwards fulfillment
     // into the next promise, whose callback reaction has the callback's explicit realm.
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
 
     auto evaluate_boolean = [](JS::Realm& realm, JS::ExecutionContext& execution_context, Utf16String source) {
         auto script = JS::Script::parse(move(source), realm);
@@ -193,6 +217,6 @@ TEST_CASE(promise_jobs_preserve_null_realm_forwarding_and_skip_detached_world)
     EXPECT(vm.pop_execution_context() == extension_execution_context.ptr());
 
     // Null-realm forwarding still runs; the later explicit-realm extension reaction is refused.
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(!evaluate_boolean(extension_realm, *extension_execution_context, "detachedExtensionReactionRan"_utf16));
 }

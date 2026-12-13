@@ -462,15 +462,20 @@ pub unsafe extern "C" fn web_html_invoke_timer_handler(
 
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that
     //    corresponds to global.
-    // NB: That is the this value of the global environment of the relevant realm of global.
-    // SAFETY: Guaranteed by the caller, and LibWeb returns the live relevant global object.
-    let global = unsafe {
-        object_from_abi(web_html_global_scope_relevant_global_object(
-            global_scope.as_ptr(),
-            is_window,
-        ))
+    // Isolated timer callbacks use the WindowProxy of their own wrapper world. Registration checked
+    // that this realm belongs to the target global. Ordinary callbacks use the target global's realm.
+    let callback_realm = callback.callback_realm();
+    let realm = if crate::bindings::realm_data::wrapper_world_if_set_up(vm, callback_realm)
+        .is_some_and(|world| !world.is_main_world())
+    {
+        callback_realm
+    } else {
+        // SAFETY: The caller holds the global scope and LibWeb returns its live relevant global.
+        unsafe {
+            object_from_abi(web_html_global_scope_relevant_global_object(global_scope.as_ptr(), is_window))
+        }.shape().realm()
     };
-    let this_value = global.shape().realm().global_environment().global_this_value();
+    let this_value = realm.global_environment().global_this_value();
 
     let arguments = NonNull::new(arguments).map(|arguments| {
         // SAFETY: Guaranteed by the caller.

@@ -152,3 +152,13 @@ pub(crate) fn wrapper_world_if_set_up(vm: &Vm, realm: Gc<Realm>) -> Option<Wrapp
     data.wrapper_world.set(Some(wrapper_world));
     Some(wrapper_world)
 }
+
+pub(crate) fn realm_is_detached(vm: &Vm, realm: Gc<Realm>) -> bool {
+    unsafe extern "C" {
+        fn web_bindings_wrapper_world_is_detached(world: *mut c_void) -> bool;
+    }
+    wrapper_world_if_set_up(vm, realm).is_some_and(|world| {
+        // SAFETY: The realm keeps its wrapper world alive.
+        !world.is_main_world() && unsafe { web_bindings_wrapper_world_is_detached(world.as_ptr()) }
+    })
+}
