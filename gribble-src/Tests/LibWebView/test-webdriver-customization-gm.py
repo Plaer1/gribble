@@ -1266,15 +1266,15 @@ def run_test(webdriver_binary):
                     document.querySelector("#save-variables").click();
                     await waitFor(() => {
                         const status = document.querySelector("#global-status").textContent;
-                        return status.includes("newly loaded matching documents") && status.includes("unchanged until navigation");
-                    }, "variable values saved for future matching documents only");
+                        return status.includes("Variable values saved") && status.includes("Matching open pages update automatically");
+                    }, "approved variable values saved");
                     done({ ok: true });
                 } catch (error) { done({ error: String(error) }); }
             })();
             """)
             command("window", {"handle": first_handle})
-            assert execute("return getComputedStyle(document.querySelector('#styled')).color") == "rgb(255, 0, 0)", "static user CSS stopped applying after a variable metadata update"
-            assert execute("return getComputedStyle(document.querySelector('#dropdown-styled')).letterSpacing") == "2px", "dropdown setting replaced the already-loaded document"
+            wait_for("return getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 255, 0)'", "approved color applied to open document")
+            wait_for("return getComputedStyle(document.querySelector('#dropdown-styled')).letterSpacing === '1px'", "approved dropdown applied to open document")
             command("url", {"url": f"{origin}/page-style-after-variable"})
             wait_for("return document.querySelector('#styled') && getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 255, 0)'", "approved variable applied to new document")
             wait_for("return document.querySelector('#dropdown-styled') && getComputedStyle(document.querySelector('#dropdown-styled')).letterSpacing === '1px'", "Stylus dropdown option applied to new document")
@@ -1395,21 +1395,18 @@ def run_test(webdriver_binary):
                 command("window", {"handle": first_handle})
 
             toggle("GM fixture style", "#tab-style", False)
-            assert execute("return getComputedStyle(document.querySelector('#styled')).color") == "rgb(0, 255, 0)", "live style replacement occurred before the supported navigation boundary"
+            wait_for("return getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 0, 0)'", "disabled style removed from open document")
             command("url", {"url": f"{origin}/page-style-after-disable"})
             wait_for("return document.querySelector('#styled') && getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 0, 0)'", "disabled style omitted from newly loaded document")
             assert execute("return getComputedStyle(document.querySelector('#target')).color") == "rgb(1, 2, 3)", "disabling the user style removed a non-owned sheet"
 
-            # Enabling a style also takes effect at the next document boundary, not by replacing
-            # the open document's non-author sheet collection.
+            # Enablement applies to matching open documents and survives navigation.
             toggle("GM fixture style", "#tab-style", True)
-            assert execute("return getComputedStyle(document.querySelector('#styled')).color") == "rgb(0, 0, 0)", "enabling a style replaced an already-loaded document"
+            wait_for("return getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 255, 0)'", "enabled style applied to open document")
             command("url", {"url": f"{origin}/page-style-after-enable"})
             wait_for("return document.querySelector('#styled') && getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 255, 0)'", "enabled style applied to newly loaded document")
-            style_color_before_edit = execute("return getComputedStyle(document.querySelector('#styled')).color")
 
-            # Editing an enabled style preserves the old sheet in existing documents and sends the
-            # reviewed source revision to later documents.
+            # Editing an enabled style updates its open document and persists the revision.
             command("window", {"handle": second})
             command("url", {"url": "about:customization"})
             execute_async(WAIT_HELPER + """
@@ -1450,13 +1447,12 @@ def run_test(webdriver_binary):
             })();
             """)
             command("window", {"handle": first_handle})
-            style_color_after_edit = execute("return getComputedStyle(document.querySelector('#styled')).color")
-            assert style_color_after_edit == style_color_before_edit, f"editing a style replaced an already-loaded document: before={style_color_before_edit!r}, after={style_color_after_edit!r}"
+            wait_for("return getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 0, 255)'", "edited style applied to open document")
             command("url", {"url": f"{origin}/page-style-after-edit"})
             wait_for("return document.querySelector('#styled') && getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 0, 255)'", "edited style applied to newly loaded document")
 
             toggle("GM fixture style", "#tab-style", False)
-            assert execute("return getComputedStyle(document.querySelector('#styled')).color") == "rgb(0, 0, 255)", "disabling an edited style replaced an already-loaded document"
+            wait_for("return getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 0, 0)'", "disabled edited style removed from open document")
             command("url", {"url": f"{origin}/page-style-after-edit-disabled"})
             wait_for("return document.querySelector('#styled') && getComputedStyle(document.querySelector('#styled')).color === 'rgb(0, 0, 0)'", "edited disabled style omitted from new document")
 

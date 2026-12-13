@@ -224,6 +224,8 @@ def run_test(default):
             assert evaluate("return document.querySelector('#force-dark-controls').open === false"), "Website appearance section should start collapsed"
             assert evaluate("return document.querySelectorAll('#force-dark-theme-controls [data-force-dark-path]').length >= 15"), "Theme controls should be populated from the normalized options"
             assert evaluate("return document.querySelector('#fd-theme-useBrowserBackground')?.checked === false")
+            evaluate("document.querySelector('#tab-button-appearance').click(); document.querySelector('#force-dark-controls summary').click()")
+            wait_for_condition("return document.querySelector('#force-dark-controls').open")
             assert evaluate("return document.querySelector('#fd-theme-useBrowserBackground').getBoundingClientRect().height > 0")
             assert evaluate("return document.querySelector('#fd-theme-fontFamily').value === 'Comic Clank'")
             assert evaluate("return document.querySelector('[data-force-dark-path=\"theme.darkSchemeBackgroundColor\"] input[type=text]').value") == "#191a1e"

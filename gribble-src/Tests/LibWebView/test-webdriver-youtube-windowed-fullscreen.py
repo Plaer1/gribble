@@ -186,7 +186,18 @@ def run_test(webdriver_binary):
               check(below.top >= player.bottom-1,'below content was removed/overlapped');
               check(document.documentElement.scrollWidth<=document.documentElement.clientWidth+1,'viewport sizing introduced horizontal overflow');
               check(getComputedStyle(document.body).overflowY!=='hidden','page scrolling was trapped');
-              check(document.querySelector('#masthead-container').getBoundingClientRect().bottom < 2,'masthead did not move into scrollable document area');
+              const moviePlayer=document.querySelector('#movie_player');
+            const masthead=document.querySelector('#masthead-container');
+            const belowContent=document.querySelector('#below');
+            // A programmatic click leaves the pointer wherever WebDriver placed it. Exercise both hover states
+            // and wait for the shipped masthead transition to reach its destination.
+            moviePlayer.dispatchEvent(new MouseEvent('mouseenter',{relatedTarget:belowContent}));
+            await waitFor(()=>Math.abs(masthead.getBoundingClientRect().top)<2,'masthead revealed over player');
+            moviePlayer.dispatchEvent(new MouseEvent('mouseleave',{relatedTarget:masthead}));
+            masthead.dispatchEvent(new MouseEvent('mouseenter',{relatedTarget:moviePlayer}));
+            check(masthead.style.top==='0px','masthead hid when pointer moved from player onto it');
+            masthead.dispatchEvent(new MouseEvent('mouseleave',{relatedTarget:belowContent}));
+            await waitFor(()=>masthead.getBoundingClientRect().bottom<2,'masthead concealed after pointer left');
               check(video===window.__fixtureVideo && video.volume===originalVolume && video.muted===originalMuted,'video node, mute state, or volume changed');
               check(!document.fullscreenElement && (window.__opened||0)===beforeHandles,'native fullscreen or a new window was used');
               document.querySelector('#below').scrollIntoView();

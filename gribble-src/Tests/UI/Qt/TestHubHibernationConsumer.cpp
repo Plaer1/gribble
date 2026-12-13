@@ -56,6 +56,48 @@ public:
     {
     }
 
+    // Native sleep releases a tab for URL/history reload. Exercise the Hub's
+    // durable capture API explicitly when checking its candidate journal.
+    void capture_background_tab(WebView::SessionTabId id)
+    {
+        auto* source = tab(id);
+        VERIFY(source && source != m_window.current_tab() && source->is_loaded());
+        auto& model = m_window.session().tab_model();
+        auto const* record = model.tab(id);
+        VERIFY(record && record->lifecycle == WebView::TabLifecycle::Live);
+        auto generation = record->generation + 1;
+        MUST(model.update_lifecycle(id, WebView::TabLifecycle::Hibernating, record->generation, generation));
+        source->set_hibernation_fenced(true);
+        auto started = source->view().begin_hibernation([this, id, source, generation](u64, Hub::HibernationOutcome outcome, String message) {
+            if (outcome != Hub::HibernationOutcome::Hibernated) {
+                expect(false, message);
+                return;
+            }
+            VERIFY(tab(id) == source);
+            auto& model = m_window.session().tab_model();
+            auto const* record = model.tab(id);
+            VERIFY(record && record->generation == generation);
+            auto title = source->title();
+            DeferredTab deferred { .session_tab_id = id, .url = record->url, .title = title, .favicon = source->favicon() };
+            if (!source->view().retire_hub_view_preserving_identity()) {
+                expect(false, "could not retire the captured Hub view"sv);
+                return;
+            }
+            MUST(model.update_lifecycle(id, WebView::TabLifecycle::Hibernated, generation, generation));
+            auto* replacement = new Tab(&m_window, move(deferred));
+            replacement->set_logical_tab_id(id);
+            replacement->set_session_tab_id(id);
+            m_window.initialize_tab(replacement);
+            m_window.uninitialize_tab(source);
+            auto index = m_window.tab_widget().index_of(id).value();
+            VERIFY(m_window.tab_widget().take_tab(index) == source);
+            m_window.tab_widget().insert_tab(index, replacement, title);
+            source->deleteLater();
+        });
+        if (started.is_error())
+            expect(false, started.error());
+    }
+
     bool retry_candidate_wake(WebView::SessionTabId id)
     {
         return m_window.retry_candidate_wake(id);
@@ -324,7 +366,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                           window.activate_tab(window.tab_index(active));
                       } });
     }
-    steps.append({ "request cycle one hibernation through BrowserWindow", [&] {
+    steps.append({ "request cycle one durable capture through Hub", [&] {
                       return harness->title_is(id, reload_capture_fixture ? "hibernation-seen:v1"sv : "hibernation-seen:MISSING"sv);
                   }, [&] {
                       auto* candidate = harness->tab(id);
@@ -335,12 +377,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                       harness->expect(cycle_one_source_ui_epoch > 0, "cycle one begins at a live local UI epoch"sv);
                       cycle_one_pid = candidate->view().web_content_pid();
                       harness->expect(cycle_one_pid > 0, "source renderer PID is available before cycle one"sv);
-                      auto reason = window.hibernate_tab(id, BrowserWindow::HibernationRequest::Manual);
-                      if (reason != WebView::TabHibernationPolicy::Reason::TransitionPending) {
-                          outln("HIBERNATION_FIXTURE_ADMISSION cycle=1 reason={}", WebView::TabHibernationPolicy::reason_description(reason));
-                          std::fflush(stdout);
-                      }
-                      harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle one"sv);
+                      harness->capture_background_tab(id);
                   } });
     steps.append({ "cycle one is durably Hibernated and source host is gone", [&] {
                       auto const* record = window.session().tab_model().tab(id);
@@ -450,12 +487,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                           "cycle two starts from the exact live local UI epoch produced by cycle one wake"sv);
                       cycle_two_pid = candidate->view().web_content_pid();
                       harness->expect(cycle_two_pid > 0, "cycle two has a published source renderer PID"sv);
-                      auto reason = window.hibernate_tab(id, BrowserWindow::HibernationRequest::Manual);
-                      if (reason != WebView::TabHibernationPolicy::Reason::TransitionPending) {
-                          outln("HIBERNATION_FIXTURE_ADMISSION cycle=2 reason={} status_message={}", WebView::TabHibernationPolicy::reason_description(reason), ak_string_from_qstring(window.statusBar()->currentMessage()));
-                          std::fflush(stdout);
-                      }
-                      harness->expect(reason == WebView::TabHibernationPolicy::Reason::TransitionPending, "native manual hibernation was admitted for cycle two"sv);
+                      harness->capture_background_tab(id);
                   } });
     if (fixture_mode != "restart-source"sv) {
     steps.append({ "cycle two is durably Hibernated and source host is gone", [&] {

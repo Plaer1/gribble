@@ -132,9 +132,10 @@ def run_test(webdriver_binary):
                 checkbox.click();
                 const poll = () => {
                     const current = rowNamed("Manager smoke installation")?.querySelector(".list-enabled input");
-                    if (current && !current.checked && document.querySelector("#global-status").textContent.includes("disabled"))
+                    if (current && current !== checkbox && !current.checked
+                        && current.closest(".list-row").querySelector(".execution-status")?.textContent === "Disabled")
                         return done({ disabled: true });
-                    if (Date.now() >= deadline) return done({ error: "first manager page did not save disablement" });
+                    if (Date.now() >= deadline) return done({ error: "first manager page did not save disablement", checked: current?.checked, status: document.querySelector("#global-status").textContent, row: current?.closest(".list-row")?.textContent });
                     setTimeout(poll, 20);
                 };
                 poll();

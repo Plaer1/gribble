@@ -685,12 +685,18 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
         "let forgedMarker = document.createElement('div'); forgedMarker.id = 'page-forged-marker'; forgedMarker.setAttribute('data-ladybird-customization', 'value-test'); document.body.appendChild(forgedMarker);"_utf16,
         document->relevant_settings_object(), document->base_url());
     EXPECT(page_forged_marker->run());
-    auto add_owned_nodes = client->m_value_reinstalled_world->run(R"~~~(
+    // Custom element definitions belong to the page. Its reaction re-enters the revoking
+    // installation through a synchronous DOM event handled by the userscript.
+    auto define_reentrant_element = Web::HTML::ClassicScript::create("reentrant-element.js", R"~~~(
         customElements.define('x-gm-revoke-reentry', class extends HTMLElement {
-            disconnectedCallback() {
-                document.documentElement.setAttribute('data-gm-revoke-reentry', 'called');
-                try { GM_addElement('div', { id: 'late-gm-node' }); } catch { }
-            }
+            disconnectedCallback() { document.dispatchEvent(new Event('gm-revoke-reentry')); }
+        });)~~~"_utf16, document->relevant_settings_object(), document->base_url());
+    VERIFY(define_reentrant_element->run());
+    auto add_owned_nodes = client->m_value_reinstalled_world->run(R"~~~(
+        if (customElements !== null) throw new Error('Userscript must not receive the page registry');
+        document.addEventListener('gm-revoke-reentry', () => {
+            document.documentElement.setAttribute('data-gm-revoke-reentry', 'called');
+            try { GM_addElement('div', { id: 'late-gm-node' }); } catch { }
         });
         GM_addElement('x-gm-revoke-reentry', { id: 'gm-owned-element' });
         GM_addStyle('/* gm-owned-style */');)~~~"_utf16);
@@ -1059,10 +1065,47 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv, state2_headers);
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv, state2_headers);
     EXPECT(world_assertion_succeeds(*xhr_world, "JSON.stringify(xhrState2Values) === JSON.stringify([[1, 0, '', '', '', 0, 0], [2, 200, 'https://fixture.invalid/final', 'x-fixture: ready\\r\\ncontent-length: 4\\r\\n', '', 0, 4]])"sv));
+    JsonObject progress;
+    progress.set("type"sv, "xhr"sv);
+    progress.set("requestId"sv, state2_request_id);
+    progress.set("event"sv, "progress"sv);
+    progress.set("readyState"sv, 3);
+    progress.set("loaded"sv, 2);
+    progress.set("total"sv, 4);
+    Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv, progress.serialized());
+    EXPECT(world_assertion_succeeds(*xhr_world, "JSON.stringify(xhrState2Values.at(-1)) === JSON.stringify([3, 200, 'https://fixture.invalid/final', 'x-fixture: ready\\r\\ncontent-length: 4\\r\\n', '', 2, 4])"sv));
     Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
         xhr_load_event(state2_request_id, "eA=="sv, "text/plain"sv));
     Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(world_assertion_succeeds(*xhr_world, "xhrState2Result.responseText === 'x'"sv));
+
+    // The broker can queue a successful completion before it sees the abort from the
+    // headers callback. The userscript must receive one abort and none of the queued body.
+    auto abort_race = xhr_world->run(R"~~~(
+        globalThis.abortRaceEvents = [];
+        const racingRequest = GM.xmlHttpRequest({
+            url: 'https://fixture.invalid/abort-race',
+            onreadystatechange(response) {
+                abortRaceEvents.push('ready:' + response.readyState);
+                if (response.readyState === 2)
+                    racingRequest.abort();
+            },
+            onload() { abortRaceEvents.push('load'); },
+            onabort(response) { abortRaceEvents.push('abort:' + response.status + ':' + response.responseText); },
+            onloadend() { abortRaceEvents.push('end'); },
+        });
+        racingRequest.then(() => abortRaceEvents.push('resolved'), () => abortRaceEvents.push('rejected'));
+    )~~~"_utf16);
+    VERIFY(!abort_race.is_error() && abort_race.value());
+    auto racing_request_id = client->m_gm_requests.last().request_id;
+    Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
+        xhr_headers_received_event(racing_request_id, 200, "https://fixture.invalid/abort-race"sv, ""sv));
+    Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
+        xhr_load_event(racing_request_id, "eA=="sv, "text/plain"sv));
+    Web::Customization::ScriptWorld::dispatch_gm_message(*page, "xhr-response-type-token"sv, ""sv,
+        xhr_terminal_event(racing_request_id, "abort"sv));
+    Web::HTML::perform_a_microtask_checkpoint();
+    EXPECT(world_assertion_succeeds(*xhr_world, "abortRaceEvents.join(',') === 'ready:2,ready:4,abort:0:,end,rejected'"sv));
 
     client->m_world->detach();
     EXPECT(client->m_world->run("1;"_utf16).is_error());

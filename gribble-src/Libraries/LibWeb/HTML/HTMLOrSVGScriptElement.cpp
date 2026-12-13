@@ -181,6 +181,8 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
             WebIDL::discard_exception(result.exception());
             return false;
         }
+        if (auto* html_script = as_if<HTMLScriptElement>(element))
+            ContentBlocking::DocumentCosmeticRuntime::filter_inline_script_before_execution(*html_script, self.m_script_text.utf16_view());
         return true;
     }
     case Step::ScriptTextIsEmpty:

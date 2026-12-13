@@ -19,6 +19,7 @@ request = helpers["request"]
 hits = []
 release_downloads = threading.Event()
 release_stall = threading.Event()
+mutable_rule = b"||127.0.0.1^*/ads/pixel.png$image\n||127.0.0.1^*/worker-script.js|$script\n||replace.example^$replace=/before/after/\n"
 payload_overrides = {}
 status_overrides = {}
 
@@ -152,11 +153,11 @@ with tempfile.TemporaryDirectory() as directory:
         settings_window = payload["value"]
         command("window", {"handle": settings_window})
         command("url", {"url": "about:about"})
-        command("url", {"url": "about:services"})
+        command("url", {"url": "about:settings"})
         settings()
         command("back", {})
         assert command("execute/sync", {"script": "return location.href", "args": []}) == "about:about"
-        command("url", {"url": "about:blocking"})
+        command("url", {"url": "about:settings#blocking"})
         state = settings()
 
         # With only the settings WebContent client live, queue a policy change
@@ -177,7 +178,7 @@ with tempfile.TemporaryDirectory() as directory:
                 document.addEventListener('WebUIMessage', receive);
                 ladybird.sendMessage('importLocalContentBlockerList', {
                     name: 'stale-candidate.txt',
-                    contents: '||127.0.0.1/ads/stale-candidate.png$image\\n',
+                    contents: '||127.0.0.1^*/ads/stale-candidate.png$image\\n',
                 });
                 ladybird.sendMessage('setCustomContentBlockerFilters', '! changed during candidate validation\\n');
             """,
@@ -231,7 +232,7 @@ with tempfile.TemporaryDirectory() as directory:
                     && getComputedStyle(details).fontSize === '12px' && !details.textContent.includes('easylist.to')
                     && form.hidden
                     && ['label', 'summary', 'textarea'].every(selector =>
-                        getComputedStyle(panel.querySelector(selector)).fontSize === '13px');
+                        getComputedStyle(panel.querySelector(selector)).fontSize === getComputedStyle(panel).fontSize);
             """,
                 "args": [],
             },
@@ -421,7 +422,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert hits.count("/worker-script.js") == worker_script_hits_before, "Blocked worker import reached the server"
         command("window", {"handle": settings_window})
 
-        refreshed_rule = mutable_rule + b"\n@@||127.0.0.1/ads/pixel.png?candidate=refreshed$image\n"
+        refreshed_rule = mutable_rule + b"\n@@||127.0.0.1^*/ads/pixel.png?candidate=refreshed$image\n"
         payload_overrides["/mutable"] = refreshed_rule
         sibling_hits = {path: hits.count(path) for path in ("/empty", "/partial")}
         settings("updateContentBlockerLists", {"identifier": mutable_ids["/mutable"]})
@@ -597,7 +598,7 @@ with tempfile.TemporaryDirectory() as directory:
         # unsupported patterns receive a bounded token-sighting warning, not a claim
         # that these lines were parsed or rejected.
         compatibility_contents = (
-            "||127.0.0.1/ads/local-import.png$image\n"
+            "||127.0.0.1^*/ads/local-import.png$image\n"
             "||compat.example^$generichide\n"
             "||mixed.example^$ghide,shide\n"
             "@@||specific.example^$specifichide\n"
@@ -692,7 +693,7 @@ with tempfile.TemporaryDirectory() as directory:
                 document.addEventListener('WebUIMessage', receive);
                 ladybird.sendMessage('importLocalContentBlockerList', {
                     name: 'persistence-failure.txt',
-                    contents: '||127.0.0.1/ads/should-not-commit.png$image\\n',
+                    contents: '||127.0.0.1^*/ads/should-not-commit.png$image\\n',
                 });
             """,
             "args": [],
@@ -732,13 +733,12 @@ with tempfile.TemporaryDirectory() as directory:
         session = None
         process.terminate()
         process.wait(timeout=10)
-        process = subprocess.Popen(
-            [sys.argv[1], "--headless", "-l", "127.0.0.1", "-p", str(port), "--profile-path", directory],
+        process, port = helpers["launch_webdriver"](
+            sys.argv[1], "--headless", "--profile-path", directory,
             env={**os.environ, "LADYBIRD_CONTENT_BLOCKER_LIST_UPDATE_TIMEOUT_MS": "1000"},
         )
-        helpers["wait_for_port"](port)
         session = helpers["create_session"](port)
-        command("url", {"url": "about:blocking"})
+        command("url", {"url": "about:settings#blocking"})
         restarted_state = settings()
         restarted_import = next(item for item in restarted_state["contentBlockerLists"] if item["name"] == "compatibility-fixture.txt")
         assert "Recognized unsupported-pattern sightings: 5 line(s)" in restarted_import["compatibilityWarning"], restarted_import

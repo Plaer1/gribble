@@ -329,7 +329,10 @@ void SiteSettingsPopover::set_site(Site site)
     m_is_browser_page = site.is_browser_page;
     m_page_url = AK::move(site.page_url);
     content_settings_changed();
-    m_host_label->setText(qstring_from_ak_string(site.origin.host().serialize()));
+    auto host_text = qstring_from_ak_string(site.origin.host().serialize());
+    m_host_label->setAccessibleName(host_text);
+    m_host_label->setToolTip(host_text);
+    m_host_label->setText(m_host_label->fontMetrics().elidedText(host_text, Qt::ElideLeft, NO_SITE_TITLE_WIDTH));
     // A secure connection is the norm, so only an insecure one is mentioned.
     m_security_label->setText("Connection is not secure");
     // NB: Loopback hosts are potentially trustworthy even over plain HTTP, as in the location bar.

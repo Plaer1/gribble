@@ -501,12 +501,16 @@ ErrorOr<void> HibernationCoordinator::finish_wake_bootstrap(u64 view_id, u64 non
         .preferred_languages = settings.languages(),
         .enable_global_privacy_control = settings.global_privacy_control() == WebView::GlobalPrivacyControl::Yes,
     };
+    // This is a new history traversal from the bootstrap document. Fetch computes
+    // its cookie context from that document and uses the history cache mode.
+    auto const& bootstrap_origin = view->traversable().active_document().origin();
     HTTP::Cookie::SameSiteContext same_site_context {
-        .status = candidate->current_navigation_same_site_status,
+        .status = bootstrap_origin.is_same_site(target_entry->url.origin()) ? HTTP::Cookie::SameSiteStatus::SameSite : HTTP::Cookie::SameSiteStatus::CrossSite,
         .is_top_level_navigation = true,
         .is_safe_method = true,
     };
-    auto request = TRY(Web::Loader::create_browser_navigation_request(target_entry->url, loader_config, same_site_context, false, identity.ptr()));
+    auto cache_mode = identity->identity.mode == Web::Identity::DocumentIdentityMode::Resolved ? HTTP::CacheMode::NoStore : HTTP::CacheMode::ForceCache;
+    auto request = TRY(Web::Loader::create_browser_navigation_request(target_entry->url, loader_config, same_site_context, false, identity.ptr(), cache_mode));
     auto owner = TRY(WebView::BrowserOwnedNavigation::create(view->session(), move(request)));
     auto navigation_id = Utf16String::from_utf8(AK::generate_random_uuid());
     Web::HTML::BrowserOwnedHistoryNavigationContext history_context {

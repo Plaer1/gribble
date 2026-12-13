@@ -1197,11 +1197,8 @@ bool Document::is_running_update_layout() const
 void Document::finalize()
 {
     drop_shared_element_data_cache();
-    // Finalizers run before the GC sweeps/deallocates unmarked cells. Do GC-cell teardown here,
-    // never from the C++ destructor, whose peers may already have been swept.
-    detach_customization_scripts();
-    if (m_content_blocker_runtime)
-        m_content_blocker_runtime->detach();
+    // Runtime detach can enter JavaScript and belongs to destroy(). Both runtimes trace
+    // this document, so they are unreachable together when the collector finalizes it.
     stop_compositor_animation_timers();
     cancel_active_refresh();
     if (m_layout_node_arena)
@@ -1256,6 +1253,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_customization_script_runtime);
+    visitor.visit(m_content_blocker_runtime);
     m_style_scope.visit_edges(visitor);
     m_commit_messages->visit_edges(visitor);
     m_live_ranges.visit_edges(visitor);

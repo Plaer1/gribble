@@ -228,8 +228,6 @@ CanonicalNavigable& CanonicalTraversable::insert(NonnullRefPtr<WebContentPage> r
     navigable->set_hosted_state(move(hosted_state));
 
     auto& navigable_ref = parent.append_child(move(navigable));
-    document->set_host(reporting_page);
-    navigable_ref.active_session_history_entry()->document_state->document = move(document);
     m_navigable_index.set(navigable_ref.id(), navigable_ref.make_weak_ptr());
 
     for_each_page_representing(navigable_ref, [&](WebContentPage& page) {
@@ -1252,98 +1250,6 @@ struct HistoryOperation {
     BrowserTraversal const& browser_traversal() const { return parameters.get<BrowserTraversal>(); }
 };
 
-RefPtr<BrowserOwnedNavigation> CanonicalTraversable::browser_owned_history_navigation_for_request(WebContentPage const& source_page, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id) const
-{
-    if (navigable_id != id())
-        return {};
-    for (auto const& operation : m_history_operations) {
-        auto const& candidate = *operation.value;
-        auto* pending = candidate.pending_changing_job(navigable_id);
-        if (!candidate.browser_owned_history_context.has_value()
-            || candidate.browser_owned_history_context->navigation_id != navigation_id
-            || !candidate.browser_owned_history_owner
-            || !candidate.browser_owned_history_entry_identity.has_value()
-            || !pending
-            || *candidate.browser_owned_history_entry_identity != Web::HTML::session_history_entry_identity(pending->target_entry_descriptor())
-            || pending->target_entry->url != candidate.browser_owned_history_owner->request_data().url
-            || !pending->target_entry->document_state->resource.has<Empty>()
-            || !any_of(candidate.completion_endpoints, [&](auto const& endpoint) { return endpoint.ptr() == &source_page; }))
-            continue;
-
-        auto is_reload_owner = candidate.browser_owned_history_context->is_reload_navigation;
-        if (is_reload_owner) {
-            auto const* reload = candidate.parameters.get_pointer<Web::ReloadHistoryOperationParameters>();
-            if (!reload || reload->navigable_id != navigable_id || !pending->target_entry_reload_pending
-                || candidate.browser_owned_history_owner->request_data().reload_navigation != true
-                || candidate.browser_owned_history_owner->request_data().reloaded_document_same_site_status != Optional<HTTP::Cookie::SameSiteStatus> { pending->target_entry->document_state->navigation_same_site_status }
-                || candidate.browser_owned_history_owner->request_data().cache_mode != (pending->target_entry_reload_bypasses_cache ? HTTP::CacheMode::Reload : HTTP::CacheMode::NoCache))
-                continue;
-        } else if (candidate.parameters.has<Web::ReloadHistoryOperationParameters>() || pending->target_entry_reload_pending
-            || pending->target_entry_reload_bypasses_cache) {
-            continue;
-        }
-        return candidate.browser_owned_history_owner;
-    }
-    return {};
-}
-
-bool CanonicalTraversable::browser_owned_history_navigation_is_reload_for_request(WebContentPage const& source_page, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id) const
-{
-    if (navigable_id != id())
-        return false;
-    for (auto const& operation : m_history_operations) {
-        auto const& candidate = *operation.value;
-        auto* pending = candidate.pending_changing_job(navigable_id);
-        if (candidate.browser_owned_history_context.has_value()
-            && candidate.browser_owned_history_context->is_reload_navigation
-            && candidate.browser_owned_history_context->navigation_id == navigation_id
-            && candidate.browser_owned_history_owner
-            && candidate.browser_owned_history_entry_identity.has_value()
-            && pending
-            && candidate.parameters.has<Web::ReloadHistoryOperationParameters>()
-            && pending->target_entry_reload_pending
-            && *candidate.browser_owned_history_entry_identity == pending->target_entry->identity()
-            && any_of(candidate.completion_endpoints, [&](auto const& endpoint) { return endpoint.ptr() == &source_page; }))
-            return true;
-    }
-    return false;
-}
-
-bool CanonicalTraversable::clear_declined_browser_owned_reload_for_request(WebContentPage const& source_page, Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, BrowserOwnedNavigation const& owner)
-{
-    if (navigable_id != id())
-        return false;
-    for (auto& operation : m_history_operations) {
-        auto& candidate = *operation.value;
-        auto* pending = candidate.pending_changing_job(navigable_id);
-        if (!candidate.browser_owned_history_context.has_value()
-            || !candidate.browser_owned_history_context->is_reload_navigation
-            || candidate.browser_owned_history_context->navigation_id != navigation_id
-            || candidate.browser_owned_history_owner.ptr() != &owner
-            || !candidate.browser_owned_history_entry_identity.has_value()
-            || !pending
-            || !candidate.parameters.has<Web::ReloadHistoryOperationParameters>()
-            || !pending->target_entry_reload_pending
-            || *candidate.browser_owned_history_entry_identity != pending->target_entry->identity()
-            || !any_of(candidate.completion_endpoints, [&](auto const& endpoint) { return endpoint.ptr() == &source_page; }))
-            continue;
-        if (!owner.is_declined())
-            return false;
-        candidate.browser_owned_history_owner.clear();
-        candidate.browser_owned_history_context.clear();
-        candidate.browser_owned_history_entry_identity.clear();
-        return true;
-    }
-    return false;
-}
-
-bool CanonicalTraversable::has_pending_browser_owned_history_navigation() const
-{
-    return any_of(m_history_operations, [&](auto const& operation) {
-        return operation.value->browser_owned_history_owner;
-    });
-}
-
 CanonicalTraversable::~CanonicalTraversable()
 {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#discard-a-browsing-context
@@ -1808,6 +1714,7 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
         .navigation_timing_type = navigation_timing_type,
     };
     if (operation->browser_owned_history_context.has_value()) {
+        request.navigation_id = operation->browser_owned_history_context->navigation_id;
         request.document_identity = operation->browser_owned_history_context->document_identity;
         request.browser_owned_get_network_seam = operation->browser_owned_history_context->browser_owned_get_network_seam;
     }

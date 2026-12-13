@@ -105,11 +105,11 @@ struct WebContentViewInitialState {
     Optional<u64> owner_view_id;
     bool is_tab { true };
     bool is_restoring_deferred_tab { false };
-    Optional<WebView::LogicalTabIdentity> logical_tab_identity;
-    Optional<WebView::SessionWindowId> logical_window_id;
+    Optional<WebView::LogicalTabIdentity> logical_tab_identity {};
+    Optional<WebView::SessionWindowId> logical_window_id {};
     bool requires_logical_tab_identity_binding { false };
     WebView::TabRestoreDisposition tab_restore_disposition { WebView::TabRestoreDisposition::NativeSessionRestore };
-    String restore_failure_message;
+    String restore_failure_message {};
 };
 
 class WebContentView final

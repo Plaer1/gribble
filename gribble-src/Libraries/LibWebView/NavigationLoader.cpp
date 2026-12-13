@@ -5,6 +5,7 @@
  */
 
 #include <AK/AnyOf.h>
+#include <LibCore/EventLoop.h>
 #include <LibFetch/ContentSecurityPolicy/HTMLIntegration.h>
 #include <LibHTTP/ContentDisposition.h>
 #include <LibHTTP/HeaderList.h>
@@ -31,6 +32,7 @@
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/Customization/Runtime.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NavigationParamsCreation.h>
@@ -333,6 +335,22 @@ void NavigationLoader::process_navigation_response()
         return;
     }
 
+    // Offer installation only after the top-level response passed navigation policy. The
+    // review page fetches the source itself and asks before changing any installation.
+    if (navigable.is_top_level_traversable() && m_request.navigation_id.has_value()) {
+        if (auto review_url = Customization::install_page_for_navigation(m_request.history_entry.url); review_url.has_value()) {
+            Core::deferred_invoke([weak_this = make_weak_ptr(), url = review_url.release_value()] {
+                auto loader = weak_this.strong_ref();
+                if (!loader || !loader->m_population_completion_steps || !loader->navigation_response_is_current() || !loader->m_population_page->is_open())
+                    return;
+                auto view = loader->m_population_page->view().make_weak_ptr();
+                loader->end_population_before_deciding_response_handling();
+                if (view)
+                    view->load(view->traversable().prepare_navigation(url));
+            });
+            return;
+        }
+    }
     auto const& response = *m_result->navigation_params.get<NavigationParams>().response;
     // 5.5. Otherwise, if navigationParams's response has a `Content-Disposition` header specifying the attachment
     //      disposition type:

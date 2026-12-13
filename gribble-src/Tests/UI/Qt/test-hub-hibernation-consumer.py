@@ -429,7 +429,8 @@ def main():
             root = Path(temporary)
             profile = root / "profile"
             config = root / "config"
-            profile.mkdir()
+            (profile / "config").mkdir(parents=True)
+            (profile / "config" / "Settings.json").write_text(json.dumps({"tabs": {"tabProcesses": "perTab"}}))
             config.mkdir()
             environment = os.environ.copy()
             environment["XDG_CONFIG_HOME"] = str(config)

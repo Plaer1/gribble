@@ -211,6 +211,7 @@ ViewImplementation::~ViewImplementation()
     // Leave the views before the permission manager hears: a one-time grant that ends with this view has it revoke
     // location in every view that shows the site, and this one is on its way out.
     all_views().remove(m_view_id);
+    notify_close_listeners();
     session().permission_manager->remove_view(view_id());
     if (m_top_level_traversable) {
         m_top_level_traversable->clear_ongoing_navigation();
@@ -1196,8 +1197,12 @@ Optional<ViewImplementation&> ViewImplementation::open_url_in_new_tab_with_handl
     if (!is_url_handled_internally(url))
         return {};
     auto view = Application::the().open_blank_new_tab(activate_tab, this);
-    if (!view.has_value())
-        return {};
+    if (!view.has_value()) {
+        auto* child = create_view_for_new_tab_or_window(is_private());
+        if (!child)
+            return {};
+        view = *child;
+    }
     view->load(view->traversable().prepare_navigation(url));
     return view;
 }
@@ -5147,6 +5152,7 @@ void ViewImplementation::finish_closing_browsing_context()
     // Headless views retain their closed children. Remove the view from routing immediately so a command racing
     // with the close cannot reach the closed page.
     all_views().remove(m_view_id);
+    notify_close_listeners();
     traversable().discard_pending_host();
     traversable().discard_representing_pages();
 
@@ -7096,6 +7102,16 @@ u64 ViewImplementation::add_close_listener(Function<void()> listener)
 void ViewImplementation::remove_close_listener(u64 listener_id)
 {
     m_close_listeners.remove(listener_id);
+}
+
+void ViewImplementation::notify_close_listeners()
+{
+    if (m_close_listeners_notified)
+        return;
+    m_close_listeners_notified = true;
+    auto listeners = move(m_close_listeners);
+    for (auto& listener : listeners)
+        listener.value();
 }
 
 void ViewImplementation::request_close()

@@ -2319,7 +2319,16 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
             fail("GM_openInTab target is no longer available in this session"sv);
             return;
         }
-        target->request_close();
+        // A managed tab closes through the frontend, just as tabs.remove() does. Its
+        // renderer can still be switching processes when the handle requests closure.
+        if (target->needs_beforeunload_check()) {
+            target->request_close();
+        } else {
+            auto weak_target = target->make_weak_ptr();
+            target->prepare_for_close_without_prompting()();
+            if (weak_target && weak_target->on_close)
+                weak_target->on_close();
+        }
         send_response(page, token_hex, request_id, JsonValue {});
         return;
     }

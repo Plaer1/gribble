@@ -35,6 +35,19 @@ def unused_port():
         return sock.getsockname()[1]
 
 
+def wait_for_port(port):
+    # Some Gribble fixtures manage the driver process and its output themselves.
+    deadline = time.monotonic() + EVENT_TIMEOUT_SECONDS
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def launch_webdriver(webdriver_binary, *arguments, output=None, gpu_painting=False, **popen_arguments):
     # A free port picked here could be taken by another test first, so WebDriver picks one and reports it.
     command = [webdriver_binary, *arguments, "-l", "127.0.0.1", "-p", "0"]

@@ -195,8 +195,12 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     auto inactive_no_grant = descriptor("inactive-no-grant"sv, "setTimeout(() => document.appendChild(document.createComment('INACTIVE-TIMER-RAN')), 0);"sv, Web::Customization::DocumentScriptRunStage::Start, 30);
     inactive_no_grant.gm = R"({"data":{"installationIncarnation":"inactive-incarnation"}})"_string;
     client->m_descriptors.append(move(inactive_no_grant));
+    auto define_reentrant_element = Web::HTML::ClassicScript::create("runtime-reentrant-element.js",
+        "customElements.define('x-runtime-revoke', class extends HTMLElement { disconnectedCallback() { document.dispatchEvent(new Event('runtime-reentrant')); } });"_utf16,
+        document->relevant_settings_object(), document->base_url());
+    VERIFY(define_reentrant_element->run());
     auto reentrant_revoke = descriptor("reentrant-revoke"sv,
-        "customElements.define('x-runtime-revoke', class extends HTMLElement { disconnectedCallback() { document.dispatchEvent(new Event('runtime-reentrant')); } }); GM_addElement('x-runtime-revoke', { id: 'runtime-revoke-node' });"sv,
+        "GM_addElement('x-runtime-revoke', { id: 'runtime-revoke-node' });"sv,
         Web::Customization::DocumentScriptRunStage::Idle, 3);
     reentrant_revoke.gm = R"({"data":{"installationIncarnation":"reentrant-incarnation","grants":["GM_addElement"]}})"_string;
     client->m_descriptors.append(move(reentrant_revoke));

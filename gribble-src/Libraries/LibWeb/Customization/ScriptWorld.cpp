@@ -104,7 +104,7 @@ let valueMutationPumpSuspended = 0;
 let revoked = false;
 const utf8Encoder = new TextEncoder();
 const xhrs = new Map();
-const xhrResponseTypes = new Map();
+const xhrResponseMetadata = new Map();
 const xhrReadyStates = new Map();
 const xhrAbortRequests = new Set();
 const xhrTerminalCallbacks = new Set();
@@ -168,7 +168,7 @@ const revokeGMState = () => {
             details.__ladybirdSettle("error", error);
     }
     xhrs.clear();
-    xhrResponseTypes.clear();
+    xhrResponseMetadata.clear();
     xhrReadyStates.clear();
     xhrAbortRequests.clear();
     xhrTerminalCallbacks.clear();
@@ -605,7 +605,7 @@ const xmlHttpRequest = details => {
     }
     const id = send("xhr", payload);
     xhrs.set(id, details);
-    xhrResponseTypes.set(id, responseType);
+    xhrResponseMetadata.set(id, { responseType, headers: null });
     // The broker's loadstart notification carries state 1 asynchronously. Record state 0 here
     // so an immediate queued response is still recognized as the initial transition.
     xhrReadyStates.set(id, 0);
@@ -632,15 +632,26 @@ const handleXhrEvent = message => {
     if (!details)
         return;
     const terminal = message.event === "load" || message.event === "error" || message.event === "timeout" || message.event === "abort";
-    // An abort requested by userscript code wins over nonterminal notifications that were already
-    // queued for delivery. The final abort event below is still processed normally.
-    if (!terminal && xhrAbortRequests.has(message.requestId))
-        return;
+    // The broker may have completed before it receives xhrAbort. Once this world accepted
+    // abort(), discard queued progress and settle the next terminal message as an abort.
+    if (xhrAbortRequests.has(message.requestId)) {
+        if (!terminal)
+            return;
+        if (message.event !== "abort")
+            message = { requestId: message.requestId, event: "abort", readyState: 4, status: 0, finalUrl: message.finalUrl };
+    }
     if (xhrTerminalCallbacks.has(message.requestId))
         return;
     if (terminal)
         xhrTerminalCallbacks.add(message.requestId);
-    const response = makeResponse(details, message, xhrResponseTypes.get(message.requestId) || "");
+    const metadata = xhrResponseMetadata.get(message.requestId);
+    // Progress IPC carries only byte counts. The response keeps the status, URL and
+    // headers of the final hop already delivered at HEADERS_RECEIVED.
+    if (message.event === "headers")
+        metadata.headers = message;
+    else if (message.event === "progress" && metadata.headers)
+        message = { ...metadata.headers, ...message };
+    const response = makeResponse(details, message, metadata.responseType);
     const readyState = Number(message.readyState);
     if (Number.isInteger(readyState) && xhrReadyStates.get(message.requestId) !== readyState) {
         xhrReadyStates.set(message.requestId, readyState);
@@ -657,7 +668,7 @@ const handleXhrEvent = message => {
     // progress/loadstart event. Terminal responses are already complete and continue below.
     if (revoked || xhrs.get(message.requestId) !== details) {
         if (terminal) {
-            xhrResponseTypes.delete(message.requestId);
+            xhrResponseMetadata.delete(message.requestId);
             xhrReadyStates.delete(message.requestId);
             xhrAbortRequests.delete(message.requestId);
             xhrTerminalCallbacks.delete(message.requestId);
@@ -687,7 +698,7 @@ const handleXhrEvent = message => {
                 reportXhrCallbackError(error);
             }
         }
-        xhrResponseTypes.delete(message.requestId);
+        xhrResponseMetadata.delete(message.requestId);
         xhrReadyStates.delete(message.requestId);
         xhrAbortRequests.delete(message.requestId);
         xhrTerminalCallbacks.delete(message.requestId);

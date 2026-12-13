@@ -130,7 +130,7 @@ setInterval(() => {
 </script>
 """
 
-LARGE_PAGE_PREFIX = b"""<!doctype html>
+LARGE_PAGE_PREFIX = b"""<!doctype html><body>
 <script>
 window.largePageReady = false;
 window.largePageTimerRan = false;
@@ -142,11 +142,13 @@ setTimeout(() => {
     window.largePageTimerDelay = performance.now() - largePageStartedAt;
     window.largePageTimerDuringBuild = !window.largePageReady;
 }, 100);
-</script>
-"""
+// Keep the measured DOM build in one task regardless of network chunk boundaries.
+document.body.insertAdjacentHTML('beforeend', `"""
 LARGE_PAGE = LARGE_PAGE_PREFIX + (b"<div class='filler'>filler</div>" * 20500) + b"""
 <div id="batch-tail">Batched tail target</div>
-<script>window.largePageReady = true;</script>
+`);
+window.largePageReady = true;
+</script>
 """
 
 
@@ -252,19 +254,19 @@ addEventListener("message", event => {{
 </body>""".encode()
         elif path == "/prevent-xhr-frame-child":
             body = b"""<!doctype html><body><script>
-const results = [];
-function run(url) {
+const urls = ["/prevent-xhr-blocked-frame", "/prevent-xhr-regex-exception"];
+const results = new Array(urls.length);
+let remaining = urls.length;
+urls.forEach((url, index) => {
     const xhr = new XMLHttpRequest();
     xhr.onloadend = () => {
-        results.push({status: xhr.status, response: xhr.responseText});
-        if (results.length === 2)
+        results[index] = {status: xhr.status, response: xhr.responseText};
+        if (--remaining === 0)
             parent.postMessage({kind: "prevent-xhr-frame-result", result: results}, "*");
     };
     xhr.open("GET", url, true);
     xhr.send();
-}
-run("/prevent-xhr-blocked-frame");
-run("/prevent-xhr-regex-exception");
+});
 </script></body>"""
         else:
             body = {
@@ -888,14 +890,14 @@ def main():
             # The matching element is after more than the former 20k candidate batch.
             # Matching must resume in later tasks instead of silently truncating the tail.
             command("url", {"url": f"http://127.0.0.1:{server.server_port}/large-control"})
-            wait_for("return window.largePageReady === true", "unfiltered large-page control")
+            wait_for("return window.largePageReady === true && window.largePageTimerRan === true", "unfiltered large-page control")
             large_page_counts = script("return [document.querySelectorAll('.filler').length, document.body.children.length]")
             assert large_page_counts[0] == 20500, large_page_counts
             control_state = script("return [window.largePageTimerRan, window.largePageTimerDelay, window.largePageTimerDuringBuild]")
             assert control_state[0] is True and control_state[2] is False, control_state
 
             command("url", {"url": f"{origin}/large"})
-            wait_for("return window.largePageReady === true", "filtered large-page construction")
+            wait_for("return window.largePageReady === true && window.largePageTimerRan === true", "filtered large-page construction")
             large_page_counts = script("return [document.querySelectorAll('.filler').length, document.body.children.length]")
             assert large_page_counts[0] == 20500, large_page_counts
             wait_for(
