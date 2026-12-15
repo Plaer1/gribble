@@ -1,28 +1,29 @@
 # Contributors
 
-[Plaer1](https://github.com/Plaer1) started Gribble and leads work on the browser. The fork’s feature work was developed with Codex assistance. We thank the Ladybird and SerenityOS contributors whose code and history Gribble carries.
+[Plaer1](https://github.com/Plaer1) leads Gribble, with development assistance from Codex. Gribble builds on Ladybird and SerenityOS.
 
 ```mermaid
 flowchart LR
-    Upstream["Ladybird and SerenityOS<br/>1,516 authors at the fork point"] --> Fork["Gribble fork<br/>October 28, 2026"]
-    Later["Later Ladybird syncs<br/>4,917 commits"] --> Gribble
-    Fork --> Gribble["Gribble · led by Plaer1<br/>229,948 source and test lines added"]
-    Steren["Steren Giannini<br/>SVG capture · 4,915 lines added"] --> Gribble
+    base["Ladybird and SerenityOS · 1,516 authors at fork"] --> fork["Gribble · October 2026"]
+    fork --> release["Gribble Alpha 1.0.1"]
+    sync["Ladybird · 9,253 later commits"] --> release
+    work["Plaer1 and Codex · Gribble features"] --> release
+    svg["Steren Giannini · SVG screenshots"] --> release
 ```
 
-| Work | Credit | Measured change |
+[Browse all 1,516 upstream author names and their commit totals](ContributorHistory.csv)
+
+| Contribution | Credit | Scope |
 | --- | --- | ---: |
-| History at the fork point | [Ladybird and SerenityOS authors](ContributorHistory.csv) | 90,802 commits |
-| Later upstream history in the fork | [Ladybird authors](ContributorHistory.csv) | 4,917 commits |
-| Gribble fork | [Plaer1](https://github.com/Plaer1), project lead, with Codex assistance | +229,948 / −6,236 lines |
-| SVG screenshot series | [Steren Giannini](https://github.com/steren) | +4,915 / −87 lines across six commits |
+| History at the fork | Ladybird and SerenityOS contributors | 90,802 commits |
+| Later imports | Ladybird contributors | 9,253 commits |
+| Gribble changes relative to Ladybird | Plaer1 and contributors, with Codex assistance | +246,898 / −6,125 lines |
+| Original SVG screenshot series | [Steren Giannini](https://github.com/steren) | +4,915 / −87 lines in six commits |
 
-[Browse all 1,516 upstream authors and their commit totals](ContributorHistory.csv).
+## How we count
 
-## How the counts were made
+The CSV groups non-merge commits by author name using Ladybird’s name mappings. The first period ends at [61566138542](https://github.com/LadybirdBrowser/ladybird/commit/61566138542). The second covers the remaining history through [d22bdfb22b9](https://github.com/LadybirdBrowser/ladybird/commit/d22bdfb22b9).
 
-- The upstream cutoff is [`61566138542`](https://github.com/LadybirdBrowser/ladybird/commit/6156613854248f4edefdba8330597ac541ac204e), the parent of the first fork-only commit. The later count is official history reachable from [`2a8cf49a152`](https://github.com/LadybirdBrowser/ladybird/commit/2a8cf49a15247e87b28ca7b1455350513549aad3) beyond that cutoff. Both buckets count non-merge commits and use Ladybird’s name mappings at the cutoff.
-- The Gribble numbers compare that later official tree with the `gribble-src` tree at [`279d0892a1c`](https://github.com/Plaer1/gribble/commit/279d0892a1cdd001a47ca3c3dd8884a805eac288) using Git’s rename detection. They include textual implementation, build and test files in the app source directories, and exclude vendored dependencies and emoji assets. The directory move is outside the comparison. These are project-level line counts. Git preserves individual commit authorship.
-- Steren’s numbers measure the original six-commit [SVG screenshot series](https://github.com/steren/ladybird/compare/be0a185a...41d5b632) against its fork point. The Gribble import includes integration changes for the existing screenshot pipeline.
+The Gribble row compares that upstream tree with [the release source](https://github.com/Plaer1/gribble/tree/119372b7b7f78c2595ef928b3d049dffbef76426/gribble-src). It counts textual code, build files and tests under AK, Base, Libraries, Meta, Services, Tests, UI and Utilities plus the root CMakeLists.txt. It excludes vendor, ThirdParty and emoji-assets directories. These are project totals, not individual authorship estimates.
 
-The source port retains the [BSD 2-Clause license](../LICENSE).
+The [original SVG series](https://github.com/steren/ladybird/compare/be0a185a...41d5b632) overlaps the Gribble changes. Its totals are shown separately and should not be added to them. The port retains the [BSD 2-Clause license](../LICENSE).

@@ -1,21 +1,21 @@
 Author,Commits at fork,Subsequent imported commits,Total upstream commits
-Andreas Kling,24031,1706,25737
-Timothy Flynn,5734,149,5883
-Aliaksandr Kalenik,4239,732,4971
+Andreas Kling,24031,4396,28427
+Timothy Flynn,5734,196,5930
+Aliaksandr Kalenik,4239,1097,5336
+Shannon Booth,2727,1349,4076
 Sam Atkins,4053,0,4053
-Shannon Booth,2727,809,3536
 Linus Groh,3472,0,3472
-Tim Ledbetter,2561,125,2686
-Ali Mohammad Pur,2546,71,2617
-Jelle Raaijmakers,2068,143,2211
+Tim Ledbetter,2561,244,2805
+Ali Mohammad Pur,2546,91,2637
+Jelle Raaijmakers,2068,224,2292
 Nico Weber,1887,0,1887
-Zaggy1024,1497,202,1699
-Luke Wilde,1566,105,1671
+Zaggy1024,1497,333,1830
+Luke Wilde,1566,131,1697
+sideshowbarker,574,1092,1666
 Andrew Kaster,1638,0,1638
 Idan Horowitz,1410,0,1410
-sideshowbarker,574,784,1358
 Liav A,1273,0,1273
-Callum Law,1152,90,1242
+Callum Law,1152,99,1251
 Brian Gianforcaro,993,0,993
 Ben Wiederhake,984,0,984
 Gunnar Beutner,974,0,974
@@ -457,8 +457,8 @@ r-paiva,5,0,5
 Read H,5,0,5
 René Hickersberger,5,0,5
 Saksham Mittal,5,0,5
-Samu698,5,0,5
 samu698,5,0,5
+Samu698,5,0,5
 segfaultdev,5,0,5
 setepenre,5,0,5
 Slimey,5,0,5
