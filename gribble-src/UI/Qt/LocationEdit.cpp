@@ -157,7 +157,7 @@ private:
 
     virtual QRectF boundingRectFor(QRectF const& rect) const override
     {
-        auto outset = 1 + OUTER_RING_WIDTH;
+        auto outset = LocationEdit::FOCUS_RING_OUTSET;
         return rect.adjusted(-outset, -outset, outset, outset);
     }
 

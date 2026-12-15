@@ -207,6 +207,81 @@ TEST_CASE(selected_hidden_leaf_keeps_root_stack_minimum_width)
     EXPECT(root_rect->width() >= 60);
 }
 
+TEST_CASE(renamed_short_stack_uses_compact_width)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "First"_string, .url = strip_test_url() },
+        { .id = 2, .window_id = 1, .title = "Second"_string, .url = strip_test_url() },
+        { .id = 3, .window_id = 1, .title = "Long sibling title"_string, .url = strip_test_url() },
+    }));
+    MUST(model.create_stack_with_tabs({ .id = { 500 }, .window_id = 1, .name = "A long stack title"_string, .collapsed = true }, { 1, 2 }));
+    Ladybird::TabStripView view(model, 1);
+    view.resize(640, 42);
+    view.show();
+    QApplication::processEvents();
+
+    auto stack = ModelItemId::stack({ 500 });
+    auto normal_width = view.item_rect_global(stack).value().width();
+    TabModelDelta renamed;
+    renamed.updated.append(stack);
+    MUST(model.rename_stack({ 500 }, "$"_string, {}));
+    view.refresh(renamed);
+    auto short_width = view.item_rect_global(stack).value().width();
+    EXPECT(short_width < normal_width);
+    EXPECT(short_width < 72);
+    MUST(model.rename_stack({ 500 }, " "_string, {}));
+    view.refresh(renamed);
+    auto blank_width = view.item_rect_global(stack).value().width();
+    EXPECT(blank_width < short_width);
+    view.set_selected(stack);
+    EXPECT_EQ(view.item_rect_global(stack).value().width(), blank_width);
+}
+
+TEST_CASE(inline_thumbnails_survive_unrelated_structural_refresh)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    for (i64 id = 1; id <= 200; ++id)
+        records.append({ .id = id, .window_id = 1, .title = "Tab"_string, .url = strip_test_url() });
+    MUST(model.insert_tabs(move(records)));
+
+    size_t thumbnail_requests = 0;
+    Ladybird::TabStripView view(model, 1);
+    view.set_projection(Ladybird::TabStripView::Axis::Vertical);
+    auto options = view.presentation_options();
+    options.show_tab_thumbnails = true;
+    view.set_presentation_options(options);
+    view.set_thumbnail_provider([&](auto, QSize size) -> Optional<QPixmap> {
+        ++thumbnail_requests;
+        QPixmap thumbnail(size);
+        thumbnail.fill(Qt::blue);
+        return thumbnail;
+    });
+    view.resize(380, 240);
+    view.show();
+    QApplication::processEvents();
+    auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    view.viewport()->render(&image);
+    EXPECT(thumbnail_requests > 0);
+    auto requests_before_insert = thumbnail_requests;
+
+    Vector<TabModelRecord> inserted_records;
+    inserted_records.append({ .id = 201, .window_id = 1, .title = "New tab"_string, .url = strip_test_url() });
+    MUST(model.insert_tabs(move(inserted_records)));
+    TabModelDelta inserted;
+    inserted.inserted.append(ModelItemId::tab(201));
+    view.refresh(inserted);
+    view.viewport()->render(&image);
+    EXPECT_EQ(thumbnail_requests, requests_before_insert);
+
+    TabModelDelta updated;
+    updated.updated.append(ModelItemId::tab(1));
+    view.refresh(updated);
+    view.viewport()->render(&image);
+    EXPECT_EQ(thumbnail_requests, requests_before_insert + 1);
+}
+
 TEST_CASE(virtualized_projection_scroll_and_metadata_refresh)
 {
     TabModel model;
@@ -1597,7 +1672,7 @@ TEST_CASE(ctrl_a_is_not_consumed_for_an_editable_text_field)
     EXPECT(view.selected_tab_ids().is_empty());
 }
 
-TEST_CASE(shift_range_crossing_pinned_or_stack_rows_replaces_stale_selection)
+TEST_CASE(shift_range_respects_pinned_tabs_and_skips_stack_headers)
 {
     TabModel model;
     MUST(model.create_stack({ .id = { 81 }, .window_id = 1, .name = "outer selection group"_string }));
@@ -1642,7 +1717,7 @@ TEST_CASE(shift_range_crossing_pinned_or_stack_rows_replaces_stale_selection)
     click(3, Qt::ControlModifier);
     EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 3 }));
     click(4, Qt::ShiftModifier); // The interval crosses nested stack 82.
-    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 4 }));
+    EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 3, 4 }));
     EXPECT(view.focus_id().has_value() && *view.focus_id() == ModelItemId::tab(4));
     EXPECT_EQ(activations, 0u);
 }
@@ -1904,4 +1979,33 @@ TEST_CASE(hovering_distant_tabs_only_repaints_the_two_changed_cells)
         EXPECT_EQ(painted, 40u);
         EXPECT_EQ(view.projection_rebuild_count(), rebuilds);
     }
+}
+
+TEST_CASE(single_space_and_hidden_pinned_titles_use_compact_stable_widths)
+{
+    TabModel model;
+    MUST(model.insert_tabs({
+        { .id = 1, .window_id = 1, .title = "Ordinary title"_string, .url = strip_test_url(), .display_title_override = " "_string },
+        { .id = 2, .window_id = 1, .title = "Pinned tab title"_string, .url = strip_test_url(), .pinned = true },
+        { .id = 3, .window_id = 1, .title = "I"_string, .url = strip_test_url() },
+    }));
+    Ladybird::TabStripView view(model, 1);
+    view.resize(800, 42);
+    view.show();
+    QApplication::processEvents();
+    auto blank = ModelItemId::tab(1);
+    auto pinned = ModelItemId::tab(2);
+    auto short_tab = ModelItemId::tab(3);
+    auto blank_width = view.item_rect_global(blank).value().width();
+    EXPECT(blank_width < 72);
+    auto pinned_width = view.item_rect_global(pinned).value().width();
+    EXPECT(pinned_width >= 72);
+    EXPECT(view.item_rect_global(short_tab).value().width() < 72);
+    view.set_selected(blank);
+    EXPECT_EQ(view.item_rect_global(blank).value().width(), blank_width);
+    auto options = view.presentation_options();
+    options.hide_pinned_tab_titles = true;
+    view.set_presentation_options(options);
+    EXPECT(view.item_rect_global(pinned).value().width() < pinned_width);
+    EXPECT_EQ(model.tab(2)->title, "Pinned tab title"_string);
 }

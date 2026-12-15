@@ -32,8 +32,8 @@ ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url, Optional
         auto resource = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/about-pages/{}", target_file));
         if (!resource.is_error()) {
             auto bytes = resource.value()->data();
-            ByteString settings_html;
-            if (serialized_path == "settings"sv && (settings_font_family.has_value() || settings_font_size.has_value())) {
+            ByteString initial_font_html;
+            if (serialized_path.is_one_of("settings"sv, "about"sv, "newtab"sv) && (settings_font_family.has_value() || settings_font_size.has_value())) {
                 StringBuilder css;
                 if (settings_font_family.has_value()) {
                     css.append("--browser-ui-font-family: \""sv);
@@ -44,8 +44,8 @@ ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url, Optional
                 }
                 if (settings_font_size.has_value())
                     css.appendff("--browser-ui-font-size: {}px;", *settings_font_size);
-                settings_html = StringView(bytes).replace("/* GRIBBLE_INITIAL_FONT */"sv, css.string_view(), ReplaceMode::FirstOnly);
-                bytes = settings_html.bytes();
+                initial_font_html = StringView(bytes).replace("/* GRIBBLE_INITIAL_FONT */"sv, css.string_view(), ReplaceMode::FirstOnly);
+                bytes = initial_font_html.bytes();
             }
             auto data = TRY(copy_bytes(bytes));
             return LocalResource {

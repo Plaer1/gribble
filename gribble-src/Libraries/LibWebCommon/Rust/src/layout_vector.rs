@@ -568,9 +568,8 @@ pub fn render_ir_json(nodes: &[Node]) -> String {
     serde_json::to_string(nodes).unwrap_or_else(|_| "[]".into())
 }
 
-fn base64_encode(data: &[u8]) -> String {
+fn append_base64(out: &mut String, data: &[u8]) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -589,7 +588,6 @@ fn base64_encode(data: &[u8]) -> String {
             out.push('=');
         }
     }
-    out
 }
 
 fn append_mhtml_part(out: &mut String, boundary: &str, headers: &str, data: &[u8]) {
@@ -597,9 +595,9 @@ fn append_mhtml_part(out: &mut String, boundary: &str, headers: &str, data: &[u8
         "--{}\r\n{}Content-Transfer-Encoding: base64\r\n\r\n",
         boundary, headers
     ));
-    let encoded = base64_encode(data);
-    for chunk in encoded.as_bytes().chunks(76) {
-        out.push_str(core::str::from_utf8(chunk).unwrap_or(""));
+    // 57 input bytes encode to 76 columns, with padding only on the final line.
+    for line in data.chunks(57) {
+        append_base64(out, line);
         out.push_str("\r\n");
     }
 }
@@ -737,6 +735,6 @@ mod tests {
         assert!(selection.contains("preview.png"));
         assert!(!selection.contains("preview.svg"));
         assert!(!selection.contains("layout.ir.json"));
-        assert!(selection.contains(base64_encode(png).as_str()));
+        assert!(selection.contains("iVBORw0KGgo=\r\n"));
     }
 }

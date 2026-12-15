@@ -64,6 +64,9 @@ static constexpr auto COMPACT_TAB_TITLES_KEY = "compactTabTitles"sv;
 static constexpr auto BROWSER_FONT_FAMILY_KEY = "browserFontFamily"sv;
 static constexpr auto BROWSER_FONT_SIZE_KEY = "browserFontSize"sv;
 static constexpr auto CHROME_ROUNDNESS_KEY = "chromeRoundness"sv;
+static constexpr auto SPECIFY_EDGE_HARDNESS_KEY = "specifyEdgeHardness"sv;
+static constexpr auto MAC_WINDOW_CONTROL_STYLE_KEY = "macWindowControlStyle"sv;
+static constexpr auto MAC_WINDOW_CONTROLS_ON_LEFT_KEY = "macWindowControlsOnLeft"sv;
 static constexpr auto LOW_MOTION_KEY = "lowMotion"sv;
 static constexpr auto BRAND_BAND_BELOW_TABS_KEY = "brandBandBelowTabs"sv;
 static constexpr auto SHOW_STATUS_BAR_KEY = "showStatusBar"sv;
@@ -327,6 +330,7 @@ static constexpr auto TAB_OVERFLOW_MODE_KEY = "tabOverflowMode"sv;
 static constexpr auto ACTIVE_TAB_MINIMUM_WIDTH_KEY = "activeTabMinimumWidth"sv;
 static constexpr auto LIMIT_TAB_WIDTH_KEY = "limitTabWidth"sv;
 static constexpr auto MAXIMUM_TAB_WIDTH_KEY = "maximumTabWidth"sv;
+static constexpr auto HIDE_PINNED_TAB_TITLES_KEY = "hidePinnedTabTitles"sv;
 static constexpr auto HORIZONTAL_TAB_ALIGNMENT_KEY = "horizontalTabAlignment"sv;
 static constexpr auto COMPACT_TAB_STYLE_KEY = "compactTabStyle"sv;
 static constexpr auto STACKING_ENABLED_KEY = "stackingEnabled"sv;
@@ -1173,7 +1177,7 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 static bool is_known_appearance_key(StringView key)
 {
     return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
-        COLOR_THEME_KEY, REDUCED_EMOJIS_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, LOW_MOTION_KEY, BRAND_BAND_BELOW_TABS_KEY, SHOW_STATUS_BAR_KEY, NEW_TAB_BACKGROUND_KEY);
+        COLOR_THEME_KEY, REDUCED_EMOJIS_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, SPECIFY_EDGE_HARDNESS_KEY, MAC_WINDOW_CONTROL_STYLE_KEY, MAC_WINDOW_CONTROLS_ON_LEFT_KEY, LOW_MOTION_KEY, BRAND_BAND_BELOW_TABS_KEY, SHOW_STATUS_BAR_KEY, NEW_TAB_BACKGROUND_KEY);
 }
 
 static bool is_known_customization_site_key(StringView key)
@@ -1197,7 +1201,7 @@ static bool is_known_tab_settings_key(StringView key)
         DIM_HIBERNATED_TABS_KEY, DETECT_PAGE_TITLE_NOTIFICATIONS_KEY, SHOW_UNREAD_INDICATORS_KEY, UNREAD_INDICATOR_STYLE_KEY, INACTIVE_TAB_DAYS_KEY,
         LOAD_PROGRESS_MODE_KEY, CYCLE_ORDER_KEY, SHOW_TAB_CYCLER_KEY, CYCLER_PRESENTATION_KEY,
         SWITCH_TABS_BY_SCROLLING_KEY, MINIMIZE_ACTIVE_TAB_KEY, TAB_SELECTION_ENABLED_KEY,
-        INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY, AUDIO_POLICY_KEY, TILING_ENABLED_KEY, SHOW_TITLE_BAR_ON_EACH_TILE_KEY);
+        INCLUDE_ACTIVE_TAB_IN_INITIAL_SELECTION_KEY, AUDIO_POLICY_KEY, TILING_ENABLED_KEY, SHOW_TITLE_BAR_ON_EACH_TILE_KEY, HIDE_PINNED_TAB_TITLES_KEY);
 }
 
 static Optional<NewTabPageMode> new_tab_page_mode_from_string(StringView value)
@@ -2241,11 +2245,16 @@ JsonValue Settings::serialize_json() const
     appearance.set(REDUCED_EMOJIS_KEY, m_appearance.reduced_emojis);
     appearance.set(UI_DENSITY_KEY, m_appearance.density == BrowserUIDensity::Compact ? "compact"sv : "regular"sv);
     appearance.set(COMPACT_TAB_TITLES_KEY, m_appearance.compact_tab_titles);
-    if (m_appearance.browser_font_family.has_value() && !m_appearance.browser_font_family->is_empty())
+    if (m_appearance.browser_font_family.has_value())
         appearance.set(BROWSER_FONT_FAMILY_KEY, *m_appearance.browser_font_family);
     if (m_appearance.browser_font_size.has_value() && *m_appearance.browser_font_size >= 10 && *m_appearance.browser_font_size <= 24)
         appearance.set(BROWSER_FONT_SIZE_KEY, *m_appearance.browser_font_size);
     appearance.set(CHROME_ROUNDNESS_KEY, m_appearance.chrome_roundness);
+    appearance.set(SPECIFY_EDGE_HARDNESS_KEY, m_appearance.specify_edge_hardness);
+    if (m_appearance.mac_window_control_style.has_value())
+        appearance.set(MAC_WINDOW_CONTROL_STYLE_KEY, *m_appearance.mac_window_control_style);
+    if (m_appearance.mac_window_controls_on_left.has_value())
+        appearance.set(MAC_WINDOW_CONTROLS_ON_LEFT_KEY, *m_appearance.mac_window_controls_on_left);
     appearance.set(LOW_MOTION_KEY, m_appearance.low_motion);
     appearance.set(BRAND_BAND_BELOW_TABS_KEY, m_appearance.brand_band_below_tabs);
     appearance.set(SHOW_STATUS_BAR_KEY, m_appearance.show_status_bar);
@@ -2302,6 +2311,7 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(ACTIVE_TAB_MINIMUM_WIDTH_KEY, m_tab_settings.active_tab_minimum_width);
     tab_settings.set(LIMIT_TAB_WIDTH_KEY, m_tab_settings.limit_tab_width);
     tab_settings.set(MAXIMUM_TAB_WIDTH_KEY, m_tab_settings.maximum_tab_width);
+    tab_settings.set(HIDE_PINNED_TAB_TITLES_KEY, m_tab_settings.hide_pinned_tab_titles);
     tab_settings.set(HORIZONTAL_TAB_ALIGNMENT_KEY, horizontal_tab_alignment_to_string(m_tab_settings.horizontal_tab_alignment));
     tab_settings.set(COMPACT_TAB_STYLE_KEY, m_tab_settings.compact_tab_style);
     tab_settings.set(STACKING_ENABLED_KEY, m_tab_settings.stacking_enabled);
@@ -2760,6 +2770,18 @@ StartupSettings Settings::parse_startup_settings(JsonValue const& settings, Star
     return startup;
 }
 
+Optional<String> Appearance::effective_browser_font_family() const
+{
+    if (browser_font_family.has_value()) {
+        if (browser_font_family->is_empty())
+            return {};
+        return browser_font_family;
+    }
+    if (color_theme == ColorTheme::OpenClank)
+        return "Comic Clank"_string;
+    return {};
+}
+
 Appearance Settings::parse_appearance(JsonValue const& settings)
 {
     if (!settings.is_object())
@@ -2807,12 +2829,16 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
     if (auto compact_titles = settings.as_object().get_bool(COMPACT_TAB_TITLES_KEY); compact_titles.has_value())
         appearance.compact_tab_titles = *compact_titles;
     if (auto family = settings.as_object().get_string(BROWSER_FONT_FAMILY_KEY); family.has_value()
-        && !family->is_empty() && family->bytes().size() <= MAX_BROWSER_FONT_FAMILY_BYTES)
+        && family->bytes().size() <= MAX_BROWSER_FONT_FAMILY_BYTES)
         appearance.browser_font_family = *family;
     if (auto size = settings.as_object().get_integer<u8>(BROWSER_FONT_SIZE_KEY); size.has_value() && *size >= 10 && *size <= 24)
         appearance.browser_font_size = *size;
     if (auto roundness = settings.as_object().get_integer<u8>(CHROME_ROUNDNESS_KEY); roundness.has_value() && *roundness <= 100)
         appearance.chrome_roundness = *roundness;
+    // Legacy profiles have only a numeric roundness. Preserve a deliberate custom value.
+    appearance.specify_edge_hardness = settings.as_object().get_bool(SPECIFY_EDGE_HARDNESS_KEY).value_or(appearance.chrome_roundness != 50);
+    appearance.mac_window_control_style = settings.as_object().get_bool(MAC_WINDOW_CONTROL_STYLE_KEY);
+    appearance.mac_window_controls_on_left = settings.as_object().get_bool(MAC_WINDOW_CONTROLS_ON_LEFT_KEY);
     if (auto low_motion = settings.as_object().get_bool(LOW_MOTION_KEY); low_motion.has_value())
         appearance.low_motion = *low_motion;
     if (auto brand_band_below_tabs = settings.as_object().get_bool(BRAND_BAND_BELOW_TABS_KEY); brand_band_below_tabs.has_value())
@@ -3256,6 +3282,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
         tab_settings.limit_tab_width = *enabled;
     if (auto width = settings.as_object().get_integer<u16>(MAXIMUM_TAB_WIDTH_KEY); width.has_value())
         tab_settings.maximum_tab_width = *width;
+    if (auto hidden = settings.as_object().get_bool(HIDE_PINNED_TAB_TITLES_KEY); hidden.has_value())
+        tab_settings.hide_pinned_tab_titles = *hidden;
     if (auto alignment = settings.as_object().get_string(HORIZONTAL_TAB_ALIGNMENT_KEY); alignment.has_value()) {
         if (auto parsed = horizontal_tab_alignment_from_string(*alignment); parsed.has_value())
             tab_settings.horizontal_tab_alignment = *parsed;

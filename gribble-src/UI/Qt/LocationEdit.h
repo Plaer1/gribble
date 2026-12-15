@@ -101,6 +101,7 @@ public:
     // Shows the focus ring of a focused field at once, rather than fading it in, as the focus moves to it from another
     // tab's field, whose ring was showing.
     void show_focus_ring_at_once();
+    static constexpr int FOCUS_RING_OUTSET = 3;
 
     // Asks for the site settings of the page whose address is shown.
     Function<void()> on_site_settings_requested;

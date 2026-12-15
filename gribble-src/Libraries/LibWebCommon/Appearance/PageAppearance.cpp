@@ -13,6 +13,21 @@
 
 namespace Web::Appearance {
 
+FFI::WindowBackdropScene* create_window_backdrop_scene(FFI::BackdropOptions const& options, size_t count, size_t sprite_count)
+{
+    return FFI::window_backdrop_create_scene(options, count, sprite_count);
+}
+
+void destroy_window_backdrop_scene(FFI::WindowBackdropScene* scene)
+{
+    FFI::window_backdrop_destroy_scene(scene);
+}
+
+size_t draw_window_backdrop_sprites(FFI::WindowBackdropScene* scene, double time, bool advance, ReadonlySpan<FFI::BackdropSprite> sprites, Span<FFI::SpriteDrawC> draws)
+{
+    return FFI::window_backdrop_sprite_draws(scene, time, advance, sprites.data(), sprites.size(), draws.data(), draws.size());
+}
+
 static constexpr size_t MAX_APPEARANCE_REQUEST_BYTES = 8 * 1024 * 1024;
 
 ErrorOr<AK::JsonValue> process(AK::JsonValue const& request)

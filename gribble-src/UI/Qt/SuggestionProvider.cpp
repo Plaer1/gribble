@@ -26,15 +26,6 @@ SuggestionProvider::SuggestionProvider(WebView::IsPrivate is_private, bool is_se
     };
 }
 
-static bool contains_ascii_case_insensitive(StringView value, StringView query)
-{
-    if (query.is_empty())
-        return true;
-    auto folded_value = MUST(String::from_utf8(value)).to_ascii_lowercase();
-    auto folded_query = MUST(String::from_utf8(query)).to_ascii_lowercase();
-    return folded_value.bytes_as_string_view().find(folded_query.bytes_as_string_view()).has_value();
-}
-
 static Vector<WebView::AutocompleteSuggestion> suggestions_for_open_tabs(SessionStore& store, SessionWindowId window_id, Optional<SessionTabId> current_tab_id, StringView query, size_t limit)
 {
     Vector<WebView::AutocompleteSuggestion> suggestions;
@@ -58,7 +49,8 @@ static Vector<WebView::AutocompleteSuggestion> suggestions_for_open_tabs(Session
             continue;
         auto url = record->url.serialize();
         auto title = record->display_title_override.value_or(record->title);
-        if (!contains_ascii_case_insensitive(title, query) && !contains_ascii_case_insensitive(url, query))
+        if (!query.is_empty() && !title.bytes_as_string_view().contains(query, CaseSensitivity::CaseInsensitive)
+            && !url.bytes_as_string_view().contains(query, CaseSensitivity::CaseInsensitive))
             continue;
         auto identity = store.logical_tab_identity(tab_id);
         if (identity.is_error() || !identity.value().has_value())

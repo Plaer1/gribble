@@ -107,6 +107,7 @@ static constexpr size_t maximum_bulk_value_encoded_bytes = 6 * 1024 * 1024;
 struct Runtime::PreparedScript : public RefCounted<PreparedScript> {
     String incarnation;
     u32 revision { 0 };
+    size_t source_bytes { 0 };
     Metadata metadata;
     String header_text;
     Optional<Web::Customization::URLMatcher> matcher;
@@ -128,6 +129,7 @@ RefPtr<Runtime::PreparedScript> Runtime::prepare_script(RevisionedInstallation c
     auto prepared = adopt_ref(*new PreparedScript);
     prepared->incarnation = revisioned.installation_incarnation;
     prepared->revision = revisioned.revision;
+    prepared->source_bytes = installation.source.bytes().size();
     prepared->metadata = parsed.metadata.release_value();
     auto range = *parsed.metadata_comment_range;
     prepared->header_text = MUST(String::from_utf8(installation.source.bytes_as_string_view().substring_view(range.start, range.end - range.start)));
@@ -978,6 +980,23 @@ DocumentScriptSnapshotPayload Runtime::document_script_snapshot(WebContentPage& 
             skip("document script count limit reached"sv);
             continue;
         }
+        // The catalog identifies the current enabled revision. A cached matcher for
+        // that exact revision can reject a browser-verified URL without reading the
+        // script body. Positive matches still pass the current revision and grants
+        // through the regular checks below.
+        if (destination_is_browser_owned && destination_url.has_value()) {
+            if (auto cached = m_prepared_scripts.get(summary.id); cached.has_value()) {
+                auto const& prepared = **cached;
+                if (prepared.revision == summary.revision && prepared.incarnation == summary.incarnation
+                    && prepared.matcher.has_value() && prepared.source_bytes <= Manager::maximum_source_bytes
+                    && total_source_bytes + prepared.source_bytes <= 16 * MiB) {
+                    auto matches = prepared.matcher->matches(*destination_url);
+                    if (!matches.is_error() && !matches.value())
+                        continue;
+                }
+            }
+        }
+
         auto active = store.active_revisioned_installation(summary.id);
         if (active.is_error() || !active.value().has_value() || !active.value()->is_active) {
             skip("active revision unavailable"sv);

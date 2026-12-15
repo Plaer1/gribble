@@ -144,6 +144,14 @@ fn normalize_source_url(input: &str) -> Result<String, String> {
 }
 
 fn candidate_from_value(value: &Value) -> Result<Candidate, String> {
+    parse_candidate(value, normalize_url, normalize_source_url)
+}
+
+fn parse_candidate<'a>(
+    value: &'a Value,
+    mut normalize_referrer: impl FnMut(&'a str) -> Result<String, String>,
+    mut normalize_source: impl FnMut(&'a str) -> Result<String, String>,
+) -> Result<Candidate, String> {
     let url = normalize_url(
         string_field(value, "url").ok_or_else(|| "Candidate is missing its URL".to_owned())?,
     )?;
@@ -169,7 +177,7 @@ fn candidate_from_value(value: &Value) -> Result<Candidate, String> {
         description: bounded_string(string_field(value, "description"), 2048, "description")?,
         page_title: bounded_string(string_field(value, "pageTitle"), 1024, "pageTitle")?,
         referrer: match string_field(value, "referrer").or_else(|| string_field(value, "referer")) {
-            Some(value) if !value.is_empty() => normalize_url(value)?,
+            Some(value) if !value.is_empty() => normalize_referrer(value)?,
             _ => String::new(),
         },
         mime: bounded_string(string_field(value, "mime"), 256, "mime")?
@@ -187,7 +195,7 @@ fn candidate_from_value(value: &Value) -> Result<Candidate, String> {
             ),
         },
         source_url: match string_field(value, "sourceUrl") {
-            Some(value) if !value.is_empty() => normalize_source_url(value)?,
+            Some(value) if !value.is_empty() => normalize_source(value)?,
             _ => String::new(),
         },
     })
@@ -650,31 +658,49 @@ fn regex_matches(regex: &Regex, input: &str) -> bool {
     regex.is_match(input)
 }
 
-fn glob_matches(pattern: &str, input: &str, work_remaining: &mut usize) -> Result<bool, String> {
-    let p = pattern.to_lowercase().chars().collect::<Vec<_>>();
+fn glob_matches(pattern: &[char], input: &str, work_remaining: &mut usize) -> Result<bool, String> {
     let s = input.to_lowercase().chars().collect::<Vec<_>>();
-    let cost = p.len().saturating_mul(s.len().max(1));
+    let cost = pattern.len().saturating_mul(s.len().max(1));
     if cost > *work_remaining {
         return Err("Glob search exceeded its bounded comparison budget".to_owned());
     }
     *work_remaining -= cost;
     let mut previous = vec![false; s.len() + 1];
     previous[0] = true;
-    for token in p {
-        let mut current = vec![false; s.len() + 1];
+    let mut current = vec![false; s.len() + 1];
+    for &token in pattern {
         if token == '*' {
             current[0] = previous[0];
             for index in 1..=s.len() {
                 current[index] = previous[index] || current[index - 1];
             }
         } else {
+            current[0] = false;
             for index in 1..=s.len() {
                 current[index] = previous[index - 1] && (token == '?' || token == s[index - 1]);
             }
         }
-        previous = current;
+        std::mem::swap(&mut previous, &mut current);
     }
     Ok(previous[s.len()])
+}
+
+// Collection emits groups of candidates from the same page. Keep just the last
+// validated context URL for each field and scope the cache to one planner call.
+fn reuse_last_url<'a>(
+    normalize: fn(&str) -> Result<String, String>,
+) -> impl FnMut(&'a str) -> Result<String, String> {
+    let mut last: Option<(&str, String)> = None;
+    move |input| {
+        if let Some((previous, normalized)) = &last
+            && *previous == input
+        {
+            return Ok(normalized.clone());
+        }
+        let normalized = normalize(input)?;
+        last = Some((input, normalized.clone()));
+        Ok(normalized)
+    }
 }
 
 fn filter(request: &Value) -> Result<Value, String> {
@@ -779,8 +805,16 @@ fn filter(request: &Value) -> Result<Value, String> {
     let mut indices = Vec::new();
     let mut glob_work_remaining = MAX_GLOB_WORK;
     let mut seen = HashSet::new();
+    let query_lowercase = query.to_lowercase();
+    let glob_pattern = if query_glob {
+        query_lowercase.chars().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut normalize_referrer = reuse_last_url(normalize_url);
+    let mut normalize_source = reuse_last_url(normalize_source_url);
     for (index, value) in candidates.iter().enumerate() {
-        let candidate = candidate_from_value(value)?;
+        let candidate = parse_candidate(value, &mut normalize_referrer, &mut normalize_source)?;
         if !seen.insert((
             candidate.view_id,
             candidate.kind.clone(),
@@ -799,10 +833,6 @@ fn filter(request: &Value) -> Result<Value, String> {
                 }
             }
         }
-        let query_text = format!(
-            "{}\n{}\n{}\n{}",
-            candidate.url, candidate.filename, candidate.title, candidate.description
-        );
         let query_match = if query.is_empty() {
             true
         } else if query_glob {
@@ -813,7 +843,7 @@ fn filter(request: &Value) -> Result<Value, String> {
                 &candidate.title,
                 &candidate.description,
             ] {
-                if glob_matches(&query, field, &mut glob_work_remaining)? {
+                if glob_matches(&glob_pattern, field, &mut glob_work_remaining)? {
                     matched = true;
                     break;
                 }
@@ -829,7 +859,12 @@ fn filter(request: &Value) -> Result<Value, String> {
             .iter()
             .any(|field| regex_matches(regex, field))
         } else {
-            query_text.to_lowercase().contains(&query.to_lowercase())
+            format!(
+                "{}\n{}\n{}\n{}",
+                candidate.url, candidate.filename, candidate.title, candidate.description
+            )
+            .to_lowercase()
+            .contains(&query_lowercase)
         };
         let mut keep = preset_match && query_match;
         if request

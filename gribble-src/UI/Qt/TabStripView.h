@@ -77,6 +77,7 @@ public:
         int active_tab_minimum_width { 60 };
         bool compact_tab_style { false };
         bool compact_tab_titles { false };
+        bool hide_pinned_tab_titles { false };
         int preferred_horizontal_item_width { 184 };
         Optional<int> maximum_horizontal_item_width {};
         bool expand_horizontal_items { false };
@@ -225,7 +226,12 @@ public:
     void set_memory_details_provider(MemoryDetailsProvider provider) { m_memory_details_provider = AK::move(provider); }
     void set_audio_provider(AudioProvider provider) { m_audio_provider = AK::move(provider); viewport()->update(); }
     void set_on_audio_toggle(AudioToggleCallback callback) { m_on_audio_toggle = AK::move(callback); }
-    void refresh_audio_state() { viewport()->update(); }
+    void refresh_audio_state()
+    {
+        rebuild_short_widths();
+        update_scrollbars();
+        viewport()->update();
+    }
     void set_cycle_callback(CycleCallback callback) { m_cycle_callback = AK::move(callback); }
     void refresh_hover_preview();
 
@@ -297,6 +303,8 @@ private:
     size_t horizontal_item_extent() const;
     size_t active_horizontal_extent(size_t base, size_t title_width) const;
     QString label_for(ProjectionItem const&) const;
+    QString painted_label_for(ProjectionItem const&) const;
+    void rebuild_short_widths();
     bool update_selected_title_width();
     size_t horizontal_alignment_offset() const;
     size_t unaligned_horizontal_item_start(size_t index) const;
@@ -316,6 +324,9 @@ private:
     bool m_drag_autoscroll_enabled { true };
     bool m_horizontal_tabs_at_bottom { false };
     Vector<ProjectionItem> m_projection;
+    Vector<size_t> m_short_widths;
+    Vector<size_t> m_short_width_prefix;
+    Vector<size_t> m_short_count_prefix;
     Vector<size_t> m_root_projection_indexes;
     HashMap<WebView::SessionTabId, size_t> m_tab_indexes;
     HashMap<i64, size_t> m_stack_indexes;
@@ -390,7 +401,11 @@ private:
     QFrame* m_hover_preview_popup { nullptr };
     QLabel* m_hover_preview_image { nullptr };
     QLabel* m_hover_preview_text { nullptr };
-    HashMap<WebView::SessionTabId, QPixmap> m_inline_thumbnail_cache;
+    struct CachedInlineThumbnail {
+        QSize requested_size;
+        QPixmap pixmap;
+    };
+    OrderedHashMap<WebView::SessionTabId, CachedInlineThumbnail> m_inline_thumbnail_cache;
     QTimer* m_loading_activity_timer { nullptr };
     u8 m_loading_activity_phase { 0 };
 };

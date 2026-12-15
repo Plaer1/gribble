@@ -544,11 +544,47 @@ fn darken(color: Color) -> Color {
 /// does: a page reuses few distinct colors, so recording stops paying the Oklab round trip per command.
 pub struct ForceDarkResolver {
     settings: ForceDarkSettings,
-    inverted: HashMap<u32, Color>,
-    appearance_colors: HashMap<(u32, ForceDarkRole), Color>,
+    inverted: ColorCache<u32>,
+    appearance_colors: ColorCache<(u32, ForceDarkRole)>,
 }
 
 const INVERTED_COLOR_CACHE_CAPACITY: usize = 1024;
+
+struct ColorCache<K> {
+    colors: HashMap<K, Color>,
+    consecutive_misses: usize,
+}
+
+impl<K: Eq + std::hash::Hash> ColorCache<K> {
+    fn new() -> Self {
+        Self {
+            colors: HashMap::new(),
+            consecutive_misses: 0,
+        }
+    }
+
+    fn get_or_compute(&mut self, key: K, compute: impl FnOnce() -> Color) -> Color {
+        if let Some(color) = self.colors.get(&key) {
+            self.consecutive_misses = 0;
+            return *color;
+        }
+
+        let color = compute();
+        if self.colors.len() == INVERTED_COLOR_CACHE_CAPACITY {
+            // Keep a useful palette when a few extra colors exceed the bound.
+            // Only replace it after a full palette's worth of consecutive misses.
+            self.consecutive_misses += 1;
+            if self.consecutive_misses < INVERTED_COLOR_CACHE_CAPACITY {
+                return color;
+            }
+            self.colors.clear();
+        }
+
+        self.consecutive_misses = 0;
+        self.colors.insert(key, color);
+        color
+    }
+}
 
 impl ForceDarkResolver {
     pub fn settings(&self) -> ForceDarkSettings {
@@ -558,8 +594,8 @@ impl ForceDarkResolver {
     pub fn new(settings: ForceDarkSettings) -> Self {
         Self {
             settings,
-            inverted: HashMap::new(),
-            appearance_colors: HashMap::new(),
+            inverted: ColorCache::new(),
+            appearance_colors: ColorCache::new(),
         }
     }
 
@@ -615,28 +651,12 @@ impl ForceDarkResolver {
     }
 
     fn invert_memoized(&mut self, color: Color) -> Color {
-        if let Some(inverted) = self.inverted.get(&color.0) {
-            return *inverted;
-        }
-        if self.inverted.len() >= INVERTED_COLOR_CACHE_CAPACITY {
-            self.inverted.clear();
-        }
-        let inverted = invert_lightness(color);
-        self.inverted.insert(color.0, inverted);
-        inverted
+        self.inverted.get_or_compute(color.0, || invert_lightness(color))
     }
 
     fn appearance_color(&mut self, color: Color, role: ForceDarkRole, theme: &NativeAppearanceTheme) -> Color {
-        let key = (color.0, role);
-        if let Some(resolved) = self.appearance_colors.get(&key) {
-            return *resolved;
-        }
-        if self.appearance_colors.len() >= INVERTED_COLOR_CACHE_CAPACITY {
-            self.appearance_colors.clear();
-        }
-        let resolved = resolve_appearance_theme_color(color, role, theme);
-        self.appearance_colors.insert(key, resolved);
-        resolved
+        self.appearance_colors
+            .get_or_compute((color.0, role), || resolve_appearance_theme_color(color, role, theme))
     }
 }
 
@@ -894,6 +914,35 @@ mod tests {
             background_brightness_threshold: background,
             ..ForceDarkSettings::default()
         }
+    }
+
+    #[test]
+    fn color_cache_retains_hot_palette_and_recovers_when_the_palette_changes() {
+        let mut cache = ColorCache::new();
+        let mut computations = 0;
+        let color = Color::from_rgb(11, 22, 33);
+        let mut compute = || {
+            computations += 1;
+            color
+        };
+        for _ in 0..8 {
+            for key in 0..=INVERTED_COLOR_CACHE_CAPACITY {
+                assert_eq!(cache.get_or_compute(key, &mut compute), color);
+            }
+        }
+        assert_eq!(computations, INVERTED_COLOR_CACHE_CAPACITY + 8);
+        assert_eq!(cache.colors.len(), INVERTED_COLOR_CACHE_CAPACITY);
+
+        assert_eq!(cache.get_or_compute(0, || unreachable!()), color);
+        let replacement = Color::from_rgb(44, 55, 66);
+        for key in 0..INVERTED_COLOR_CACHE_CAPACITY {
+            assert_eq!(cache.get_or_compute(key + 2048, || replacement), replacement);
+        }
+        assert_eq!(cache.colors.len(), 1);
+        assert_eq!(
+            cache.get_or_compute(2048 + INVERTED_COLOR_CACHE_CAPACITY - 1, || unreachable!()),
+            replacement
+        );
     }
 
     #[test]

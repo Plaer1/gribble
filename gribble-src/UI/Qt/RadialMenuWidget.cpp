@@ -198,7 +198,6 @@ RadialMenuWidget::RadialMenuWidget(QWidget& owner, QMenu& native_menu, Web::Inte
     QObject::connect(&m_submenu_timer, &QTimer::timeout, this, [this] { submenu_dwell_timeout(); });
 
     m_motion_timer.setTimerType(Qt::PreciseTimer);
-    m_motion_timer.setInterval(4); // Bound animation to 240 updates per second.
     QObject::connect(&m_motion_timer, &QTimer::timeout, this, [this] { advance_spring(); });
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::motion_preference_changed, this, [this] {
         if (should_use_motion())
@@ -1242,21 +1241,26 @@ void RadialMenuWidget::activate_item(int item_index)
     }
 
     auto action = item.action;
-    auto shortcut = item.shortcut;
+    auto shortcut = item.shortcut ? Optional<Shortcut> { *item.shortcut } : Optional<Shortcut> {};
     QPointer<RadialMenuWidget> guard(this);
-    hide();
     m_motion_timer.stop();
+    hide();
+    if (!guard)
+        return;
     if (action) {
         QTimer::singleShot(0, this, [guard, action] {
             if (!guard || !action || !action->isEnabled() || !guard->m_on_native_action)
                 return;
-            guard->m_on_native_action(action.data());
+            // A modal action can run deferred deletion of this widget before it returns.
+            auto dispatch = AK::move(guard->m_on_native_action);
+            dispatch(action.data());
         });
-    } else if (shortcut) {
-        QTimer::singleShot(0, this, [guard, shortcut] {
-            if (!guard || !shortcut || !guard->m_on_shortcut)
+    } else if (shortcut.has_value()) {
+        QTimer::singleShot(0, this, [guard, shortcut = shortcut.release_value()] {
+            if (!guard || !guard->m_on_shortcut)
                 return;
-            guard->m_on_shortcut(*shortcut);
+            auto dispatch = AK::move(guard->m_on_shortcut);
+            dispatch(shortcut);
         });
     }
 }
@@ -1349,8 +1353,12 @@ void RadialMenuWidget::start_spring()
     }
     if (m_motion_timer.isActive())
         return;
+    auto refresh_rate = screen() ? screen()->refreshRate() : 60.0;
+    if (!std::isfinite(refresh_rate) || refresh_rate <= 0)
+        refresh_rate = 60.0;
+    auto frame_interval_ms = 1000.0 / std::clamp(refresh_rate, 30.0, 240.0);
     m_motion_clock.start();
-    m_motion_timer.start();
+    m_motion_timer.start(static_cast<int>(std::ceil(frame_interval_ms)));
 }
 
 void RadialMenuWidget::advance_spring()

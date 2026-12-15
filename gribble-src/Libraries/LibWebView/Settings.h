@@ -105,9 +105,20 @@ struct Appearance {
     bool reduced_emojis { true };
     BrowserUIDensity density { BrowserUIDensity::Regular };
     bool compact_tab_titles { false };
+    // Missing follows the theme. An empty string is an explicit system font choice.
     Optional<String> browser_font_family;
+    WEBVIEW_API Optional<String> effective_browser_font_family() const;
     Optional<u8> browser_font_size;
     u8 chrome_roundness { 50 };
+    bool specify_edge_hardness { false };
+    u8 effective_chrome_roundness() const { return specify_edge_hardness ? chrome_roundness : 50; }
+#if defined(AK_OS_MACOS)
+    static constexpr bool default_mac_window_controls = true;
+#else
+    static constexpr bool default_mac_window_controls = false;
+#endif
+    Optional<bool> mac_window_control_style;
+    Optional<bool> mac_window_controls_on_left;
     bool low_motion { false };
     bool brand_band_below_tabs { false };
     bool show_status_bar { false };
@@ -255,6 +266,7 @@ struct TabSettings {
     u16 active_tab_minimum_width { 60 };
     bool limit_tab_width { false };
     u16 maximum_tab_width { 184 };
+    bool hide_pinned_tab_titles { false };
     HorizontalTabAlignment horizontal_tab_alignment { HorizontalTabAlignment::Left };
     bool compact_tab_style { false };
     bool stacking_enabled { true };

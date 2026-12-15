@@ -421,6 +421,10 @@ TEST_CASE(appearance_roundness_is_bounded_and_roundtrips)
     write_settings_file(R"({"appearance":{"chromeRoundness":83}})"sv);
     auto settings = WebView::Settings::create(settings_path());
     EXPECT_EQ(settings.appearance().chrome_roundness, 83);
+    EXPECT(settings.appearance().specify_edge_hardness);
+    EXPECT_EQ(settings.appearance().effective_chrome_roundness(), 83);
+    EXPECT(!settings.appearance().mac_window_control_style.has_value());
+    EXPECT(!settings.appearance().mac_window_controls_on_left.has_value());
 
     auto appearance = settings.appearance();
     appearance.chrome_roundness = 36;
@@ -432,6 +436,24 @@ TEST_CASE(appearance_roundness_is_bounded_and_roundtrips)
     appearance.chrome_roundness = 0;
     reloaded.set_appearance(appearance);
     EXPECT_EQ(WebView::Settings::create(settings_path()).appearance().chrome_roundness, 0);
+    appearance.specify_edge_hardness = false;
+    appearance.mac_window_control_style = true;
+    appearance.mac_window_controls_on_left = false;
+    reloaded.set_appearance(appearance);
+    auto disabled = WebView::Settings::create(settings_path()).appearance();
+    EXPECT_EQ(disabled.chrome_roundness, 0);
+    EXPECT_EQ(disabled.effective_chrome_roundness(), 50);
+    EXPECT(!disabled.specify_edge_hardness);
+    EXPECT(disabled.mac_window_control_style.value_or(false));
+    EXPECT(!disabled.mac_window_controls_on_left.value_or(true));
+    appearance.specify_edge_hardness = true;
+    appearance.mac_window_control_style.clear();
+    appearance.mac_window_controls_on_left.clear();
+    reloaded.set_appearance(appearance);
+    auto enabled = WebView::Settings::create(settings_path()).appearance();
+    EXPECT_EQ(enabled.effective_chrome_roundness(), 0);
+    EXPECT(!enabled.mac_window_control_style.has_value());
+    EXPECT(!enabled.mac_window_controls_on_left.has_value());
     appearance.chrome_roundness = 100;
     reloaded.set_appearance(appearance);
     EXPECT_EQ(WebView::Settings::create(settings_path()).appearance().chrome_roundness, 100);
@@ -439,6 +461,7 @@ TEST_CASE(appearance_roundness_is_bounded_and_roundtrips)
     write_settings_file(R"({"appearance":{"chromeRoundness":101}})"sv);
     auto invalid = WebView::Settings::create(settings_path());
     EXPECT_EQ(invalid.appearance().chrome_roundness, 50);
+    EXPECT(!invalid.appearance().specify_edge_hardness);
     remove_settings_file();
 }
 
@@ -1235,10 +1258,12 @@ TEST_CASE(horizontal_tab_layout_settings_are_bounded_and_persisted)
     input.set("horizontalTabAlignment"sv, "right"sv);
     auto parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
     EXPECT(!parsed.limit_tab_width);
+    EXPECT(!parsed.hide_pinned_tab_titles);
     EXPECT_EQ(parsed.maximum_tab_width, 240);
     EXPECT_EQ(parsed.horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
 
     input.set("limitTabWidth"sv, true);
+    input.set("hidePinnedTabTitles"sv, true);
     parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
     EXPECT(parsed.limit_tab_width);
 
@@ -1249,6 +1274,7 @@ TEST_CASE(horizontal_tab_layout_settings_are_bounded_and_persisted)
     }
     auto reloaded = WebView::Settings::create(settings_path());
     EXPECT(reloaded.tab_settings().limit_tab_width);
+    EXPECT(reloaded.tab_settings().hide_pinned_tab_titles);
     EXPECT_EQ(reloaded.tab_settings().maximum_tab_width, 240);
     EXPECT_EQ(reloaded.tab_settings().horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
     remove_settings_file();

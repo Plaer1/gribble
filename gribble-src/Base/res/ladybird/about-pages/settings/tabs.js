@@ -26,6 +26,7 @@ const tabBehaviorControls = [
     ["horizontal-tab-alignment", "horizontalTabAlignment", "value"],
     ["limit-tab-width", "limitTabWidth", "checked"],
     ["maximum-tab-width", "maximumTabWidth", "value"],
+    ["hide-pinned-tab-titles", "hidePinnedTabTitles", "checked"],
     ["compact-tab-style", "compactTabStyle", "checked"],
     ["stacking-enabled", "stackingEnabled", "checked"],
     ["tiling-enabled", "tilingEnabled", "checked"],

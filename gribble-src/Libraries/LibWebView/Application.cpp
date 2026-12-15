@@ -29,6 +29,7 @@
 #include <LibCore/TimeZoneWatcher.h>
 #include <LibCore/Timer.h>
 #include <LibCore/TimeZone.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibDatabase/Database.h>
 #include <LibCrypto/Hash/Hash.h>
@@ -311,6 +312,8 @@ OwnPtr<MediaSessionPlatformBackend> Application::create_media_session_platform_b
 
 Application::~Application()
 {
+    m_shutting_down_content_blocker = true;
+    clear_pending_content_blocker_list_publication();
     close_all_extension_popups();
     if (m_force_dark_maintenance_timer)
         m_force_dark_maintenance_timer->stop();
@@ -2380,12 +2383,18 @@ void Application::begin_content_blocker_list_candidate_validation(u64 generation
         .local_import_completion = {},
         .path = m_active_content_blocker_list_update->path,
         .payload = payload_copy.release_value(),
-        .base_rules = *m_content_blocker_list_buffer,
+        .base_rules = latest_validated_content_blocker_list_rules(),
         .candidate_rules = candidate_rules.release_value(),
         .resource_pack = *m_content_blocker_resource_pack_buffer,
         .dynamic_rules = *m_dynamic_content_blocking_rules_buffer,
         .timeout = {},
     };
+    if (candidate.candidate_rules.bytes() == candidate.base_rules.bytes()) {
+        // The complete policy matches an already validated snapshot. Only the cache timestamp needs refreshing.
+        m_pending_content_blocker_list_candidate = move(candidate);
+        did_validate_content_blocker_list_candidate(*validator, request_id, true, {});
+        return;
+    }
     candidate.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [this, request_id, generation] {
         fail_content_blocker_list_candidate_validation(request_id, generation, "WebContent candidate validation timed out"_string, false);
     });
@@ -2555,8 +2564,8 @@ void Application::did_validate_content_blocker_list_candidate(WebContentClient& 
     auto configured_list = m_settings->content_blocker_list(candidate.identifier);
     bool policy_inputs_unchanged = candidate.policy_revision == m_content_blocker_policy_revision
         && candidate.active_tag_mask == m_settings->content_blocker_social_embed_tag_mask()
-        && (is_local_import ? !configured_list.has_value() : (configured_list.has_value() && configured_list->enabled))
-        && m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->bytes() == candidate.base_rules.bytes()
+        && (is_local_import ? !configured_list.has_value() : (configured_list.has_value() && configured_list->enabled && configured_list->url == m_active_content_blocker_list_update->primary_url))
+        && m_content_blocker_list_buffer.has_value() && latest_validated_content_blocker_list_rules().bytes() == candidate.base_rules.bytes()
         && m_content_blocker_resource_pack_buffer.has_value() && m_content_blocker_resource_pack_buffer->bytes() == candidate.resource_pack.bytes()
         && m_dynamic_content_blocking_rules_buffer.has_value() && m_dynamic_content_blocking_rules_buffer->bytes() == candidate.dynamic_rules.bytes();
     if (!policy_inputs_unchanged) {
@@ -2591,26 +2600,24 @@ void Application::did_validate_content_blocker_list_candidate(WebContentClient& 
     auto local_import_identifier = candidate.identifier;
     if (!is_local_import)
         update_content_blocker_list_compatibility_warning(identifier, candidate.payload.bytes());
-    auto rules = candidate.candidate_rules;
-    auto resource_pack = candidate.resource_pack;
-    auto dynamic_rules = candidate.dynamic_rules;
+    bool publish_immediately = is_local_import || m_active_content_blocker_list_update->publish_immediately;
+    if (candidate.candidate_rules.bytes() != candidate.base_rules.bytes())
+        m_pending_content_blocker_list_rules = move(candidate.candidate_rules);
     clear_content_blocker_list_candidate_validation();
-    VERIFY(m_content_blocker_policy_revision < NumericLimits<u64>::max());
-    ++m_content_blocker_policy_revision;
-    advance_content_blocker_snapshot_revisions_for_all_sessions();
-    m_content_blocker_list_buffer = rules;
-    m_content_blocker_resource_pack_buffer = resource_pack;
-    m_dynamic_content_blocking_rules_buffer = dynamic_rules;
-    install_content_blocker_rules_in_ui_process();
     m_content_blocker_list_update_errors.remove(identifier);
-    if (!is_local_import)
-        m_content_blocker_list_update_had_success = true;
 
-    // The candidate is now validated and atomically saved. Send the exact accepted rule snapshot to each native page host.
-    WebContentClient::for_each_client([&](WebContentClient& current_client) {
-        send_content_blocker_snapshot(current_client, true);
-        return IterationDecision::Continue;
-    });
+    if (publish_immediately) {
+        publish_pending_content_blocker_list_update();
+    } else if (m_pending_content_blocker_list_rules.has_value()) {
+        if (!m_content_blocker_list_publication_timer) {
+            m_content_blocker_list_publication_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(45), [this] {
+                publish_pending_content_blocker_list_update();
+            });
+        }
+        if (!m_content_blocker_list_publication_timer->is_active())
+            m_content_blocker_list_publication_timer->start();
+    }
+
     if (is_local_import) {
         local_import_completion(move(local_import_identifier), {});
         start_next_content_blocker_list_update();
@@ -2621,8 +2628,54 @@ void Application::did_validate_content_blocker_list_candidate(WebContentClient& 
 
 void Application::install_content_blocker_rules_in_ui_process()
 {
-    if (auto result = Web::ContentBlocker::the().set_policy_from_source_bundle(m_content_blocker_list_buffer->bytes(), m_content_blocker_resource_pack_buffer->bytes(), {}, false, m_settings->content_blocker_social_embed_tag_mask()); result.is_error())
-        warnln("Unable to set the content blocker rules of the UI process: {}", result.error());
+    // The startup load precedes creation of the dynamic policy buffer, even when an event loop
+    // already exists for single-instance coordination.
+    if (!m_dynamic_content_blocking_rules_buffer.has_value()) {
+        if (auto result = Web::ContentBlocker::the().set_policy_from_source_bundle(m_content_blocker_list_buffer->bytes(), m_content_blocker_resource_pack_buffer->bytes(), {}, false, m_settings->content_blocker_social_embed_tag_mask()); result.is_error())
+            warnln("Unable to set content blocker rules in UI process: {}", result.error());
+        return;
+    }
+    VERIFY(m_ui_content_blocker_request_id < NumericLimits<u64>::max());
+    ++m_ui_content_blocker_request_id;
+    prepare_latest_ui_content_blocker_rules();
+}
+
+void Application::prepare_latest_ui_content_blocker_rules()
+{
+    if (m_preparing_ui_content_blocker_rules || m_shutting_down_content_blocker)
+        return;
+
+    m_preparing_ui_content_blocker_rules = true;
+    Threading::ThreadPool::the().submit([owner = this,
+                                          request_id = m_ui_content_blocker_request_id,
+                                          rules = *m_content_blocker_list_buffer,
+                                          resources = *m_content_blocker_resource_pack_buffer,
+                                          active_tag_mask = m_settings->content_blocker_social_embed_tag_mask(),
+                                          event_loop = Core::EventLoop::current_weak()] mutable {
+        auto prepared = Web::ContentBlocker::prepare_policy_from_source_bundle(rules.bytes(), resources.bytes(), {}, false, active_tag_mask);
+        event_loop->deferred_invoke([owner, request_id, prepared = move(prepared)] mutable {
+            if (owner != s_the || owner->m_shutting_down_content_blocker) {
+                if (!prepared.is_error())
+                    Threading::ThreadPool::the().submit([unused = prepared.release_value()] { (void)unused; });
+                return;
+            }
+
+            owner->m_preparing_ui_content_blocker_rules = false;
+            if (request_id != owner->m_ui_content_blocker_request_id) {
+                if (!prepared.is_error())
+                    Threading::ThreadPool::the().submit([unused = prepared.release_value()] { (void)unused; });
+                owner->prepare_latest_ui_content_blocker_rules();
+                return;
+            }
+            if (prepared.is_error()) {
+                warnln("Unable to set content blocker rules in UI process: {}", prepared.error());
+                return;
+            }
+
+            auto retired = Web::ContentBlocker::the().install_prepared_policy(prepared.release_value());
+            Threading::ThreadPool::the().submit([retired = move(retired)] { (void)retired; });
+        });
+    });
 }
 
 HashTable<String> Application::sites_without_content_blocking() const
@@ -2681,6 +2734,7 @@ void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrig
             .url = move(initial_url),
             .path = content_blocker_list_path(list.identifier),
             .trigger = trigger,
+            .publish_immediately = requested_identifier.has_value(),
             .redirect_count = 0,
             .generation = 0,
             .last_error = {},
@@ -2692,6 +2746,49 @@ void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrig
         start_next_content_blocker_list_update();
 }
 
+Core::AnonymousBuffer const& Application::latest_validated_content_blocker_list_rules() const
+{
+    if (m_pending_content_blocker_list_rules.has_value())
+        return *m_pending_content_blocker_list_rules;
+    return *m_content_blocker_list_buffer;
+}
+
+void Application::clear_pending_content_blocker_list_publication()
+{
+    if (m_content_blocker_list_publication_timer)
+        m_content_blocker_list_publication_timer->stop();
+    m_pending_content_blocker_list_rules.clear();
+}
+
+void Application::publish_pending_content_blocker_list_update()
+{
+    if (!m_pending_content_blocker_list_rules.has_value())
+        return;
+    auto rules = m_pending_content_blocker_list_rules.release_value();
+    clear_pending_content_blocker_list_publication();
+    if (m_content_blocker_list_buffer.has_value() && m_content_blocker_list_buffer->bytes() == rules.bytes())
+        return;
+
+    // A candidate being validated at the deadline was composed against these same accepted rules.
+    // Keep its validation base stable while advancing the revisions seen by policy consumers.
+    m_content_blocker_list_buffer = move(rules);
+    advance_content_blocker_snapshot_revisions_for_all_sessions();
+    install_content_blocker_rules_in_ui_process();
+    m_ui_content_blocker_list_publication_request_id = m_ui_content_blocker_request_id;
+    m_content_blocker_list_publication_revisions.clear();
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (!client.is_open())
+            return IterationDecision::Continue;
+        m_content_blocker_list_publication_revisions.set(client.child_id(), client.session().content_blocking_policy_revision());
+        send_content_blocker_snapshot(client, true);
+        return IterationDecision::Continue;
+    });
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.notify_content_blocking_changed();
+        return IterationDecision::Continue;
+    });
+}
+
 void Application::start_next_content_blocker_list_update()
 {
     if (m_pending_content_blocker_list_candidate.has_value() && m_pending_content_blocker_list_candidate->local_import)
@@ -2701,12 +2798,13 @@ void Application::start_next_content_blocker_list_update()
         return !list.has_value() || !list->enabled;
     });
     if (m_pending_content_blocker_list_updates.is_empty()) {
-        if (exchange(m_content_blocker_list_update_had_success, false))
-            apply_content_blocker_settings();
+        publish_pending_content_blocker_list_update();
         return;
     }
 
     m_active_content_blocker_list_update = m_pending_content_blocker_list_updates.take_first();
+    if (m_active_content_blocker_list_update->publish_immediately)
+        publish_pending_content_blocker_list_update();
     start_content_blocker_list_update_attempt();
 }
 
@@ -5012,7 +5110,8 @@ void Application::process_did_exit(Process&& process, Optional<int> exit_status)
 
 static bool download_path_is_available(LexicalPath const& path)
 {
-    if (FileSystem::exists(path.string()))
+    if (FileSystem::exists(path.string()) || FileSystem::is_link(path.string())
+        || Application::the().is_download_destination_reserved(path.string().view()))
         return false;
 
     for (auto const& download : Application::the().file_downloader().downloads()) {
@@ -5077,7 +5176,7 @@ NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path
     return Core::Promise<ByteString>::rejected(Error::from_errno(ECANCELED));
 }
 
-bool Application::enqueue_managed_download(u64, URL::URL const&, ByteString const&, Optional<LexicalPath> const&)
+ErrorOr<bool> Application::enqueue_managed_download(u64, URL::URL const&, ByteString const&, Optional<LexicalPath> const&)
 {
     // Without a download manager host, the caller keeps the direct transport.
     return false;
@@ -5694,13 +5793,13 @@ BrowserUIPresentation Application::browser_ui_presentation() const
             browser_background_json = move(serialized);
     }
     return {
-        .font_family = appearance.browser_font_family,
+        .font_family = appearance.effective_browser_font_family(),
         .font_size = appearance.browser_font_size,
         .density = appearance.density,
         .compact_tab_titles = appearance.compact_tab_titles,
         .theme = browser_ui_theme,
         .browser_background_json = move(browser_background_json),
-        .chrome_roundness = appearance.chrome_roundness,
+        .chrome_roundness = appearance.effective_chrome_roundness(),
         .low_motion = appearance.low_motion,
     };
 }
@@ -5730,6 +5829,7 @@ void Application::background_networking_settings_changed(Badge<ApplicationSettin
 #endif
 
     if (!m_settings->automatic_filter_list_updates_allowed()) {
+        publish_pending_content_blocker_list_update();
         m_pending_content_blocker_list_updates.remove_all_matching([](auto const& update) { return update.trigger == ContentBlockerListUpdateTrigger::Automatic; });
         if (m_active_content_blocker_list_update.has_value() && m_active_content_blocker_list_update->trigger == ContentBlockerListUpdateTrigger::Automatic)
             cancel_current_content_blocker_list_update();
@@ -6034,6 +6134,9 @@ void Application::content_blocker_settings_changed(Badge<ApplicationSettingsObse
 {
     if (m_committing_content_blocker_list_candidate)
         return;
+    // Recompose from validated cache files with the new settings. A pending snapshot may still contain
+    // a disabled list or rules superseded by this change.
+    clear_pending_content_blocker_list_publication();
     VERIFY(m_content_blocker_policy_revision < NumericLimits<u64>::max());
     ++m_content_blocker_policy_revision;
     advance_content_blocker_snapshot_revisions_for_all_sessions();
@@ -6131,8 +6234,27 @@ void Application::apply_content_blocker_settings()
 
 bool Application::content_blocker_list_update_in_progress() const
 {
-    return m_active_content_blocker_list_update.has_value() || !m_pending_content_blocker_list_updates.is_empty()
-        || (m_pending_content_blocker_list_candidate.has_value() && m_pending_content_blocker_list_candidate->local_import);
+    if (m_active_content_blocker_list_update.has_value() || !m_pending_content_blocker_list_updates.is_empty()
+        || (m_pending_content_blocker_list_candidate.has_value() && m_pending_content_blocker_list_candidate->local_import))
+        return true;
+    if (m_preparing_ui_content_blocker_rules && m_ui_content_blocker_request_id == m_ui_content_blocker_list_publication_request_id)
+        return true;
+
+    // Do not report a refresh complete while a live recipient is preparing that publication.
+    // New clients and later settings changes have their own snapshot lifecycle.
+    bool publishing = false;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        auto revision = m_content_blocker_list_publication_revisions.get(client.child_id());
+        if (!client.is_open() || !revision.has_value() || *revision != client.session().content_blocking_policy_revision())
+            return IterationDecision::Continue;
+
+        auto const& tracker = client.content_blocker_snapshot_tracker();
+        if (tracker.applied_snapshot().has_value() && tracker.applied_snapshot()->policy_revision == *revision)
+            return IterationDecision::Continue;
+        publishing = tracker.sync_state(*revision, client.has_enabled_content_blocking_log(), m_settings->content_blocker_social_embed_tag_mask()) == ContentBlockerSnapshotSyncState::Updating;
+        return publishing ? IterationDecision::Break : IterationDecision::Continue;
+    });
+    return publishing;
 }
 
 void Application::update_content_blocker_lists(Badge<SettingsUI>, Optional<StringView> identifier)

@@ -464,14 +464,15 @@ public:
 
     virtual bool should_capture_web_content_output() const { return false; }
 
+    virtual bool is_download_destination_reserved(StringView) const { return false; }
     virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
     NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
 
     // Routes a user-initiated single-file download through the download manager pipeline when one is
     // available. An empty user_chosen_destination means "the downloads folder"; a set one is the exact
-    // path the user picked in the save dialog. Returns false when the caller must use the direct
-    // transport (no manager, non-HTTP(S) URL, or the manager refused the item).
-    virtual bool enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination);
+    // path the user picked in the save dialog. A false result selects the streaming transport
+    // for URLs the queue cannot represent. An error means a queue rejection.
+    virtual ErrorOr<bool> enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination);
 
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const;
     virtual void display_error_dialog(StringView error_message) const;
@@ -658,6 +659,7 @@ private:
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
     void install_content_blocker_rules_in_ui_process();
+    void prepare_latest_ui_content_blocker_rules();
     void update_content_blocker_list_compatibility_warning(StringView identifier, ReadonlyBytes contents);
     void load_content_blocker_list_compatibility_warnings();
     void send_content_blocker_snapshot(WebContentClient&, bool force);
@@ -701,6 +703,9 @@ private:
     ErrorOr<void> persist_force_dark_data(JsonObject const& files, StringView commit, UnixDateTime updated_at, UnixDateTime last_checked_at);
     void start_content_blocker_list_update(ContentBlockerListUpdateTrigger, Optional<StringView> requested_identifier = {});
     void start_next_content_blocker_list_update();
+    void publish_pending_content_blocker_list_update();
+    void clear_pending_content_blocker_list_publication();
+    Core::AnonymousBuffer const& latest_validated_content_blocker_list_rules() const;
     void start_content_blocker_list_update_attempt();
     bool is_current_content_blocker_list_update_attempt(u64 generation) const;
     void did_receive_content_blocker_list_update_data(u64 generation, ReadonlyBytes);
@@ -881,6 +886,7 @@ private:
         URL::URL url;
         ByteString path;
         ContentBlockerListUpdateTrigger trigger;
+        bool publish_immediately { false };
         u8 redirect_count { 0 };
         u64 generation { 0 };
         String last_error;
@@ -916,7 +922,13 @@ private:
     bool m_content_blocker_list_update_is_html { false };
     u64 m_content_blocker_list_update_generation { 0 };
     RefPtr<Requests::Request> m_content_blocker_list_update_request;
-    bool m_content_blocker_list_update_had_success { false };
+    Optional<Core::AnonymousBuffer> m_pending_content_blocker_list_rules;
+    RefPtr<Core::Timer> m_content_blocker_list_publication_timer;
+    u64 m_ui_content_blocker_request_id { 0 };
+    u64 m_ui_content_blocker_list_publication_request_id { 0 };
+    HashMap<u64, u64> m_content_blocker_list_publication_revisions;
+    bool m_preparing_ui_content_blocker_rules { false };
+    bool m_shutting_down_content_blocker { false };
     bool m_committing_content_blocker_list_candidate { false };
     HashMap<String, String> m_content_blocker_list_update_errors;
     HashMap<String, String> m_content_blocker_list_compatibility_warnings;

@@ -17,6 +17,10 @@ const reducedEmojis = document.querySelector("#reduced-emojis");
 const browserUIFontFamily = document.querySelector("#browser-ui-font-family");
 const browserUIFontSize = document.querySelector("#browser-ui-font-size");
 const browserUIDensity = document.querySelector("#browser-ui-density");
+const macWindowControlStyle = document.querySelector("#mac-window-control-style");
+const macWindowControlsOnLeft = document.querySelector("#mac-window-controls-on-left");
+const resetWindowControls = document.querySelector("#reset-window-controls");
+const specifyEdgeHardness = document.querySelector("#specify-edge-hardness");
 const chromeRoundness = document.querySelector("#chrome-roundness");
 const chromeRoundnessRange = document.querySelector("#chrome-roundness-range");
 const lowMotion = document.querySelector("#low-motion");
@@ -69,13 +73,28 @@ configureGainRange(newTabBackgroundSize, 0.25, 3, 0.05, BACKGROUND_GAIN_BASELINE
 let APPEARANCE = {};
 let chromeRoundnessSaveTimer = null;
 let lastSubmittedChromeRoundness = null;
+let macWindowControlsByDefault = false;
 let AVAILABLE_BROWSER_FONT_FAMILIES = [];
 let renderedBackgroundControlPattern = "";
 let renderedBackgroundControlValues = "";
 
 const loadFeatures = features => {
     showMenuBarGroup.classList.toggle("hidden", !features?.menuBar);
+    macWindowControlsByDefault = features?.macWindowControlsByDefault === true;
+    updateWindowControls();
 };
+
+function updateWindowControls() {
+    macWindowControlStyle.checked = APPEARANCE.macWindowControlStyle ?? macWindowControlsByDefault;
+    macWindowControlsOnLeft.checked = APPEARANCE.macWindowControlsOnLeft ?? macWindowControlsByDefault;
+    resetWindowControls.disabled = APPEARANCE.macWindowControlStyle == null
+        && APPEARANCE.macWindowControlsOnLeft == null;
+}
+
+function updateEdgeHardnessControls() {
+    specifyEdgeHardness.checked = APPEARANCE.specifyEdgeHardness === true;
+    chromeRoundness.disabled = chromeRoundnessRange.disabled = !specifyEdgeHardness.checked;
+}
 
 function backgroundControlsForSelectedPattern()
 {
@@ -378,7 +397,11 @@ const loadSettings = settings => {
         ? incomingAppearance.chromeRoundness
         : 50;
     APPEARANCE = { ...incomingAppearance };
-    if (Number.isInteger(pendingChromeRoundness)) {
+    if (APPEARANCE.specifyEdgeHardness !== true && chromeRoundnessSaveTimer !== null) {
+        clearTimeout(chromeRoundnessSaveTimer);
+        chromeRoundnessSaveTimer = null;
+    }
+    if (APPEARANCE.specifyEdgeHardness === true && Number.isInteger(pendingChromeRoundness)) {
         // A reply for an earlier Appearance write must not erase a newer drag
         // that is still waiting for its coalesced write.
         APPEARANCE.chromeRoundness = pendingChromeRoundness;
@@ -403,17 +426,23 @@ const loadSettings = settings => {
         const families = settings.availableBrowserFontFamilies;
         AVAILABLE_BROWSER_FONT_FAMILIES = Array.isArray(families) ? families.filter(family => typeof family === "string") : [];
     }
-    const selectedFamily = APPEARANCE.browserFontFamily || "";
-    if (Object.hasOwn(settings, "availableBrowserFontFamilies") || browserUIFontFamily.options.length === 0) {
-        browserUIFontFamily.replaceChildren(new Option("System default", ""));
-        for (const family of AVAILABLE_BROWSER_FONT_FAMILIES) browserUIFontFamily.add(new Option(family, family));
-        if (selectedFamily && !AVAILABLE_BROWSER_FONT_FAMILIES.includes(selectedFamily)) browserUIFontFamily.add(new Option(`${selectedFamily} (unavailable; using fallback)`, selectedFamily));
+    const hasSelectedFamily = typeof APPEARANCE.browserFontFamily === "string";
+    const selectedFamily = APPEARANCE.browserFontFamily ?? "";
+    const themeFont = APPEARANCE.colorTheme === "open-clank" ? "Comic Clank" : "System";
+    if (Object.hasOwn(settings, "availableBrowserFontFamilies") || browserUIFontFamily.options[0]?.value !== "theme") {
+        browserUIFontFamily.replaceChildren(new Option("", "theme"), new Option("System default", "system"));
+        for (const family of AVAILABLE_BROWSER_FONT_FAMILIES) browserUIFontFamily.add(new Option(family, `family:${family}`));
     }
-    browserUIFontFamily.value = selectedFamily;
+    browserUIFontFamily.options[0].text = `Theme default (${themeFont})`;
+    if (selectedFamily && !Array.from(browserUIFontFamily.options).some(option => option.value === `family:${selectedFamily}`))
+        browserUIFontFamily.add(new Option(`${selectedFamily} (unavailable; using fallback)`, `family:${selectedFamily}`));
+    browserUIFontFamily.value = hasSelectedFamily ? (selectedFamily ? `family:${selectedFamily}` : "system") : "theme";
     browserUIFontSize.value = APPEARANCE.browserFontSize ? String(APPEARANCE.browserFontSize) : "";
     browserUIDensity.value = APPEARANCE.density || "regular";
     chromeRoundness.value = String(Number.isInteger(APPEARANCE.chromeRoundness) ? APPEARANCE.chromeRoundness : 50);
     chromeRoundnessRange.value = chromeRoundness.value;
+    updateEdgeHardnessControls();
+    updateWindowControls();
     lowMotion.checked = APPEARANCE.lowMotion === true;
     brandBandBelowTabs.checked = APPEARANCE.brandBandBelowTabs === true;
     showStatusBar.checked = APPEARANCE.showStatusBar === true;
@@ -448,6 +477,7 @@ function saveAppearance() {
 }
 
 function scheduleChromeRoundnessSave() {
+    if (!specifyEdgeHardness.checked) return;
     const value = chromeRoundnessRange.valueAsNumber;
     if (!Number.isInteger(value) || value < 0 || value > 100)
         return;
@@ -467,7 +497,7 @@ function flushChromeRoundnessSave() {
     if (chromeRoundnessSaveTimer !== null)
         clearTimeout(chromeRoundnessSaveTimer);
     chromeRoundnessSaveTimer = null;
-    if (Number.isInteger(APPEARANCE.chromeRoundness)
+    if (specifyEdgeHardness.checked && Number.isInteger(APPEARANCE.chromeRoundness)
         && APPEARANCE.chromeRoundness !== lastSubmittedChromeRoundness)
         saveAppearance();
 }
@@ -543,7 +573,12 @@ websiteColorScheme.addEventListener("change", () => {
 });
 
 browserUIFontFamily.addEventListener("change", () => {
-    APPEARANCE.browserFontFamily = browserUIFontFamily.value;
+    if (browserUIFontFamily.value === "theme")
+        APPEARANCE.browserFontFamily = null;
+    else if (browserUIFontFamily.value === "system")
+        APPEARANCE.browserFontFamily = "";
+    else
+        APPEARANCE.browserFontFamily = browserUIFontFamily.value.slice("family:".length);
     saveAppearance();
 });
 
@@ -557,6 +592,27 @@ browserUIDensity.addEventListener("change", () => {
     saveAppearance();
 });
 
+macWindowControlStyle.addEventListener("change", () => {
+    APPEARANCE.macWindowControlStyle = macWindowControlStyle.checked;
+    updateWindowControls();
+    saveAppearance();
+});
+macWindowControlsOnLeft.addEventListener("change", () => {
+    APPEARANCE.macWindowControlsOnLeft = macWindowControlsOnLeft.checked;
+    updateWindowControls();
+    saveAppearance();
+});
+resetWindowControls.addEventListener("click", () => {
+    APPEARANCE.macWindowControlStyle = null;
+    APPEARANCE.macWindowControlsOnLeft = null;
+    updateWindowControls();
+    saveAppearance();
+});
+specifyEdgeHardness.addEventListener("change", () => {
+    APPEARANCE.specifyEdgeHardness = specifyEdgeHardness.checked;
+    updateEdgeHardnessControls();
+    saveAppearance();
+});
 chromeRoundness.addEventListener("input", () => { chromeRoundnessRange.value = chromeRoundness.value; });
 chromeRoundnessRange.addEventListener("input", scheduleChromeRoundnessSave);
 chromeRoundnessRange.addEventListener("change", () => chromeRoundness.dispatchEvent(new Event("change", { bubbles: true })));
@@ -564,7 +620,7 @@ chromeRoundnessRange.addEventListener("pointerup", flushChromeRoundnessSave);
 chromeRoundnessRange.addEventListener("keyup", flushChromeRoundnessSave);
 chromeRoundnessRange.addEventListener("blur", flushChromeRoundnessSave);
 chromeRoundness.addEventListener("change", () => {
-    if (chromeRoundness.value.trim() === "" || !chromeRoundness.checkValidity()) return;
+    if (!specifyEdgeHardness.checked || chromeRoundness.value.trim() === "" || !chromeRoundness.checkValidity()) return;
     const value = Number(chromeRoundness.value);
     if (!Number.isInteger(value) || value < 0 || value > 100) return;
     chromeRoundnessRange.value = String(value);

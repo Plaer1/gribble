@@ -11,6 +11,7 @@ use ak::Utf16String;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::{BrandedCallContext, Promise, StoredPromise};
 
@@ -152,7 +153,9 @@ pub(crate) fn get_high_entropy_values<'w>(
         cx.realm().global_object(),
         TaskSource::Permissions,
         (promise, value),
-        |vm, (promise, value)| promise.resolve(vm, value),
+        |vm, (promise, value)| {
+            with_temporary_execution_context(promise.realm(), || promise.resolve(vm, value));
+        },
     );
     Ok(promise.load(cx))
 }

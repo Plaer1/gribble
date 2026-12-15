@@ -1507,13 +1507,23 @@ void FileDownloader::stop_segment_request(ActiveDownload& active, size_t segment
 
 // A file that appeared at the destination while the download ran is not the download's to replace, so the download
 // takes the first free numbered name beside it instead.
-static ErrorOr<void> move_to_destination(FileDownloader::Download& download, LexicalPath const& temporary_destination, bool may_replace_destination)
+static ErrorOr<void> move_to_destination(FileDownloader::Download& download, LexicalPath const& temporary_destination, bool may_replace_destination, ReadonlySpan<FileDownloader::Download> downloads)
 {
     if (may_replace_destination)
         return FileSystem::move_file(download.destination.string(), temporary_destination.string());
 
-    auto destination = download.destination;
-    for (u64 index = 1;; ++index) {
+    for (u64 index = 0; index < 10'000; ++index) {
+        auto destination = download.destination;
+        if (index > 0) {
+            auto numbered_filename = Web::numbered_download_filename(destination.basename(), index);
+            destination = LexicalPath::join(destination.dirname(), numbered_filename.view());
+            if (Application::the().is_download_destination_reserved(destination.string().view())
+                || any_of(downloads, [&](auto const& other) {
+                       return other.id != download.id && FileDownloader::status_is_active(other.status)
+                           && other.destination.string() == destination.string();
+                   }))
+                continue;
+        }
         auto result = FileSystem::rename_without_replacing(destination.string(), temporary_destination.string());
         if (!result.is_error()) {
             download.destination = move(destination);
@@ -1521,9 +1531,8 @@ static ErrorOr<void> move_to_destination(FileDownloader::Download& download, Lex
         }
         if (!result.error().is_errno() || result.error().code() != EEXIST)
             return result.release_error();
-        auto numbered_filename = Web::numbered_download_filename(download.destination.basename(), index);
-        destination = LexicalPath::join(download.destination.dirname(), numbered_filename.view());
     }
+    return Error::from_string_literal("No unused destination name is available");
 }
 
 void FileDownloader::finish_download(u64 id)
@@ -1540,7 +1549,7 @@ void FileDownloader::finish_download(u64 id)
 
     active->file = nullptr;
 
-    if (auto result = move_to_destination(*download, active->temporary_destination, active->may_replace_destination); result.is_error()) {
+    if (auto result = move_to_destination(*download, active->temporary_destination, active->may_replace_destination, downloads()); result.is_error()) {
         fail_download(id, MUST(String::formatted("Unable to save downloaded file: {}", result.error())));
         return;
     }

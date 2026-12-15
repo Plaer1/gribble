@@ -658,6 +658,61 @@ ErrorOr<void> TabModel::set_pinned(SessionTabId id, bool pinned)
     return {};
 }
 
+bool TabModel::is_pinned(ModelItemId item) const
+{
+    if (item.kind == ModelItemId::Kind::Tab) {
+        auto* record = tab(item.value);
+        return record && record->pinned;
+    }
+    if (item.kind == ModelItemId::Kind::Stack) {
+        auto* record = stack({ item.value });
+        return record && record->pinned;
+    }
+    return false;
+}
+
+ErrorOr<void> TabModel::set_item_pinned(ModelItemId item, bool pinned, Optional<size_t> position)
+{
+    SessionWindowId window;
+    Optional<StackId> parent;
+    bool* pin_flag;
+    if (item.kind == ModelItemId::Kind::Tab) {
+        auto it = m_tabs.find(item.value);
+        if (it == m_tabs.end())
+            return invalid_input();
+        window = it->value.window_id;
+        parent = it->value.parent_stack;
+        pin_flag = &it->value.pinned;
+    } else if (item.kind == ModelItemId::Kind::Stack) {
+        auto it = m_stacks.find(item.value);
+        if (it == m_stacks.end())
+            return invalid_input();
+        window = it->value.window_id;
+        parent = it->value.parent_stack;
+        pin_flag = &it->value.pinned;
+    } else {
+        return invalid_input();
+    }
+    if (*pin_flag == pinned)
+        return {};
+    if (!parent_is_valid(window, parent))
+        return invalid_input();
+    auto& siblings = mutable_children(window, parent);
+    if (!siblings.remove_first_matching([&](auto sibling) { return sibling == item; }))
+        return invalid_input();
+    size_t prefix = 0;
+    while (prefix < siblings.size() && is_pinned(siblings[prefix]))
+        ++prefix;
+    auto index = pinned ? min(position.value_or(prefix), prefix) : prefix;
+    *pin_flag = pinned;
+    siblings.insert(index, item);
+    TabModelDelta delta;
+    delta.updated.append(item);
+    delta.moved.append(item);
+    notify_change(move(delta));
+    return {};
+}
+
 ErrorOr<void> TabModel::set_keep_awake(ModelItemId item, bool keep_awake)
 {
     if (item.kind != ModelItemId::Kind::Tab && item.kind != ModelItemId::Kind::Stack)
@@ -922,7 +977,7 @@ ErrorOr<void> TabModel::reorder(ModelItemId item, size_t index)
     Optional<StackId> parent;
     if (item.kind == ModelItemId::Kind::Tab) {
         auto* record = tab(item.value);
-        if (!record || record->pinned)
+        if (!record)
             return invalid_input();
         window = record->window_id;
         parent = record->parent_stack;
@@ -932,6 +987,15 @@ ErrorOr<void> TabModel::reorder(ModelItemId item, size_t index)
             return invalid_input();
         window = record->window_id;
         parent = record->parent_stack;
+    }
+    if (is_pinned(item)) {
+        auto siblings = children(window, parent);
+        size_t prefix = 0;
+        while (prefix < siblings.size() && is_pinned(siblings[prefix]))
+            ++prefix;
+        if (index >= prefix)
+            return invalid_input();
+        return move_items({ item }, window, parent, index, true);
     }
     return move_items({ item }, window, parent, index);
 }

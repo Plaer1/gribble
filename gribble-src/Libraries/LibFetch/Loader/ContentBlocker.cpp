@@ -71,7 +71,8 @@ ContentBlocker::~ContentBlocker()
 }
 
 ContentBlocker::StagedPolicy::StagedPolicy(StagedPolicy&& other)
-    : engine(exchange(other.engine, nullptr))
+    : is_prepared(exchange(other.is_prepared, false))
+    , engine(exchange(other.engine, nullptr))
     , has_cosmetic_rules(exchange(other.has_cosmetic_rules, false))
     , debug_attribution(exchange(other.debug_attribution, false))
     , active_tag_mask(exchange(other.active_tag_mask, 0))
@@ -85,6 +86,7 @@ ContentBlocker::StagedPolicy& ContentBlocker::StagedPolicy::operator=(StagedPoli
     if (this == &other)
         return *this;
     ContentBlocking::FFI::rust_content_blocker_free(engine);
+    is_prepared = exchange(other.is_prepared, false);
     engine = exchange(other.engine, nullptr);
     has_cosmetic_rules = exchange(other.has_cosmetic_rules, false);
     debug_attribution = exchange(other.debug_attribution, false);
@@ -357,6 +359,7 @@ ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::stage_policy_from_bytes(Re
     }
 
     StagedPolicy staged_policy;
+    staged_policy.is_prepared = true;
     staged_policy.engine = engine;
     staged_policy.has_cosmetic_rules = has_cosmetic_rules;
     staged_policy.debug_attribution = debug_attribution;
@@ -373,46 +376,54 @@ ErrorOr<void> ContentBlocker::validate_policy_from_bytes(ReadonlyBytes rules_byt
     return {};
 }
 
+ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::prepare_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask)
+{
+    // Ensure the native domain resolver is installed even for a first-use worker job.
+    (void)the();
+    return stage_policy_from_bytes(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, true);
+}
+
 ErrorOr<void> ContentBlocker::validate_policy_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask) const
 {
-    auto staged_policy = TRY(stage_policy_from_bytes(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, true));
+    auto staged_policy = TRY(prepare_policy_from_source_bundle(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask));
     (void)staged_policy;
     return {};
+}
+
+ContentBlocker::StagedPolicy ContentBlocker::install_prepared_policy(StagedPolicy&& staged_policy)
+{
+    VERIFY(exchange(staged_policy.is_prepared, false));
+    StagedPolicy retired_policy;
+    {
+        MutexLocker locker(m_mutex);
+        if (!staged_policy.engine && !m_engine.load() && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == staged_policy.resource_pack.bytes() && m_debug_attribution_enabled.load() == staged_policy.debug_attribution && m_active_social_embed_tag_mask.load() == staged_policy.active_tag_mask)
+            return move(staged_policy);
+
+        // All engine readers hold this mutex for the entire query. Once exchanged, no
+        // reader can observe the retired engine, resource data or dynamic rules.
+        retired_policy.engine = m_engine.exchange(staged_policy.take_engine());
+        retired_policy.resource_pack = exchange(m_resource_pack, move(staged_policy.resource_pack));
+        retired_policy.dynamic_rules = exchange(m_dynamic_rules, move(staged_policy.dynamic_rules));
+        m_has_cosmetic_rules = staged_policy.has_cosmetic_rules;
+        m_has_dynamic_rules = m_dynamic_rules.rule_count() > 0;
+        m_debug_attribution_enabled = staged_policy.debug_attribution;
+        m_active_social_embed_tag_mask = staged_policy.active_tag_mask;
+        ++m_generation;
+    }
+    return retired_policy;
 }
 
 ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask)
 {
     auto staged_policy = TRY(stage_policy_from_bytes(rules_bytes, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, false));
-    MutexLocker locker(m_mutex);
-    if (rules_bytes.is_empty() && !m_engine.load() && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack && m_debug_attribution_enabled.load() == debug_attribution && m_active_social_embed_tag_mask.load() == active_tag_mask)
-        return {};
-
-    ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(staged_policy.take_engine()));
-    m_has_cosmetic_rules = staged_policy.has_cosmetic_rules;
-    m_debug_attribution_enabled = staged_policy.debug_attribution;
-    m_active_social_embed_tag_mask = staged_policy.active_tag_mask;
-    m_resource_pack = move(staged_policy.resource_pack);
-    m_has_dynamic_rules = staged_policy.dynamic_rules.rule_count() > 0;
-    m_dynamic_rules = move(staged_policy.dynamic_rules);
-    ++m_generation;
+    auto retired_policy = install_prepared_policy(move(staged_policy));
     return {};
 }
 
 ErrorOr<void> ContentBlocker::set_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask)
 {
-    auto staged_policy = TRY(stage_policy_from_bytes(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, true));
-    MutexLocker locker(m_mutex);
-    if (source_bundle.is_empty() && !m_engine.load() && m_dynamic_rules.rule_count() == 0 && staged_policy.dynamic_rules.rule_count() == 0 && !m_resource_pack.is_empty() && m_resource_pack.bytes() == resource_pack && m_debug_attribution_enabled.load() == debug_attribution && m_active_social_embed_tag_mask.load() == active_tag_mask)
-        return {};
-
-    ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(staged_policy.take_engine()));
-    m_has_cosmetic_rules = staged_policy.has_cosmetic_rules;
-    m_debug_attribution_enabled = staged_policy.debug_attribution;
-    m_active_social_embed_tag_mask = staged_policy.active_tag_mask;
-    m_resource_pack = move(staged_policy.resource_pack);
-    m_has_dynamic_rules = staged_policy.dynamic_rules.rule_count() > 0;
-    m_dynamic_rules = move(staged_policy.dynamic_rules);
-    ++m_generation;
+    auto staged_policy = TRY(prepare_policy_from_source_bundle(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask));
+    auto retired_policy = install_prepared_policy(move(staged_policy));
     return {};
 }
 

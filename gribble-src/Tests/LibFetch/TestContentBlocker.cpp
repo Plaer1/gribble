@@ -10,6 +10,7 @@
 #include <LibFetch/Loader/CspPolicyDecoder.h>
 #include <LibWebCommon/Loader/ContentBlockingSourceBundle.h>
 #include <LibTest/TestCase.h>
+#include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 
@@ -67,7 +68,27 @@ TEST_CASE(content_blocker_source_bundle_preserves_cross_source_precedence_and_la
     blocking_descriptor[0] = descriptors[0];
     Array<StringView, 1> blocking_rule { "||ads.example^"sv };
     auto blocking_bundle = make_bundle(blocking_descriptor, blocking_rule);
-    MUST(blocker.set_policy_from_source_bundle(blocking_bundle.bytes(), empty_pack.bytes(), empty_dynamic.bytes()));
+    auto previous_generation = blocker.generation();
+    Optional<ContentBlocker::StagedPolicy> prepared_policy;
+    auto worker = Threading::Thread::construct("Prepare blocker"sv, [&]() -> intptr_t {
+        // Destroy the job's source buffer before publishing its prepared result.
+        auto owned_sources = MUST(ByteBuffer::copy(blocking_bundle.bytes()));
+        auto owned_resources = MUST(ByteBuffer::copy(empty_pack.bytes()));
+        prepared_policy = MUST(ContentBlocker::prepare_policy_from_source_bundle(owned_sources.bytes(), owned_resources.bytes(), empty_dynamic.bytes()));
+        return 0;
+    });
+    worker->start();
+    MUST(worker->join());
+
+    EXPECT_EQ(blocker.generation(), previous_generation);
+    EXPECT(!blocker.query(target, source, ContentBlocker::ResourceType::Image, "GET"sv).should_block);
+    auto retired_policy = blocker.install_prepared_policy(prepared_policy.release_value());
+    auto retire_worker = Threading::Thread::construct("Retire blocker"sv, [retired = Optional<ContentBlocker::StagedPolicy> { move(retired_policy) }]() mutable -> intptr_t {
+        retired.clear();
+        return 0;
+    });
+    retire_worker->start();
+    MUST(retire_worker->join());
     EXPECT(blocker.query(target, source, ContentBlocker::ResourceType::Image, "GET"sv).should_block);
     auto accepted_generation = blocker.generation();
 

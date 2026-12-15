@@ -35,6 +35,7 @@ public:
     void did_download_change(WebView::FileDownloader::Download const&);
     void did_download_remove(u64, WebView::IsPrivate);
     void discard_private_queue();
+    bool reserves_destination(StringView) const;
     void set_change_callback(ChangeCallback callback) { m_on_change = move(callback); }
 
 private:

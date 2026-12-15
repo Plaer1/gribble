@@ -399,3 +399,52 @@ TEST_CASE(display_title_override_is_stack_metadata_and_round_trips_without_chang
         MUST(oversized_label.try_append('x'));
     EXPECT(model.set_display_title_override(tab_id, MUST(oversized_label.to_string())).is_error());
 }
+
+TEST_CASE(single_space_and_local_pins_round_trip_across_stack_snapshots)
+{
+    constexpr SessionWindowId window = 1;
+    constexpr StackId outer { 80 };
+    constexpr StackId inner { 81 };
+    auto inner_item = ModelItemId::stack(inner);
+    auto first = ModelItemId::tab(21);
+    auto second = ModelItemId::tab(22);
+    TabModel model;
+    MUST(model.create_stack({ .id = outer, .window_id = window, .name = "Group"_string }));
+    MUST(model.create_stack({ .id = inner, .window_id = window, .parent_stack = outer, .name = " "_string }));
+    MUST(model.insert_tab({ .id = 21, .window_id = window, .parent_stack = outer, .title = "First"_string, .url = parse_url("https://example.test/first"sv) }));
+    MUST(model.insert_tab({ .id = 22, .window_id = window, .parent_stack = outer, .title = "Second"_string, .url = parse_url("https://example.test/second"sv) }));
+    MUST(model.insert_tab({ .id = 23, .window_id = window, .parent_stack = inner, .url = parse_url("https://example.test/child"sv) }));
+    MUST(model.set_display_title_override(21, " "_string));
+    MUST(model.set_item_pinned(second, true));
+    MUST(model.set_item_pinned(inner_item, true));
+    MUST(model.set_item_pinned(first, true));
+    EXPECT_EQ(model.children(window, outer), (Vector<ModelItemId> { second, inner_item, first }));
+    MUST(model.reorder(first, 0));
+    EXPECT_EQ(model.children(window, outer), (Vector<ModelItemId> { first, second, inner_item }));
+    EXPECT(model.tab(21)->parent_stack == Optional<StackId> { outer });
+    EXPECT(!model.tab(23)->pinned);
+    EXPECT(model.reorder(first, 3).is_error());
+    MUST(model.set_item_pinned(second, false));
+    EXPECT_EQ(model.children(window, outer), (Vector<ModelItemId> { first, inner_item, second }));
+
+    auto native = MUST(TabModelSnapshot::capture(model, window));
+    auto encoded = MUST(native.encode());
+    auto restored = MUST(MUST(TabModelSnapshot::decode(encoded)).restore());
+    EXPECT(restored.is_pinned(inner_item));
+    EXPECT(!restored.is_pinned(second));
+    EXPECT_EQ(restored.stack(inner)->name, " "_string);
+    EXPECT_EQ(restored.tab(21)->display_title_override, Optional<String> { " "_string });
+    EXPECT_EQ(restored.children(window, outer), model.children(window, outer));
+
+    Vector<LogicalTabIdentity> identities;
+    for (auto id : { 21, 22, 23 })
+        identities.append({ .tab_id = id, .incarnation = MUST(String::formatted("{:032x}", id)) });
+    auto durable = MUST(TabModelStackSnapshot::from_snapshot(native, identities));
+    auto durable_encoded = MUST(durable.encode());
+    auto decoded = MUST(TabModelStackSnapshot::decode(durable_encoded));
+    auto combined = MUST(decoded.apply_to(native, identities));
+    auto recovered = MUST(combined.restore());
+    EXPECT(recovered.is_pinned(inner_item));
+    EXPECT_EQ(recovered.children(window, outer), model.children(window, outer));
+    EXPECT_EQ(recovered.tab(21)->display_title_override, Optional<String> { " "_string });
+}

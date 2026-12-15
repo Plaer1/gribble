@@ -78,6 +78,8 @@ private:
     void copy_selected_url();
     void report_request_error(StringView operation, JsonValue const& result);
     void refresh_appearance();
+    void refresh_typography();
+    virtual void changeEvent(QEvent*) override;
 
     virtual void appearance_changed() override;
     virtual void download_added(RemoteDownloads::Download const&) override;

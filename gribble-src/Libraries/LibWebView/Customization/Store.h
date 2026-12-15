@@ -143,8 +143,8 @@ public:
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
     static ErrorOr<NonnullOwnPtr<Store>> create(NonnullRefPtr<Database::Database>);
-    ErrorOr<Database::MigrationOutcome> install_bundled_example_once(Installation const&, StringView receipt, ReadonlySpan<StringView> superseded_source_digests = {});
-    ErrorOr<Database::MigrationOutcome> install_bundled_youtube_windowed_userscript_once(Installation const&, ReadonlySpan<StringView> superseded_source_digests = {});
+    ErrorOr<Database::MigrationOutcome> install_bundled_example_once(Installation const&, StringView receipt, ReadonlySpan<StringView> superseded_source_digests = {}, ReadonlySpan<StringView> second_upgrade_digests = {}, ReadonlySpan<StringView> third_upgrade_digests = {});
+    ErrorOr<Database::MigrationOutcome> install_bundled_youtube_windowed_userscript_once(Installation const&, ReadonlySpan<StringView> superseded_source_digests = {}, ReadonlySpan<StringView> second_upgrade_digests = {}, ReadonlySpan<StringView> third_upgrade_digests = {});
 
     ErrorOr<u32> stage_install(Installation const&);
     // Compare the active and staged revisions and stage/return the new pending snapshot in one

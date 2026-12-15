@@ -22,9 +22,33 @@ public:
     {
         setFlags(Qt::SubWindow | Qt::WindowTransparentForInput | Qt::WindowDoesNotAcceptFocus);
         resize(38, 6);
+        m_progress_timer.setSingleShot(true);
+        m_progress_timer.setTimerType(Qt::PreciseTimer);
+        connect(&m_progress_timer, &QTimer::timeout, this, &ChargeBar::update_progress);
+        update_progress();
     }
 
 private:
+    void update_progress()
+    {
+        auto remaining = m_hold.remainingTime();
+        if (remaining <= 0)
+            return;
+        // Schedule the next visible change against the activation timer, even when
+        // a previous paint or event was delayed.
+        auto duration = m_hold.interval();
+        auto elapsed = duration - remaining;
+        auto track_width = width() - 2;
+        auto filled = static_cast<int>(qint64(elapsed) * track_width / duration);
+        if (filled != m_filled) {
+            m_filled = filled;
+            update();
+        }
+        auto next_change = (qint64(filled + 1) * duration + track_width - 1) / track_width;
+        if (next_change < duration)
+            m_progress_timer.start(static_cast<int>(next_change - elapsed));
+    }
+
     void paintEvent(QPaintEvent*) override
     {
         if (!m_hold.isActive())
@@ -33,13 +57,13 @@ private:
         painter.fillRect(0, 0, width(), height(), QColor(31, 33, 38));
         auto track = QRect(1, 1, width() - 2, height() - 2);
         painter.fillRect(track, QColor(93, 96, 102));
-        int elapsed = m_hold.interval() - m_hold.remainingTime();
-        track.setWidth(qBound(0, qRound(track.width() * double(elapsed) / m_hold.interval()), track.width()));
+        track.setWidth(m_filled);
         painter.fillRect(track, QColor::fromRgb(open_clank_accents[0]));
-        update();
     }
 
     QTimer& m_hold;
+    QTimer m_progress_timer;
+    int m_filled { 0 };
 };
 }
 

@@ -11,6 +11,7 @@ import runpy
 import sys
 import tempfile
 import threading
+import time
 
 from pathlib import Path
 
@@ -21,6 +22,9 @@ release_downloads = threading.Event()
 release_stall = threading.Event()
 mutable_rule = b"||127.0.0.1^*/ads/pixel.png$image\n||127.0.0.1^*/worker-script.js|$script\n||replace.example^$replace=/before/after/\n"
 payload_overrides = {}
+hold_batch_source = threading.Event()
+batch_source_entered = threading.Event()
+release_batch_source = threading.Event()
 status_overrides = {}
 
 
@@ -66,6 +70,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             release_stall.wait()
             return
         if self.path in ("/mutable", "/empty", "/partial"):
+            if self.path == "/empty" and hold_batch_source.is_set():
+                batch_source_entered.set()
+                release_batch_source.wait(timeout=10)
             payload = payload_overrides.get(self.path, mutable_rule if self.path == "/mutable" else b"!list")
             self.send_response(status_overrides.get(self.path, 200))
             self.send_header("Content-Type", "text/plain")
@@ -442,6 +449,48 @@ with tempfile.TemporaryDirectory() as directory:
         })
         assert "/ads/pixel.png?candidate=refreshed" in hits, "Refreshed exception never reached the open tab"
         command("window", {"handle": settings_window})
+
+        # Hold the second list after accepting changed bytes for the first. The live policy
+        # must keep the old decision until the batch publishes both successful updates.
+        batch_rule = refreshed_rule + b"\n@@||127.0.0.1^*/ads/pixel.png?candidate=batch-first$image\n"
+        batch_second = b"@@||127.0.0.1^*/ads/pixel.png?candidate=batch-second$image\n"
+        payload_overrides["/mutable"] = batch_rule
+        payload_overrides["/empty"] = batch_second
+        hold_batch_source.set()
+
+        def request_batch_image(name):
+            command("window", {"handle": page_window})
+            path = f"/ads/pixel.png?candidate={name}"
+            count_before = hits.count(path)
+            command("execute/async", {
+                "script": """
+                    const [path, done] = arguments;
+                    const image = new Image();
+                    image.onload = image.onerror = () => done();
+                    image.src = path;
+                """,
+                "args": [path],
+            })
+            command("window", {"handle": settings_window})
+            return hits.count(path) > count_before
+
+        try:
+            settings("updateContentBlockerLists", wait_for_idle=False)
+            assert batch_source_entered.wait(timeout=30), "Second batch source never started"
+            assert refreshed_cache.read_bytes() == batch_rule
+            assert not request_batch_image("batch-first"), "First list published before batch completed"
+        finally:
+            release_batch_source.set()
+        settings()
+        deadline = time.monotonic() + 10
+        while not request_batch_image("batch-first"):
+            assert time.monotonic() < deadline, "First batch exception not installed"
+            time.sleep(0.05)
+        assert request_batch_image("batch-second"), "Second batch exception missing from the accepted policy"
+        assert (lists_directory / f"{mutable_ids['/empty']}.txt").read_bytes() == batch_second
+        payload_overrides["/mutable"] = refreshed_rule
+        payload_overrides["/empty"] = b"!list"
+        settings("updateContentBlockerLists")
 
         payload_overrides["/mutable"] = b"\xef\xbb\xbf  <!DOCTYPE html><html>error</html>"
         payload_overrides["/empty"] = b""

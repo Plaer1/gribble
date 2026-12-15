@@ -12,6 +12,7 @@
 #include <AK/Vector.h>
 #include <LibMain/Main.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/WebView/Utilities.h>
 #include <LibWebView/TabModelSnapshot.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
@@ -19,6 +20,7 @@
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/RadialMenuWidget.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
@@ -30,8 +32,11 @@
 #include <QAction>
 #include <QApplication>
 #include <QCoreApplication>
+#include <QDialog>
 #include <QElapsedTimer>
+#include <QKeyEvent>
 #include <QEventLoop>
+#include <QLayout>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QTimer>
@@ -474,12 +479,174 @@ static ErrorOr<int> exercise_window_recovery(Application& application, bool rest
     return application.execute();
 }
 
+static ErrorOr<int> exercise_chrome_geometry(Application& application)
+{
+    ChromeStyle::install_application_style();
+    auto new_tab_url = parse_url("about:newtab"sv);
+    Vector<URL::URL> initial_urls { new_tab_url, URL::about_blank(), URL::about_blank() };
+    auto& window = application.new_window(initial_urls, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, ShowWindow::Yes);
+    auto& tabs = window.tab_widget();
+    auto* row = tabs.findChild<QWidget*>(QStringLiteral("LadybirdTabStrip"));
+    auto* plus = tabs.findChild<QWidget*>(QStringLiteral("LadybirdNewTabButton"));
+    auto* bookmarks = tabs.findChild<BookmarksBarContainer*>(QStringLiteral("LadybirdBookmarksBarContainer"));
+    if (!row || !plus || !bookmarks)
+        return Error::from_string_literal("Missing chrome geometry fixture widgets");
+    auto& primary = tabs.tab_strip().primary_strip();
+
+    auto wait_for = [&](auto const& condition) {
+        QElapsedTimer timer;
+        timer.start();
+        do {
+            QEventLoop loop;
+            QTimer::singleShot(20, &loop, &QEventLoop::quit);
+            loop.exec();
+            if (condition())
+                return true;
+        } while (timer.elapsed() < 5000);
+        return false;
+    };
+    auto check_row = [&] {
+        return wait_for([&] {
+            if (!row->isVisible() || primary.parentWidget() != row || primary.projection_count() < 2)
+                return false;
+            auto viewport_right = primary.viewport()->mapTo(row, QPoint(primary.viewport()->width(), 0)).x();
+            return primary.width() >= row->width() * 3 / 4
+                && row->rect().contains(plus->geometry())
+                && plus->geometry().left() >= viewport_right - 8
+                && primary.visible_horizontal_content_end() >= primary.viewport()->width() - static_cast<int>(primary.projection_count());
+        });
+    };
+    for (bool tabs_on_top : { false, true }) {
+        tabs.set_tabs_on_top(tabs_on_top);
+        for (int width : { 1000, 1250 }) {
+            window.resize(width, 720);
+            if (!check_row())
+                return Error::from_string_literal("Horizontal chrome did not fill the resized row");
+        }
+    }
+    tabs.set_vertical_tabs_enabled(true);
+    tabs.set_vertical_tabs_enabled(false);
+    if (!check_row())
+        return Error::from_string_literal("Horizontal chrome geometry did not recover after vertical tabs");
+    tabs.set_horizontal_tabs_at_bottom(true);
+    if (!check_row())
+        return Error::from_string_literal("Bottom horizontal chrome did not fill the row");
+    tabs.set_horizontal_tabs_at_bottom(false);
+    if (!check_row())
+        return Error::from_string_literal("Top horizontal chrome geometry did not recover");
+
+    auto* tab = window.current_tab();
+    if (!tab || !wait_for([&] { return tab->is_loaded(); }))
+        return Error::from_string_literal("Cannot check bookmarks against an unloaded tab");
+    tab->navigate(new_tab_url);
+    auto docked = [&] {
+        auto* layout = bookmarks->parentWidget()->layout();
+        return tab->url() == new_tab_url && bookmarks->isVisible() && layout->indexOf(bookmarks) >= 0
+            && bookmarks->bar().width() == bookmarks->width() && bookmarks->width() >= row->width() - 2;
+    };
+    if (!wait_for(docked))
+        return Error::from_string_literal("New tab did not dock a full-width bookmarks row");
+    tab->navigate(URL::about_blank());
+    if (!wait_for([&] {
+            return tab->url() == URL::about_blank() && !bookmarks->isVisible() && bookmarks->parentWidget()->layout()->indexOf(bookmarks) < 0;
+        }))
+        return Error::from_string_literal("Bookmarks remained docked after leaving the new tab page");
+    tab->navigate(new_tab_url);
+    if (!wait_for(docked))
+        return Error::from_string_literal("Returning to new tab did not restore bookmarks");
+    outln("PASS: horizontal projection fills its row and new-tab-only bookmarks follow navigation.");
+    return 0;
+}
+
+static ErrorOr<int> exercise_radial_modal_activation()
+{
+    QWidget owner;
+    owner.resize(660, 480);
+    owner.show();
+
+    for (bool use_shortcut : { false, true }) {
+        QMenu native_menu;
+        auto* action = native_menu.addAction("Open dialog");
+        Web::Interaction::RadialMenuConfiguration settings;
+        settings.style = Web::Interaction::RadialMenuStyle::FullWeb;
+        settings.motion_enabled = false;
+        settings.include_chrome_menus = !use_shortcut;
+        Vector<RadialMenuWidget::Shortcut> shortcuts;
+        if (use_shortcut) {
+            shortcuts.append({
+                .id = "dialog-test"_string,
+                .kind = Web::Interaction::RadialEntryKind::URL,
+                .label = "Open dialog"_string,
+                .url = "https://example.invalid/"_string,
+                .contexts = {},
+                .children = {},
+            });
+        }
+
+        QEventLoop activation_loop;
+        bool widget_deleted_during_dispatch = false;
+        size_t calls = 0;
+        QPointer<RadialMenuWidget> popup;
+        auto open_dialog = [&] {
+            ++calls;
+            QDialog dialog(&owner);
+            QTimer::singleShot(0, &dialog, [&] {
+                if (popup) {
+                    delete popup.data();
+                    widget_deleted_during_dispatch = !popup;
+                }
+                dialog.accept();
+            });
+            QTimer::singleShot(1000, &dialog, &QDialog::reject);
+            dialog.exec();
+        };
+        QObject::connect(action, &QAction::triggered, &owner, open_dialog);
+        bool payload_preserved = false;
+        popup = new RadialMenuWidget(owner, native_menu, settings, move(shortcuts), {}, true,
+            [&](QAction* activated_action) {
+                activated_action->trigger();
+                payload_preserved = activated_action == action;
+                activation_loop.quit();
+            },
+            [&](RadialMenuWidget::Shortcut const& shortcut) {
+                open_dialog();
+                payload_preserved = shortcut.id == "dialog-test"sv;
+                activation_loop.quit();
+            },
+            [] { });
+        popup->open_at(owner.mapToGlobal(owner.rect().center()));
+        if (!popup || !popup->is_open())
+            return Error::from_string_literal("Could not open radial activation fixture");
+        for (auto key : { Qt::Key_Down, Qt::Key_Return }) {
+            QKeyEvent event { QEvent::KeyPress, key, Qt::NoModifier };
+            QCoreApplication::sendEvent(popup, &event);
+        }
+        QTimer::singleShot(1500, &activation_loop, &QEventLoop::quit);
+        activation_loop.exec();
+        if (popup)
+            delete popup.data();
+        outln("radial shortcut={} calls={} deleted={} payload={}", use_shortcut, calls, widget_deleted_during_dispatch, payload_preserved);
+        if (!widget_deleted_during_dispatch || calls != 1 || !payload_preserved)
+            return Error::from_string_literal("Radial activation lost its callback or payload across modal deletion");
+    }
+
+    outln("PASS: radial native and shortcut actions survive modal deletion.");
+    return 0;
+}
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
     QElapsedTimer phase_clock;
     phase_clock.start();
+    if (qEnvironmentVariable("NATIVE_TAB_FIXTURE_MODE") == QStringLiteral("radial-modal")) {
+        QApplication application(arguments.argc, arguments.argv);
+        WebView::platform_init();
+        return exercise_radial_modal_activation();
+    }
     auto application = TRY(Application::create(arguments));
+    if (qEnvironmentVariable("NATIVE_TAB_FIXTURE_MODE") == QStringLiteral("chrome-geometry"))
+        return exercise_chrome_geometry(*application);
     auto base_url = ak_string_from_qstring(qEnvironmentVariable("NATIVE_TAB_FIXTURE_BASE"));
     if (base_url.is_empty())
         return Error::from_string_literal("NATIVE_TAB_FIXTURE_BASE is required");

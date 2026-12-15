@@ -35,7 +35,7 @@ class BrowserWindow;
 class DownloadCandidateTableModel;
 
 // Candidate collection, filtering, naming and enqueue preview. It never starts a transfer until Enqueue is pressed.
-class DownloadPickerDialog final : public QDialog {
+class DownloadPickerDialog final : public QDialog, private WebView::SettingsObserver {
 public:
     enum class SelectionKind { All, Files, Media };
 
@@ -76,6 +76,9 @@ private:
     bool persist_preferences();
     void finish_modal(BrowserWindow*, int result);
     void refresh_theme();
+    virtual void appearance_changed() override;
+    void refresh_typography();
+    virtual void changeEvent(QEvent*) override;
 
     QPointer<QWidget> m_browser_window;
     u64 m_view_id { 0 };

@@ -914,7 +914,12 @@ void Application::did_get_download_path(u64 request_id, Optional<ByteString> pat
         (*promise)->reject(Error::from_errno(ECANCELED));
 }
 
-bool Application::enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination)
+bool Application::is_download_destination_reserved(StringView path) const
+{
+    return DownloadCenter::the().reserves_destination(path);
+}
+
+ErrorOr<bool> Application::enqueue_managed_download(u64 source_view_id, URL::URL const& url, ByteString const& suggested_filename, Optional<LexicalPath> const& user_chosen_destination)
 {
     // The Download Center queue accepts credential-free HTTP(S) items only.
     if (url.scheme() != "http"sv && url.scheme() != "https"sv)
@@ -924,7 +929,7 @@ bool Application::enqueue_managed_download(u64 source_view_id, URL::URL const& u
 
     auto* view = find_view(source_view_id);
     if (!view)
-        return false;
+        return Error::from_string_literal("The source tab is no longer available");
 
     ByteString directory;
     ByteString relative_path;
@@ -936,17 +941,17 @@ bool Application::enqueue_managed_download(u64 source_view_id, URL::URL const& u
         relative_path = Web::sanitize_suggested_download_filename(suggested_filename).to_byte_string();
     }
     if (directory.is_empty() || relative_path.is_empty())
-        return false;
+        return Error::from_string_literal("The download destination is unavailable");
 
     JsonObject item;
     item.set("url"sv, url.serialize());
-    item.set("relativePath"sv, MUST(String::from_utf8(relative_path.view())));
+    item.set("relativePath"sv, TRY(String::from_utf8(relative_path.view())));
     JsonArray items;
     items.must_append(move(item));
 
     JsonObject request;
     request.set("operation"sv, "enqueue"_string);
-    request.set("directory"sv, MUST(String::from_utf8(directory.view())));
+    request.set("directory"sv, TRY(String::from_utf8(directory.view())));
     request.set("items"sv, move(items));
     // The easy path keeps vanilla naming behavior (unique names on collision); the save dialog's own
     // replacement choice wins for a user-picked path it already confirmed.
@@ -958,7 +963,12 @@ bool Application::enqueue_managed_download(u64 source_view_id, URL::URL const& u
     }
 
     auto result = DownloadCenter::the().request(request, *view);
-    return result.is_object() && result.as_object().get_bool("ok"sv).value_or(false);
+    if (!result.is_object())
+        return Error::from_string_literal("The download manager returned an invalid response");
+    auto const& response = result.as_object();
+    if (!response.get_bool("ok"sv).value_or(false) || response.get_integer<u64>("acceptedCount"sv).value_or(0) != 1)
+        return Error::from_string_literal("The download manager could not queue this download");
+    return true;
 }
 
 void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const

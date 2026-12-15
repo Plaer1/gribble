@@ -90,6 +90,35 @@ public:
     // Invalid input preserves the currently published snapshot and generation.
     ErrorOr<void> set_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0);
     ErrorOr<void> set_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0);
+    struct FETCH_API StagedPolicy {
+        AK_MAKE_NONCOPYABLE(StagedPolicy);
+
+    public:
+        StagedPolicy(StagedPolicy&&);
+        StagedPolicy& operator=(StagedPolicy&&);
+        ~StagedPolicy();
+
+    private:
+        friend class ContentBlocker;
+
+        StagedPolicy() = default;
+        void* take_engine();
+        bool is_prepared { false };
+
+        void* engine { nullptr };
+        bool has_cosmetic_rules { false };
+        bool debug_attribution { false };
+        u8 active_tag_mask { 0 };
+        ByteBuffer resource_pack;
+        DynamicContentBlockingRules dynamic_rules;
+    };
+
+    // Preparing borrows the inputs only for this call. The returned snapshot owns its data
+    // and may be transferred to the publishing thread. Check revision and session first.
+    static ErrorOr<StagedPolicy> prepare_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0);
+    // The returned snapshot owns retired state. Destroy it after leaving the publishing lock.
+    [[nodiscard]] StagedPolicy install_prepared_policy(StagedPolicy&&);
+
     // Constructs and validates the same candidate snapshot as set_policy_from_bytes(),
     // then releases it without changing the live policy or generation. This does not
     // promise diagnostics for unsupported individual static filter lines.
@@ -121,25 +150,6 @@ public:
     static StringView web_request_type_from_fetch_metadata(Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode);
 
 private:
-    struct StagedPolicy {
-        AK_MAKE_NONCOPYABLE(StagedPolicy);
-
-    public:
-        StagedPolicy() = default;
-        StagedPolicy(StagedPolicy&&);
-        StagedPolicy& operator=(StagedPolicy&&);
-        ~StagedPolicy();
-
-        void* take_engine();
-
-        void* engine { nullptr };
-        bool has_cosmetic_rules { false };
-        bool debug_attribution { false };
-        u8 active_tag_mask { 0 };
-        ByteBuffer resource_pack;
-        DynamicContentBlockingRules dynamic_rules;
-    };
-
     static ErrorOr<StagedPolicy> stage_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution, u8 active_tag_mask, bool is_source_bundle);
 
     ContentBlocker();

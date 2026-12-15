@@ -849,10 +849,6 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
 
     auto* title = new QLabel(tr("Downloads"), this);
     title->setObjectName(QStringLiteral("DownloadCenterTitle"));
-    QFont title_font = title->font();
-    title_font.setPointSizeF(title_font.pointSizeF() + 5);
-    title_font.setWeight(QFont::DemiBold);
-    title->setFont(title_font);
     root->addWidget(title);
 
     m_summary = new QLabel(this);
@@ -2400,8 +2396,32 @@ void DownloadCenterWindow::copy_selected_url()
         QApplication::clipboard()->setText(url);
 }
 
+void DownloadCenterWindow::changeEvent(QEvent* event)
+{
+    QDialog::changeEvent(event);
+    if (event->type() == QEvent::FontChange)
+        refresh_typography();
+}
+
+void DownloadCenterWindow::refresh_typography()
+{
+    if (auto* heading = findChild<QLabel*>(QStringLiteral("DownloadCenterTitle"))) {
+        auto heading_font = font();
+        if (heading_font.pixelSize() > 0)
+            heading_font.setPixelSize(heading_font.pixelSize() + 5);
+        else if (heading_font.pointSizeF() > 0)
+            heading_font.setPointSizeF(heading_font.pointSizeF() + 5);
+        heading_font.setWeight(QFont::DemiBold);
+        heading->setFont(heading_font);
+    }
+    if (m_table)
+        m_table->verticalHeader()->setDefaultSectionSize(max(m_table->fontMetrics().height() + 8, m_table->verticalHeader()->minimumSectionSize()));
+}
+
 void DownloadCenterWindow::refresh_appearance()
 {
+    setFont(Application::the().browser_ui_font());
+    refresh_typography();
     auto const& panel = Theme::panel();
     apply_download_panel_palette(*this, panel);
     for (auto* child : findChildren<QWidget*>())

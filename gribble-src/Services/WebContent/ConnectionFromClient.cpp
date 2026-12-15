@@ -42,6 +42,7 @@
 #include <LibIPC/Transport.h>
 #include <LibJS/Runtime/ConsoleObject.h>
 #include <LibUnicode/TimeZone.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
@@ -4169,44 +4170,114 @@ void ConnectionFromClient::start_content_blocker_element_picker(Web::PageId page
         (void)page->start_content_blocker_element_picker(picker_mode);
 }
 
-void ConnectionFromClient::set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer, bool debug_attribution, u8 active_tag_mask)
+void ConnectionFromClient::set_content_blockers(u64 request_id, u64 policy_revision, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resources, Core::AnonymousBuffer dynamic_rules, bool debug_attribution, u8 active_tag_mask)
 {
+    if (request_id <= m_latest_content_blocker_snapshot_request_id || policy_revision < m_latest_content_blocker_snapshot_revision) {
+        finish_content_blocker_snapshot(request_id, policy_revision, "Stale content blocker snapshot"_string);
+        return;
+    }
+    m_latest_content_blocker_snapshot_request_id = request_id;
+    m_latest_content_blocker_snapshot_revision = policy_revision;
+
     auto& blocker = Web::ContentBlocker::the();
-    bool accepted = request_id > m_last_content_blocker_snapshot_request_id && policy_revision >= m_content_blocker_snapshot_revision;
-    auto error = String {};
-    if (!accepted) {
-        error = "Stale content blocker snapshot"_string;
-    } else {
+    if (!m_has_installed_content_blocker_snapshot) {
+        // Install the initial policy before any subsequent page loads on this connection.
         auto had_cosmetic_rules = blocker.has_cosmetic_rules();
-        auto result = blocker.set_policy_from_source_bundle(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes(), debug_attribution, active_tag_mask);
+        auto result = blocker.set_policy_from_source_bundle(patterns.bytes(), resources.bytes(), dynamic_rules.bytes(), debug_attribution, active_tag_mask);
         if (result.is_error()) {
-            error = MUST(String::formatted("{}", result.error()));
-            accepted = false;
-        } else {
-            m_last_content_blocker_snapshot_request_id = request_id;
-            m_content_blocker_snapshot_revision = policy_revision;
-            if (had_cosmetic_rules || blocker.has_cosmetic_rules())
-                m_page_host->invalidate_user_style();
+            finish_content_blocker_snapshot(request_id, policy_revision, MUST(String::formatted("{}", result.error())));
+            return;
         }
+        m_has_installed_content_blocker_snapshot = true;
+        if (had_cosmetic_rules || blocker.has_cosmetic_rules())
+            m_page_host->invalidate_user_style();
+        finish_content_blocker_snapshot(request_id, policy_revision, {});
+        return;
     }
 
-    async_did_set_content_blockers(request_id, policy_revision, accepted, m_content_blocker_snapshot_revision, blocker.debug_attribution_enabled(), blocker.procedural_cosmetic_snapshot_incomplete(), blocker.generation(), blocker.active_social_embed_tag_mask(), move(error));
+    if (m_pending_content_blocker_snapshot.has_value()) {
+        auto const& superseded = *m_pending_content_blocker_snapshot;
+        finish_content_blocker_snapshot(superseded.request_id, *superseded.policy_revision, "Superseded content blocker snapshot"_string);
+    }
+    m_pending_content_blocker_snapshot = ContentBlockerWork {
+        request_id, policy_revision, move(patterns), move(resources), move(dynamic_rules), debug_attribution, active_tag_mask
+    };
+    start_pending_content_blocker_work();
 }
 
-void ConnectionFromClient::validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns_buffer, Core::AnonymousBuffer resource_pack_buffer, Core::AnonymousBuffer dynamic_rules_buffer, u8 active_tag_mask)
+void ConnectionFromClient::validate_content_blockers(u64 request_id, Core::AnonymousBuffer patterns, Core::AnonymousBuffer resources, Core::AnonymousBuffer dynamic_rules, u8 active_tag_mask)
 {
     if (m_hold_content_blocker_validation_for_testing) {
         m_content_blocker_validation_was_held_for_testing = true;
         return;
     }
 
-    auto& blocker = Web::ContentBlocker::the();
-    auto result = blocker.validate_policy_source_bundle(patterns_buffer.bytes(), resource_pack_buffer.bytes(), dynamic_rules_buffer.bytes(), blocker.debug_attribution_enabled(), active_tag_mask);
-    if (result.is_error()) {
-        async_did_validate_content_blockers(request_id, false, MUST(String::formatted("{}", result.error())));
+    if (m_pending_content_blocker_validation.has_value())
+        async_did_validate_content_blockers(m_pending_content_blocker_validation->request_id, false, "Superseded content blocker validation"_string);
+    m_pending_content_blocker_validation = ContentBlockerWork {
+        request_id, {}, move(patterns), move(resources), move(dynamic_rules), Web::ContentBlocker::the().debug_attribution_enabled(), active_tag_mask
+    };
+    start_pending_content_blocker_work();
+}
+
+void ConnectionFromClient::start_pending_content_blocker_work()
+{
+    if (m_preparing_content_blocker_policy || (!m_pending_content_blocker_snapshot.has_value() && !m_pending_content_blocker_validation.has_value()))
         return;
-    }
-    async_did_validate_content_blockers(request_id, true, String {});
+
+    // Serialize expensive policy work within the renderer and keep at most one pending job of each kind.
+    auto& pending = m_pending_content_blocker_snapshot.has_value() ? m_pending_content_blocker_snapshot : m_pending_content_blocker_validation;
+    auto work = pending.release_value();
+    m_preparing_content_blocker_policy = true;
+    Threading::ThreadPool::the().submit([work = move(work), event_loop = Core::EventLoop::current_weak(), weak_this = make_weak_ptr<ConnectionFromClient>()] mutable {
+        auto prepared = Web::ContentBlocker::prepare_policy_from_source_bundle(work.patterns.bytes(), work.resources.bytes(), work.dynamic_rules.bytes(), work.debug_attribution, work.active_tag_mask);
+        auto request_id = work.request_id;
+        if (!work.policy_revision.has_value()) {
+            auto error = prepared.is_error() ? MUST(String::formatted("{}", prepared.error())) : String {};
+            event_loop->deferred_invoke([weak_this = move(weak_this), request_id, error = move(error)] mutable {
+                if (!weak_this)
+                    return;
+                bool accepted = error.is_empty();
+                weak_this->async_did_validate_content_blockers(request_id, accepted, move(error));
+                weak_this->m_preparing_content_blocker_policy = false;
+                weak_this->start_pending_content_blocker_work();
+            });
+            return;
+        }
+
+        event_loop->deferred_invoke([weak_this = move(weak_this), request_id, policy_revision = *work.policy_revision, prepared = move(prepared)] mutable {
+            String error;
+            if (!weak_this || request_id != weak_this->m_latest_content_blocker_snapshot_request_id || policy_revision != weak_this->m_latest_content_blocker_snapshot_revision) {
+                error = "Superseded content blocker snapshot"_string;
+                if (!prepared.is_error())
+                    Threading::ThreadPool::the().submit([unused = prepared.release_value()] { (void)unused; });
+            } else if (prepared.is_error()) {
+                error = MUST(String::formatted("{}", prepared.error()));
+            } else {
+                auto& blocker = Web::ContentBlocker::the();
+                auto had_cosmetic_rules = blocker.has_cosmetic_rules();
+                auto retired = blocker.install_prepared_policy(prepared.release_value());
+                Threading::ThreadPool::the().submit([retired = move(retired)] { (void)retired; });
+                if (had_cosmetic_rules || blocker.has_cosmetic_rules())
+                    weak_this->m_page_host->invalidate_user_style();
+            }
+
+            if (!weak_this)
+                return;
+            weak_this->finish_content_blocker_snapshot(request_id, policy_revision, move(error));
+            weak_this->m_preparing_content_blocker_policy = false;
+            weak_this->start_pending_content_blocker_work();
+        });
+    });
+}
+
+void ConnectionFromClient::finish_content_blocker_snapshot(u64 request_id, u64 policy_revision, String error)
+{
+    auto& blocker = Web::ContentBlocker::the();
+    bool accepted = error.is_empty();
+    if (accepted)
+        m_content_blocker_snapshot_revision = policy_revision;
+    async_did_set_content_blockers(request_id, policy_revision, accepted, m_content_blocker_snapshot_revision, blocker.debug_attribution_enabled(), blocker.procedural_cosmetic_snapshot_incomplete(), blocker.generation(), blocker.active_social_embed_tag_mask(), move(error));
 }
 
 // NB: Extensions see a request only once it reaches RequestServer. The memory cache serves and stores no response for a

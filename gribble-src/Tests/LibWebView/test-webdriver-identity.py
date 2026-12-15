@@ -131,7 +131,7 @@ onconnect = event => {
 };"""
 
 
-def run_test(webdriver_binary, form_factors_only=False):
+def run_test(webdriver_binary, form_factors_only=False, ua_promise_only=False):
     requests = []
     lock = threading.Lock()
     policy_edit_started = threading.Event()
@@ -444,6 +444,65 @@ def run_test(webdriver_binary, form_factors_only=False):
                 if chromium:
                     assert result["highEntropy"]["platformVersion"] == "10.0.0", result["highEntropy"]
                     assert result["highEntropy"]["formFactors"] == list(form_factors), result["highEntropy"]
+
+            if ua_promise_only:
+                initial = state()
+                configuration = initial["configuration"]
+                configuration["defaultProfileId"] = "chrome-windows-desktop"
+                saved = identity_message(
+                    "saveIdentityConfiguration",
+                    {"configuration": configuration, "expectedRevision": initial["revision"]},
+                    "identityState",
+                    "data.configuration.defaultProfileId === 'chrome-windows-desktop'",
+                )
+                assert "error" not in saved, saved
+                switch(test_tab)
+                for path, allowed in (("/frame", True), ("/ua-ch-worker-policy-denied", False)):
+                    command("url", {"url": f"http://127.0.0.1:{server_port}{path}"})
+                    result = command("execute/async", {
+                        "script": """
+                            const done = arguments[0];
+                            async function report() {
+                                if (!isSecureContext || typeof navigator.userAgentData?.getHighEntropyValues !== 'function')
+                                    throw new Error('The secure UA client hints binding is missing');
+                                const frame = document.createElement('iframe');
+                                document.body.append(frame);
+                                const child = frame.contentWindow;
+                                function settle(realm, hints) {
+                                    const data = realm.navigator.userAgentData;
+                                    let checkpoint = false;
+                                    const result = data.getHighEntropyValues(hints).then(values => ({
+                                        checkpoint,
+                                        keys: Object.keys(values).sort(),
+                                        realm: Object.getPrototypeOf(values) === realm.Object.prototype,
+                                        platform: values.platform === data.platform,
+                                    }));
+                                    queueMicrotask(() => checkpoint = true);
+                                    return result;
+                                }
+                                const values = await Promise.all([
+                                    settle(window, []),
+                                    settle(window, ['architecture', 'formFactors']),
+                                    settle(child, ['architecture']),
+                                    settle(child, []),
+                                ]);
+                                frame.remove();
+                                return { values, marker: 6 * 7 };
+                            }
+                            report().then(done, error => done({ error: String(error) }));
+                        """,
+                        "args": [],
+                    })
+                    base = ["brands", "mobile", "platform"]
+                    assert result == {
+                        "values": [
+                            {"checkpoint": True, "keys": sorted(base + (hints if allowed else [])), "realm": True, "platform": True}
+                            for hints in ([], ["architecture", "formFactors"], ["architecture"], [])
+                        ],
+                        "marker": 42,
+                    }, result
+                print("UA client hints promises settle in their own realms")
+                return
 
             # 1. A fresh profile presents the native identity.
             native = collect("127.0.0.1", "native")
@@ -1953,9 +2012,12 @@ def main():
     parser = argparse.ArgumentParser(description="Check identity switching across HTTP, client hints, frames and workers")
     parser.add_argument("webdriver", type=Path, help="Path to the Ladybird WebDriver executable")
     parser.add_argument("--form-factors-only", action="store_true", help="Run only the explicit/empty formFactors identity matrix before unrelated import UI checks")
+    parser.add_argument("--ua-promise-only", action="store_true", help="Run the focused secure-context UA hints promise checks")
     args = parser.parse_args()
-    run_test(str(args.webdriver), form_factors_only=args.form_factors_only)
-    if not args.form_factors_only:
+    if args.ua_promise_only and args.form_factors_only:
+        parser.error("Choose one focused test")
+    run_test(str(args.webdriver), form_factors_only=args.form_factors_only, ua_promise_only=args.ua_promise_only)
+    if not args.form_factors_only and not args.ua_promise_only:
         run_managed_identity_smoke(str(args.webdriver))
 
 

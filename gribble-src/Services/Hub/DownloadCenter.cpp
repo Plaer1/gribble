@@ -52,6 +52,24 @@ static JsonObject error_result(StringView message)
     return result;
 }
 
+static bool destination_exists(StringView path)
+{
+    return FileSystem::exists(path) || FileSystem::is_link(path);
+}
+
+template<typename IsReserved>
+static Optional<String> available_numbered_destination(String const& destination, IsReserved is_reserved)
+{
+    auto path = LexicalPath { destination.bytes_as_string_view() };
+    for (u32 suffix = 1; suffix < 10'000; ++suffix) {
+        auto filename = Web::numbered_download_filename(path.basename(), suffix);
+        auto candidate = LexicalPath::join(path.dirname(), filename);
+        if (!destination_exists(candidate.string()) && !is_reserved(candidate.string()))
+            return MUST(String::from_utf8(candidate.string().view()));
+    }
+    return {};
+}
+
 template<size_t N>
 static JsonObject error_result(char const (&message)[N])
 {
@@ -1030,12 +1048,28 @@ void DownloadCenter::did_download_change(WebView::FileDownloader::Download const
                 statuses.set(download.id, download.status);
             else
                 statuses.remove(download.id);
+            if (*previous == WebView::FileDownloader::DownloadStatus::InProgress
+                && download.status != WebView::FileDownloader::DownloadStatus::InProgress) {
+                if (download.is_private == WebView::IsPrivate::Yes)
+                    m_private_pump_after_notification = true;
+                else
+                    m_normal_pump_after_notification = true;
+            }
             changed(download.is_private, false);
         }
         return;
     }
     m_normal_native_statuses.remove(download.id);
     m_private_native_statuses.remove(download.id);
+    if (download.status == WebView::FileDownloader::DownloadStatus::Completed
+        && download.destination.string().view() != job->destination.bytes_as_string_view()) {
+        auto destination = download.destination.string().view();
+        auto root = job->destination_root.bytes_as_string_view();
+        if (is_destination_within_root(root, destination) && destination.length() > root.length()) {
+            job->destination = string_from_path_bytes(download.destination.string());
+            job->relative_path = MUST(String::from_utf8(destination.substring_view(root.ends_with('/') ? root.length() : root.length() + 1)));
+        }
+    }
     auto new_state = state_for(download.status);
     if (job->state == new_state)
         return; // Progress stays on the existing DownloadState channel; do not serialize the queue per chunk.
@@ -1079,6 +1113,13 @@ void DownloadCenter::did_download_remove(u64 id, WebView::IsPrivate is_private)
             m_normal_pump_after_notification = true;
         changed(is_private, false);
     }
+}
+
+bool DownloadCenter::reserves_destination(StringView path) const
+{
+    return any_of(m_jobs, [&](auto const& job) {
+        return job.destination == path && (job.state == "queued"sv || job.state == "paused"sv || job.state == "running"sv);
+    });
 }
 
 void DownloadCenter::discard_private_queue()
@@ -1148,61 +1189,28 @@ ErrorOr<Optional<LexicalPath>> DownloadCenter::update_job_from_response(StringVi
     auto original_destination = job->destination;
     bool same_destination = target == original_destination;
     if (!same_destination) {
-        bool reserved = false;
-        for (auto const& other : m_jobs) {
-            if (other.is_private == is_private && other.id != job->id && other.destination == target
-                && (other.state == "queued"sv || other.state == "paused"sv || other.state == "running"sv)) {
-                reserved = true;
-                break;
+        auto is_reserved = [&](StringView path) {
+            for (auto const& other : m_jobs) {
+                if ((other.is_private != is_private || other.id != job->id) && other.destination == path
+                    && (other.state == "queued"sv || other.state == "paused"sv || other.state == "running"sv))
+                    return true;
             }
-        }
-        auto native_downloads = WebView::Application::the().file_downloader().downloads_of_session(is_private);
-        for (auto const& download : native_downloads) {
-            if (job->download_id.has_value() && download.id == *job->download_id)
-                continue;
-            if (download.destination.string().view() == target.bytes_as_string_view() && WebView::FileDownloader::status_is_active(download.status)) {
-                reserved = true;
-                break;
+            for (auto const& download : WebView::Application::the().file_downloader().downloads()) {
+                if (job->download_id.has_value() && download.id == *job->download_id)
+                    continue;
+                if (download.destination.string().view() == path && WebView::FileDownloader::status_is_active(download.status))
+                    return true;
             }
-        }
-        if (reserved || FileSystem::exists(target)) {
+            return false;
+        };
+        if (is_reserved(target.bytes_as_string_view()) || destination_exists(target.bytes_as_string_view())) {
             auto const& prefs = is_private == WebView::IsPrivate::Yes ? m_private_preferences : m_normal_preferences;
             if (prefs.conflict != "uniquify"sv)
                 return Error::from_string_literal("The response filename conflicts with another queued or existing file");
-            auto target_view = target.bytes_as_string_view();
-            auto slash = target_view.find_last('/');
-            auto filename_start = slash.has_value() ? *slash + 1 : 0;
-            auto extension_start = target_view.find_last('.');
-            auto suffix_at = extension_start.has_value() && *extension_start > filename_start ? *extension_start : target_view.length();
-            auto original = target;
-            bool found = false;
-            for (u32 suffix = 2; suffix < 10000; ++suffix) {
-                target = MUST(String::formatted("{} ({}){}", original.bytes_as_string_view().substring_view(0, suffix_at), suffix, original.bytes_as_string_view().substring_view(suffix_at)));
-                bool is_reserved = FileSystem::exists(target);
-                for (auto const& other : m_jobs) {
-                    if (other.is_private == is_private && other.id != job->id && other.destination == target
-                        && (other.state == "queued"sv || other.state == "paused"sv || other.state == "running"sv)) {
-                        is_reserved = true;
-                        break;
-                    }
-                }
-                if (!is_reserved) {
-                    for (auto const& download : native_downloads) {
-                        if (job->download_id.has_value() && download.id == *job->download_id)
-                            continue;
-                        if (download.destination.string().view() == target.bytes_as_string_view() && WebView::FileDownloader::status_is_active(download.status)) {
-                            is_reserved = true;
-                            break;
-                        }
-                    }
-                }
-                if (!is_reserved) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found)
+            auto unique_destination = available_numbered_destination(target, is_reserved);
+            if (!unique_destination.has_value())
                 return Error::from_string_literal("No unused destination name is available for the response filename");
+            target = unique_destination.release_value();
             auto unique_relative_path = String::from_utf8(target.bytes_as_string_view().substring_view(root_view.ends_with('/') ? root_view.length() : root_view.length() + 1));
             if (unique_relative_path.is_error())
                 return Error::from_string_literal("The unique response destination path is not valid UTF-8");
@@ -1854,8 +1862,12 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         candidates.ensure_capacity(pending_items.size());
         HashTable<String> reserved;
         for (auto const& existing : m_jobs) {
-            if (existing.is_private == is_private && (existing.state == "queued"sv || existing.state == "paused"sv || existing.state == "running"sv))
+            if (existing.state == "queued"sv || existing.state == "paused"sv || existing.state == "running"sv)
                 reserved.set(existing.destination);
+        }
+        for (auto const& download : WebView::Application::the().file_downloader().downloads()) {
+            if (WebView::FileDownloader::status_is_active(download.status))
+                reserved.set(string_from_path_bytes(download.destination.string()));
         }
         auto canonical_root_string = string_from_path_bytes(canonical_root.value());
         auto root_view = canonical_root.value().view();
@@ -1885,8 +1897,8 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
             }
 
             bool reserved_destination = reserved.contains(target);
-            bool destination_exists = FileSystem::exists(target);
-            if (reserved_destination || destination_exists) {
+            bool target_exists = destination_exists(target.bytes_as_string_view());
+            if (reserved_destination || target_exists) {
                 if (reserved_destination && conflict != "uniquify"sv) {
                     report_skip(pending.input_index, "Another queued download already reserves this destination."sv);
                     continue;
@@ -1896,28 +1908,18 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                     continue;
                 }
                 if (conflict == "uniquify"sv) {
-                    auto original = target;
-                    auto original_view = original.bytes_as_string_view();
-                    auto slash = original_view.find_last('/');
-                    auto filename_start = slash.has_value() ? *slash + 1 : 0;
-                    auto extension_start = original_view.find_last('.');
-                    auto suffix_at = extension_start.has_value() && *extension_start > filename_start ? *extension_start : original_view.length();
-                    bool found_available_name = false;
-                    for (u32 suffix = 2; suffix < 10000; ++suffix) {
-                        target = MUST(String::formatted("{} ({}){}", original_view.substring_view(0, suffix_at), suffix, original_view.substring_view(suffix_at)));
-                        if (!FileSystem::exists(target) && !reserved.contains(target)) {
-                            found_available_name = true;
-                            break;
-                        }
-                    }
-                    if (!found_available_name) {
+                    auto unique_destination = available_numbered_destination(target, [&](StringView path) {
+                        return reserved.contains(MUST(String::from_utf8(path)));
+                    });
+                    if (!unique_destination.has_value()) {
                         report_skip(pending.input_index, "No unused destination name is available."sv);
                         continue;
                     }
+                    target = unique_destination.release_value();
                 } else if (conflict == "overwrite"sv && reserved_destination) {
                     report_skip(pending.input_index, "An active queued item cannot be overwritten."sv);
                     continue;
-                } else if (conflict == "overwrite"sv && destination_exists && (!FileSystem::is_regular_file(target) || FileSystem::is_link(target))) {
+                } else if (conflict == "overwrite"sv && target_exists && (!FileSystem::is_regular_file(target) || FileSystem::is_link(target))) {
                     report_skip(pending.input_index, "Only an existing regular file can be replaced."sv);
                     continue;
                 }

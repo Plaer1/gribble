@@ -1,14 +1,14 @@
 # Gribble
 
-![gribble — a power browser for the everyuser](gribble-src/Documentation/Images/gribble-keycaps-banner.jpg)
+![gribble — alpha 1.0.1](gribble-src/Documentation/Images/gribble-keycaps-alpha-1.0.1.jpg)
 
 Gribble is a [Ladybird](https://ladybird.org/) fork with tab stacks, tiled pages, mouse gestures, and built-in tools for customizing websites.
 
 **[Download Alpha 1](https://github.com/Plaer1/gribble/releases/tag/v0.1.0-dogfood-cf33688a6be)** for Linux x86-64, macOS Apple silicon, or Windows x64. The regular installers include the Emoji Drift artwork. The smaller `-without-emojis` builds use system emoji. The same release includes the standalone artwork pack and checksums.
 
-**Alpha 1.01 is coming soon** with quality-of-life refinements. The gallery shows the current development build.
+**Alpha 1.0.1 is coming soon** with quality-of-life refinements. The gallery shows the current development build.
 
-[Tabs](#tab-stacks) · [Appearance](#new-tab-and-appearance) · [Site tools](#site-tools) · [Screenshots](#screenshots) · [Mouse controls](#mouse-controls) · [Build](#build-from-source)
+[Tabs](#tab-stacks) · [Appearance](#new-tab-and-appearance) · [Site tools](#site-tools) · [Screenshots](#screenshots) · [Downloads](#downloads) · [Mouse controls](#mouse-controls) · [Build](#build-from-source)
 
 ## Tab stacks
 
@@ -18,7 +18,7 @@ Keep related tabs in a named, colored stack. Show its tabs in a second row, expa
 
 ### Tiled tabs
 
-Right-click a tab and choose **Tile to the Right** or **Tile to the Bottom**. Drag a divider to resize the panes. For drag-to-tile, enable **Settings → Tabs and startup → Drag and Drop Tiling**.
+Right-click a tab and choose **Tile to the Right** or **Tile to the Bottom**. With three or more tabs selected, choose **Tile All Tabs**. Drag a divider to resize the panes. For drag-to-tile, enable **Settings → Tabs and startup → Drag and Drop Tiling**.
 
 ![Three pages sharing one browser window with draggable dividers](gribble-src/Documentation/Images/gribble-features/tiled-tabs.webp)
 
@@ -45,7 +45,7 @@ Settings opens on an icon grid. Use the top tabs to switch categories, or search
 
 ![Emoji Drift enabled for browser pages, with the separate darkened-website background switch off](gribble-src/Documentation/Images/gribble-features/website-appearance.webp)
 
-The same live Wikipedia page before and after opting in:
+The screenshots below show the same Wikipedia page with each setting.
 
 | Website colors (default) | Emoji Drift (opt-in) |
 | --- | --- |

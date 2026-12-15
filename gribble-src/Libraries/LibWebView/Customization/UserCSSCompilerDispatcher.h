@@ -61,6 +61,11 @@ private:
         Optional<UserCSSCompiler::Result> queued_result;
     };
 
+    struct CachedCompilation {
+        Job input;
+        UserCSSCompiler::Result result;
+    };
+
     struct ActiveJob {
         Job job;
         NonnullRefPtr<UserCSSCompiler::Client> client;
@@ -80,6 +85,7 @@ private:
 
     Vector<Job> m_pending;
     Optional<ActiveJob> m_active;
+    Optional<CachedCompilation> m_last_compilation;
     HashMap<u64, Delivery> m_deliveries;
     size_t m_pending_payload_bytes { 0 };
     u64 m_next_request_id { 1 };

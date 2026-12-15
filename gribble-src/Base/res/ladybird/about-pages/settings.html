@@ -1946,6 +1946,22 @@
                         <div class="card-group inline-container"><label for="browser-ui-font-family">Browser interface font</label><select id="browser-ui-font-family"><option value="">System default</option></select></div>
                         <div class="card-group inline-container"><label for="browser-ui-font-size">Browser interface text size</label><select id="browser-ui-font-size"><option value="">System default</option><option value="10">10 px</option><option value="11">11 px</option><option value="12">12 px</option><option value="13">13 px</option><option value="14">14 px</option><option value="15">15 px</option><option value="16">16 px</option><option value="17">17 px</option><option value="18">18 px</option><option value="19">19 px</option><option value="20">20 px</option><option value="21">21 px</option><option value="22">22 px</option><option value="23">23 px</option><option value="24">24 px</option></select></div>
                         <div class="card-group inline-container"><label for="browser-ui-density">Interface density</label><select id="browser-ui-density"><option value="regular">Regular</option><option value="compact">Compact</option></select></div>
+                        <div class="card-group inline-container">
+                            <label for="mac-window-control-style">Use Mac button style<p class="description">Use filled traffic-light colors for the window controls.</p></label>
+                            <input id="mac-window-control-style" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="mac-window-controls-on-left">Put window controls on the left</label>
+                            <input id="mac-window-controls-on-left" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="reset-window-controls">Window control defaults</label>
+                            <button id="reset-window-controls" type="button">Reset style and placement</button>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="specify-edge-hardness">Specify edge hardness<p class="description">Turn off to use the theme's default corners.</p></label>
+                            <input id="specify-edge-hardness" type="checkbox" switch />
+                        </div>
                         <div class="card-group inline-container"><label for="chrome-roundness">Chrome roundness<p class="description">Adjust the corners of browser tabs, fields, and buttons.</p></label><div class="paired-setting-controls"><input id="chrome-roundness-range" type="range" min="0" max="100" step="1" aria-label="Chrome roundness slider" /><input id="chrome-roundness" type="number" min="0" max="100" step="1" /></div></div>
                         <div class="card-group inline-container">
                             <label for="low-motion">Low motion<p class="description">Stops browser-interface and tab-strip animations and keeps browser-page backgrounds static.</p></label>
@@ -2375,6 +2391,10 @@
                         <div class="card-group inline-container">
                             <label for="maximum-tab-width">Maximum tab width (px)</label>
                             <div class="paired-setting-controls"><input id="maximum-tab-width-range" type="range" min="72" max="1200" step="1" aria-label="Maximum tab width slider" /><input id="maximum-tab-width" type="number" min="72" max="1200" step="1" /></div>
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="hide-pinned-tab-titles">Hide pinned tab titles</label>
+                            <input id="hide-pinned-tab-titles" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container">
                             <label for="compact-tab-style">Use compact tabs</label>
@@ -3284,6 +3304,23 @@
             const searchExcludedSelector = "[hidden]:not([role='tabpanel']), .hidden, [inert], [aria-hidden='true'], [role='tablist'], dialog, template, script, style, svg";
             let searchMisses = new Set();
             let searchExpanded = new Set();
+            const searchIndex = new Map();
+            let searchObserver;
+
+            function invalidateSearchIndex(records) {
+                for (const { target, type, attributeName, oldValue } of records) {
+                    const element = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
+                    const panel = element?.closest(".tab-panel");
+                    if (!panel || !searchIndex.has(panel)) continue;
+                    if (type === "attributes" && target === panel && attributeName === "hidden") continue;
+                    if (type === "attributes" && attributeName === "class") {
+                        const structuralClasses = value => (value ?? "").split(/\s+/)
+                            .filter(name => name && name !== "search-miss" && name !== "search-expanded").join(" ");
+                        if (structuralClasses(oldValue) === structuralClasses(element.getAttribute("class"))) continue;
+                    }
+                    searchIndex.delete(panel);
+                }
+            }
 
             function normalizeSearchText(text) {
                 return text.replace(/\s+/g, " ").trim().toLocaleLowerCase();
@@ -3307,18 +3344,45 @@
                     node.childNodes.forEach(collect);
                 }
                 collect(element);
+                group.text = normalizeSearchText(group.text.join(" "));
                 return group;
+            }
+
+            function indexSearchPanel(panel) {
+                const entries = [];
+                let heading = null;
+                for (const element of panel.children) {
+                    if (element.matches(searchExcludedSelector + ", .description")) continue;
+                    if (element.matches(".card-title")) {
+                        heading = element;
+                        entries.push({ heading });
+                        continue;
+                    }
+                    const category = element.matches(".category-index");
+                    entries.push({ heading, category, group: category ? null : collectSearchGroup(element, heading?.textContent ?? "") });
+                }
+                const index = { title: normalizeSearchText(panel.dataset.title), entries };
+                searchIndex.set(panel, index);
+                return index;
             }
 
             function search() {
                 const query = normalizeSearchText(searchInput.value);
                 const searching = query.length !== 0;
+                if (searching) {
+                    // A caller can edit a label and search before the observer callback runs.
+                    if (searchObserver) invalidateSearchIndex(searchObserver.takeRecords());
+                } else {
+                    searchObserver?.disconnect();
+                    searchObserver = null;
+                    searchIndex.clear();
+                }
                 const misses = new Set();
                 const expand = new Set();
                 document.body.classList.toggle("searching", searching);
 
                 function filterGroup(group, showAll) {
-                    const ownMatch = normalizeSearchText(group.text.join(" ")).includes(query);
+                    const ownMatch = group.text.includes(query);
                     let hasMatch = ownMatch;
                     for (const child of group.children) {
                         if (filterGroup(child, showAll || ownMatch)) hasMatch = true;
@@ -3332,20 +3396,15 @@
                 for (const panel of searchPanels) {
                     panel.hidden = !searching && !panel.classList.contains("active");
                     if (!searching) continue;
-                    const panelMatches = normalizeSearchText(panel.dataset.title).includes(query);
+                    const { title, entries } = searchIndex.get(panel) ?? indexSearchPanel(panel);
+                    const panelMatches = title.includes(query);
                     let panelHasMatch = panelMatches;
-                    let heading = null;
-                    for (const element of panel.children) {
-                        if (element.matches(searchExcludedSelector + ", .description")) continue;
-                        if (element.matches(".card-title")) {
-                            heading = element;
+                    for (const { heading, category, group } of entries) {
+                        if (!group && !category) {
                             misses.add(heading);
                             continue;
                         }
-                        const group = collectSearchGroup(element, heading?.textContent ?? "");
-                        const groupMatches = element.matches(".category-index")
-                            ? panelMatches
-                            : filterGroup(group, panelMatches);
+                        const groupMatches = category ? panelMatches : filterGroup(group, panelMatches);
                         if (groupMatches || panelMatches) {
                             misses.delete(heading);
                             panelHasMatch = true;
@@ -3357,15 +3416,23 @@
                 for (const element of searchMisses) {
                     if (!misses.has(element)) element.classList.remove("search-miss");
                 }
-                for (const element of misses) element.classList.add("search-miss");
+                for (const element of misses) if (!searchMisses.has(element)) element.classList.add("search-miss");
                 searchMisses = misses;
                 // Revealing matches must not trigger details toggle handlers or save a new open state.
                 for (const detail of searchExpanded) {
                     if (!expand.has(detail)) detail.classList.remove("search-expanded");
                 }
-                for (const detail of expand) detail.classList.add("search-expanded");
+                for (const detail of expand) if (!searchExpanded.has(detail)) detail.classList.add("search-expanded");
                 searchExpanded = expand;
                 searchEmpty.hidden = !searching || anyMatch;
+                if (searching && !searchObserver) {
+                    searchObserver = new MutationObserver(invalidateSearchIndex);
+                    const options = {
+                        subtree: true, childList: true, characterData: true, attributeOldValue: true,
+                        attributeFilter: ["class", "hidden", "inert", "aria-hidden", "aria-label", "placeholder", "role", "data-filter-text", "data-title"],
+                    };
+                    for (const panel of searchPanels) searchObserver.observe(panel, options);
+                }
             }
 
             searchInput.addEventListener("input", search);

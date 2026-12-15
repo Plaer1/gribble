@@ -8,6 +8,7 @@
 #include <AK/JsonObject.h>
 #include <AK/StdLibExtras.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/DownloadCenterWindow.h>
 #include <UI/Qt/DownloadPickerDialog.h>
@@ -314,6 +315,7 @@ private:
 
 DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, WebView::IsPrivate is_private, bool quick_download)
     : QDialog(&window)
+    , WebView::SettingsObserver(Application::settings())
     , m_browser_window(&window)
     , m_view_id(view_id)
     , m_is_private(is_private)
@@ -330,10 +332,6 @@ DownloadPickerDialog::DownloadPickerDialog(BrowserWindow& window, u64 view_id, W
 
     auto* heading = new QLabel(tr("Choose what to download"), this);
     heading->setObjectName(QStringLiteral("DownloadPickerTitle"));
-    auto heading_font = heading->font();
-    heading_font.setPointSizeF(heading_font.pointSizeF() + 4);
-    heading_font.setWeight(QFont::DemiBold);
-    heading->setFont(heading_font);
     root->addWidget(heading);
 
     auto* source_row = new QHBoxLayout;
@@ -1642,8 +1640,37 @@ void DownloadPickerDialog::edit_file_type_preset(bool creating)
     apply_filter();
 }
 
+void DownloadPickerDialog::changeEvent(QEvent* event)
+{
+    QDialog::changeEvent(event);
+    if (event->type() == QEvent::FontChange)
+        refresh_typography();
+}
+
+void DownloadPickerDialog::refresh_typography()
+{
+    if (auto* heading = findChild<QLabel*>(QStringLiteral("DownloadPickerTitle"))) {
+        auto heading_font = font();
+        if (heading_font.pixelSize() > 0)
+            heading_font.setPixelSize(heading_font.pixelSize() + 4);
+        else if (heading_font.pointSizeF() > 0)
+            heading_font.setPointSizeF(heading_font.pointSizeF() + 4);
+        heading_font.setWeight(QFont::DemiBold);
+        heading->setFont(heading_font);
+    }
+    if (m_candidates_table)
+        m_candidates_table->verticalHeader()->setDefaultSectionSize(max(m_candidates_table->fontMetrics().height() + 8, m_candidates_table->verticalHeader()->minimumSectionSize()));
+}
+
+void DownloadPickerDialog::appearance_changed()
+{
+    refresh_theme();
+}
+
 void DownloadPickerDialog::refresh_theme()
 {
+    setFont(Application::the().browser_ui_font());
+    refresh_typography();
     auto const& panel = Theme::panel();
     apply_download_panel_palette(*this, panel);
     for (auto* child : findChildren<QWidget*>())

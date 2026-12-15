@@ -354,7 +354,7 @@ private:
                 return;
             }
             action->trigger();
-            if (guard)
+            if (guard && generation == guard->m_press_generation)
                 guard->cancel();
         };
         auto on_shortcut = [guard, generation](Web::Interaction::RadialMenuEntry const& entry) {
@@ -363,9 +363,15 @@ private:
             Optional<URL::URL> captured_link;
             if (guard->m_request.link_navigation.has_value())
                 captured_link = guard->m_request.link_navigation->url;
-            if (guard->m_view->on_radial_shortcut)
-                guard->m_view->on_radial_shortcut(entry, move(captured_link));
-            if (guard)
+            auto view = guard->m_view;
+            if (view->on_radial_shortcut) {
+                // A shortcut may close its own tab or let a modal dialog run tab teardown.
+                auto dispatch = move(view->on_radial_shortcut);
+                dispatch(entry, move(captured_link));
+                if (view && !view->on_radial_shortcut)
+                    view->on_radial_shortcut = move(dispatch);
+            }
+            if (guard && generation == guard->m_press_generation)
                 guard->cancel(guard->m_shortcuts_only);
         };
         auto on_cancel = [guard, generation] {

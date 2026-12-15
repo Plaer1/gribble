@@ -7025,20 +7025,32 @@ void ViewImplementation::download_url(URL::URL const& url, PromptForPath prompt_
     if (image_mime_type.has_value())
         suggested_filename = image_filename_with_extension(move(suggested_filename), *image_mime_type);
 
-    // Single-item downloads go through the download manager pipeline (queue, naming and transfer) and land
-    // in the downloads folder without the pipeline dialog. The direct transport below remains for the cases
-    // the manager cannot take (non-HTTP(S) URLs, an unavailable source tab, a full queue).
+    // Queue independent GET requests. A rejected job must not get a second, untracked attempt.
     auto source_view_id = view_id();
     if (prompt_for_path == PromptForPath::No) {
-        if (Application::the().enqueue_managed_download(source_view_id, url, suggested_filename, {}))
+        auto queued = Application::the().enqueue_managed_download(source_view_id, url, suggested_filename, {});
+        if (queued.is_error()) {
+            Application::the().display_error_dialog(ByteString::formatted("Unable to download: {}", queued.error()));
             return;
-        if (auto download_path = Application::the().default_path_for_downloaded_file(suggested_filename); !download_path.is_error())
-            Application::the().file_downloader().download_file(is_private(), url, download_path.release_value(), FileDownloader::MayReplaceDestination::No);
+        }
+        if (queued.value())
+            return;
+        auto download_path = Application::the().default_path_for_downloaded_file(suggested_filename);
+        if (download_path.is_error()) {
+            Application::the().display_error_dialog(ByteString::formatted("Unable to download: {}", download_path.error()));
+            return;
+        }
+        Application::the().file_downloader().download_file(is_private(), url, download_path.release_value(), FileDownloader::MayReplaceDestination::No);
         return;
     }
 
     Application::the().path_for_downloaded_file(suggested_filename)->when_resolved([is_private = is_private(), source_view_id, url, suggested_filename](auto const& download_path) {
-        if (Application::the().enqueue_managed_download(source_view_id, url, suggested_filename, download_path))
+        auto queued = Application::the().enqueue_managed_download(source_view_id, url, suggested_filename, download_path);
+        if (queued.is_error()) {
+            Application::the().display_error_dialog(ByteString::formatted("Unable to download: {}", queued.error()));
+            return;
+        }
+        if (queued.value())
             return;
         // NB: A file at a path the user chose was there when the user chose to replace it, as saving asks before replacing.
         auto may_replace_destination = FileSystem::exists(download_path.string())

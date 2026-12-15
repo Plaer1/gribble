@@ -13,6 +13,7 @@ import argparse
 import http.server
 import runpy
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -134,7 +135,8 @@ def run_test(webdriver_binary):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     fixture_port = server.server_port
-    webdriver, driver_port = helpers["launch_webdriver"](webdriver_binary, "--headless")
+    profile = tempfile.TemporaryDirectory(prefix="gribble-youtube-")
+    webdriver, driver_port = helpers["launch_webdriver"](webdriver_binary, "--headless", "--profile-path", profile.name)
     try:
         session = helpers["create_session"](driver_port)
         command(driver_port, session, "POST", "timeouts", {"script": 20000, "pageLoad": 30000})
@@ -193,6 +195,10 @@ def run_test(webdriver_binary):
             // and wait for the shipped masthead transition to reach its destination.
             moviePlayer.dispatchEvent(new MouseEvent('mouseenter',{relatedTarget:belowContent}));
             await waitFor(()=>Math.abs(masthead.getBoundingClientRect().top)<2,'masthead revealed over player');
+            moviePlayer.classList.add('ytp-autohide');
+            await waitFor(()=>masthead.getBoundingClientRect().bottom<2,'masthead concealed on player inactivity');
+            moviePlayer.classList.remove('ytp-autohide');
+            await waitFor(()=>Math.abs(masthead.getBoundingClientRect().top)<2,'masthead revealed again on player activity');
             moviePlayer.dispatchEvent(new MouseEvent('mouseleave',{relatedTarget:masthead}));
             masthead.dispatchEvent(new MouseEvent('mouseenter',{relatedTarget:moviePlayer}));
             check(masthead.style.top==='0px','masthead hid when pointer moved from player onto it');
@@ -279,6 +285,7 @@ def run_test(webdriver_binary):
         except subprocess.TimeoutExpired:
             webdriver.kill()
             webdriver.wait()
+        profile.cleanup()
 
 
 def main():

@@ -570,7 +570,7 @@ bool TabStackStrip::handle_native_drag_event(StringView nonce, QPoint global_pos
 
     if (source->item.kind == WebView::ModelItemId::Kind::Tab) {
         auto* source_item_record = m_model.tab(source->item.value);
-        if (!source_item_record || source_item_record->window_id != source->window_id || source_item_record->pinned)
+        if (!source_item_record || source_item_record->window_id != source->window_id || (source_item_record->pinned && source->owner != window()))
             return false;
     } else if (source->item.kind == WebView::ModelItemId::Kind::Stack) {
         auto* source_item_record = m_model.stack({ source->item.value });
@@ -653,7 +653,7 @@ void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect>
     auto progress = m_drag_intent.group_progress(static_cast<u64>(max<qint64>(0, m_drag_clock.elapsed())));
     QString hint;
     // NB: A dwell over a stack groups into it; a dwell over a tab stacks the two tabs together.
-    if (!m_presentation_options.stacking_enabled) {
+    if (!m_presentation_options.stacking_enabled || (m_drag_source.has_value() && m_model.is_pinned(*m_drag_source))) {
         auto coordinate = m_mode == Mode::Horizontal ? global_position.x() : global_position.y();
         auto center = m_mode == Mode::Horizontal ? target_rect->center().x() : target_rect->center().y();
         feedback = coordinate < center ? TabStripView::DragFeedback::ReorderBefore : TabStripView::DragFeedback::ReorderAfter;
@@ -720,6 +720,26 @@ void TabStackStrip::update_drag_target(QPoint global_position, u64 now_ms)
     m_drag_append_view.clear();
     if (pointer_over_trailing_action)
         row_view = nullptr;
+    if (m_drag_source.has_value() && m_model.is_pinned(m_drag_source.value())) {
+        auto parent_of = [&](WebView::ModelItemId item) -> Optional<WebView::StackId> {
+            if (item.kind == WebView::ModelItemId::Kind::Tab) {
+                if (auto* tab = m_model.tab(item.value))
+                    return tab->parent_stack;
+            } else if (auto* stack = m_model.stack({ item.value })) {
+                return stack->parent_stack;
+            }
+            return {};
+        };
+        row_view = nullptr;
+        if (target.has_value() && (!m_model.is_pinned(target.value()) || parent_of(target.value()) != parent_of(m_drag_source.value()))) {
+            target.clear();
+            target_rect.clear();
+        }
+    } else if (target.has_value() && m_model.is_pinned(target.value())) {
+        target.clear();
+        target_rect.clear();
+        row_view = nullptr;
+    }
     if (!target.has_value() && row_view && !pointer_over_source) {
         Optional<WebView::StackId> destination_parent;
         if (row_view == m_secondary_strip) {
@@ -919,7 +939,7 @@ void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
         TabStackDragIntent::Config config;
         config.axis = m_mode == Mode::Horizontal ? TabStackDragIntent::Axis::Horizontal : TabStackDragIntent::Axis::Vertical;
         config.group_dwell_ms = m_presentation_options.stacking_drop_delay_ms;
-        config.grouping_enabled = m_presentation_options.stacking_enabled;
+        config.grouping_enabled = m_presentation_options.stacking_enabled && !m_model.is_pinned(event.source);
         m_drag_intent = TabStackDragIntent(config);
         auto result = m_drag_intent.begin(event.source, m_window_id,
             { static_cast<double>(event.global_position.x()), static_cast<double>(event.global_position.y()) }, now_ms);

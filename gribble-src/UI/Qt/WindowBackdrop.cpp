@@ -11,6 +11,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ImageFormats/WebPLoader.h>
 #include <LibWebCommon/Appearance/EmojiPack.h>
+#include <LibWebCommon/Appearance/PageAppearance.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
@@ -57,7 +58,7 @@ static constexpr int max_frame_pixels = 12'000'000;
 
 void WindowBackdrop::SceneDeleter::operator()(Web::FFI::WindowBackdropScene* scene) const
 {
-    Web::FFI::window_backdrop_destroy_scene(scene);
+    Web::Appearance::destroy_window_backdrop_scene(scene);
 }
 
 static QImage packed_sprite(u32 seed)
@@ -311,7 +312,7 @@ void WindowBackdrop::rebuild_scene()
         m_moving = false;
         return;
     }
-    m_scene.reset(Web::FFI::window_backdrop_create_scene({
+    m_scene.reset(Web::Appearance::create_window_backdrop_scene({
         .width = static_cast<double>(width),
         .height = static_cast<double>(height),
         .size = size,
@@ -369,10 +370,10 @@ void WindowBackdrop::draw_frame(bool advance)
         };
     }
     Array<Web::FFI::SpriteDrawC, max_particles> draws {};
-    auto draw_count = Web::FFI::window_backdrop_sprite_draws(
-        m_scene.get(), m_time, advance, sprite_metrics.data(), static_cast<size_t>(m_sprites.size()),
-        draws.data(),
-        draws.size());
+    auto draw_count = Web::Appearance::draw_window_backdrop_sprites(
+        m_scene.get(), m_time, advance,
+        { sprite_metrics.data(), static_cast<size_t>(m_sprites.size()) },
+        { draws.data(), draws.size() });
     for (size_t i = 0; i < draw_count; ++i) {
         auto const& draw = draws.at(i);
         if (draw.sprite >= static_cast<size_t>(m_sprites.size()))

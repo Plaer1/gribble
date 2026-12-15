@@ -256,7 +256,7 @@ void NetworkLoader::load_local_resource(Web::Fetch::Engine::NetworkLoadRequest& 
             return Web::load_resource(url);
         if (Application::is_initialized() && request.destination() == Web::Fetch::Infrastructure::Request::Destination::Document) {
             auto const& appearance = Application::settings().appearance();
-            return Web::load_about_page(url, appearance.browser_font_family, appearance.browser_font_size);
+            return Web::load_about_page(url, appearance.effective_browser_font_family(), appearance.browser_font_size);
         }
         return Web::load_about_page(url);
     }();

@@ -8,6 +8,7 @@
 
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/HashTable.h>
 #include <AK/Optional.h>
 #include <AK/Platform.h>
 #include <AK/String.h>
@@ -33,6 +34,7 @@
 #include <QApplication>
 #include <QFont>
 #include <QPointer>
+#include <QStringList>
 #include <QString>
 
 class QAction;
@@ -142,6 +144,7 @@ public:
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {});
     WindowConfiguration configuration_for_new_window() const;
     void apply_browser_ui_appearance();
+    QFont browser_ui_font();
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
@@ -462,6 +465,9 @@ private:
     OwnPtr<QApplication> m_application;
 
     // A widget owns the application menus and actions, including while no browser window is open.
+    void register_bundled_browser_font(StringView requested_family);
+    HashTable<StringView> m_registered_bundled_font_families;
+    QStringList m_bundled_font_aliases;
     Optional<QFont> m_platform_ui_font;
     OwnPtr<QWidget> m_application_menu_owner;
     OwnPtr<ActionSettingsObserver> m_action_settings_observer;

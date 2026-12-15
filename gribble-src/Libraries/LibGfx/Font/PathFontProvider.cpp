@@ -114,13 +114,12 @@ void PathFontProvider::ensure_bundled_family(Utf16FlyString const& requested)
 {
     if (!requested.starts_with_ignoring_ascii_case("Comic Clank"sv) || m_typeface_by_family.contains(requested))
         return;
-    static constexpr StringView families[] = { "Comic Clank"sv, "Comic Clank Dyslexic"sv, "Comic Clank Dyslexic Mono"sv, "Comic Clank Mono"sv, "Comic Clank Serif"sv, "Comic Clank Serif Dyslexic"sv, "Comic Clank Serif Dyslexic Mono"sv, "Comic Clank Serif Mono"sv, "Comic Clank Slab"sv, "Comic Clank Slab Serif"sv };
-    for (auto family : families) {
+    for (auto family : bundled_comic_clank_families) {
         if (!requested.equals_ignoring_ascii_case(family))
             continue;
         auto& faces = m_typeface_by_family.ensure(requested, [] { return Vector<NonnullRefPtr<Typeface>> {}; });
         auto prefix = MUST(MUST(String::from_utf8(family)).replace(" "sv, ""sv, ReplaceMode::All));
-        for (auto style : { "Regular"sv, "Italic"sv, "Light"sv, "LightItalic"sv, "Medium"sv, "MediumItalic"sv, "SemiBold"sv, "SemiBoldItalic"sv, "Bold"sv, "BoldItalic"sv }) {
+        for (auto style : bundled_comic_clank_styles) {
             auto uri = MUST(String::formatted("resource://ladybird/comic-clank/{}-{}.woff2", prefix, style));
             auto asset = Core::Resource::load_from_uri(uri.bytes_as_string_view());
             if (asset.is_error())

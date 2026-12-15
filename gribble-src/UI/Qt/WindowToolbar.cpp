@@ -1218,6 +1218,7 @@ public:
         m_rows_layout = new QVBoxLayout(m_rows_widget);
         m_rows_layout->setContentsMargins(0, 0, 0, 0);
         m_rows_layout->setSpacing(0);
+        m_rows_layout->setAlignment(Qt::AlignTop);
         m_scroll_area->setWidget(m_rows_widget);
         layout->addWidget(m_scroll_area);
 
@@ -1233,6 +1234,12 @@ public:
         m_expand_button->setObjectName("LadybirdPopoverRow");
         m_expand_button->setCheckable(true);
         QObject::connect(m_expand_button, &QPushButton::clicked, this, [this] {
+            if (m_user_height.has_value()) {
+                m_expand_button->setChecked(false);
+                m_user_height.clear();
+                if (on_height_committed)
+                    on_height_committed(0);
+            }
             if (on_count_changed)
                 on_count_changed();
         });
@@ -1254,6 +1261,7 @@ public:
         m_resize_handle->on_dragged = [this](int dy) {
             auto base = m_drag_base_height.value_or(preferred_height());
             m_drag_height = clamp(base + dy, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+            m_expand_button->setChecked(false);
             if (on_height_changed)
                 on_height_changed();
         };
@@ -1279,14 +1287,16 @@ public:
 
     int preferred_height()
     {
+        auto minimum = DOWNLOADS_POPOVER_MIN_HEIGHT;
+        auto maximum = DOWNLOADS_POPOVER_MAX_HEIGHT;
         if (m_drag_height.has_value())
-            return clamp(*m_drag_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+            return clamp(*m_drag_height, minimum, maximum);
+        if (m_user_height.has_value() && !m_expand_button->isChecked())
+            return clamp(*m_user_height, minimum, maximum);
         auto content_height = card().layout()->sizeHint().height();
-        if (!m_download_rows.is_empty() && (m_user_height.has_value() || m_expand_button->isChecked()))
+        if (!m_download_rows.is_empty() && m_expand_button->isChecked())
             content_height += m_rows_widget->sizeHint().height() - m_scroll_area->sizeHint().height();
-        if (m_user_height.has_value())
-            content_height = min(content_height, *m_user_height);
-        return clamp(content_height, DOWNLOADS_POPOVER_MIN_HEIGHT, DOWNLOADS_POPOVER_MAX_HEIGHT);
+        return clamp(content_height, minimum, maximum);
     }
 
     bool set_downloads(ReadonlySpan<WebView::FileDownloader::Download> downloads)
@@ -1299,15 +1309,16 @@ public:
         if (!can_expand)
             collapse();
         bool expanded = m_expand_button->isChecked();
+        bool manually_sized = m_drag_height.has_value() || m_user_height.has_value();
         if (m_expand_button->isHidden() == can_expand) {
             m_expand_button->setVisible(can_expand);
             geometry_changed = true;
         }
         if (can_expand) {
-            m_expand_button->setText(expanded ? QStringLiteral("Show less")
+            m_expand_button->setText(expanded || manually_sized ? QStringLiteral("Show less")
                                               : QStringLiteral("Show latest %1 downloads").arg(min(downloads.size(), expanded_download_count)));
         }
-        auto visible_downloads = recent_downloads_for_popover(downloads, expanded ? expanded_download_count : compact_download_count);
+        auto visible_downloads = recent_downloads_for_popover(downloads, expanded || manually_sized ? expanded_download_count : compact_download_count);
 
         if (!rows_match(visible_downloads)) {
             rebuild_rows(visible_downloads);
@@ -1337,11 +1348,23 @@ public:
     // The list grows with its downloads up to three of them. Past that, it scrolls with half of the next one in view.
     void fit_rows_in_view(int max_card_height)
     {
-        if (m_user_height.has_value() || m_drag_height.has_value() || m_expand_button->isChecked()) {
+        auto expanded = m_expand_button->isChecked();
+        if (m_user_height.has_value() || m_drag_height.has_value() || expanded) {
             m_scroll_area->setMinimumHeight(0);
             m_scroll_area->setMaximumHeight(QWIDGETSIZE_MAX);
+            auto chrome_height = card().layout()->sizeHint().height();
+            if (!m_scroll_area->isHidden())
+                chrome_height -= m_scroll_area->sizeHint().height();
+            auto remaining = max(0, min(max_card_height, preferred_height()) - chrome_height);
+            for (auto* row : m_download_rows) {
+                row->ensurePolished();
+                row->setVisible(expanded || remaining > 0);
+                remaining -= row->sizeHint().height() + m_rows_layout->spacing();
+            }
             return;
         }
+        for (auto* row : m_download_rows)
+            row->show();
         m_rows_widget->ensurePolished();
         auto height = 0;
         for (size_t i = 0; i < min(m_download_rows.size(), DOWNLOADS_POPOVER_FULLY_VISIBLE_ROWS); ++i)
@@ -1454,6 +1477,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_brand_band = new OpenClankBrandBand(this);
     m_brand_band->setObjectName("LadybirdOpenClankBrandBand");
     m_brand_band->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_brand_band->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_brand_band->setFixedHeight(0);
     m_brand_band->hide();
 
@@ -1540,29 +1564,21 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_window_controls_separator->setFixedSize(1, 22);
     m_window_controls_separator->setAttribute(Qt::WA_TransparentForMouseEvents);
 
-    if constexpr (use_native_macos_window_controls()) {
-        auto const native_controls_width = NATIVE_MACOS_WINDOW_CONTROLS_WIDTH + NATIVE_MACOS_WINDOW_CONTROLS_GAP;
-        m_window_controls = create_window_controls_spacer(*m_toolbar, "LadybirdToolbarWindowControls", { native_controls_width, 38 });
-    } else {
-        auto window_control_buttons = create_window_control_buttons(*m_toolbar, "LadybirdToolbarWindowControls", { 16, 16 }, { 38, browser_chrome_layout_policy().toolbar_height });
-        m_window_controls = window_control_buttons.container;
-        m_minimize_window_button = window_control_buttons.minimize;
-        m_maximize_window_button = window_control_buttons.maximize;
-        m_close_window_button = window_control_buttons.close;
+    auto window_control_buttons = create_window_control_buttons(*m_toolbar, "LadybirdToolbarWindowControls", { 16, 16 }, { 38, browser_chrome_layout_policy().toolbar_height });
+    m_window_controls = window_control_buttons.container;
+    m_minimize_window_button = window_control_buttons.minimize;
+    m_maximize_window_button = window_control_buttons.maximize;
+    m_close_window_button = window_control_buttons.close;
 
-        QObject::connect(m_minimize_window_button, &QToolButton::clicked, this, [this] {
-            window()->showMinimized();
-        });
-        QObject::connect(m_maximize_window_button, &QToolButton::clicked, this, [this] {
-            if (window()->isMaximized())
-                window()->showNormal();
-            else
-                window()->showMaximized();
-        });
-        QObject::connect(m_close_window_button, &QToolButton::clicked, this, [this] {
-            window()->close();
-        });
-    }
+    QObject::connect(m_minimize_window_button, &QToolButton::clicked, this, [this] {
+        window()->showMinimized();
+    });
+    QObject::connect(m_maximize_window_button, &QToolButton::clicked, this, [this] {
+        activate_window_zoom(*window());
+    });
+    QObject::connect(m_close_window_button, &QToolButton::clicked, this, [this] {
+        window()->close();
+    });
 
     auto* navigation_button_cluster = new QWidget(m_toolbar);
     navigation_button_cluster->setObjectName("LadybirdNavigationButtons");
@@ -1719,8 +1735,6 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     sidebar_slot_layout->setAlignment(Qt::AlignLeft);
     // The Ladybird button keeps as clear of the traffic lights as on the tab strip.
     auto sidebar_slot_leading_margin = 0;
-    if constexpr (use_native_macos_window_controls())
-        sidebar_slot_leading_margin = NATIVE_MACOS_WINDOW_CONTROLS_INSET + NATIVE_MACOS_WINDOW_CONTROLS_WIDTH + LADYBIRD_BUTTON_TRAFFIC_LIGHTS_GAP - LADYBIRD_BUTTON_FOCUS_RING_ROOM - (TOOLBAR_HORIZONTAL_MARGIN + NATIVE_MACOS_WINDOW_CONTROLS_WIDTH + NATIVE_MACOS_WINDOW_CONTROLS_GAP + TOOLBAR_SPACING);
     sidebar_slot_layout->setContentsMargins(sidebar_slot_leading_margin, 0, 0, 0);
     sidebar_slot_layout->setSpacing(TOOLBAR_SPACING);
     // NB: The separator sits where the open sidebar's edge does, so the toolbar's contents keep their place as it toggles.
@@ -1812,7 +1826,7 @@ void WindowToolbar::restore_trailing_sidebar_slot()
 
 int WindowToolbar::trailing_sidebar_slot_right_inset(bool window_controls_visible) const
 {
-    auto has_trailing_controls = !use_native_macos_window_controls() && !m_window_controls_on_left && window_controls_visible;
+    auto has_trailing_controls = !m_window_controls_on_left && window_controls_visible;
     auto inset = toolbar_right_margin(has_trailing_controls);
     if (has_trailing_controls)
         inset += m_window_controls->sizeHint().width() + m_window_controls_separator->width() + (2 * TOOLBAR_SPACING);
@@ -1829,15 +1843,14 @@ void WindowToolbar::lay_out_as_row()
 
     if (m_window_controls_on_left) {
         toolbar_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
-        if constexpr (!use_native_macos_window_controls())
-            toolbar_layout->addWidget(m_window_controls_separator, 0, Qt::AlignVCenter);
+        toolbar_layout->addWidget(m_window_controls_separator, 0, Qt::AlignVCenter);
     }
     toolbar_layout->addWidget(m_sidebar_slot, 0, Qt::AlignVCenter);
     toolbar_layout->addWidget(m_navigation_buttons, 0, Qt::AlignVCenter);
     m_navigation_buttons->show();
     // Same breathing room as the gap before the downloads button.
     toolbar_layout->addItem(new QSpacerItem(FIELD_TRAILING_GAP_WIDTH, 0, QSizePolicy::Maximum, QSizePolicy::Fixed));
-    toolbar_layout->addWidget(&field_slot(), 1);
+    toolbar_layout->addWidget(&field_slot(), 1, Qt::AlignVCenter);
     // Empty space between the address bar and the trailing buttons; shrinks to
     // zero when the row is tight rather than squeezing the buttons.
     toolbar_layout->addItem(new QSpacerItem(FIELD_TRAILING_GAP_WIDTH, 0, QSizePolicy::Maximum, QSizePolicy::Fixed));
@@ -1880,7 +1893,7 @@ void WindowToolbar::lay_out_in_sidebar()
     m_field_row_layout = field_row;
     // NB: The field's container leaves room for its focus ring all around, which the row's margins make up for.
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
-    field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
+    field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - LocationEdit::FOCUS_RING_OUTSET, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - LocationEdit::FOCUS_RING_OUTSET);
     field_row->addWidget(&field_slot(), 1);
     field_row->addItem(new QSpacerItem(FIELD_TRAILING_GAP_WIDTH, 0, QSizePolicy::Maximum, QSizePolicy::Fixed));
     field_row->addWidget(m_search_field_container, 0, Qt::AlignVCenter);
@@ -1924,9 +1937,10 @@ QWidget& WindowToolbar::field_slot()
 QMargins WindowToolbar::field_margins_at_rest() const
 {
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
-    if (m_arrangement == ToolbarArrangement::Sidebar)
-        return { ring_room, ring_room, ring_room, ring_room };
-    return { TOOLBAR_LOCATION_EDIT_MARGIN, ring_room, ring_room, ring_room };
+    auto left = m_arrangement == ToolbarArrangement::Sidebar ? ring_room : TOOLBAR_LOCATION_EDIT_MARGIN;
+    // The window-level panel can paint beyond the toolbar if a 28 px field is
+    // given more than 6 px of vertical padding in the 34 px toolbar row.
+    return { left, LocationEdit::FOCUS_RING_OUTSET, ring_room, LocationEdit::FOCUS_RING_OUTSET };
 }
 
 void WindowToolbar::host_field_in_panel()
@@ -2038,6 +2052,14 @@ void WindowToolbar::update_field_panel()
         auto clipped = QRect(position, size) & *m_field_clip;
         size.setHeight(max(0, clipped.bottom() + 1 - position.y()));
     }
+    // The field is a floating widget on macOS as well. Keep its resting surface
+    // out of the band even when the band has moved to another chrome layout.
+    if (!expanded && !m_brand_band->isHidden()) {
+        auto band_top_left = window.mapFromGlobal(m_brand_band->mapToGlobal(QPoint()));
+        QRect band_rect(band_top_left, m_brand_band->size());
+        if (QRect(position, size).intersects(band_rect) && band_rect.top() >= position.y())
+            size.setHeight(band_rect.top() - position.y());
+    }
     if (expanded) {
         auto field_rect = QRect(position, m_field_slot->size()).marginsRemoved(margins_at_rest);
         position = field_rect.topLeft();
@@ -2095,13 +2117,12 @@ bool WindowToolbar::eventFilter(QObject* watched, QEvent* event)
 
 void WindowToolbar::set_arrangement(ToolbarArrangement arrangement, bool window_controls_on_left, int sidebar_inset)
 {
+    set_window_control_button_order(*m_window_controls, window_controls_on_left);
     if (m_arrangement == arrangement && m_sidebar_inset == sidebar_inset && m_window_controls_on_left == window_controls_on_left)
         return;
     m_arrangement = arrangement;
     m_sidebar_inset = sidebar_inset;
     m_window_controls_on_left = window_controls_on_left;
-    if constexpr (!use_native_macos_window_controls())
-        set_window_control_button_order(*m_window_controls, window_controls_on_left);
 
     // NB: Deleting the layout leaves the widgets it held in place, ready for the next one.
     m_field_row_layout = nullptr;
@@ -2191,9 +2212,12 @@ int WindowToolbar::toolbar_height(bool)
     if (!Application::is_initialized())
         return base_height;
     auto const& appearance = Application::settings().appearance();
-    if (!appearance.browser_font_family.has_value() && !appearance.browser_font_size.has_value())
+    if (!appearance.browser_font_size.has_value())
         return base_height;
-    return max(base_height, QFontMetrics(QApplication::font()).height() + 12);
+    // The themed text control adds ten pixels to the line height and a one-pixel
+    // border on each side. Account for the focus treatment outside that box.
+    auto field_height = QFontMetrics(QApplication::font()).height() + 12;
+    return max(base_height, field_height + 2 * LocationEdit::FOCUS_RING_OUTSET);
 }
 
 BrowserWindow& WindowToolbar::browser_window() const
@@ -2268,29 +2292,6 @@ void WindowToolbar::set_menu_button(QWidget* button)
 
 void WindowToolbar::set_all_tabs_button(QWidget* button, bool visible)
 {
-    if constexpr (use_native_macos_window_controls()) {
-        m_all_tabs_button = button;
-        if (!button)
-            return;
-        if (!visible) {
-            if (button->parentWidget() && button->parentWidget()->layout())
-                button->parentWidget()->layout()->removeWidget(button);
-            button->hide();
-            return;
-        }
-        button->setParent(m_toolbar);
-        if (m_arrangement == ToolbarArrangement::Row) {
-            auto* layout = qobject_cast<QBoxLayout*>(m_toolbar->layout());
-            VERIFY(layout);
-            auto index = m_menu_button ? layout->indexOf(m_menu_button) : layout->indexOf(m_downloads_button) + 1;
-            layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
-        } else if (m_field_row_layout) {
-            auto index = m_menu_button ? m_field_row_layout->indexOf(m_menu_button) : m_field_row_layout->indexOf(m_search_field_container) + 1;
-            m_field_row_layout->insertWidget(max(0, index), button, 0, Qt::AlignVCenter);
-        }
-        button->show();
-        return;
-    }
 
     if (m_all_tabs_button && m_all_tabs_button != button) {
         if (m_all_tabs_button->parentWidget() && m_all_tabs_button->parentWidget()->layout())
@@ -2480,13 +2481,11 @@ void WindowToolbar::set_window_controls_visible(bool visible)
     if (m_arrangement == ToolbarArrangement::Sidebar)
         return;
 
-    auto const has_native_window_controls = use_native_macos_window_controls() && visible;
-    auto const has_custom_window_controls = !use_native_macos_window_controls() && visible;
 
-    m_window_controls_separator->setVisible(has_custom_window_controls);
-    m_window_controls->setVisible(has_native_window_controls || has_custom_window_controls);
+    m_window_controls_separator->setVisible(visible);
+    m_window_controls->setVisible(visible);
     m_toolbar->setFixedHeight(toolbar_height(visible));
-    m_toolbar->layout()->setContentsMargins(toolbar_left_margin(has_custom_window_controls && m_window_controls_on_left), 0, toolbar_right_margin(has_custom_window_controls && !m_window_controls_on_left), 0);
+    m_toolbar->layout()->setContentsMargins(toolbar_left_margin(visible && m_window_controls_on_left), 0, toolbar_right_margin(visible && !m_window_controls_on_left), 0);
     m_toolbar->layout()->invalidate();
 }
 
@@ -2497,15 +2496,14 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
 {
     auto toolbar_spacing = m_toolbar->layout()->spacing();
     auto controls_lead = window_controls_visible && m_window_controls_on_left;
-    auto lead = toolbar_left_margin(!use_native_macos_window_controls() && controls_lead);
+    auto lead = toolbar_left_margin(controls_lead);
     if (controls_lead) {
         lead += m_window_controls->sizeHint().expandedTo(m_window_controls->minimumSize()).width() + toolbar_spacing;
-        if constexpr (!use_native_macos_window_controls())
-            lead += m_window_controls_separator->width() + toolbar_spacing;
+        lead += m_window_controls_separator->width() + toolbar_spacing;
     }
     // Custom window controls take the place of the leading margin, so the lead counts from the margin the toolbar has
     // now.
-    lead -= toolbar_left_margin(!use_native_macos_window_controls() && m_window_controls_visible && m_window_controls_on_left);
+    lead -= toolbar_left_margin(m_window_controls_visible && m_window_controls_on_left);
 
     auto slot_width = m_sidebar_slot->layout()->sizeHint().width();
     auto slot_spacing = m_sidebar_slot->layout()->spacing();
@@ -2522,7 +2520,7 @@ void WindowToolbar::set_leading_room(int room)
 {
     if (m_arrangement == ToolbarArrangement::Sidebar)
         return;
-    auto has_custom_window_controls = !use_native_macos_window_controls() && m_window_controls_visible;
+    auto has_custom_window_controls = m_window_controls_visible;
     auto left_margin = toolbar_left_margin(has_custom_window_controls && m_window_controls_on_left) + room;
     auto margins = m_toolbar->layout()->contentsMargins();
     if (margins.left() == left_margin)
@@ -2635,12 +2633,19 @@ void WindowToolbar::update_home_button()
 
 void WindowToolbar::appearance_changed()
 {
-    Theme::set_chrome_roundness(Application::settings().appearance().chrome_roundness);
+    Theme::set_chrome_roundness(Application::settings().appearance().effective_chrome_roundness());
     auto application_font = QApplication::font();
     setFont(application_font);
     m_toolbar->setFont(application_font);
     m_toolbar->setFixedHeight(toolbar_height(m_window_controls_visible));
     update_chrome_style();
+    refresh_chrome_controls();
+    update_field_panel();
+    if (m_downloads_popover && m_downloads_popover->isVisible()) {
+        m_downloads_popover->setFont(application_font);
+        m_downloads_popover->update_chrome_style(palette());
+        position_downloads_popover();
+    }
     updateGeometry();
 }
 

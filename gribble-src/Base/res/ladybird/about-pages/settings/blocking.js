@@ -235,6 +235,23 @@ listSource.addEventListener("change", () => filterBlockingListRows(true));
 
 let updateTimer;
 let listUpdateInProgress = false;
+const blockingPanel = updateLists.closest(".tab-panel");
+
+function syncUpdatePolling(refreshOnResume = false) {
+    if (!listUpdateInProgress || document.hidden || blockingPanel.hidden) {
+        clearInterval(updateTimer);
+        updateTimer = undefined;
+        return;
+    }
+    if (updateTimer !== undefined) return;
+    const refresh = () => ladybird.sendMessage("refreshSettings");
+    updateTimer = setInterval(refresh, 1000);
+    if (refreshOnResume) refresh();
+}
+
+document.addEventListener("visibilitychange", () => syncUpdatePolling(true));
+new MutationObserver(() => syncUpdatePolling(true)).observe(blockingPanel, { attributeFilter: ["hidden"] });
+
 let savedSiteExceptions = [];
 let pendingSiteException = null;
 let pendingContentBlockerPreferenceStatus = null;
@@ -528,10 +545,7 @@ function loadSettings(settings) {
         for (const refresh of document.querySelectorAll("[data-list-refresh]")) refresh.disabled = listUpdateInProgress;
         updateLists.innerText = settings.contentBlockerListUpdateInProgress ? "Updating…" : "Update enabled lists";
 
-        clearInterval(updateTimer);
-        if (settings.contentBlockerListUpdateInProgress) {
-            updateTimer = setInterval(() => ladybird.sendMessage("refreshSettings"), 1000);
-        }
+        syncUpdatePolling();
     }
 
     if (Object.hasOwn(settings, "contentBlockers")) {

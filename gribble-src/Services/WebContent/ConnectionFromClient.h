@@ -460,7 +460,23 @@ private:
     OwnPtr<DevToolsDebugger> m_devtools_debugger;
 
     bool m_did_notify_started_using_gamepads { false };
-    u64 m_last_content_blocker_snapshot_request_id { 0 };
+    struct ContentBlockerWork {
+        u64 request_id;
+        Optional<u64> policy_revision;
+        Core::AnonymousBuffer patterns;
+        Core::AnonymousBuffer resources;
+        Core::AnonymousBuffer dynamic_rules;
+        bool debug_attribution;
+        u8 active_tag_mask;
+    };
+    void start_pending_content_blocker_work();
+    void finish_content_blocker_snapshot(u64 request_id, u64 policy_revision, String error);
+    Optional<ContentBlockerWork> m_pending_content_blocker_snapshot;
+    Optional<ContentBlockerWork> m_pending_content_blocker_validation;
+    bool m_preparing_content_blocker_policy { false };
+    bool m_has_installed_content_blocker_snapshot { false };
+    u64 m_latest_content_blocker_snapshot_request_id { 0 };
+    u64 m_latest_content_blocker_snapshot_revision { 0 };
     u64 m_content_blocker_snapshot_revision { 0 };
     HashMap<int, Web::FileRequest> m_requested_files {};
     struct RequestedExtensionResource {

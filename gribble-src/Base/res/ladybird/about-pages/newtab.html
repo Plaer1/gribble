@@ -13,7 +13,10 @@ SPDX-License-Identifier: BSD-2-Clause
         <link rel="stylesheet" href="resource://ladybird/about-pages/newtab/newtab.css" />
         <script type="module" src="resource://ladybird/about-pages/newtab/newtab.js"></script>
     <link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
-    </head>
+        <style>
+        :where(html:not([data-ladybird-browser-owned])) { /* GRIBBLE_INITIAL_FONT */ }
+    </style>
+</head>
     <body>
         <main>
             <header class="page-heading">

@@ -51,7 +51,6 @@ private:
 
     ControlButton m_type;
     bool m_tracking_press { false };
-    bool m_is_round { false };
 };
 
 struct WindowControlButtons {
@@ -62,8 +61,8 @@ struct WindowControlButtons {
 };
 
 bool window_controls_on_left();
+void activate_window_zoom(QWidget&);
 void set_window_control_button_order(QWidget&, bool on_left);
 WindowControlButtons create_window_control_buttons(QWidget& parent, char const* object_name, QSize icon_size, QSize button_size);
-QWidget* create_window_controls_spacer(QWidget& parent, char const* object_name, QSize size);
 
 }

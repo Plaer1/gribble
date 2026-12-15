@@ -183,12 +183,18 @@
         <div class="downloads-content">
             <div id="downloads-status" class="downloads-status">Loading downloads…</div>
             <div id="downloads-empty" class="downloads-empty hidden"></div>
+            <div id="downloads-error" class="downloads-status hidden" role="status">
+                <span></span>
+                <button class="secondary-button" type="button">Retry</button>
+            </div>
             <div id="downloads-list" class="downloads-list"></div>
         </div>
 
         <script type="module">
             const downloadsStatus = document.querySelector("#downloads-status");
             const downloadsEmpty = document.querySelector("#downloads-empty");
+            const downloadsError = document.querySelector("#downloads-error");
+            const retryDownloadsButton = downloadsError.querySelector("button");
             const downloadsList = document.querySelector("#downloads-list");
             const pruneInactiveDownloadsButton = document.querySelector("#prune-inactive-downloads");
 
@@ -242,6 +248,7 @@
             }
 
             function statusLabel(download) {
+                if (download.status === "queued") return "Queued";
                 if (download.status === "completed") return "Completed";
                 if (download.status === "canceled") return "Canceled";
                 if (download.status === "failed") return "Failed";
@@ -250,6 +257,7 @@
             }
 
             function detailLabel(download) {
+                if (download.status === "queued") return "Waiting for a download slot.";
                 if (download.status === "canceled") return "Partial file removed.";
                 if (download.status === "failed") return download.error || "The download failed.";
                 if (download.status === "paused" && download.error) return download.error;
@@ -314,6 +322,17 @@
                     return;
                 }
 
+                if (download.status === "queued") {
+                    actions.replaceChildren(
+                        createActionButton("secondary-button", "Pause", "pauseDownload", download.id),
+                        createActionButton("secondary-button", "Cancel", "cancelDownload", download.id)
+                    );
+                    return;
+                }
+                if ((download.status === "failed" || download.status === "canceled") && download.id.startsWith("queue:")) {
+                    actions.replaceChildren(createActionButton("primary-button", "Retry", "retryDownload", download.id));
+                    return;
+                }
                 if (download.status !== "completed") {
                     actions.replaceChildren();
                     return;
@@ -448,10 +467,11 @@
             }
 
             function render() {
-                const sortedDownloads = [...downloads].sort((a, b) => b.id - a.id);
+                const sortedDownloads = [...downloads].reverse();
                 const activeCount = downloads.filter(download => download.status === "in-progress").length;
                 const pausedCount = downloads.filter(download => download.status === "paused").length;
-                const inactiveCount = downloads.length - activeCount - pausedCount;
+                const queuedCount = downloads.filter(download => download.status === "queued").length;
+                const inactiveCount = downloads.length - activeCount - pausedCount - queuedCount;
 
                 updateDownloadList(sortedDownloads);
                 pruneInactiveDownloadsButton.disabled = inactiveCount === 0;
@@ -464,9 +484,12 @@
                     downloadsStatus.textContent = "No downloads yet.";
                 } else if (activeCount > 0) {
                     const paused = pausedCount > 0 ? `, ${pausedCount} paused` : "";
-                    downloadsStatus.textContent = `${pluralize(activeCount, "active download")}${paused} · ${pluralize(downloads.length, "item")} total.`;
+                    const queued = queuedCount > 0 ? `, ${queuedCount} queued` : "";
+                    downloadsStatus.textContent = `${pluralize(activeCount, "active download")}${paused}${queued} · ${pluralize(downloads.length, "item")} total.`;
                 } else if (pausedCount > 0) {
                     downloadsStatus.textContent = `${pluralize(pausedCount, "paused download")} · ${pluralize(downloads.length, "item")} total.`;
+                } else if (queuedCount > 0) {
+                    downloadsStatus.textContent = `${pluralize(queuedCount, "queued download")} · ${pluralize(downloads.length, "item")} total.`;
                 } else {
                     downloadsStatus.textContent = `${pluralize(downloads.length, "download")}.`;
                 }
@@ -482,11 +505,9 @@
                 render();
             }
 
-            function removeDownload(downloadId) {
-                downloads = downloads.filter(download => download.id !== downloadId);
-                downloadRows.delete(downloadId);
-                render();
-            }
+            retryDownloadsButton.addEventListener("click", () => {
+                ladybird.sendMessage("loadDownloads");
+            });
 
             pruneInactiveDownloadsButton.addEventListener("click", () => {
                 ladybird.sendMessage("pruneInactiveDownloads");
@@ -499,12 +520,14 @@
             document.addEventListener("WebUIMessage", event => {
                 const { name, data } = event.detail;
                 if (name === "loadDownloads") {
+                    downloadsError.classList.add("hidden");
                     downloads = data;
                     render();
-                } else if (name === "downloadAdded" || name === "downloadUpdated") {
+                } else if (name === "downloadUpdated") {
                     updateDownload(data);
-                } else if (name === "downloadRemoved") {
-                    removeDownload(data);
+                } else if (name === "downloadsError") {
+                    downloadsError.querySelector("span").textContent = data;
+                    downloadsError.classList.remove("hidden");
                 }
             });
         </script>

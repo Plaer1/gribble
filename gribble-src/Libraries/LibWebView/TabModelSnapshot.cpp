@@ -405,6 +405,8 @@ static ErrorOr<size_t> encoded_json_size(TabModelSnapshot const& snapshot)
         if (record.parent_stack.has_value())
             TRY(counter.field_signed_decimal("parent"sv, record.parent_stack->value, first_field));
         TRY(counter.field_string("title"sv, record.title.bytes_as_string_view(), first_field));
+        if (record.display_title_override.has_value())
+            TRY(counter.field_string("displayTitle"sv, record.display_title_override->bytes_as_string_view(), first_field));
         TRY(counter.field_string("url"sv, record.url.serialize().bytes_as_string_view(), first_field));
         TRY(counter.field_boolean("pinned"sv, record.pinned, first_field));
         TRY(counter.field_boolean("keepAwake"sv, record.keep_awake, first_field));
@@ -433,6 +435,7 @@ static ErrorOr<size_t> encoded_json_size(TabModelSnapshot const& snapshot)
         TRY(counter.field_string("color"sv, stack.color.bytes_as_string_view(), first_field));
         TRY(counter.field_boolean("collapsed"sv, stack.collapsed, first_field));
         TRY(counter.field_boolean("keepAwake"sv, stack.keep_awake, first_field));
+        TRY(counter.field_boolean("pinned"sv, stack.pinned, first_field));
         if (stack.last_active_tab.has_value())
             TRY(counter.field_signed_decimal("lastActiveTab"sv, stack.last_active_tab.value(), first_field));
         TRY(counter.field_prefix("children"sv, first_field));
@@ -550,6 +553,8 @@ static ErrorOr<void> validate_snapshot(TabModelSnapshot const& snapshot)
     for (auto const& row : snapshot.tabs) {
         auto const& record = row.record;
         if (record.parent_stack.has_value() && !stack_indexes.contains(record.parent_stack->value))
+            return invalid_snapshot();
+        if (record.display_title_override.has_value() && (record.display_title_override->is_empty() || record.display_title_override->byte_count() > 1024))
             return invalid_snapshot();
         if (!URL::Parser::basic_parse(record.url.serialize()).has_value())
             return invalid_snapshot();
@@ -755,6 +760,7 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::from_snapshot(TabModelSnap
             .keep_awake = stack.keep_awake,
             .last_active_tab = stack.last_active_tab,
             .children = row.children,
+            .pinned = stack.pinned,
         });
     }
     TRY(validate_stack_snapshot(result));
@@ -806,6 +812,7 @@ ErrorOr<String> TabModelStackSnapshot::encode() const
         TRY(append_json_string_field(builder, "color"sv, stack.color.bytes_as_string_view(), first_field));
         TRY(append_json_boolean_field(builder, "collapsed"sv, stack.collapsed, first_field));
         TRY(append_json_boolean_field(builder, "keepAwake"sv, stack.keep_awake, first_field));
+        TRY(append_json_boolean_field(builder, "pinned"sv, stack.pinned, first_field));
         if (stack.last_active_tab.has_value())
             TRY(append_json_signed_decimal_field(builder, "lastActiveTab"sv, stack.last_active_tab.value(), first_field));
         TRY(append_json_field_prefix(builder, "children"sv, first_field));
@@ -931,6 +938,7 @@ ErrorOr<TabModelStackSnapshot> TabModelStackSnapshot::decode(StringView serializ
         stack.color = color.value();
         stack.collapsed = collapsed.value();
         stack.keep_awake = keep_awake.value();
+        stack.pinned = object.get_bool("pinned"sv).value_or(false);
         if (auto last_active = TRY(parse_optional_decimal(object, "lastActiveTab"sv, true)); last_active.has_value())
             stack.last_active_tab = last_active.value();
         stack.children = TRY(decode_items(object, "children"sv));
@@ -1086,6 +1094,7 @@ ErrorOr<TabModelSnapshot> TabModelStackSnapshot::apply_to(TabModelSnapshot nativ
                 .collapsed = stack.collapsed,
                 .keep_awake = stack.keep_awake,
                 .last_active_tab = stack.last_active_tab,
+                .pinned = stack.pinned,
             },
             .children = stack.children,
         });
@@ -1193,6 +1202,8 @@ ErrorOr<String> TabModelSnapshot::encode() const
         if (record.parent_stack.has_value())
             TRY(append_json_signed_decimal_field(builder, "parent"sv, record.parent_stack->value, first_field));
         TRY(append_json_string_field(builder, "title"sv, record.title.bytes_as_string_view(), first_field));
+        if (record.display_title_override.has_value())
+            TRY(append_json_string_field(builder, "displayTitle"sv, record.display_title_override->bytes_as_string_view(), first_field));
         TRY(append_json_string_field(builder, "url"sv, record.url.serialize().bytes_as_string_view(), first_field));
         TRY(append_json_boolean_field(builder, "pinned"sv, record.pinned, first_field));
         TRY(append_json_boolean_field(builder, "keepAwake"sv, record.keep_awake, first_field));
@@ -1221,6 +1232,7 @@ ErrorOr<String> TabModelSnapshot::encode() const
         TRY(append_json_string_field(builder, "color"sv, item.color.bytes_as_string_view(), first_field));
         TRY(append_json_boolean_field(builder, "collapsed"sv, item.collapsed, first_field));
         TRY(append_json_boolean_field(builder, "keepAwake"sv, item.keep_awake, first_field));
+        TRY(append_json_boolean_field(builder, "pinned"sv, item.pinned, first_field));
         if (item.last_active_tab.has_value())
             TRY(append_json_signed_decimal_field(builder, "lastActiveTab"sv, item.last_active_tab.value(), first_field));
         TRY(append_json_field_prefix(builder, "children"sv, first_field));
@@ -1305,6 +1317,8 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
         if (!parsed_lifecycle.has_value() || !url.has_value())
             return invalid_snapshot();
         record.title = title.value();
+        if (auto display_title = object.get_string("displayTitle"sv); display_title.has_value())
+            record.display_title_override = display_title.value();
         record.url = url.release_value();
         record.pinned = pinned.value();
         record.keep_awake = keep_awake.value();
@@ -1336,6 +1350,7 @@ ErrorOr<TabModelSnapshot> TabModelSnapshot::decode(StringView serialized)
         stack.color = color.value();
         stack.collapsed = collapsed.value();
         stack.keep_awake = keep_awake.value();
+        stack.pinned = object.get_bool("pinned"sv).value_or(false);
         if (last_active_tab.has_value())
             stack.last_active_tab = last_active_tab.value();
         snapshot.stacks.append({ move(stack), children.release_value() });

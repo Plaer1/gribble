@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <AK/JsonArray.h>
 #include <UI/Qt/RemoteDownloads.h>
+
+#include <QTimer>
 #include <UI/Qt/WebUIPage.h>
 
 namespace Ladybird {
@@ -15,7 +18,8 @@ class DownloadsPage final
     : public WebUIPage
     , public RemoteDownloadsObserver {
 public:
-    DownloadsPage(u64 web_ui_id, WebView::IsPrivate);
+    DownloadsPage(u64 web_ui_id, WebView::IsPrivate, Optional<u64> owner_view_id);
+    virtual ~DownloadsPage() override;
 
     virtual void received_message(String const& name, JsonValue const& data) override;
 
@@ -24,14 +28,17 @@ private:
     virtual void download_updated(RemoteDownloads::Download const&) override;
     virtual void download_removed(u64, WebView::IsPrivate) override;
 
-    void load_downloads();
-    void cancel_download(JsonValue const&);
-    void pause_download(JsonValue const&);
-    void resume_download(JsonValue const&);
-    void open_download(JsonValue const&);
-    void show_download_in_folder(JsonValue const&);
+    void schedule_snapshot();
+    bool load_downloads();
+    void queue_action(StringView action, JsonArray ids);
+    void open_download(String const& id, bool show_folder);
 
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
+    Optional<u64> m_owner_view_id;
+    QTimer m_snapshot_timer;
+    u64 m_observer_id { 0 };
+    JsonArray m_jobs;
+    HashMap<u64, String> m_manager_ids;
 };
 
 }

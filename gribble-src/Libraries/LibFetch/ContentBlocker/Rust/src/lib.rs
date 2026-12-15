@@ -465,6 +465,13 @@ pub struct ContentBlockerEngine {
     debug: bool,
 }
 
+// A staged engine is built on a worker and may be queried or dropped on
+// another thread after C++ transfers its unique ownership.
+const _: fn() = || {
+    fn assert_transferable<T: Send + Sync + 'static>() {}
+    assert_transferable::<ContentBlockerEngine>();
+};
+
 #[derive(Default)]
 struct GenericSelectorListRules {
     always_needed: HashSet<String>,

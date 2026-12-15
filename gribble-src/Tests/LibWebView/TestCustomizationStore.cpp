@@ -1823,6 +1823,17 @@ TEST_CASE(bundled_youtube_userscript_upgrades_only_the_pristine_active_source)
     updated.version = "1.1.0"_string;
     updated.source = "updated bundled source"_string;
 
+    auto updated_digest = sha256_source_for_test(updated.source);
+    StringView second_upgrade_digests[] = { updated_digest };
+    auto latest = updated;
+    latest.version = "1.2.0"_string;
+    latest.source = "latest bundled source"_string;
+    auto third_digest = sha256_source_for_test(latest.source);
+    StringView third_upgrade_digests[] = { third_digest };
+    auto idle_fix = latest;
+    idle_fix.version = "1.3.0"_string;
+    idle_fix.source = "idle chrome fix"_string;
+
     for (auto profile : { "unmodified"sv, "disabled"sv, "edited"sv, "pending"sv, "removed"sv }) {
         auto database = create_database();
         auto store = create_store(*database);
@@ -1841,6 +1852,8 @@ TEST_CASE(bundled_youtube_userscript_upgrades_only_the_pristine_active_source)
             MUST(remove_current(*store, bundled_youtube_id));
 
         EXPECT_EQ(MUST(store->install_bundled_youtube_windowed_userscript_once(updated, prior_digests)), Database::MigrationOutcome::Success);
+        EXPECT_EQ(MUST(store->install_bundled_youtube_windowed_userscript_once(latest, prior_digests, second_upgrade_digests)), Database::MigrationOutcome::Success);
+        EXPECT_EQ(MUST(store->install_bundled_youtube_windowed_userscript_once(idle_fix, prior_digests, second_upgrade_digests, third_upgrade_digests)), Database::MigrationOutcome::Success);
         auto active = MUST(store->active_installation(bundled_youtube_id));
         if (profile == "removed"sv) {
             EXPECT(!active.has_value());
@@ -1853,7 +1866,7 @@ TEST_CASE(bundled_youtube_userscript_upgrades_only_the_pristine_active_source)
             EXPECT_EQ(active->source, original.source);
             EXPECT_EQ(MUST(store->pending_installation(bundled_youtube_id))->installation.source, "user-owned source"sv);
         } else {
-            EXPECT_EQ(active->source, updated.source);
+            EXPECT_EQ(active->source, idle_fix.source);
             EXPECT_EQ(active->enabled, profile != "disabled"sv);
         }
     }

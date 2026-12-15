@@ -178,43 +178,16 @@ static bool normalize_root_pinned_tab_order(WebView::TabModelStackSnapshot& snap
     return true;
 }
 
-static ErrorOr<void> set_tab_pin_and_root_order(WebView::TabModel& model, WebView::SessionWindowId window_id, WebView::SessionTabId tab_id, bool pinned, Optional<int> requested_pinned_index = {})
+static ErrorOr<void> set_tab_pin_in_current_strip(WebView::TabModel& model, WebView::SessionWindowId window_id, WebView::SessionTabId tab_id, bool pinned, Optional<int> requested_pinned_index = {})
 {
     auto const* record = model.tab(tab_id);
     if (!record || record->window_id != window_id)
         return Error::from_string_literal("Pinned tab is not in this window");
-    auto was_pinned = record->pinned;
-    if (was_pinned == pinned)
-        return {};
-
-    if (auto result = model.set_pinned(tab_id, pinned); result.is_error())
-        return result.release_error();
-
-    size_t pinned_root_count = 0;
-    for (auto item : model.children(window_id)) {
-        if (item.kind != WebView::ModelItemId::Kind::Tab || item.value == tab_id)
-            continue;
-        auto const* root_tab = model.tab(item.value);
-        if (root_tab && root_tab->pinned)
-            ++pinned_root_count;
-    }
-    auto destination = pinned && requested_pinned_index.has_value()
-        ? static_cast<size_t>(clamp(requested_pinned_index.value(), 0, static_cast<int>(pinned_root_count)))
-        : pinned_root_count;
-    Vector<WebView::ModelItemId> moving_items;
-    moving_items.append(WebView::ModelItemId::tab(tab_id));
-    if (auto result = model.move_items(moving_items, window_id, {}, destination, true); result.is_error()) {
-        (void)model.set_pinned(tab_id, was_pinned);
-        return result.release_error();
-    }
-    return {};
+    Optional<size_t> position;
+    if (requested_pinned_index.has_value())
+        position = static_cast<size_t>(max(0, requested_pinned_index.value()));
+    return model.set_item_pinned(WebView::ModelItemId::tab(tab_id), pinned, position);
 }
-
-#if defined(AK_OS_MACOS)
-// NB: AppKit puts the traffic lights 10 px in, so they move this far to sit NATIVE_MACOS_WINDOW_CONTROLS_INSET in.
-static constexpr int NATIVE_WINDOW_CONTROL_X_OFFSET = NATIVE_MACOS_WINDOW_CONTROLS_INSET - 10;
-static constexpr int NATIVE_WINDOW_CONTROL_Y_OFFSET = NATIVE_MACOS_WINDOW_CONTROLS_INSET - 10;
-#endif
 
 // The widget in a tab that takes the focus when the tab is shown: an address being edited, or else whatever had the focus
 // in the tab, or else the page.
@@ -677,7 +650,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                 return {};
             if (item.kind == WebView::ModelItemId::Kind::Tab) {
                 auto* record = session().tab_model().tab(item.value);
-                    if (!record || record->window_id != m_logical_window_id || record->pinned)
+                    if (!record || record->window_id != m_logical_window_id)
                     return {};
             } else if (item.kind == WebView::ModelItemId::Kind::Stack) {
                 auto* record = session().tab_model().stack({ item.value });
@@ -710,7 +683,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
                     return false;
                 if (source_item.kind == WebView::ModelItemId::Kind::Tab) {
                     auto* record = source_window->session().tab_model().tab(source_item.value);
-                        return record && record->window_id == source_window_id && !record->pinned;
+                        return record && record->window_id == source_window_id && (!record->pinned || source_window == this);
                 }
                 if (source_item.kind == WebView::ModelItemId::Kind::Stack) {
                     auto* record = source_window->session().tab_model().stack({ source_item.value });
@@ -2138,19 +2111,14 @@ BrowserWindow::TabInsertionPlacement BrowserWindow::resolve_tab_insertion_placem
         }
     }
 
-    // A new tab is unpinned and may not split the native pinned prefix.
-    if (!placement.parent_stack.has_value()) {
-        size_t pinned_prefix = 0;
-        for (auto item : root_children) {
-            if (item.kind != WebView::ModelItemId::Kind::Tab)
-                break;
-            auto const* record = model.tab(item.value);
-            if (!record || !record->pinned)
-                break;
-            ++pinned_prefix;
-        }
-        placement.sibling_index = max(placement.sibling_index, pinned_prefix);
+    // New tabs belong after the pinned siblings, even in a sub-strip.
+    size_t pinned_prefix = 0;
+    for (auto item : model.children(m_logical_window_id, placement.parent_stack)) {
+        if (!model.is_pinned(item))
+            break;
+        ++pinned_prefix;
     }
+    placement.sibling_index = max(placement.sibling_index, pinned_prefix);
     return placement;
 }
 
@@ -2947,12 +2915,12 @@ void BrowserWindow::update_pointer_lock_toast()
 
 bool BrowserWindow::uses_client_side_decorations()
 {
-    return !use_native_macos_window_controls() && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::UseClientSideWindowDecorations);
+    return !uses_macos_titlebar() && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::UseClientSideWindowDecorations);
 }
 
 bool BrowserWindow::has_chrome_in_titlebar()
 {
-    return use_native_macos_window_controls() || uses_client_side_decorations();
+    return uses_macos_titlebar() || uses_client_side_decorations();
 }
 
 Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<SessionStore::ReopenedTab> reopened)
@@ -3468,6 +3436,30 @@ void BrowserWindow::handle_tab_stack_drop_intent(TabStackDragIntent::DropIntent 
 
     auto source_parent = parent_of(intent.source);
     auto target_parent = parent_of(intent.target);
+    if (model.is_pinned(intent.source)) {
+        if (intent.kind != TabStackDragIntent::DropKind::Reorder || source_parent != target_parent
+            || !model.is_pinned(intent.target))
+            return;
+        auto siblings = model.children(m_logical_window_id, source_parent);
+        auto source = siblings.find_first_index(intent.source);
+        auto target = siblings.find_first_index(intent.target);
+        if (!source.has_value() || !target.has_value())
+            return;
+        auto insertion = target.value() + (intent.side == TabStackDragIntent::Side::After ? 1 : 0);
+        if (source.value() < insertion)
+            --insertion;
+        if (insertion == source.value())
+            return;
+        auto moved = model.reorder(intent.source, insertion);
+        if (moved.is_error()) {
+            report_rejected("The pinned tab order changed before the drop completed."sv);
+            return;
+        }
+        persist_stack_mutation();
+        return;
+    }
+    if (model.is_pinned(intent.target))
+        return;
     // Defensive: a selection that spans parents cannot move as one group.
     if (group.size() > 1 && any_of(group, [&](auto member) { return parent_of(member) != source_parent; })) {
         group.clear();
@@ -4124,6 +4116,8 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         menu.addSeparator();
         auto* nested = menu.addAction("Create Nested Stack…");
         auto* rename = menu.addAction("Rename Stack…");
+        auto* pin_stack = menu.addAction(model.stack(stack_id)->pinned ? "Unpin Stack" : "Pin Stack");
+        pin_stack->setObjectName("PinStackAction");
         auto* copy_stack_urls = menu.addAction("Copy Stack URLs");
         copy_stack_urls->setObjectName("CopyStackURLsAction");
         auto is_private_window = is_private() == WebView::IsPrivate::Yes;
@@ -4282,7 +4276,18 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
         menu.setParent(nullptr);
         if (any_of(live_tab_ids_in(stack_id), [&](auto id) { return hibernation_tab_is_blocked(id); }))
             return;
-        if (selected_stack_color.has_value()) {
+        if (selected == pin_stack) {
+            auto const* stack = model.stack(stack_id);
+            if (!stack || stack->window_id != m_logical_window_id)
+                return;
+            auto result = model.set_item_pinned(item, !stack->pinned);
+            if (result.is_error())
+                report_error("change stack pin"sv, result.error());
+            else {
+                sync_session_tab_order();
+                persist_stack_mutation();
+            }
+        } else if (selected_stack_color.has_value()) {
             auto* current_stack = model.stack(stack_id);
             if (!current_stack || current_stack->window_id != m_logical_window_id) {
                 statusBar()->showMessage("The stack is no longer available", 5000);
@@ -4812,7 +4817,7 @@ void BrowserWindow::show_model_item_context_menu(WebView::ModelItemId item, QPoi
             else
                 unpin_tab(*current_live_tab);
         } else {
-            auto result = set_tab_pin_and_root_order(model, m_logical_window_id, tab_id, new_pin_state);
+            auto result = set_tab_pin_in_current_strip(model, m_logical_window_id, tab_id, new_pin_state);
             if (result.is_error())
                 report_error("change the tab's pinned state and position"sv, result.error());
             else {
@@ -6568,7 +6573,7 @@ void BrowserWindow::pin_tab(Tab& tab, Optional<int> pinned_index)
     if (index < 0 || tab.is_pinned())
         return;
     tab.set_pinned(true);
-    auto result = set_tab_pin_and_root_order(m_session->tab_model(), m_logical_window_id, tab.logical_tab_id(), true, pinned_index);
+    auto result = set_tab_pin_in_current_strip(m_session->tab_model(), m_logical_window_id, tab.logical_tab_id(), true, pinned_index);
     if (result.is_error()) {
         tab.set_pinned(false);
         statusBar()->showMessage(qformatted("Unable to pin tab in the native tab order: {}", result.error()), 8000);
@@ -6588,7 +6593,7 @@ void BrowserWindow::unpin_tab(Tab& tab)
         return;
 
     tab.set_pinned(false);
-    auto result = set_tab_pin_and_root_order(m_session->tab_model(), m_logical_window_id, tab.logical_tab_id(), false);
+    auto result = set_tab_pin_in_current_strip(m_session->tab_model(), m_logical_window_id, tab.logical_tab_id(), false);
     if (result.is_error()) {
         tab.set_pinned(true);
         statusBar()->showMessage(qformatted("Unable to unpin tab in the native tab order: {}", result.error()), 8000);
@@ -7327,7 +7332,9 @@ void BrowserWindow::commit_stack_name_edit()
     auto stack_id = m_stack_name_edit_target;
     m_stack_name_editor = nullptr;
     m_stack_name_edit_target.clear();
-    auto text = editor->text().trimmed();
+    auto text = editor->text();
+    if (text != QStringLiteral(" "))
+        text = text.trimmed();
     editor->deleteLater();
     if (text.isEmpty() || !stack_id.has_value())
         return;
@@ -7381,10 +7388,12 @@ void BrowserWindow::rename_tab(WebView::SessionTabId id)
         || (m_hibernation_operation_pending && m_hibernation_operation_tab_id == id) || current_identity.is_error()
         || !current_identity.value().has_value() || current_identity.value().value() != identity.value().value())
         return;
-    auto trimmed_name = dialog.textValue().trimmed();
+    auto name = dialog.textValue();
+    if (name != QStringLiteral(" "))
+        name = name.trimmed();
     Optional<String> override;
-    if (!trimmed_name.isEmpty())
-        override = ak_string_from_qstring(trimmed_name);
+    if (!name.isEmpty())
+        override = ak_string_from_qstring(name);
     if (auto result = session().tab_model().set_display_title_override(id, override); result.is_error()) {
         statusBar()->showMessage(qformatted("Unable to rename tab: {}", result.error()), 8000);
         return;
@@ -7423,6 +7432,10 @@ void BrowserWindow::update_chrome_style()
     statusBar()->setAutoFillBackground(true);
     if (m_application_menu_bar)
         m_application_menu_bar->setStyleSheet(ChromeStyle::menu_bar_style_sheet(Theme::chrome_palette(*this)));
+    for (auto* button : { m_menu_bar_minimize_window_button, m_menu_bar_maximize_window_button, m_menu_bar_close_window_button }) {
+        if (button)
+            button->update();
+    }
     update_tab_cycler_chrome();
     if (m_tabs_container) {
         for (auto* strip : m_tabs_container->tab_strip().visible_projection_views())
@@ -7471,28 +7484,18 @@ void BrowserWindow::update_tab_button_icons()
 
 void BrowserWindow::create_menu_bar_window_controls()
 {
-    if constexpr (!use_native_macos_window_controls()) {
+    if constexpr (show_menu_bar_option_available()) {
         auto window_control_buttons = create_window_control_buttons(*m_application_menu_bar, "LadybirdMenuBarWindowControls", { 16, 16 }, { 34, 30 });
         m_menu_bar_window_controls = window_control_buttons.container;
         m_menu_bar_minimize_window_button = window_control_buttons.minimize;
         m_menu_bar_maximize_window_button = window_control_buttons.maximize;
         m_menu_bar_close_window_button = window_control_buttons.close;
-        auto on_left = window_controls_on_left();
-        if (!on_left)
-            m_application_menu_bar->setCornerWidget(m_menu_bar_window_controls, Qt::TopRightCorner);
-
-        // NB: A menu bar insets its corner widgets by its leading padding, so the room before the first menu comes from
-        //     a corner widget of its own, and the window controls can reach the window's edge.
         auto* leading_room = new QWidget(m_application_menu_bar);
         auto* leading_room_layout = new QHBoxLayout(leading_room);
-        leading_room_layout->setContentsMargins(on_left ? 0 : MENU_BAR_LEADING_ROOM, 0, 0, 0);
-        if (on_left) {
-            leading_room_layout->setSpacing(0);
-            leading_room_layout->addWidget(m_menu_bar_window_controls);
-            leading_room_layout->addSpacing(MENU_BAR_LEADING_ROOM);
-        }
+        leading_room_layout->setContentsMargins(MENU_BAR_LEADING_ROOM, 0, 0, 0);
+        leading_room_layout->setSpacing(0);
         m_application_menu_bar->setCornerWidget(leading_room, Qt::TopLeftCorner);
-
+        window_control_buttons_changed();
         connect(m_menu_bar_minimize_window_button, &QToolButton::clicked, this, [this] {
             showMinimized();
         });
@@ -7625,10 +7628,22 @@ void BrowserWindow::update_menu_bar_window_control_icons()
 
 void BrowserWindow::window_control_buttons_changed()
 {
-    // A menu bar measures its corner widgets only when they are set, shown or hidden.
     if (m_menu_bar_window_controls) {
-        for (auto corner : { Qt::TopLeftCorner, Qt::TopRightCorner })
-            m_application_menu_bar->setCornerWidget(m_application_menu_bar->cornerWidget(corner), corner);
+        auto on_left = window_controls_on_left();
+        auto* leading_room = m_application_menu_bar->cornerWidget(Qt::TopLeftCorner);
+        auto* leading_layout = leading_room ? leading_room->layout() : nullptr;
+        if (leading_layout && on_left && leading_layout->indexOf(m_menu_bar_window_controls) < 0) {
+            m_application_menu_bar->setCornerWidget(nullptr, Qt::TopRightCorner);
+            leading_layout->addWidget(m_menu_bar_window_controls);
+            leading_layout->setContentsMargins(0, 0, MENU_BAR_LEADING_ROOM, 0);
+        } else if (leading_layout && !on_left && m_application_menu_bar->cornerWidget(Qt::TopRightCorner) != m_menu_bar_window_controls) {
+            leading_layout->removeWidget(m_menu_bar_window_controls);
+            leading_layout->setContentsMargins(MENU_BAR_LEADING_ROOM, 0, 0, 0);
+            m_application_menu_bar->setCornerWidget(m_menu_bar_window_controls, Qt::TopRightCorner);
+        }
+        set_window_control_button_order(*m_menu_bar_window_controls, on_left);
+        m_menu_bar_window_controls->setProperty("windowControlsOnLeft", on_left);
+        update_menu_bar_visibility();
     }
     m_tabs_container->window_control_buttons_changed();
 }
@@ -8433,20 +8448,20 @@ bool BrowserWindow::event(QEvent* event)
         give_frameless_window_native_frame_styles();
 #endif
 #if defined(AK_OS_MACOS)
-    // NB: Qt sends the show event before the native window appears, so it never shows with its controls unmoved.
+    // Set native button visibility before the window appears.
     if (event->type() == QEvent::Show) {
         hide_appkit_window_title(*this);
-        offset_appkit_window_controls(*this, NATIVE_WINDOW_CONTROL_X_OFFSET, NATIVE_WINDOW_CONTROL_Y_OFFSET);
+        hide_appkit_window_controls(*this);
     }
-    // NB: Qt sends this right after it sets the native title, which also puts the controls back in their default place.
-    if (event->type() == QEvent::WindowTitleChange)
-        reapply_appkit_window_control_offsets(*this);
+    // AppKit may restore its controls when rebuilding the titlebar.
+    if (first_is_one_of(event->type(), QEvent::WindowTitleChange, QEvent::WindowStateChange))
+        QTimer::singleShot(0, this, [this] { hide_appkit_window_controls(*this); });
     if (event->type() == QEvent::PlatformSurface) {
         auto* platform_surface_event = static_cast<QPlatformSurfaceEvent*>(event);
         if (platform_surface_event->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
             QTimer::singleShot(0, this, [this] {
                 hide_appkit_window_title(*this);
-                offset_appkit_window_controls(*this, NATIVE_WINDOW_CONTROL_X_OFFSET, NATIVE_WINDOW_CONTROL_Y_OFFSET);
+                hide_appkit_window_controls(*this);
             });
         }
     }
@@ -8752,7 +8767,7 @@ void BrowserWindow::changeEvent(QEvent* event)
 void BrowserWindow::appearance_changed()
 {
     auto const& appearance = Application::settings().appearance();
-    Theme::set_chrome_roundness(appearance.chrome_roundness);
+    Theme::set_chrome_roundness(appearance.effective_chrome_roundness());
     SystemAppearance::set_user_prefers_reduced_motion(appearance.low_motion);
     SystemAppearance::the().apply_interface_theme(appearance.interface_theme);
     SystemAppearance::the().apply_color_theme(appearance.color_theme);
@@ -8761,10 +8776,12 @@ void BrowserWindow::appearance_changed()
     auto application_font = QApplication::font();
     m_tabs_container->setFont(application_font);
     statusBar()->setFont(application_font);
-    auto has_browser_font_override = appearance.browser_font_family.has_value() || appearance.browser_font_size.has_value();
+    auto has_browser_font_override = appearance.effective_browser_font_family().has_value() || appearance.browser_font_size.has_value();
     statusBar()->setMinimumHeight(has_browser_font_override ? QFontMetrics(statusBar()->font()).height() + 8 : 0);
     statusBar()->updateGeometry();
 
+    if (m_menu_bar_window_controls && m_menu_bar_window_controls->property("windowControlsOnLeft").toBool() != window_controls_on_left())
+        window_control_buttons_changed();
     m_tabs_container->update_toolbar_button_visibility();
     m_tabs_container->update_bookmarks_bar_visibility();
     apply_tab_presentation_settings();
@@ -10060,6 +10077,7 @@ void BrowserWindow::apply_stack_presentation_setting()
     auto const& settings = Application::settings().tab_settings();
     auto options = m_tabs_container->tab_strip().presentation_options();
     options.dim_hibernated_tabs = settings.dim_hibernated_tabs;
+    options.hide_pinned_tab_titles = settings.hide_pinned_tab_titles;
     options.show_unread_indicators = settings.show_unread_indicators;
     options.unread_indicator_style = settings.unread_indicator_style;
     options.show_tab_thumbnails = settings.show_tab_thumbnails;

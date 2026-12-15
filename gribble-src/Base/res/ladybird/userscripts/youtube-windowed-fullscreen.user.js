@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name YouTube Windowed Fullscreen
 // @namespace ladybird
-// @version 1.1.0
+// @version 1.3.0
 // @description Expand the current YouTube player to the browser content viewport without leaving the watch page.
 // @match https://www.youtube.com/*
 // @match https://youtube.com/*
@@ -23,7 +23,6 @@
 
     let active = null;
     let controlsObserver = null;
-    let observedMoviePlayer = null;
     let playerObserver = null;
     let appObserver = null;
     let resizeFrame = 0;
@@ -161,41 +160,39 @@
 
     const currentButton = () => document.querySelector(`[${BUTTON_ATTRIBUTE}]`);
 
-    const observePlayerControls = parts => {
-        if (observedMoviePlayer === parts.moviePlayer)
-            return;
+    const disconnectPlayerControls = () => {
         controlsObserver?.disconnect();
-        observedMoviePlayer = parts.moviePlayer;
-        controlsObserver = new MutationObserver(() => {
-            if (!isWatchRoute())
-                return;
-            const currentParts = getPlayerParts();
-            if (currentParts?.moviePlayer !== observedMoviePlayer) {
-                controlsObserver?.disconnect();
-                controlsObserver = null;
-                observedMoviePlayer = null;
-                scheduleScan();
-                return;
-            }
-            const controls = currentParts.moviePlayer.querySelector(".ytp-right-controls");
-            if (controls && !controls.querySelector(`[${BUTTON_ATTRIBUTE}]`))
-                mountButton();
-        });
-        controlsObserver.observe(parts.moviePlayer, { childList: true, subtree: true });
+        controlsObserver = null;
     };
 
-    const mountButton = () => {
-        if (disposed || !isWatchRoute())
-            return;
-        const parts = getPlayerParts();
-        const controls = parts?.moviePlayer.querySelector(".ytp-right-controls");
-        if (!parts || !controls)
-            return;
-        observePlayerControls(parts);
+    const observePlayerControls = (parts, controls, button) => {
+        disconnectPlayerControls();
+        const { moviePlayer, flexy, fullBleed, masthead, pageManager, sizeButton, video } = parts;
+        controlsObserver = new MutationObserver(() => {
+            if (!moviePlayer.isConnected || !flexy.isConnected || !fullBleed.isConnected
+                || !masthead.isConnected || !pageManager.isConnected
+                || !moviePlayer.contains(video) || !moviePlayer.contains(sizeButton)
+                || !moviePlayer.contains(controls) || !controls.contains(button))
+                scheduleScan();
+        });
+        controlsObserver.observe(moviePlayer, { childList: true, subtree: true });
+
+        // A detached player does not report its own removal. Watch direct changes
+        // along the owning branches without observing unrelated subtrees.
+        const observedParents = new Set([moviePlayer]);
+        for (const node of [moviePlayer, flexy, fullBleed, masthead, pageManager]) {
+            for (let parent = node.parentNode; parent && !observedParents.has(parent); parent = parent.parentNode) {
+                observedParents.add(parent);
+                controlsObserver.observe(parent, { childList: true });
+            }
+        }
+    };
+
+    const mountButton = controls => {
         const existing = controls.querySelector(`[${BUTTON_ATTRIBUTE}]`);
         if (existing) {
             updateButtonState(existing);
-            return;
+            return existing;
         }
         document.querySelectorAll(`[${BUTTON_ATTRIBUTE}]`).forEach(button => button.remove());
         const button = document.createElement("button");
@@ -219,6 +216,7 @@
             insertionParent.insertBefore(button, fullscreenButton);
         else
             controls.append(button);
+        return button;
     };
 
     const setViewportLayout = (state, alignAtOrigin = false) => {
@@ -255,9 +253,7 @@
         setImportant(state.parts.video, "max-height", "none");
         setImportant(state.parts.video, "object-fit", "contain");
         state.parts.moviePlayer.style.setProperty("background", "#000", "important");
-        // A layout pass must not yank the bar away mid-hover.
-        if (state.mastheadHovered)
-            setMastheadVisible(state, true);
+        updateMastheadVisibility(state);
         if (alignAtOrigin)
             window.scrollTo({ left: 0, top: 0, behavior: "instant" });
     };
@@ -281,6 +277,11 @@
         setImportant(masthead, "transition", "top 160ms ease");
     };
 
+    const updateMastheadVisibility = state => {
+        // YouTube applies this class when it hides the cursor and player controls.
+        setMastheadVisible(state, state.mastheadHovered && !state.parts.moviePlayer.classList.contains("ytp-autohide"));
+    };
+
     const attachMastheadHover = state => {
         // The nested YouTube masthead and its backing can each paint an opaque layer.
         const masthead = state.parts.masthead.querySelector("ytd-masthead") || document.querySelector("ytd-masthead#masthead");
@@ -297,7 +298,7 @@
             const target = event?.type === "mouseleave" ? event.relatedTarget : event?.target;
             state.mastheadHovered = [state.parts.moviePlayer, state.parts.masthead].some(element =>
                 target instanceof Node ? element.contains(target) : !event && element.matches(":hover"));
-            setMastheadVisible(state, state.mastheadHovered);
+            updateMastheadVisibility(state);
         };
         // Hovering the controls keeps the bar up; hovering the bar itself keeps it up too.
         for (const element of [state.parts.moviePlayer, state.parts.masthead]) {
@@ -307,10 +308,13 @@
             element.addEventListener("mouseleave", updateHover);
         }
         state.updateMastheadHover = updateHover;
+        state.mastheadObserver = new MutationObserver(() => updateMastheadVisibility(state));
+        state.mastheadObserver.observe(state.parts.moviePlayer, { attributes: true, attributeFilter: ["class"] });
         updateHover();
     };
 
     const detachMastheadHover = state => {
+        state.mastheadObserver?.disconnect();
         if (state.updateMastheadHover) {
             for (const element of [state.parts.moviePlayer, state.parts.masthead]) {
                 element.removeEventListener("mouseenter", state.updateMastheadHover);
@@ -414,9 +418,7 @@
         }
         state.leaving = true;
         if (reason === "player-replaced" || reason === "route-exit" || reason === "navigation-start" || reason === "page-hide") {
-            controlsObserver?.disconnect();
-            controlsObserver = null;
-            observedMoviePlayer = null;
+            disconnectPlayerControls();
         }
         playerObserver?.disconnect();
         playerObserver = null;
@@ -471,21 +473,22 @@
                 if (active)
                     void leaveWindowedMode("route-exit", false);
                 document.querySelectorAll(`[${BUTTON_ATTRIBUTE}]`).forEach(button => button.remove());
-                controlsObserver?.disconnect();
-                controlsObserver = null;
-                observedMoviePlayer = null;
+                disconnectPlayerControls();
                 appObserver?.disconnect();
                 appObserver = null;
                 return;
             }
-            if (active && !active.leaving && (active.video !== getPlayerParts()?.video || active.videoSource !== getPlayerParts()?.video?.currentSrc))
-                void leaveWindowedMode("player-replaced");
-            mountButton();
             const parts = getPlayerParts();
-            if (parts?.moviePlayer.querySelector(".ytp-right-controls")) {
+            if (active && (active.video !== parts?.video || active.videoSource !== parts?.video?.currentSrc))
+                void leaveWindowedMode("player-replaced");
+            const controls = parts?.moviePlayer.querySelector(".ytp-right-controls");
+            if (controls) {
+                const button = mountButton(controls);
+                observePlayerControls(parts, controls, button);
                 appObserver?.disconnect();
                 appObserver = null;
             } else if (!appObserver) {
+                disconnectPlayerControls();
                 appObserver = new MutationObserver(scheduleScan);
                 appObserver.observe(document.querySelector("ytd-app") || document.documentElement, { childList: true, subtree: true });
             }
@@ -505,9 +508,7 @@
         if (active)
             void leaveWindowedMode("navigation-start", false);
         document.querySelectorAll(`[${BUTTON_ATTRIBUTE}]`).forEach(button => button.remove());
-        controlsObserver?.disconnect();
-        controlsObserver = null;
-        observedMoviePlayer = null;
+        disconnectPlayerControls();
         appObserver?.disconnect();
         appObserver = null;
     };
@@ -516,7 +517,7 @@
         disposed = true;
         if (active)
             void leaveWindowedMode("page-hide", false);
-        controlsObserver?.disconnect();
+        disconnectPlayerControls();
         playerObserver?.disconnect();
         appObserver?.disconnect();
         appObserver = null;

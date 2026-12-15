@@ -635,14 +635,14 @@ static ErrorOr<u32> stage_install_in_transaction(Database::Database& database, I
     return static_cast<u32>(revision);
 }
 
-ErrorOr<Database::MigrationOutcome> Store::install_bundled_youtube_windowed_userscript_once(Installation const& installation, ReadonlySpan<StringView> superseded_source_digests)
+ErrorOr<Database::MigrationOutcome> Store::install_bundled_youtube_windowed_userscript_once(Installation const& installation, ReadonlySpan<StringView> superseded_source_digests, ReadonlySpan<StringView> second_upgrade_digests, ReadonlySpan<StringView> third_upgrade_digests)
 {
     if (installation.id != "gribble-youtube-windowed-fullscreen"sv || installation.kind != Kind::Script || !installation.enabled)
         return invalid_input();
-    return install_bundled_example_once(installation, "GribbleBundledYouTubeWindowedFullscreen"sv, superseded_source_digests);
+    return install_bundled_example_once(installation, "GribbleBundledYouTubeWindowedFullscreen"sv, superseded_source_digests, second_upgrade_digests, third_upgrade_digests);
 }
 
-ErrorOr<Database::MigrationOutcome> Store::install_bundled_example_once(Installation const& installation, StringView receipt, ReadonlySpan<StringView> superseded_source_digests)
+ErrorOr<Database::MigrationOutcome> Store::install_bundled_example_once(Installation const& installation, StringView receipt, ReadonlySpan<StringView> superseded_source_digests, ReadonlySpan<StringView> second_upgrade_digests, ReadonlySpan<StringView> third_upgrade_digests)
 {
     auto bundled_installation_id = installation.id.bytes_as_string_view();
     if (!installation.grants.is_empty() || !installation.dependencies.is_empty())
@@ -664,6 +664,20 @@ ErrorOr<Database::MigrationOutcome> Store::install_bundled_example_once(Installa
         TRY(advance_mutation_generation(database, candidate.id));
         TRY(increment_order_generation(database, static_cast<i64>(candidate.kind)));
         return {};
+    };
+
+    auto upgrade_bundle = [&](Database::Database& database, ReadonlySpan<StringView> accepted_digests) -> ErrorOr<void> {
+        auto current = TRY(active_installation(bundled_installation_id));
+        if (!current.has_value() || current->kind != Kind::Script || current->has_local_edits
+            || TRY(pending_installation(bundled_installation_id)).has_value())
+            return {};
+        auto digest = TRY(sha256_hex(current->source));
+        if (!accepted_digests.contains_slow(digest))
+            return {};
+        auto updated = installation;
+        updated.enabled = current->enabled;
+        updated.order = current->order;
+        return activate_bundle(database, updated);
     };
 
     auto migrations = to_array<Database::Migration>({
@@ -716,21 +730,30 @@ ErrorOr<Database::MigrationOutcome> Store::install_bundled_example_once(Installa
         {
             .version = 2,
             .backfill = [&](Database::Database& database) -> ErrorOr<void> {
-                auto current = TRY(active_installation(bundled_installation_id));
-                if (!current.has_value() || current->kind != Kind::Script || current->has_local_edits
-                    || TRY(pending_installation(bundled_installation_id)).has_value())
-                    return {};
-                auto digest = TRY(sha256_hex(current->source));
-                if (!superseded_source_digests.contains_slow(digest))
-                    return {};
-                auto updated = installation;
-                updated.enabled = current->enabled;
-                updated.order = current->order;
-                return activate_bundle(database, updated);
+                return upgrade_bundle(database, superseded_source_digests);
+            },
+        },
+        {
+            .version = 3,
+            .backfill = [&](Database::Database& database) -> ErrorOr<void> {
+                return upgrade_bundle(database, second_upgrade_digests);
+            },
+        },
+        {
+            .version = 4,
+            .backfill = [&](Database::Database& database) -> ErrorOr<void> {
+                return upgrade_bundle(database, third_upgrade_digests);
             },
         },
     });
-    return m_database->migrate(receipt, migrations.span().trim(superseded_source_digests.is_empty() ? 1 : 2));
+    size_t migration_count = 1;
+    if (!third_upgrade_digests.is_empty())
+        migration_count = 4;
+    else if (!second_upgrade_digests.is_empty())
+        migration_count = 3;
+    else if (!superseded_source_digests.is_empty())
+        migration_count = 2;
+    return m_database->migrate(receipt, migrations.span().trim(migration_count));
 }
 
 ErrorOr<u32> Store::stage_install(Installation const& installation)

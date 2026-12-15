@@ -7,6 +7,12 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <UI/Qt/DownloadsPage.h>
+#include <UI/Qt/StringUtils.h>
+#include <UI/Qt/RemoteDownloadCenter.h>
+
+#include <QDesktopServices>
+#include <QFileInfo>
+#include <QUrl>
 
 namespace Ladybird {
 
@@ -34,10 +40,10 @@ static String path_string_for_display(StringView path)
     return String::from_utf8_with_replacement_character(path, String::WithBOMHandling::No);
 }
 
-static JsonObject serialize_download(FileDownloader::Download const& download)
+static JsonObject serialize_download(String const& job_id, FileDownloader::Download const& download)
 {
     JsonObject serialized;
-    serialized.set("id"sv, download.id);
+    serialized.set("id"sv, job_id);
     serialized.set("url"sv, download.url.serialize());
     serialized.set("fileName"sv, path_string_for_display(download.destination.basename()));
     serialized.set("destination"sv, path_string_for_display(download.destination.string().view()));
@@ -67,145 +73,204 @@ static JsonObject serialize_download(FileDownloader::Download const& download)
     return serialized;
 }
 
-// The page lists and acts on the downloads of its own browsing session only, so those of a private session stay out of
-// the pages of every other session.
-static bool is_download_of_session(FileDownloader::Download const& download, WebView::IsPrivate is_private)
+static bool is_finished_job(JsonObject const& job)
 {
-    return download.is_private == is_private;
+    auto state = job.get_string("state"sv);
+    return state == "complete"sv || state == "canceled"sv || state == "failed"sv;
 }
 
-DownloadsPage::DownloadsPage(u64 web_ui_id, WebView::IsPrivate is_private)
+DownloadsPage::DownloadsPage(u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id)
     : WebUIPage(web_ui_id)
     , m_is_private(is_private)
+    , m_owner_view_id(owner_view_id)
 {
+    m_snapshot_timer.setSingleShot(true);
+    m_snapshot_timer.setInterval(80);
+    QObject::connect(&m_snapshot_timer, &QTimer::timeout, &m_snapshot_timer, [this] { load_downloads(); });
+    m_observer_id = RemoteDownloadCenter::the().add_observer([this] {
+        auto event = RemoteDownloadCenter::the().last_change();
+        if (event.is_object() && event.as_object().get_bool("isPrivate"sv) == (m_is_private == WebView::IsPrivate::Yes))
+            schedule_snapshot();
+    });
+}
+
+DownloadsPage::~DownloadsPage()
+{
+    RemoteDownloadCenter::the().remove_observer(m_observer_id);
 }
 
 void DownloadsPage::received_message(String const& name, JsonValue const& data)
 {
-    if (name == "loadDownloads"sv)
+    if (name == "loadDownloads"sv) {
         load_downloads();
-    else if (name == "pruneInactiveDownloads"sv)
-        RemoteDownloads::the().prune_inactive_downloads(m_is_private);
-    else if (name == "cancelDownload"sv)
-        cancel_download(data);
+        return;
+    }
+
+    if (name == "pruneInactiveDownloads"sv) {
+        JsonArray ids;
+        for (auto const& entry : m_jobs.values()) {
+            auto const& job = entry.as_object();
+            auto id = job.get_string("id"sv);
+            if (id.has_value() && is_finished_job(job))
+                ids.must_append(*id);
+        }
+        if (!ids.is_empty())
+            queue_action("remove"sv, move(ids));
+        return;
+    }
+
+    if (!data.is_object())
+        return;
+    auto id = data.as_object().get_string("id"sv);
+    if (!id.has_value())
+        return;
+    if (name == "openDownload"sv || name == "showDownloadInFolder"sv) {
+        if (consume_user_activation())
+            open_download(*id, name == "showDownloadInFolder"sv);
+        return;
+    }
+
+    StringView action;
+    if (name == "cancelDownload"sv)
+        action = "cancel"sv;
     else if (name == "pauseDownload"sv)
-        pause_download(data);
+        action = "pause"sv;
     else if (name == "resumeDownload"sv)
-        resume_download(data);
-    else if (name == "openDownload"sv)
-        open_download(data);
-    else if (name == "showDownloadInFolder"sv)
-        show_download_in_folder(data);
+        action = "resume"sv;
+    else if (name == "retryDownload"sv)
+        action = "retry"sv;
+    else
+        return;
+    JsonArray ids;
+    ids.must_append(*id);
+    queue_action(action, move(ids));
+}
+
+void DownloadsPage::queue_action(StringView action, JsonArray ids)
+{
+    if (!m_owner_view_id.has_value()) {
+        send_message("downloadsError"_string, "The download page is no longer connected to its browsing session."_string);
+        return;
+    }
+    JsonObject request;
+    request.set("operation"sv, "action"sv);
+    request.set("viewId"sv, *m_owner_view_id);
+    request.set("action"sv, action);
+    request.set("ids"sv, move(ids));
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
+        auto error = result.is_object() ? result.as_object().get_string("error"sv) : Optional<String> {};
+        send_message("downloadsError"_string, error.value_or("Unable to update downloads."_string));
+        return;
+    }
+    schedule_snapshot();
 }
 
 void DownloadsPage::download_added(FileDownloader::Download const& download)
 {
-    if (is_download_of_session(download, m_is_private))
-        send_message("downloadAdded"_string, serialize_download(download));
+    if (download.is_private == m_is_private)
+        schedule_snapshot();
 }
 
 void DownloadsPage::download_updated(FileDownloader::Download const& download)
 {
-    if (is_download_of_session(download, m_is_private))
-        send_message("downloadUpdated"_string, serialize_download(download));
+    if (download.is_private != m_is_private)
+        return;
+    if (auto id = m_manager_ids.get(download.id); id.has_value())
+        send_message("downloadUpdated"_string, serialize_download(*id, download));
 }
 
-void DownloadsPage::download_removed(u64 id, WebView::IsPrivate is_private)
+void DownloadsPage::download_removed(u64, WebView::IsPrivate is_private)
 {
     if (is_private == m_is_private)
-        send_message("downloadRemoved"_string, JsonValue { id });
+        schedule_snapshot();
 }
 
-void DownloadsPage::load_downloads()
+void DownloadsPage::schedule_snapshot()
 {
-    auto downloads = RemoteDownloads::the().downloads_of_session(m_is_private);
+    if (!m_snapshot_timer.isActive())
+        m_snapshot_timer.start();
+}
 
+bool DownloadsPage::load_downloads()
+{
+    m_snapshot_timer.stop();
+    JsonObject request;
+    request.set("operation"sv, "snapshot"sv);
+    if (m_owner_view_id.has_value())
+        request.set("viewId"sv, *m_owner_view_id);
+
+    auto result = RemoteDownloadCenter::the().request(request);
+    if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
+        auto error = result.is_object() ? result.as_object().get_string("error"sv) : Optional<String> {};
+        send_message("downloadsError"_string, error.value_or("Unable to load downloads."_string));
+        return false;
+    }
+    auto jobs = result.as_object().get_array("jobs"sv);
+    if (!jobs.has_value()) {
+        send_message("downloadsError"_string, "The download manager returned no history."_string);
+        return false;
+    }
+
+    m_jobs.clear();
+    m_manager_ids.clear();
     JsonArray serialized_downloads;
-    serialized_downloads.ensure_capacity(downloads.size());
-    for (auto const& download : downloads)
-        serialized_downloads.must_append(serialize_download(download));
+    for (auto const& entry : jobs->values()) {
+        if (!entry.is_object())
+            continue;
+        auto const& job = entry.as_object();
+        auto id = job.get_string("id"sv);
+        if (!id.has_value())
+            continue;
+        m_jobs.must_append(job);
+        auto state = job.get_string("state"sv).value_or("failed"_string);
+        auto native_id = job.get_integer<u64>("downloadId"sv);
+        if (native_id.has_value()) {
+            m_manager_ids.set(*native_id, *id);
+            auto download = RemoteDownloads::the().download(*native_id);
+            if (download.has_value() && download->is_private == m_is_private) {
+                serialized_downloads.must_append(serialize_download(*id, *download));
+                continue;
+            }
+        }
+        JsonObject row;
+        row.set("id"sv, *id);
+        row.set("url"sv, job.get_string("url"sv).value_or(String {}));
+        row.set("fileName"sv, job.get_string("filename"sv).value_or(String {}));
+        row.set("destination"sv, job.get_string("destination"sv).value_or(String {}));
+        row.set("error"sv, job.get_string("error"sv).value_or(String {}));
+        if (state == "running"sv)
+            state = "in-progress"_string;
+        else if (state == "complete"sv)
+            state = "completed"_string;
+        row.set("status"sv, state);
+        row.set("downloadedSize"sv, job.get_integer<u64>("downloadedSize"sv).value_or(0));
+        row.set("totalSize"sv, job.get("totalSize"sv).value_or(JsonValue {}));
+        serialized_downloads.must_append(move(row));
+    }
 
     send_message("loadDownloads"_string, move(serialized_downloads));
+    return true;
 }
 
-static Optional<FileDownloader::Download const&> download_from_message(JsonValue const& data, WebView::IsPrivate is_private)
+void DownloadsPage::open_download(String const& id, bool show_folder)
 {
-    if (!data.is_object())
-        return {};
-
-    auto id = data.as_object().get_integer<u64>("id"sv);
-    if (!id.has_value())
-        return {};
-
-    auto download = RemoteDownloads::the().download(*id);
-    if (!download.has_value() || !is_download_of_session(*download, is_private))
-        return {};
-    return download;
-}
-
-void DownloadsPage::cancel_download(JsonValue const& data)
-{
-    auto download = download_from_message(data, m_is_private);
-    if (!download.has_value())
+    if (!load_downloads())
         return;
-
-    if (!FileDownloader::status_is_active(download->status))
+    for (auto const& entry : m_jobs.values()) {
+        auto const& job = entry.as_object();
+        if (job.get_string("id"sv) != id || job.get_string("state"sv) != "complete"sv)
+            continue;
+        auto path = job.get_string("destination"sv);
+        if (!path.has_value() || !QFileInfo::exists(qstring_from_ak_string(*path))) {
+            send_message("downloadsError"_string, "The downloaded file is no longer available."_string);
+            return;
+        }
+        QFileInfo file(qstring_from_ak_string(*path));
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(show_folder ? file.absolutePath() : file.absoluteFilePath())))
+            send_message("downloadsError"_string, "Unable to open the downloaded file."_string);
         return;
-
-    RemoteDownloads::the().cancel_download(download->id);
-}
-
-void DownloadsPage::pause_download(JsonValue const& data)
-{
-    auto download = download_from_message(data, m_is_private);
-    if (!download.has_value())
-        return;
-
-    if (download->status != FileDownloader::DownloadStatus::InProgress || !download->can_resume)
-        return;
-
-    RemoteDownloads::the().pause_download(download->id);
-}
-
-void DownloadsPage::resume_download(JsonValue const& data)
-{
-    auto download = download_from_message(data, m_is_private);
-    if (!download.has_value())
-        return;
-
-    if (download->status != FileDownloader::DownloadStatus::Paused)
-        return;
-
-    RemoteDownloads::the().resume_download(download->id);
-}
-
-// Opening a download can run it, so only the user's own click in the page opens one or shows it in its folder.
-void DownloadsPage::open_download(JsonValue const& data)
-{
-    auto download = download_from_message(data, m_is_private);
-    if (!download.has_value())
-        return;
-
-    if (download->status != FileDownloader::DownloadStatus::Completed)
-        return;
-
-    if (!consume_user_activation())
-        return;
-    RemoteDownloads::the().open(download->id);
-}
-
-void DownloadsPage::show_download_in_folder(JsonValue const& data)
-{
-    auto download = download_from_message(data, m_is_private);
-    if (!download.has_value())
-        return;
-
-    if (download->status != FileDownloader::DownloadStatus::Completed)
-        return;
-
-    if (!consume_user_activation())
-        return;
-    RemoteDownloads::the().show_in_folder(download->id);
+    }
 }
 
 }

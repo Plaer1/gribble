@@ -588,6 +588,7 @@ void SettingsUI::load_features()
 
     JsonObject features;
     features.set("menuBar"_string, application.supports_system_menu_bar());
+    features.set("macWindowControlsByDefault"_string, Appearance::default_mac_window_controls);
     features.set("primaryPaste"_string, application.supports_clipboard_type(Application::ClipboardType::Selection));
     features.set("verticalTabs"_string, application.supports_vertical_tabs());
     features.set("geolocation"_string, Core::GeolocationProvider::is_available());

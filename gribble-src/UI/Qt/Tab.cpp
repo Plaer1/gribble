@@ -34,6 +34,7 @@
 #include <UI/Qt/LadybirdButton.h>
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
+#    include <CoreGraphics/CGEventSource.h>
 #endif
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
@@ -562,6 +563,11 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
     auto gesture_configuration = runtime_gesture_configuration();
     GestureInputFilter::Callbacks gesture_callbacks;
+#ifdef AK_OS_MACOS
+    gesture_callbacks.native_option_held = [] {
+        return (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlternate) != 0;
+    };
+#endif
     auto weak_tab = QPointer<Tab>(this);
     gesture_callbacks.on_command = [weak_tab](String command, Optional<URL::URL> captured_link) {
         auto* tab = weak_tab.data();

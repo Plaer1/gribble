@@ -18,11 +18,11 @@ const filters = JSON.parse(String(filtersText));
 if (!Array.isArray(filters) || filters.length === 0)
     return;
 
-const PASS_BUDGET_MS = 40;
-const MIN_DELAY_MS = 30;
-// Keep pending scans moving on large documents. A multi-second backoff can turn
-// bounded continuation into apparent starvation even though the scan cursor advances.
-const MAX_DELAY_MS = 100;
+const PASS_BUDGET_MS = 4;
+const MIN_DELAY_MS = 8;
+const RESCAN_DELAY_MS = 30;
+// Short continuation delays compensate for the smaller per-pass budget.
+const MAX_DELAY_MS = 24;
 const MAX_CANDIDATES = 100000;
 const MAX_TREE_VISITS_PER_FILTER = 1000000;
 const MAX_OPERATOR_VISITS_PER_FILTER = 150000;
@@ -157,6 +157,7 @@ const relativeCss = function* (selector, element) {
         const sub = trimmed.slice(1).trim();
         for (const child of element.children) {
             countOperatorVisit();
+            yield;
             if (child.matches(sub))
                 yield child;
         }
@@ -174,6 +175,7 @@ const relativeCss = function* (selector, element) {
         const sub = trimmed.slice(1).trim();
         for (let sibling = element.nextElementSibling; sibling !== null; sibling = sibling.nextElementSibling) {
             countOperatorVisit();
+            yield;
             if (sibling.matches(sub))
                 yield sibling;
         }
@@ -183,6 +185,7 @@ const relativeCss = function* (selector, element) {
         if (!isCompoundSelectorList(trimmed))
             throw new TypeError("complex relative descendant selector is temporarily unsupported");
         for (const descendant of walkElements(element)) {
+            yield;
             if (descendant.matches(trimmed))
                 yield descendant;
         }
@@ -270,6 +273,7 @@ const compile = operators => {
                     countOperatorVisit();
                     for (let index = 0; index < element.attributes.length; ++index) {
                         countOperatorVisit();
+                        yield;
                         const name = element.attributes[index].name;
                         if (keyTest(name) && (valueTest === null || valueTest(element.getAttribute(name) || "")))
                             return yield element;
@@ -334,7 +338,7 @@ const compile = operators => {
                     apply: function* (element) {
                         for (let ancestor = element.parentElement; ancestor !== null; ancestor = ancestor.parentElement) {
                             countOperatorVisit();
-                            if (applyOperators(nested, [ancestor], 0).length > 0)
+                            if ((yield* applyOperators(nested, [ancestor], 0)).length > 0)
                                 return yield ancestor;
                         }
                     },
@@ -387,8 +391,14 @@ const compile = operators => {
                         countOperatorVisit();
                         try {
                             if (text.startsWith("+") || text.startsWith("~")) {
-                                if (!relativeCss(text, element).next().done)
+                                for (const result of relativeCss(text, element)) {
+                                    if (result === undefined) {
+                                        yield;
+                                        continue;
+                                    }
                                     yield element;
+                                    return;
+                                }
                                 return;
                             }
                             if (element.querySelector(":scope " + text) !== null)
@@ -409,7 +419,7 @@ const compile = operators => {
                 type: operator.type,
                 apply: function* (element) {
                     countOperatorVisit();
-                    if (applyOperators(nested, [element], 0).length > 0)
+                    if ((yield* applyOperators(nested, [element], 0)).length > 0)
                         yield element;
                 },
             };
@@ -437,7 +447,9 @@ const compile = operators => {
     });
 };
 
-function applyOperators(operators, start, startingIndex) {
+// Yield between candidates and emitted results. Undefined is a checkpoint, while
+// an Element is a match. Nested operators propagate checkpoints to the same pass.
+function* applyOperators(operators, start, startingIndex) {
     let nodes = start;
     for (let index = startingIndex; index < operators.length && nodes.length > 0; ++index) {
         const operator = operators[index];
@@ -445,8 +457,10 @@ function applyOperators(operators, start, startingIndex) {
         const seen = new Set();
         for (const node of nodes) {
             countOperatorVisit();
+            yield;
             for (const result of operator.apply(node)) {
-                if (seen.has(result))
+                yield;
+                if (result === undefined || seen.has(result))
                     continue;
                 if (next.length >= MAX_CANDIDATES)
                     throw new TypeError("procedural candidate limit exceeded");
@@ -551,7 +565,6 @@ let timer = null;
 let delay = MIN_DELAY_MS;
 let next = 0;
 let groupStart = 0;
-let mutationGeneration = 0;
 let dirtyDuringSweep = false;
 let detached = false;
 
@@ -563,11 +576,11 @@ const initializeFilter = filter => {
         selector: hasGlobalCssSelector ? String(first.argument) : null,
         operatorIndex: hasGlobalCssSelector ? 1 : 0,
         candidates: [],
+        operatorTraversal: null,
         treeVisits: 0,
         operatorVisits: 0,
         finalNodes: null,
         actionIndex: 0,
-        startedAtMutation: mutationGeneration,
     };
     filter.complete = false;
     filter.failed = false;
@@ -579,26 +592,33 @@ const failFilter = filter => {
     filter.state = null;
 };
 
-const processFilter = (filter, visitBudget) => {
+const processFilter = (filter, visitBudget, stopAt) => {
     if (filter.complete || filter.failed)
         return 0;
     if (filter.state === null)
         initializeFilter(filter);
     const state = filter.state;
     let work = 0;
-    const stopAt = performance.now() + PASS_BUDGET_MS;
     activeOperatorState = state;
     try {
         while (work < visitBudget && performance.now() < stopAt) {
             if (state.finalNodes !== null) {
-                const previousActionIndex = state.actionIndex;
-                const end = Math.min(state.finalNodes.length, state.actionIndex + 256);
-                for (; state.actionIndex < end; ++state.actionIndex)
-                    filter.apply(state.finalNodes[state.actionIndex]);
-                work += end - previousActionIndex;
-                if (state.actionIndex >= state.finalNodes.length) {
+                if (state.actionIndex === state.finalNodes.length) {
                     filter.complete = true;
                     filter.state = null;
+                    break;
+                }
+                ++work;
+                filter.apply(state.finalNodes[state.actionIndex++]);
+                continue;
+            }
+
+            if (state.operatorTraversal !== null) {
+                ++work;
+                const step = state.operatorTraversal.next();
+                if (step.done) {
+                    state.operatorTraversal = null;
+                    state.finalNodes = step.value;
                 }
                 continue;
             }
@@ -610,12 +630,8 @@ const processFilter = (filter, visitBudget) => {
                 throw new TypeError("procedural tree visit budget exceeded");
             if (scanned.done) {
                 state.operatorVisits = 0;
-                state.finalNodes = applyOperators(filter.operators, state.candidates, state.operatorIndex);
+                state.operatorTraversal = applyOperators(filter.operators, state.candidates, state.operatorIndex);
                 state.candidates = [];
-                if (state.finalNodes.length === 0) {
-                    filter.complete = true;
-                    filter.state = null;
-                }
                 continue;
             }
 
@@ -642,10 +658,11 @@ const run = () => {
     if (detached || document.documentElement === null)
         return;
     const started = performance.now();
+    const stopAt = started + PASS_BUDGET_MS;
     const groupEnd = Math.min(compiled.length, groupStart + MAX_FILTERS_PER_GROUP);
     let work = 0;
     let completedInGroup = 0;
-    while (work < MAX_WORK_PER_PASS && performance.now() - started < PASS_BUDGET_MS && completedInGroup < groupEnd - groupStart) {
+    while (work < MAX_WORK_PER_PASS && performance.now() < stopAt && completedInGroup < groupEnd - groupStart) {
         const filter = compiled[next];
         next++;
         if (next >= groupEnd)
@@ -654,7 +671,7 @@ const run = () => {
             ++completedInGroup;
             continue;
         }
-        work += processFilter(filter, Math.min(WORK_PER_FILTER_PER_PASS, MAX_WORK_PER_PASS - work));
+        work += processFilter(filter, Math.min(WORK_PER_FILTER_PER_PASS, MAX_WORK_PER_PASS - work), stopAt);
     }
 
     const groupComplete = compiled.slice(groupStart, groupEnd).every(filter => filter.complete || filter.failed);
@@ -671,6 +688,8 @@ const run = () => {
                     filter.complete = false;
                     filter.failed = false;
                 }
+                schedule(RESCAN_DELAY_MS);
+                return;
             } else {
                 return;
             }
@@ -678,27 +697,27 @@ const run = () => {
     }
 
     const elapsed = performance.now() - started;
-    if (elapsed < PASS_BUDGET_MS / 4)
+    if (elapsed < PASS_BUDGET_MS)
         delay = Math.max(MIN_DELAY_MS, delay / 2);
     else
-        delay = Math.min(delay * 2, MAX_DELAY_MS);
+        delay = Math.min(delay + MIN_DELAY_MS, MAX_DELAY_MS);
     schedule();
 };
 
-function schedule() {
+function schedule(wait = delay) {
     if (detached)
         return;
     if (timer === null)
-        timer = setTimeout(run, delay);
+        timer = setTimeout(run, wait);
 }
 
-const observer = new MutationObserver(() => {
+const requestRescan = () => {
     if (detached)
         return;
-    ++mutationGeneration;
     dirtyDuringSweep = true;
     schedule();
-});
+};
+const observer = new MutationObserver(requestRescan);
 const observe = () => {
     const options = { childList: true, subtree: true, characterData: true, attributes: true };
     if (!watchAllAttributes)
@@ -708,11 +727,11 @@ const observe = () => {
 observe();
 const mediaQueryListeners = [];
 for (const mediaQueryList of mediaQueryLists.values()) {
-    const listener = () => schedule();
+    const listener = requestRescan;
     mediaQueryList.addEventListener("change", listener);
     mediaQueryListeners.push([mediaQueryList, listener]);
 }
-const onDOMContentLoaded = () => schedule();
+const onDOMContentLoaded = requestRescan;
 if (document.readyState === "loading")
     document.addEventListener("DOMContentLoaded", onDOMContentLoaded, { once: true });
 schedule();

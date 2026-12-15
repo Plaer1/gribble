@@ -10,6 +10,7 @@
 #include <LibCore/Process.h>
 #include <LibCore/EventLoop.h>
 #include <LibUserCSSCompilerClient/Client.h>
+#include <LibUserCSSCompilerClient/CompilerIdentity.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Customization/UserCSSCompilerDispatcher.h>
 #include <LibWebView/HelperProcess.h>
@@ -19,6 +20,7 @@
 namespace WebView::Customization {
 
 static constexpr int compiler_wall_timeout_ms = 15'000;
+static constexpr size_t maximum_cached_compilation_bytes = 512 * 1024;
 #if defined(AK_OS_LINUX)
 static constexpr size_t maximum_pending_jobs = 8;
 static constexpr size_t maximum_pending_payload_bytes = 8 * 1024 * 1024;
@@ -141,6 +143,17 @@ void UserCSSCompilerDispatcher::start_next()
     VERIFY(m_pending_payload_bytes >= job.retained_payload_bytes);
     m_pending_payload_bytes -= job.retained_payload_bytes;
 
+    if (m_last_compilation.has_value()) {
+        auto const& cached = *m_last_compilation;
+        if (job.key == cached.input.key && job.compiler_kind == cached.input.compiler_kind
+            && job.source == cached.input.source && job.modify_vars_json == cached.input.modify_vars_json
+            && cached.result.compiler_identity == UserCSSCompiler::compiler_identity_for_kind(job.compiler_kind)) {
+            queue_delivery(job.delivery_id, cached.result);
+            schedule_next();
+            return;
+        }
+    }
+
     if (m_next_request_id == 0) {
         queue_delivery(job.delivery_id, failure("request-id-exhausted"sv));
         schedule_next();
@@ -162,7 +175,13 @@ void UserCSSCompilerDispatcher::start_next()
     client->on_result = [this, child_id](auto result) mutable { did_receive_result(child_id, move(result)); };
     m_active = ActiveJob { move(job), client, child_id, request_id, false };
     Application::process_manager().force_exit_after_timeout(child_id, compiler_wall_timeout_ms);
-    client->compile(request_id, move(m_active->job.source), move(m_active->job.modify_vars_json));
+    auto& active_job = m_active->job;
+    // Stylus's math built-in can invoke Math.random, so a successful output
+    // is not necessarily a pure function of its source and variables.
+    if (active_job.compiler_kind == UserCSSCompiler::CompilerKind::Less && active_job.retained_payload_bytes <= maximum_cached_compilation_bytes)
+        client->compile(request_id, active_job.source, active_job.modify_vars_json);
+    else
+        client->compile(request_id, move(active_job.source), move(active_job.modify_vars_json));
 }
 
 void UserCSSCompilerDispatcher::did_receive_result(u64 child_id, UserCSSCompiler::Result result)
@@ -172,6 +191,12 @@ void UserCSSCompilerDispatcher::did_receive_result(u64 child_id, UserCSSCompiler
 
     m_active->callback_settled = true;
     auto delivery_id = exchange(m_active->job.delivery_id, 0);
+    auto const& job = m_active->job;
+    if (result.success && job.compiler_kind == UserCSSCompiler::CompilerKind::Less
+        && job.retained_payload_bytes <= maximum_cached_compilation_bytes
+        && result.css.bytes().size() <= maximum_cached_compilation_bytes - job.retained_payload_bytes
+        && result.compiler_identity == UserCSSCompiler::compiler_identity_for_kind(job.compiler_kind))
+        m_last_compilation = CachedCompilation { job, result };
     // Closing the one-shot channel makes the helper terminate; keep the active slot until ProcessMonitor confirms exit.
     m_active->client->shutdown();
     if (delivery_id != 0)
@@ -237,6 +262,7 @@ void UserCSSCompilerDispatcher::shutdown()
 
     // App teardown will destroy the owners of these completions. Do not queue callbacks that could run after teardown.
     m_pending.clear();
+    m_last_compilation.clear();
     m_pending_payload_bytes = 0;
     m_next_scheduled = false;
     m_deliveries.clear();
@@ -253,6 +279,9 @@ void UserCSSCompilerDispatcher::shutdown()
 
 void UserCSSCompilerDispatcher::cancel_matching(Function<bool(Key const&)> const& matches, StringView reason, bool notify_callbacks)
 {
+    if (m_last_compilation.has_value() && matches(m_last_compilation->input.key))
+        m_last_compilation.clear();
+
     Vector<Job> retained_jobs;
     retained_jobs.ensure_capacity(m_pending.size());
 

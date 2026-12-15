@@ -73,6 +73,7 @@ struct WEBVIEW_API TabModelStackSnapshotStack {
     bool keep_awake { false };
     Optional<SessionTabId> last_active_tab;
     Vector<ModelItemId> children;
+    bool pinned { false };
 };
 
 enum class TabModelStackSnapshotTileAxis : u8 {

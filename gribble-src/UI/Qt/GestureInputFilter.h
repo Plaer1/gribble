@@ -42,6 +42,7 @@ public:
         Function<bool()> is_combined_mode;
         Function<void(StringView)> on_progress;
         Function<void(QWidget&, bool)> on_widget_trail;
+        Function<bool()> native_option_held;
     };
 
     GestureInputFilter(QWidget&, GestureRecognizer::Configuration, Callbacks);
@@ -58,6 +59,9 @@ private:
     bool has_capture_state() const;
     bool handle_press(QMouseEvent&);
     bool handle_move(QMouseEvent&);
+    bool option_held(Qt::KeyboardModifiers) const;
+    void finish_hover_stroke();
+    void discard_hover_stroke();
     bool handle_release(QMouseEvent&);
     bool handle_wheel(QWheelEvent&);
     bool handle_context_menu(QContextMenuEvent&);
@@ -83,6 +87,9 @@ private:
     Callbacks m_callbacks;
     QElapsedTimer m_clock;
     QTimer m_timeout_timer;
+    QTimer m_hover_idle_timer;
+    Optional<QPointF> m_hover_last_point;
+    Optional<URL::URL> m_hover_link;
     std::unique_ptr<QMouseEvent> m_buffered_press;
     Optional<GestureRecognizer::Button> m_buffered_button;
     Optional<URL::URL> m_buffered_link;

@@ -71,7 +71,11 @@ def run_test(webdriver_binary):
                     },
                 )
 
-            seeded = change_appearance({"showBookmarksBar": "always"})
+            assert command("execute/sync", {
+                "script": "return document.querySelector('#chrome-roundness-range').disabled;",
+                "args": [],
+            }), "Theme default should disable the hardness slider"
+            seeded = change_appearance({"showBookmarksBar": "always", "specifyEdgeHardness": True})
             assert seeded["showBookmarksBar"] == "always", seeded
 
             coalesced = command(
@@ -146,6 +150,14 @@ def run_test(webdriver_binary):
             assert not overlap["timedOut"] and overlap["receivedOlderReply"], overlap
             assert overlap["latest"]["chromeRoundness"] == 80 and overlap["paired"] == "80", overlap
             assert overlap["latest"]["showBookmarksBar"] == "always", overlap
+            disabled = change_appearance({"specifyEdgeHardness": False})
+            assert disabled["chromeRoundness"] == 80, disabled
+            assert command("execute/sync", {
+                "script": "return document.querySelector('#chrome-roundness-range').disabled;",
+                "args": [],
+            }), "Disabling the override should disable the slider"
+            enabled = change_appearance({"specifyEdgeHardness": True})
+            assert enabled["chromeRoundness"] == 80, enabled
 
             command("url", {"url": "about:newtab"})
             dashboard_ready = command(

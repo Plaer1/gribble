@@ -95,7 +95,6 @@ private:
     QWidget* m_on_page_section { nullptr };
     QVBoxLayout* m_on_page_rows { nullptr };
     QWidget* m_tabs_row { nullptr };
-    QComboBox* m_layout_picker { nullptr };
     QPushButton* m_combined_manager { nullptr };
     QPushButton* m_scripts_tab_button { nullptr };
     QPushButton* m_styles_tab_button { nullptr };
@@ -115,7 +114,6 @@ private:
     bool m_has_received_page { false };
     bool m_retry_page_request { false };
     Layout m_layout { Layout::Tabs };
-    bool m_active_tab_is_styles { false };
     QString m_settings_file;
 };
 

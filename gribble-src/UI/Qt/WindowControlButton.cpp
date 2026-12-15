@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <UI/Qt/Application.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/OpenClankAccents.h>
@@ -14,6 +15,7 @@
 #include <AK/Vector.h>
 
 #include <QBoxLayout>
+#include <QGuiApplication>
 #include <QEnterEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -41,11 +43,13 @@
 
 namespace Ladybird {
 
-// A round button is a 24 px circle at the end of its button, with a little room before it.
-static constexpr int ROUND_BUTTON_SIZE = 24;
-static constexpr int ROUND_BUTTON_LEADING_GAP = 6;
-// Square buttons run to the window's edge, but a circle keeps clear of it.
-static constexpr int ROUND_BUTTONS_TRAILING_GAP = 8;
+// Some desktops space the window controls farther from the edge. Keep their hit targets
+// and placement while drawing the same chrome control shape on either layout.
+static constexpr int INSET_BUTTON_HIT_WIDTH = 30;
+static constexpr int INSET_BUTTONS_TRAILING_GAP = 8;
+// Match the height of the compact controls inside the address bar.
+static constexpr int CONTROL_FACE_HEIGHT = 22;
+static constexpr int CONTROL_FACE_SIDE_INSET = 2;
 static constexpr auto pressed_outside_property = "pressedOutside";
 
 static char const* object_name_for_type(ControlButton type)
@@ -76,9 +80,8 @@ WindowControlButton::WindowControlButton(ControlButton type, QString const& tool
 
 void WindowControlButton::set_round(bool is_round)
 {
-    m_is_round = is_round;
-    if (m_is_round)
-        setFixedWidth(ROUND_BUTTON_SIZE + ROUND_BUTTON_LEADING_GAP);
+    if (is_round)
+        setFixedWidth(INSET_BUTTON_HIT_WIDTH);
     update();
 }
 
@@ -87,28 +90,46 @@ void WindowControlButton::paintEvent(QPaintEvent*)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
     auto const& chrome = Theme::chrome(*this);
-    auto side = min(ROUND_BUTTON_SIZE, min(width(), height()) - 2);
-    auto surface_width = min(width() - 4, side + 4);
-    QRectF surface { (width() - surface_width) / 2.0, (height() - side) / 2.0, qreal(surface_width), qreal(side) };
+    auto mac_style = Application::is_initialized()
+        ? Application::settings().appearance().mac_window_control_style.value_or(uses_macos_titlebar())
+        : uses_macos_titlebar();
+    auto face_height = min(mac_style ? 14 : CONTROL_FACE_HEIGHT, height() - 2);
+    auto face_width = mac_style ? min(face_height, width() - 2) : width() - 2 * CONTROL_FACE_SIDE_INSET;
+    QRectF surface { (width() - face_width) / 2.0, (height() - face_height) / 2.0, qreal(face_width), qreal(face_height) };
     auto outline = qGray(chrome.field.rgb()) < 128 ? QColor(Qt::white) : QColor(Qt::black);
     auto border = outline;
     border.setAlpha(68);
     QColor fill = chrome.field;
-    if (m_type == ControlButton::Close) {
-        fill = QColor::fromRgb(open_clank_accents[3]);
-        if (isDown())
-            fill = fill.darker(120);
-        else if (underMouse())
-            fill = fill.lighter(110);
+    if (mac_style) {
+        switch (m_type) {
+        case ControlButton::Close:
+            fill = QColor(255, 95, 87);
+            break;
+        case ControlButton::Minimize:
+            fill = QColor::fromRgb(open_clank_accents[1]);
+            break;
+        case ControlButton::Maximize:
+            fill = QColor(40, 200, 64);
+            break;
+        }
+        if (!isEnabled() || !window()->isActiveWindow())
+            fill = chrome.hover;
+        else if (isDown())
+            fill = fill.darker(125);
     } else if (underMouse() || isDown()) {
         fill = isDown() ? Theme::panel().pressed : chrome.hover;
     }
     painter.setPen(QPen(border, 1));
     painter.setBrush(fill);
-    auto radius = min(Theme::chrome_corner_radius(ChromeStyle::CONTROL_FRAME_RADIUS), (side - 1) / 2.0);
+    auto radius = min(Theme::chrome_corner_radius(mac_style ? face_height / 2.0 : ChromeStyle::CONTROL_FRAME_RADIUS), (min(face_width, face_height) - 1) / 2.0);
     painter.drawRoundedRect(surface.adjusted(.5, .5, -.5, -.5), radius, radius);
 
+    if (mac_style && !underMouse() && !hasFocus() && !isDown())
+        return;
+
     painter.translate(surface.center());
+    if (mac_style)
+        painter.scale(.65, .65);
     QPainterPath glyph;
     QColor ink;
     switch (m_type) {
@@ -132,15 +153,17 @@ void WindowControlButton::paintEvent(QPaintEvent*)
         break;
     }
     case ControlButton::Close:
-        ink = QColor(38, 36, 39);
+        ink = QColor::fromRgb(open_clank_accents[uses_macos_titlebar() ? 3 : 4]);
         glyph.moveTo(-4, -4);
         glyph.lineTo(4, 4);
         glyph.moveTo(-4, 4);
         glyph.lineTo(4, -4);
         break;
     }
+    if (mac_style && (uses_macos_titlebar() || m_type != ControlButton::Close))
+        ink = QColor(38, 36, 39);
     painter.setBrush(Qt::NoBrush);
-    outline.setAlpha(110);
+    outline.setAlpha(mac_style ? 0 : 110);
     painter.setPen(QPen(outline, 2.25, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.drawPath(glyph);
     painter.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
@@ -405,15 +428,61 @@ static DesktopWindowButtons& desktop_window_buttons()
 
 bool window_controls_on_left()
 {
-    return use_native_macos_window_controls() || desktop_window_buttons().on_left;
+    if (Application::is_initialized()) {
+        auto const& appearance = Application::settings().appearance();
+        if (appearance.mac_window_controls_on_left.has_value())
+            return *appearance.mac_window_controls_on_left;
+    }
+    return uses_macos_titlebar() || desktop_window_buttons().on_left;
 }
 
 void set_window_control_button_order(QWidget& container, bool on_left)
 {
-    // Mirror the desktop's button order when moving the controls to the other side.
     auto* layout = static_cast<QBoxLayout*>(container.layout());
-    layout->setDirection(on_left != window_controls_on_left() ? QBoxLayout::RightToLeft : QBoxLayout::LeftToRight);
+    auto const& desktop = desktop_window_buttons();
+    auto explicit_position = Application::is_initialized() && Application::settings().appearance().mac_window_controls_on_left.has_value();
+    Vector<ControlButton, 3> order = desktop.order;
+    if (uses_macos_titlebar() || explicit_position) {
+        order = on_left
+            ? Vector<ControlButton, 3> { ControlButton::Close, ControlButton::Minimize, ControlButton::Maximize }
+            : Vector<ControlButton, 3> { ControlButton::Minimize, ControlButton::Maximize, ControlButton::Close };
+    }
+    Vector<WindowControlButton*, 3> buttons;
+    for (auto* child : container.children()) {
+        if (auto* button = dynamic_cast<WindowControlButton*>(child)) {
+            layout->removeWidget(button);
+            buttons.append(button);
+        }
+    }
+    for (auto type : order) {
+        for (auto* button : buttons) {
+            if (button->type() == type) {
+                layout->addWidget(button);
+                break;
+            }
+        }
+    }
+    auto reverse = !uses_macos_titlebar() && !explicit_position && on_left != desktop.on_left;
+    layout->setDirection(reverse ? QBoxLayout::RightToLeft : QBoxLayout::LeftToRight);
     layout->activate();
+}
+
+void activate_window_zoom(QWidget& window)
+{
+#if defined(AK_OS_MACOS)
+    // As in the system traffic lights, Option chooses zoom instead of Full Screen.
+    if (!QGuiApplication::keyboardModifiers().testFlag(Qt::AltModifier)) {
+        if (window.isFullScreen())
+            window.showNormal();
+        else
+            window.showFullScreen();
+        return;
+    }
+#endif
+    if (window.isMaximized())
+        window.showNormal();
+    else
+        window.showMaximized();
 }
 
 WindowControlButtons create_window_control_buttons(QWidget& parent, char const* object_name, QSize icon_size, QSize button_size)
@@ -429,36 +498,15 @@ WindowControlButtons create_window_control_buttons(QWidget& parent, char const* 
     auto* maximize = new WindowControlButton(ControlButton::Maximize, "Maximize", icon_size, button_size, container);
     auto* close = new WindowControlButton(ControlButton::Close, "Close", icon_size, button_size, container);
     auto const& desktop_buttons = desktop_window_buttons();
-    for (auto button : desktop_buttons.order) {
-        switch (button) {
-        case ControlButton::Minimize:
-            layout->addWidget(minimize);
-            break;
-        case ControlButton::Maximize:
-            layout->addWidget(maximize);
-            break;
-        case ControlButton::Close:
-            layout->addWidget(close);
-            break;
-        }
-    }
     for (auto* button : { minimize, maximize, close }) {
         button->setVisible(desktop_buttons.shows(button->type()));
         button->set_round(desktop_buttons.round);
     }
     if (desktop_buttons.round)
-        layout->setContentsMargins(0, 0, ROUND_BUTTONS_TRAILING_GAP, 0);
+        layout->setContentsMargins(0, 0, INSET_BUTTONS_TRAILING_GAP, 0);
 
+    set_window_control_button_order(*container, window_controls_on_left());
     return { container, minimize, maximize, close };
-}
-
-QWidget* create_window_controls_spacer(QWidget& parent, char const* object_name, QSize size)
-{
-    auto* spacer = new QWidget(&parent);
-    spacer->setObjectName(object_name);
-    spacer->setFixedSize(size);
-    spacer->setAttribute(Qt::WA_TransparentForMouseEvents);
-    return spacer;
 }
 
 void WindowControlButton::enterEvent(QEnterEvent* event)

@@ -275,6 +275,9 @@ GestureInputFilter::GestureInputFilter(QWidget& target, GestureRecognizer::Confi
     m_clock.start();
     m_timeout_timer.setSingleShot(true);
     QObject::connect(&m_timeout_timer, &QTimer::timeout, this, [this] { on_timeout(); });
+    m_hover_idle_timer.setSingleShot(true);
+    m_hover_idle_timer.setInterval(700);
+    QObject::connect(&m_hover_idle_timer, &QTimer::timeout, this, [this] { finish_hover_stroke(); });
     target.installEventFilter(this);
     if (auto* window = target.window(); window != &target) {
         m_window = window;
@@ -328,7 +331,7 @@ u64 GestureInputFilter::monotonic_time_ms() const
 
 bool GestureInputFilter::has_capture_state() const
 {
-    return m_box_select_active || m_buffered_press || m_swallow_left_release || m_swallow_right_release || m_forwarded_left_press || m_combined_right_tracking;
+    return m_hover_last_point.has_value() || m_box_select_active || m_buffered_press || m_swallow_left_release || m_swallow_right_release || m_forwarded_left_press || m_combined_right_tracking;
 }
 
 GestureRecognizer::Button GestureInputFilter::button_for(Qt::MouseButton button)
@@ -433,6 +436,7 @@ void GestureInputFilter::stop_timeout_if_idle()
 
 bool GestureInputFilter::cancel_active_gesture(GestureRecognizer::CancelReason reason, bool cancel_forwarded_press)
 {
+    discard_hover_stroke();
     clear_trail();
     m_recognizer.cancel(reason, monotonic_time_ms());
     auto was_buffering_right_press = m_buffered_button == GestureRecognizer::Button::Right;
@@ -476,6 +480,7 @@ void GestureInputFilter::on_timeout()
 
 bool GestureInputFilter::handle_press(QMouseEvent& event)
 {
+    discard_hover_stroke();
     auto button = button_for(event.button());
     auto point = event.position();
     auto configuration = m_recognizer.configuration();
@@ -509,8 +514,9 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
         m_callbacks.on_box_select_start(event.position());
         return true;
     }
+    auto alt_held = option_held(event.modifiers());
     auto is_alt_left_gesture = button == GestureRecognizer::Button::Left
-        && configuration.enabled && configuration.alt_left_enabled && event.modifiers().testFlag(Qt::AltModifier);
+        && configuration.enabled && configuration.alt_left_enabled && alt_held;
     auto combined_shift_native = button == GestureRecognizer::Button::Right && m_callbacks.is_combined_mode
         && m_callbacks.is_combined_mode() && event.modifiers().testFlag(Qt::ShiftModifier);
     auto qualifies_for_buffer = (button == GestureRecognizer::Button::Right
@@ -521,7 +527,7 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
     if (combined_shift_native)
         m_recognizer.cancel(GestureRecognizer::CancelReason::Explicit, monotonic_time_ms());
     else
-        result = m_recognizer.press(button, point, monotonic_time_ms(), event.modifiers().testFlag(Qt::AltModifier), link.has_value());
+        result = m_recognizer.press(button, point, monotonic_time_ms(), alt_held, link.has_value());
 
     if (result.command.has_value() || result.consumed) {
         auto combined_right_rocker = m_combined_right_tracking && button == GestureRecognizer::Button::Left;
@@ -606,8 +612,67 @@ bool GestureInputFilter::handle_press(QMouseEvent& event)
     return false;
 }
 
+bool GestureInputFilter::option_held(Qt::KeyboardModifiers modifiers) const
+{
+    if (modifiers.testFlag(Qt::AltModifier))
+        return true;
+    // Cocoa can omit Option from mouse events. Qt's current flags and HID state
+    // allow those events through without changing modifier handling on other platforms.
+    return m_callbacks.native_option_held
+        && (QGuiApplication::queryKeyboardModifiers().testFlag(Qt::AltModifier) || m_callbacks.native_option_held());
+}
+
+void GestureInputFilter::finish_hover_stroke()
+{
+    auto point = AK::exchange(m_hover_last_point, {});
+    if (!point.has_value())
+        return;
+    m_hover_idle_timer.stop();
+    auto link = AK::exchange(m_hover_link, {});
+    auto result = m_recognizer.release(GestureRecognizer::Button::Left, *point, monotonic_time_ms());
+    clear_trail();
+    if (result.command.has_value())
+        dispatch_command(result.command.release_value(), move(link));
+}
+
+void GestureInputFilter::discard_hover_stroke()
+{
+    if (!m_hover_last_point.has_value())
+        return;
+    m_hover_idle_timer.stop();
+    m_hover_last_point.clear();
+    m_hover_link.clear();
+    m_recognizer.cancel(GestureRecognizer::CancelReason::Explicit, monotonic_time_ms());
+    clear_trail();
+}
+
 bool GestureInputFilter::handle_move(QMouseEvent& event)
 {
+    if (m_callbacks.native_option_held && event.buttons() == Qt::NoButton) {
+        auto const& configuration = m_recognizer.configuration();
+        if (!configuration.enabled || !configuration.alt_left_enabled || !option_held(event.modifiers())) {
+            if (m_hover_last_point.has_value()) {
+                finish_hover_stroke();
+                return false;
+            }
+        } else if (m_hover_last_point.has_value() || !has_capture_state()) {
+            auto point = event.position();
+            if (!m_hover_last_point.has_value()) {
+                m_hover_link = hovered_link();
+                start_trail(point);
+                m_recognizer.press(GestureRecognizer::Button::Left, point, monotonic_time_ms(), true, m_hover_link.has_value());
+            } else {
+                auto result = m_recognizer.move(point, monotonic_time_ms());
+                extend_trail(point, m_recognizer.has_traveled() || result.consumed);
+            }
+            m_hover_last_point = point;
+            m_hover_idle_timer.start();
+            return false;
+        }
+    } else {
+        discard_hover_stroke();
+    }
+
     if (m_box_select_active) {
         if (m_callbacks.on_box_select_move)
             m_callbacks.on_box_select_move(event.position());
@@ -873,7 +938,15 @@ bool GestureInputFilter::eventFilter(QObject* watched, QEvent* event)
         return false;
     }
 
-    if (is_target && event->type() == QEvent::MouseMove && !has_capture_state())
+    if (event->type() == QEvent::KeyRelease && m_hover_last_point.has_value()
+        && static_cast<QKeyEvent&>(*event).key() == Qt::Key_Alt && !m_callbacks.native_option_held()) {
+        finish_hover_stroke();
+        return false;
+    }
+    if (is_target && event->type() == QEvent::MouseMove && !has_capture_state()
+        && (!m_callbacks.native_option_held || static_cast<QMouseEvent&>(*event).buttons() != Qt::NoButton
+            || !m_recognizer.configuration().enabled || !m_recognizer.configuration().alt_left_enabled
+            || !option_held(static_cast<QMouseEvent&>(*event).modifiers())))
         return false;
     if (is_target && m_callbacks.can_handle && !m_callbacks.can_handle()) {
         auto was_capturing = has_capture_state();
@@ -898,6 +971,7 @@ bool GestureInputFilter::eventFilter(QObject* watched, QEvent* event)
     case QEvent::MouseButtonRelease:
         return handle_release(static_cast<QMouseEvent&>(*event));
     case QEvent::Wheel:
+        discard_hover_stroke();
         return handle_wheel(static_cast<QWheelEvent&>(*event));
     default:
         return false;

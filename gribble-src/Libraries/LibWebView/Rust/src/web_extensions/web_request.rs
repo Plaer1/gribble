@@ -354,6 +354,9 @@ impl WebRequestListeners {
 
     /// The listeners that the event of the request goes to, by document.
     pub fn recipients(&self, event: &str, request: &RequestInfo) -> Vec<Recipient> {
+        if self.listeners.is_empty() {
+            return Vec::new();
+        }
         let Some(url) = parse_url(request.url) else {
             return Vec::new();
         };
@@ -387,111 +390,126 @@ impl WebRequestListeners {
             return Vec::new();
         }
 
-        let mut details = Map::new();
-        details.insert("requestId".to_owned(), json!(request.web_request_id.to_string()));
-        details.insert("url".to_owned(), json!(request.url));
-        details.insert("method".to_owned(), json!(request.method));
-        details.insert("type".to_owned(), json!(resource_type));
-        // FIXME: Give the frame of the request.
-        details.insert("tabId".to_owned(), json!(request.tab_id));
-        details.insert("frameId".to_owned(), json!(0));
-        details.insert("parentFrameId".to_owned(), json!(-1));
-        let time_stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
-        details.insert("timeStamp".to_owned(), json!(time_stamp));
-        // INTEROP: Firefox names the document of a request with documentUrl and originUrl, and Chromium names its
-        //          origin with initiator. Extensions read whichever their browser has. A top-level navigation has no
-        //          document yet, only the one that started it.
-        if may_see_document && let Some(document_url) = request.document_url {
-            if resource_type != "main_frame" {
-                details.insert("documentUrl".to_owned(), json!(document_url));
-            }
-            details.insert("originUrl".to_owned(), json!(document_url));
-            if let Some(initiator) = &initiator {
-                details.insert("initiator".to_owned(), json!(initiator));
-            }
-        }
-        if RESPONSE_HEADERS_EVENTS.contains(&event)
-            && let Some(status_code) = request.status_code
-        {
-            details.insert("statusCode".to_owned(), json!(status_code));
-            // FIXME: Give the HTTP version and the reason phrase of the response.
-            details.insert("statusLine".to_owned(), json!(format!("HTTP/1.1 {status_code}")));
-        }
-        if matches!(
-            event,
-            "onResponseStarted" | "onBeforeRedirect" | "onCompleted" | "onErrorOccurred"
-        ) {
-            // FIXME: Say whether the response came from the cache.
-            details.insert("fromCache".to_owned(), json!(false));
-        }
-        match event {
-            "onBeforeRedirect" => {
-                details.insert(
-                    "redirectUrl".to_owned(),
-                    json!(request.redirect_url.unwrap_or_default()),
-                );
-            }
-            "onErrorOccurred" => {
-                details.insert("error".to_owned(), json!(request.error.unwrap_or_default()));
-            }
-            "onAuthRequired" => {
-                let is_proxy = request.status_code == Some(407);
-                let (scheme, realm) = challenge_of(request.response_headers, is_proxy);
-                details.insert("scheme".to_owned(), json!(scheme));
-                if let Some(realm) = realm {
-                    details.insert("realm".to_owned(), json!(realm));
+        let make_details = || {
+            let mut details = Map::new();
+            details.insert("requestId".to_owned(), json!(request.web_request_id.to_string()));
+            details.insert("url".to_owned(), json!(request.url));
+            details.insert("method".to_owned(), json!(request.method));
+            details.insert("type".to_owned(), json!(resource_type));
+            // FIXME: Give the frame of the request.
+            details.insert("tabId".to_owned(), json!(request.tab_id));
+            details.insert("frameId".to_owned(), json!(0));
+            details.insert("parentFrameId".to_owned(), json!(-1));
+            let time_stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
+            details.insert("timeStamp".to_owned(), json!(time_stamp));
+            // INTEROP: Firefox names the document of a request with documentUrl and originUrl, and Chromium names its
+            //          origin with initiator. Extensions read whichever their browser has. A top-level navigation has no
+            //          document yet, only the one that started it.
+            if may_see_document && let Some(document_url) = request.document_url {
+                if resource_type != "main_frame" {
+                    details.insert("documentUrl".to_owned(), json!(document_url));
                 }
-                details.insert("isProxy".to_owned(), json!(is_proxy));
-                // FIXME: Name the proxy that asks, for proxy authentication.
-                let port = url
-                    .port()
-                    .or_else(|| default_port_for_scheme(url.scheme()))
-                    .unwrap_or(0);
-                details.insert(
-                    "challenger".to_owned(),
-                    json!({ "host": url.serialized_host().unwrap_or_default(), "port": port }),
-                );
+                details.insert("originUrl".to_owned(), json!(document_url));
+                if let Some(initiator) = &initiator {
+                    details.insert("initiator".to_owned(), json!(initiator));
+                }
             }
-            _ => {}
-        }
-        let details_without_headers = Value::Object(details.clone());
-        if REQUEST_HEADERS_EVENTS.contains(&event) {
-            details.insert("requestHeaders".to_owned(), headers_json(request.request_headers));
-        } else if RESPONSE_HEADERS_EVENTS.contains(&event) {
-            details.insert("responseHeaders".to_owned(), headers_json(request.response_headers));
-        }
-        let details_with_headers = Value::Object(details);
+            if RESPONSE_HEADERS_EVENTS.contains(&event)
+                && let Some(status_code) = request.status_code
+            {
+                details.insert("statusCode".to_owned(), json!(status_code));
+                // FIXME: Give the HTTP version and the reason phrase of the response.
+                details.insert("statusLine".to_owned(), json!(format!("HTTP/1.1 {status_code}")));
+            }
+            if matches!(
+                event,
+                "onResponseStarted" | "onBeforeRedirect" | "onCompleted" | "onErrorOccurred"
+            ) {
+                // FIXME: Say whether the response came from the cache.
+                details.insert("fromCache".to_owned(), json!(false));
+            }
+            match event {
+                "onBeforeRedirect" => {
+                    details.insert(
+                        "redirectUrl".to_owned(),
+                        json!(request.redirect_url.unwrap_or_default()),
+                    );
+                }
+                "onErrorOccurred" => {
+                    details.insert("error".to_owned(), json!(request.error.unwrap_or_default()));
+                }
+                "onAuthRequired" => {
+                    let is_proxy = request.status_code == Some(407);
+                    let (scheme, realm) = challenge_of(request.response_headers, is_proxy);
+                    details.insert("scheme".to_owned(), json!(scheme));
+                    if let Some(realm) = realm {
+                        details.insert("realm".to_owned(), json!(realm));
+                    }
+                    details.insert("isProxy".to_owned(), json!(is_proxy));
+                    // FIXME: Name the proxy that asks, for proxy authentication.
+                    let port = url
+                        .port()
+                        .or_else(|| default_port_for_scheme(url.scheme()))
+                        .unwrap_or(0);
+                    details.insert(
+                        "challenger".to_owned(),
+                        json!({ "host": url.serialized_host().unwrap_or_default(), "port": port }),
+                    );
+                }
+                _ => {}
+            }
+            details
+        };
 
+        let mut details_without_headers = None;
+        let mut details_with_headers = None;
+        let type_bit = resource_type_bit(resource_type);
         let mut recipients = Vec::new();
         for (document, listeners) in &self.listeners {
-            for (blocking, with_headers) in [(true, true), (true, false), (false, true), (false, false)] {
-                let ids: Vec<u64> = listeners
-                    .iter()
-                    .filter(|(_, listener)| {
-                        listener.event == event
-                            && listener.blocking == blocking
-                            && listener.with_headers == with_headers
-                            && listener.urls.matches(&url)
-                            && listener.types.is_none_or(|types| {
-                                resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0)
-                            })
-                    })
-                    .map(|(id, _)| *id)
-                    .collect();
-                if !ids.is_empty() {
-                    let details = if with_headers {
-                        &details_with_headers
-                    } else {
-                        &details_without_headers
-                    };
-                    recipients.push(Recipient {
-                        document: *document,
-                        blocking,
-                        arguments_json: json!([ids, details]).to_string(),
-                    });
+            let mut matching: [Vec<u64>; 4] = Default::default();
+            for (&id, listener) in listeners {
+                if listener.event != event
+                    || listener.types.is_some_and(|types| type_bit.is_none_or(|bit| types & bit == 0))
+                    || !listener.urls.matches(&url)
+                {
+                    continue;
                 }
+                let group = match (listener.blocking, listener.with_headers) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                };
+                matching[group].push(id);
+            }
+            for ((blocking, with_headers), ids) in [(true, true), (true, false), (false, true), (false, false)]
+                .into_iter()
+                .zip(matching)
+            {
+                if ids.is_empty() {
+                    continue;
+                }
+                let base_details = details_without_headers.get_or_insert_with(make_details);
+                let details = if with_headers {
+                    details_with_headers.get_or_insert_with(|| {
+                        let mut details = base_details.clone();
+                        if REQUEST_HEADERS_EVENTS.contains(&event) {
+                            details.insert("requestHeaders".to_owned(), headers_json(request.request_headers));
+                        } else if RESPONSE_HEADERS_EVENTS.contains(&event) {
+                            details.insert("responseHeaders".to_owned(), headers_json(request.response_headers));
+                        }
+                        details
+                    })
+                } else {
+                    base_details
+                };
+                recipients.push(Recipient {
+                    document: *document,
+                    blocking,
+                    arguments_json: json!([ids, details]).to_string(),
+                });
             }
         }
         recipients

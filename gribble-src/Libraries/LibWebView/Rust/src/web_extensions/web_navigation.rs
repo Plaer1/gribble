@@ -294,33 +294,39 @@ impl WebNavigationListeners {
     /// The documents whose listeners see the event of the navigation, with the event's arguments as JSON: the IDs of
     /// the listeners, and the details of the navigation.
     pub fn recipients(&self, event: &str, navigation: &NavigationInfo) -> Vec<(DocumentKey, String)> {
+        if self.listeners.is_empty() {
+            return Vec::new();
+        }
         let url = basic_parse(navigation.url, BasicParseOptions::new());
-        let mut details = Map::new();
-        details.insert("tabId".to_owned(), json!(navigation.tab_id));
-        details.insert("url".to_owned(), json!(navigation.url));
-        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/onCreatedNavigationTarget
-        // NB: The event tells of the tab that opened the tab, and not of a frame of the new tab.
-        if let Some((source_tab_id, source_frame_id)) = navigation.source {
-            details.insert("sourceTabId".to_owned(), json!(source_tab_id));
-            details.insert("sourceFrameId".to_owned(), json!(source_frame_id));
-            // NB: Extensions get no IDs of processes.
-            details.insert("sourceProcessId".to_owned(), json!(-1));
-        } else {
-            details.insert("frameId".to_owned(), json!(navigation.frame_id));
-            details.insert("parentFrameId".to_owned(), json!(navigation.parent_frame_id));
-        }
-        let time_stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
-        details.insert("timeStamp".to_owned(), json!(time_stamp));
-        if let Some((transition_type, qualifiers)) = navigation.transition {
-            details.insert("transitionType".to_owned(), json!(transition_type));
-            details.insert("transitionQualifiers".to_owned(), json!(qualifiers));
-        }
-        if let Some(error) = navigation.error {
-            details.insert("error".to_owned(), json!(error));
-        }
-        let details = Value::Object(details);
+        let make_details = || {
+            let mut details = Map::new();
+            details.insert("tabId".to_owned(), json!(navigation.tab_id));
+            details.insert("url".to_owned(), json!(navigation.url));
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/onCreatedNavigationTarget
+            // NB: The event tells of the tab that opened the tab, and not of a frame of the new tab.
+            if let Some((source_tab_id, source_frame_id)) = navigation.source {
+                details.insert("sourceTabId".to_owned(), json!(source_tab_id));
+                details.insert("sourceFrameId".to_owned(), json!(source_frame_id));
+                // NB: Extensions get no IDs of processes.
+                details.insert("sourceProcessId".to_owned(), json!(-1));
+            } else {
+                details.insert("frameId".to_owned(), json!(navigation.frame_id));
+                details.insert("parentFrameId".to_owned(), json!(navigation.parent_frame_id));
+            }
+            let time_stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
+            details.insert("timeStamp".to_owned(), json!(time_stamp));
+            if let Some((transition_type, qualifiers)) = navigation.transition {
+                details.insert("transitionType".to_owned(), json!(transition_type));
+                details.insert("transitionQualifiers".to_owned(), json!(qualifiers));
+            }
+            if let Some(error) = navigation.error {
+                details.insert("error".to_owned(), json!(error));
+            }
+            Value::Object(details)
+        };
+        let mut details = None;
 
         let mut recipients = Vec::new();
         for (document, listeners) in &self.listeners {
@@ -336,6 +342,7 @@ impl WebNavigationListeners {
                 .map(|(&id, _)| id)
                 .collect();
             if !ids.is_empty() {
+                let details = details.get_or_insert_with(make_details);
                 recipients.push((*document, json!([ids, details]).to_string()));
             }
         }

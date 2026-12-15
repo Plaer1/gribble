@@ -70,6 +70,7 @@ struct TabModelStack {
     bool keep_awake { false };
     Optional<SessionTabId> last_active_tab {};
     size_t descendant_count { 0 };
+    bool pinned { false };
 };
 
 struct TabModelDelta {
@@ -119,6 +120,8 @@ public:
     ErrorOr<void> set_tab_metadata(SessionTabId, String title, URL::URL);
     ErrorOr<void> set_display_title_override(SessionTabId, Optional<String>);
     ErrorOr<void> set_pinned(SessionTabId, bool);
+    ErrorOr<void> set_item_pinned(ModelItemId, bool, Optional<size_t> position = {});
+    bool is_pinned(ModelItemId) const;
     ErrorOr<void> set_keep_awake(ModelItemId, bool);
     ErrorOr<void> restore_window_state(SessionWindowId, Optional<SessionTabId> selected, Optional<SessionTabId> active);
     ErrorOr<void> restore_stack_last_active(StackId, Optional<SessionTabId>);

@@ -14,9 +14,12 @@
 #include <LibCore/FileWatcher.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibCore/Process.h>
+#include <LibCore/Resource.h>
 #include <LibCore/Socket.h>
 #include <LibCore/System.h>
 #include <LibDatabase/Database.h>
+#include <LibGfx/Font/PathFontProvider.h>
+#include <LibGfx/Font/WOFF2/Loader.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
@@ -931,6 +934,7 @@ private:
     virtual void appearance_changed() override
     {
         m_application.m_toggle_menu_bar_action->setChecked(Application::settings().appearance().show_menu_bar);
+        m_application.apply_browser_ui_appearance();
         m_application.update_website_color_scheme_actions();
     }
 
@@ -1203,8 +1207,8 @@ void Application::initialize_platform_actions(PageOptions const& options)
     m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<HistoryPage>(web_ui_id, is_private);
     });
-    m_web_ui_pages->register_page("downloads"_string, "Downloads"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
-        return make<DownloadsPage>(web_ui_id, is_private);
+    m_web_ui_pages->register_page("downloads"_string, "Downloads"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
+        return make<DownloadsPage>(web_ui_id, is_private, owner_view_id);
     });
     m_web_ui_pages->register_page("version"_string, "Version"_string, [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<VersionPage>(web_ui_id);
@@ -1303,6 +1307,13 @@ Vector<String> Application::available_ui_font_families() const
 {
     Vector<String> families;
     auto qt_families = QFontDatabase::families();
+    for (auto const& alias : m_bundled_font_aliases)
+        qt_families.removeAll(alias);
+    for (auto family : Gfx::bundled_comic_clank_families) {
+        auto name = qstring_from_ak_string(family);
+        if (!qt_families.contains(name, Qt::CaseInsensitive))
+            qt_families.append(move(name));
+    }
     qt_families.removeDuplicates();
     qt_families.sort(Qt::CaseInsensitive);
     families.ensure_capacity(qt_families.size());
@@ -1311,20 +1322,70 @@ Vector<String> Application::available_ui_font_families() const
     return families;
 }
 
+void Application::register_bundled_browser_font(StringView requested_family)
+{
+    for (auto family : Gfx::bundled_comic_clank_families) {
+        if (!requested_family.equals_ignoring_ascii_case(family))
+            continue;
+        if (m_registered_bundled_font_families.set(family) != AK::HashSetResult::InsertedNewEntry)
+            return;
+
+        auto platform_families = QFontDatabase::families();
+        auto register_font = [&](ReadonlyBytes bytes) {
+            auto id = QFontDatabase::addApplicationFontFromData(QByteArray(
+                reinterpret_cast<char const*>(bytes.data()), static_cast<qsizetype>(bytes.size())));
+            if (id < 0)
+                return false;
+            // Qt can expose the underlying weight names as extra families. The picker
+            // uses the canonical family names shared with the web renderer.
+            for (auto const& alias : QFontDatabase::applicationFontFamilies(id)) {
+                if (!platform_families.contains(alias, Qt::CaseInsensitive) && !m_bundled_font_aliases.contains(alias))
+                    m_bundled_font_aliases.append(alias);
+            }
+            return true;
+        };
+
+        auto prefix = MUST(MUST(String::from_utf8(family)).replace(" "sv, ""sv, ReplaceMode::All));
+        for (auto style : Gfx::bundled_comic_clank_styles) {
+            auto uri = MUST(String::formatted("resource://ladybird/comic-clank/{}-{}.woff2", prefix, style));
+            if (auto asset = Core::Resource::load_from_uri(uri); !asset.is_error()) {
+                if (register_font(asset.value()->data()))
+                    continue;
+                // Some Qt font backends require an SFNT font instead of a webfont.
+                if (auto native = WOFF2::convert_to_ttf(asset.value()->data()); !native.is_error() && register_font(native.value().bytes()))
+                    continue;
+            }
+            warnln("Unable to register bundled browser font {}", uri);
+        }
+        return;
+    }
+}
+
+QFont Application::browser_ui_font()
+{
+    auto font = m_platform_ui_font.value_or(QApplication::font());
+    auto const& appearance = settings().appearance();
+    if (auto selected = appearance.effective_browser_font_family(); selected.has_value()) {
+        register_bundled_browser_font(*selected);
+        auto family = qstring_from_ak_string(*selected);
+        if (QFontDatabase::families().contains(family, Qt::CaseInsensitive)) {
+            font.setFamily(family);
+            font.setStyleName({});
+        }
+    }
+    if (appearance.browser_font_size.has_value())
+        font.setPixelSize(*appearance.browser_font_size);
+    return font;
+}
+
 void Application::apply_browser_ui_appearance()
 {
     if (!m_application || !m_platform_ui_font.has_value())
         return;
 
-    auto font = *m_platform_ui_font;
-    auto const& appearance = settings().appearance();
-    if (appearance.browser_font_family.has_value()) {
-        auto family = qstring_from_ak_string(*appearance.browser_font_family);
-        if (QFontDatabase::families().contains(family, Qt::CaseInsensitive))
-            font.setFamily(family);
-    }
-    if (appearance.browser_font_size.has_value())
-        font.setPixelSize(*appearance.browser_font_size);
+    auto font = browser_ui_font();
+    if (QApplication::font() == font)
+        return;
     QApplication::setFont(font);
 
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS

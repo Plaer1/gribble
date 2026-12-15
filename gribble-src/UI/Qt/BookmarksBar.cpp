@@ -1530,12 +1530,10 @@ void BookmarksBarContainer::bind(Tab* tab)
         QObject::connect(tab, &Tab::loaded, this, [this, tab] { bind(tab); }, Qt::SingleShotConnection);
     } else if (tab) {
         tab->location_edit().installEventFilter(this);
-        QObject::connect(tab, &Tab::url_changed, this, [this] {
-            if (Application::settings().appearance().show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage)
-                update_geometry();
-        });
+        QObject::connect(tab, &Tab::url_changed, this, &BookmarksBarContainer::page_changed);
     }
-    update_geometry();
+    // A loaded tab can change whether the bar belongs in the page layout.
+    emit page_changed();
 }
 
 void BookmarksBarContainer::set_sidebar(QWidget& sidebar)

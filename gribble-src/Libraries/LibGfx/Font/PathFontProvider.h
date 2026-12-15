@@ -16,6 +16,9 @@
 
 namespace Gfx {
 
+inline constexpr StringView bundled_comic_clank_families[] = { "Comic Clank"sv, "Comic Clank Dyslexic"sv, "Comic Clank Dyslexic Mono"sv, "Comic Clank Mono"sv, "Comic Clank Serif"sv, "Comic Clank Serif Dyslexic"sv, "Comic Clank Serif Dyslexic Mono"sv, "Comic Clank Serif Mono"sv, "Comic Clank Slab"sv, "Comic Clank Slab Serif"sv };
+inline constexpr StringView bundled_comic_clank_styles[] = { "Regular"sv, "Italic"sv, "Light"sv, "LightItalic"sv, "Medium"sv, "MediumItalic"sv, "SemiBold"sv, "SemiBoldItalic"sv, "Bold"sv, "BoldItalic"sv };
+
 class PathFontProvider final : public SystemFontProvider {
     AK_MAKE_NONCOPYABLE(PathFontProvider);
     AK_MAKE_NONMOVABLE(PathFontProvider);

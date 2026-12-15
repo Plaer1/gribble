@@ -11,6 +11,7 @@
 #include <QApplication>
 #include <QContextMenuEvent>
 #include <QEventLoop>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QTimer>
 #include <QWheelEvent>
@@ -276,6 +277,50 @@ TEST_CASE(hover_skips_activation_checks_and_normal_stroke_trail_stays_bounded)
     EXPECT_EQ(filter.trail_point_count_for_testing(), 0u);
     EXPECT_EQ(trail_shows, 1);
     EXPECT_EQ(trail_hides, 1);
+}
+
+TEST_CASE(native_option_stroke_dispatches_without_a_button_press)
+{
+    Target target;
+    target.setMouseTracking(true);
+    bool option_held = true;
+    size_t commands = 0;
+    Filter::Callbacks callbacks;
+    callbacks.native_option_held = [&] { return option_held; };
+    callbacks.on_command = [&](String, Optional<URL::URL>) { ++commands; };
+    auto configuration = Recognizer::default_configuration();
+    configuration.alt_left_enabled = true;
+    Filter filter(target, configuration, move(callbacks));
+
+    auto send_move = [&](qreal x) {
+        QPointF point { x, 7 };
+        QMouseEvent event { QEvent::MouseMove, point, point, Qt::NoButton, Qt::NoButton, Qt::NoModifier };
+        QApplication::sendEvent(&target, &event);
+    };
+    auto release_option = [&] {
+        option_held = false;
+        QKeyEvent event { QEvent::KeyRelease, Qt::Key_Alt, Qt::NoModifier };
+        QApplication::sendEvent(&target, &event);
+    };
+
+    send_move(5);
+    send_move(40);
+    EXPECT_EQ(commands, 0u);
+    EXPECT(filter.trail_point_count_for_testing() >= 2);
+    release_option();
+    EXPECT_EQ(commands, 1u);
+    EXPECT_EQ(filter.trail_point_count_for_testing(), 0u);
+
+    option_held = true;
+    send_move(5);
+    send_move(40);
+    QFocusEvent focus_out { QEvent::FocusOut };
+    QApplication::sendEvent(&target, &focus_out);
+    release_option();
+    EXPECT_EQ(commands, 1u);
+    EXPECT_EQ(target.presses, 0);
+    EXPECT_EQ(target.releases, 0);
+    EXPECT_EQ(filter.trail_point_count_for_testing(), 0u);
 }
 
 TEST_CASE(combined_shift_right_does_not_complete_pending_rocker_or_cancel_left_click)

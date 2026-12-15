@@ -147,6 +147,9 @@ public:
     bool shows_over_page() const;
     void update_geometry();
 
+signals:
+    void page_changed();
+
 private:
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;

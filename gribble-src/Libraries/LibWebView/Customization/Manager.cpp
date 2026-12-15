@@ -336,12 +336,27 @@ ErrorOr<void> Manager::install_bundled_github_repository_file_list_userscript_on
 ErrorOr<void> Manager::install_bundled_youtube_windowed_userscript_once(StringView source)
 {
     auto installation = TRY(parse_bundled_userscript("gribble-youtube-windowed-fullscreen"sv, source));
-    // The original and the interim translucent-masthead bundles both used version 1.0.0.
+    // The original and interim bundles both used version 1.0.0.
     static constexpr StringView superseded_source_digests[] = {
         "f42625e6fc6cedf8f73e224252d2cf0449f99ff571217eb163df49410a870bc0"sv,
         "4ce82f7950f665ddfa06dd3b7a4d39dbd1464288770c6d1664462efca20cc395"sv,
     };
-    auto outcome = TRY(m_store->install_bundled_youtube_windowed_userscript_once(installation, installation.version == "1.1.0"sv ? ReadonlySpan<StringView> { superseded_source_digests } : ReadonlySpan<StringView> {}));
+    static constexpr StringView second_upgrade_digests[] = {
+        "e214dbcc84d6c68b50d63ad25892ecf17e3d65c4277af3353a505a640dd9e37f"sv,
+    };
+    static constexpr StringView third_upgrade_digests[] = {
+        "8791f09d5ddce2326072d0139a4fd3d0f1b5402410e520218f21ae8601245c18"sv,
+    };
+    ReadonlySpan<StringView> first_upgrade;
+    ReadonlySpan<StringView> second_upgrade;
+    ReadonlySpan<StringView> third_upgrade;
+    if (installation.version == "1.1.0"sv || installation.version == "1.2.0"sv || installation.version == "1.3.0"sv)
+        first_upgrade = superseded_source_digests;
+    if (installation.version == "1.2.0"sv || installation.version == "1.3.0"sv)
+        second_upgrade = second_upgrade_digests;
+    if (installation.version == "1.3.0"sv)
+        third_upgrade = third_upgrade_digests;
+    auto outcome = TRY(m_store->install_bundled_youtube_windowed_userscript_once(installation, first_upgrade, second_upgrade, third_upgrade));
     if (outcome == Database::MigrationOutcome::DatabaseTooNew)
         return Error::from_string_literal("Bundled YouTube userscript receipt is newer than this build understands");
     return {};
