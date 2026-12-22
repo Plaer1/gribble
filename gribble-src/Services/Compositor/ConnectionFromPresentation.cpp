@@ -13,6 +13,7 @@
 
 #if defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)
 #    include <Compositor/RtxVideoUpscaler.h>
+#    include <dxgi.h>
 #endif
 #include <LibIPC/Transport.h>
 
