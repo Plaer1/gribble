@@ -22,6 +22,8 @@
 
 namespace Media {
 
+class VideoFramePool;
+
 struct DisplayingVideoSinkUpdateResult {
     bool new_frame_available { false };
     bool may_require_updates { false };
@@ -65,6 +67,9 @@ public:
 
     DisplayingVideoSinkUpdateResult update(MonotonicTime now);
     RefPtr<VideoFrame> current_frame() const;
+    // Display-only. Source-frame notifications and drawImage() keep the original.
+    bool update_interpolation(MonotonicTime, double refresh_hz);
+    RefPtr<VideoFrame> display_frame() const;
     DisplayingVideoSinkFrameCounts take_frame_counts() { return exchange(m_frame_counts, {}); }
 
     void set_on_present_needed(Function<void()> handler) { m_on_present_needed = move(handler); }
@@ -82,6 +87,11 @@ private:
     bool m_has_updated_since_ticking_began { false };
     RefPtr<VideoFrame> m_next_frame;
     RefPtr<VideoFrame> m_current_frame;
+    struct InterpolationJob;
+    RefPtr<InterpolationJob> m_interpolation;
+    RefPtr<VideoFramePool> m_interpolation_pool;
+    RefPtr<VideoFrame> m_midpoint;
+    void reset_interpolation();
     bool m_cached_frames_are_discontinuous { false };
     bool m_seek_resolution_is_pending_frame_at_target { false };
     DisplayingVideoSinkFrameCounts m_frame_counts;

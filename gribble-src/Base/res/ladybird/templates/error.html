@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="en">
+<html lang="%language%">
     <head>
         <meta charset="UTF-8" />
-        <title>%heading% %failed_host%</title>
+        <title>%heading%</title>
         <style>
             :root {
                 color-scheme: light dark;
@@ -188,16 +188,16 @@
                 <path d="M12 2.75 4.75 5.5v6c0 4.5 3.1 8.4 7.25 9.75 4.15-1.35 7.25-5.25 7.25-9.75v-6z" />
                 <path d="M12 8.5v4M12 15.75v.5" />
             </svg>
-            <h1>%heading% %failed_host%</h1>
+            <h1>%heading%</h1>
             <p class="network-message">%error_message%</p>
             <div class="certificate-warning">
-                <p>Ladybird blocked this connection because it couldn’t verify the site’s identity.</p>
-                <p>Someone could be trying to read your passwords or messages.</p>
+                <p>%identity_warning%</p>
+                <p>%security_warning%</p>
             </div>
             <div class="actions">
                 <details>
                     <summary>
-                        <span class="show-details">Show details</span><span class="hide-details">Hide details</span>
+                        <span class="show-details">%show_details%</span><span class="hide-details">%hide_details%</span>
                     </summary>
                     <div class="details">%failed_url%</div>
                     <div class="details" %certificate_details_hidden%>%certificate_details%</div>

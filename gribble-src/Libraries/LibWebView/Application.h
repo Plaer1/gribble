@@ -193,6 +193,7 @@ public:
     // rather than the website color scheme.
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const;
 
+    bool has_request_server_manager() const { return m_request_server_manager != nullptr; }
     static RequestServerManager& request_server_manager() { return *the().m_request_server_manager; }
     static ImageDecoderManager& image_decoder_manager() { return *the().m_image_decoder_manager; }
     // The UI process's own client of the session's RequestServer with no site.
@@ -204,6 +205,7 @@ public:
     virtual bool supports_vertical_tabs() const { return false; }
     virtual bool supports_private_browsing_windows() const { return false; }
     virtual bool supports_client_side_window_decorations() const { return false; }
+    u32 upscaling_mask() const { return m_upscaling_mask; }
     virtual bool supports_picture_in_picture() const;
 
     // Returns true if the platform sends momentum scroll events after a touchpad flick.
@@ -297,6 +299,10 @@ public:
     ErrorOr<void> apply_temporary_dynamic_blocking_rule_change(BrowsingSession&, BrowsingSession::PreparedTemporaryDynamicBlockingRuleChange&&);
     u64 ensure_content_blocker_snapshot_revision(BrowsingSession&);
 
+#ifdef __ANDROID__
+    // The Android browser owns downloads and stages the validated profile cache.
+    ErrorOr<void> reload_android_force_dark_data() { return load_force_dark_compatibility_data(); }
+#endif
     JsonObject force_dark_data_status() const { return m_force_dark_data_status; }
     void update_force_dark_data(Badge<SettingsUI>, Optional<String> request_id, Function<void(JsonObject)> on_status);
     void force_dark_settings_changed(Badge<ApplicationSettingsObserver>);
@@ -595,6 +601,16 @@ protected:
     virtual NonnullOwnPtr<DefaultBrowser> create_default_browser();
 
     virtual bool should_coordinate_browser_process() const { return true; }
+    // Whether this port can spawn helper executables (RequestServer, compositor, ImageDecoder,
+    // ladybird-render). An iOS app bundle has no place for helper Mach-Os, so the in-process port
+    // returns false and names those services as gaps until in-process equivalents exist.
+    virtual bool spawns_helper_processes() const { return true; }
+    // Builds the WebContent client for a new page. The desktop port spawns ladybird-render; an
+    // in-process port overrides this to host WebContent in the app process over a paired transport.
+    virtual ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client_for_new_page(BrowsingSession&, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
+    // Builds the Compositor control client. The desktop port spawns ladybird-gpu; an in-process
+    // port overrides this to host the Compositor in the app process over a paired transport.
+    virtual ErrorOr<NonnullRefPtr<CompositorClient>> create_compositor_client(ByteString const& platform_features);
     // The process that shows this browser to the user, if that is not this process.
     virtual Optional<pid_t> ui_process_id() const { return {}; }
     virtual bool captures_browser_crashes() const { return false; }
@@ -631,6 +647,7 @@ private:
     void create_mach_port_server(ByteString const& profile_identity);
     void update_website_color_scheme();
     void send_motion_preference_to_compositor();
+    void send_fsr_preferences_to_compositor();
     ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(BrowsingSession&, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt = {}, Optional<Web::HTML::CrossProcessId> initial_document_state_id = {}, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables = {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry = {}, Web::HTML::VisibilityState system_visibility_state = Web::HTML::VisibilityState::Hidden);
 
     ErrorOr<void> launch_services();
@@ -974,6 +991,7 @@ private:
     HashMap<u64, WebDriverScreenshotCommand> m_webdriver_screenshot_commands;
     u64 m_compositor_generation { 0 };
     RefPtr<CompositorPresentationClient> m_compositor_presentation_client;
+    u32 m_upscaling_mask { 1 };
     u64 m_compositor_presentation_id { 0 };
     // IDs are never reused, so one from before a Compositor restart names no layer of the new process.
     u64 m_next_remote_layer_id { 1 };

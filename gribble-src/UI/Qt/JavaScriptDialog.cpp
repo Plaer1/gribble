@@ -223,8 +223,8 @@ void JavaScriptDialog::open(Type type, QString const& title, QString const& mess
     if (type == Type::BeforeUnload) {
         VERIFY(ok_button);
         VERIFY(cancel_button);
-        ok_button->setText("Leave");
-        cancel_button->setText("Stay");
+        ok_button->setText(QObject::tr("Leave"));
+        cancel_button->setText(QObject::tr("Stay"));
     }
     if (ok_button)
         ok_button->setDefault(type != Type::Prompt);

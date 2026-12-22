@@ -9,12 +9,12 @@ const hostSettingsResetAll = document.querySelector("#host-settings-reset-all");
 
 const HOST_SETTINGS = {
     "force-dark": {
-        title: "Force dark mode overrides",
+        title: uiText("Force dark mode overrides"),
         key: "forceDarkPerHost",
-        format: enabled => (enabled ? "On" : "Off"),
+        format: enabled => (enabled ? uiText("On") : uiText("Off")),
     },
     zoom: {
-        title: "Page zoom overrides",
+        title: uiText("Page zoom overrides"),
         key: "zoomPerHost",
         format: factor => `${Math.round(factor * 100)}%`,
     },
@@ -32,7 +32,7 @@ function renderHostSettings() {
     if (overrides.length === 0) {
         const placeholder = document.createElement("div");
         placeholder.className = "dialog-list-item-placeholder";
-        placeholder.textContent = "No site overrides";
+        placeholder.textContent = uiText("No site overrides");
         hostSettingsList.appendChild(placeholder);
     }
 
@@ -51,8 +51,8 @@ function renderHostSettings() {
 
         const reset = document.createElement("button");
         reset.className = "secondary-button";
-        reset.textContent = "Use default";
-        reset.setAttribute("aria-label", `Use default for ${host}`);
+        reset.textContent = uiText("Use default");
+        reset.setAttribute("aria-label", uiText`Use default for ${host}`);
         reset.addEventListener("click", () => {
             ladybird.sendMessage("resetHostSetting", { setting: CURRENT_HOST_SETTING, host });
         });

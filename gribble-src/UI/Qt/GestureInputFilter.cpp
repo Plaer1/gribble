@@ -296,6 +296,17 @@ void GestureInputFilter::cancel()
         cancel_active_gesture(GestureRecognizer::CancelReason::Explicit, true);
 }
 
+void GestureInputFilter::pointer_locked()
+{
+    // The press that requested lock belongs to the page. Neither cancel
+    // that press nor swallow the release or the first relative movement.
+    if (has_capture_state())
+        cancel_active_gesture(GestureRecognizer::CancelReason::PointerLock, false);
+    m_swallow_left_release = false;
+    m_swallow_right_release = false;
+    m_ignore_mouse_context_menu = false;
+}
+
 void GestureInputFilter::radial_menu_claimed()
 {
     if (!m_combined_right_tracking)

@@ -4,22 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <Compositor/OpenGLContext.h>
+
+#ifdef ENABLE_WEBGL
 // Define GL_GLEXT_PROTOTYPES before OpenGLContext.h pulls in the GL headers without it.
-#define GL_GLEXT_PROTOTYPES 1
-#include <GLES2/gl2.h>
-#include <GLES2/gl2ext.h>
+#    define GL_GLEXT_PROTOTYPES 1
+#    include <GLES2/gl2.h>
+#    include <GLES2/gl2ext.h>
 extern "C" {
-#include <GLES2/gl2ext_angle.h>
+#    include <GLES2/gl2ext_angle.h>
 }
-#include <GLES3/gl3.h>
+#    include <GLES3/gl3.h>
 
 // Define EGL_EGLEXT_PROTOTYPES before eglext.h pulls in the ANGLE extension headers without it.
-#define EGL_EGLEXT_PROTOTYPES 1
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
+#    define EGL_EGLEXT_PROTOTYPES 1
+#    include <EGL/egl.h>
+#    include <EGL/eglext.h>
 extern "C" {
-#include <EGL/eglext_angle.h>
+#    include <EGL/eglext_angle.h>
 }
+#endif
 
 #include <AK/HashMap.h>
 #include <AK/OwnPtr.h>
@@ -30,7 +34,6 @@ extern "C" {
 #ifdef USE_VULKAN_DMABUF_IMAGES
 #    include <LibGfx/VulkanImage.h>
 #endif
-#include <Compositor/OpenGLContext.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
 
@@ -86,11 +89,13 @@ struct OpenGLContext::ColorBuffer {
 #if defined(AK_OS_MACOS) || defined(USE_DIRECTX)
     RefPtr<PresentableSurface> presentable_surface;
 #endif
+#ifdef ENABLE_WEBGL
     EGLSurface surface { EGL_NO_SURFACE };
-#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
+#    if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
     EGLImage egl_image { EGL_NO_IMAGE };
-#endif
+#    endif
     GLuint texture { 0 };
+#endif
 
     bool is_allocated() const { return painting_surface; }
 };
@@ -98,6 +103,7 @@ struct OpenGLContext::ColorBuffer {
 struct OpenGLContext::Impl {
     AK_ALLOC_WITH_KMALLOC;
 
+#ifdef ENABLE_WEBGL
     EGLDisplay display { EGL_NO_DISPLAY };
     EGLConfig config { EGL_NO_CONFIG_KHR };
     EGLContext context { EGL_NO_CONTEXT };
@@ -109,6 +115,7 @@ struct OpenGLContext::Impl {
     GLuint resolve_framebuffer { 0 };
     GLuint multisample_color_buffer { 0 };
     EGLint texture_target { 0 };
+#endif
     bool uses_cpu_painting_surface { false };
     Optional<bool> supports_copy_texture {};
 
@@ -123,7 +130,9 @@ struct OpenGLContext::Impl {
     // What Skia draws for an upload into one of the page's textures, at the size of the latest upload.
     ColorBuffer upload_color_buffer {};
     Gfx::IntSize upload_color_buffer_size {};
+#ifdef ENABLE_WEBGL
     EGLSync upload_copy_fence { EGL_NO_SYNC };
+#endif
     size_t drawing_color_buffer_index { 0 };
     Optional<size_t> presented_color_buffer_index {};
 
@@ -131,7 +140,7 @@ struct OpenGLContext::Impl {
     Optional<D3DDrawingBufferSync> drawing_buffer_sync {};
 #endif
 
-#ifdef USE_VULKAN_DMABUF_IMAGES
+#if defined(ENABLE_WEBGL) && defined(USE_VULKAN_DMABUF_IMAGES)
     struct {
         PFNEGLQUERYDMABUFFORMATSEXTPROC query_dma_buf_formats { nullptr };
         PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_dma_buf_modifiers { nullptr };
@@ -1166,22 +1175,38 @@ RefPtr<PresentableSurface> OpenGLContext::presented_presentable_surface()
 
 u32 OpenGLContext::default_renderbuffer() const
 {
+#ifdef ENABLE_WEBGL
     return m_impl->depth_buffer;
+#else
+    return 0;
+#endif
 }
 
 u32 OpenGLContext::default_framebuffer() const
 {
+#ifdef ENABLE_WEBGL
     return m_impl->framebuffer;
+#else
+    return 0;
+#endif
 }
 
 u32 OpenGLContext::resolve_framebuffer() const
 {
+#ifdef ENABLE_WEBGL
     return m_impl->resolve_framebuffer;
+#else
+    return 0;
+#endif
 }
 
 u32 OpenGLContext::color_framebuffer() const
 {
+#ifdef ENABLE_WEBGL
     return m_impl->resolve_framebuffer ? m_impl->resolve_framebuffer : m_impl->framebuffer;
+#else
+    return 0;
+#endif
 }
 
 void OpenGLContext::resolve_drawing_buffer()

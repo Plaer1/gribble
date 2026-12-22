@@ -24,7 +24,7 @@
 #include <LibIPC/Forward.h>
 #include <LibIPC/ReceivedMessageBytes.h>
 #include <LibIPC/TransportHandle.h>
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
 #    include <LibCore/MachPort.h>
 #endif
 
@@ -51,10 +51,13 @@ public:
     };
     static ErrorOr<Paired> create_paired();
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
     static ErrorOr<NonnullOwnPtr<Transport>> create(Core::MachPort receive_right, Core::MachPort send_right);
     static void raise_receive_queue_limit(Core::MachPort const&);
-#else
+#endif
+// Unix domain sockets are the Porting.md default and the startup transport on
+// iOS (no Mach bootstrap there). macOS startup stays on Mach ports only.
+#if !defined(AK_OS_MACOS) || defined(AK_OS_IOS)
     static ErrorOr<NonnullOwnPtr<Transport>> from_socket(NonnullOwnPtr<Core::LocalSocket>);
     static ErrorOr<NonnullOwnPtr<Transport>> adopt_socket(Core::SocketHandle, ByteBuffer unprocessed_bytes = {}, Vector<Attachment> unprocessed_attachments = {});
 #    if defined(AK_OS_WINDOWS)

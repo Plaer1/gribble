@@ -28,7 +28,11 @@ FontPlugin& FontPlugin::the()
 
 void FontPlugin::install(FontPlugin& plugin)
 {
-    VERIFY(!s_the);
+    // In-process WebContent has one connection per tab, and each asks for the
+    // font service in turn (Services/WebContent/ConnectionFromClient.cpp:331).
+    // The first one wins; later ones share it, as install_font_service does.
+    if (s_the)
+        return;
     s_the = &plugin;
 }
 

@@ -12,6 +12,8 @@ set(licenses_arguments
 set(licenses_dependencies
     "${licenses_generator}"
     "${LADYBIRD_SOURCE_DIR}/LICENSE"
+    "${LADYBIRD_SOURCE_DIR}/Services/Compositor/LICENSE.fsr"
+    "${LADYBIRD_SOURCE_DIR}/Services/Compositor/LICENSE.nis"
     "${LADYBIRD_SOURCE_DIR}/Cargo.lock"
     "${LADYBIRD_SOURCE_DIR}/Meta/CMake/lgpl-libraries.txt"
 )

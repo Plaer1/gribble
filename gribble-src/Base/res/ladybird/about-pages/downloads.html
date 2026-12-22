@@ -5,191 +5,118 @@
         <link rel="icon" type="image/png" href="resource://ladybird/icons/gribble-aviators.png" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
         <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
         <style>
-            body {
-                max-width: 860px;
-                padding: 30px 24px;
-            }
-
-            .downloads-content {
-                display: flex;
-                flex-direction: column;
-                gap: 16px;
-            }
-
-            .downloads-status,
-            .downloads-empty {
-                color: var(--secondary-text-color);
-                font-size: 13px;
-            }
-
-            .downloads-empty {
-                padding: 36px 12px;
-                text-align: center;
-            }
-
-            .downloads-list {
-                display: flex;
-                flex-direction: column;
-                gap: 12px;
-            }
-
-            .download-entry {
-                display: grid;
-                grid-template-columns: minmax(0, 1fr) auto;
-                gap: 14px;
-
-                border-top: 1px solid var(--separator-color);
-                padding-top: 16px;
-            }
-
-            .download-entry:first-child {
-                border-top: none;
-                padding-top: 0;
-            }
-
-            .download-main {
-                min-width: 0;
-            }
-
-            .download-title {
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
-
-                font-size: 13px;
-                font-weight: 600;
-            }
-
-            .download-url,
-            .download-destination,
-            .download-detail {
-                color: var(--secondary-text-color);
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
-
-                font-size: 13px;
-                margin-top: 4px;
-            }
-
-            .download-state {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-
-                margin-top: 10px;
-            }
-
-            .download-progress {
-                display: flex;
-                flex-direction: column;
-                gap: 4px;
-            }
-
-            .download-state progress {
-                appearance: none;
-                width: 150px;
-                height: 8px;
-                display: block;
-            }
-
-            .download-state progress::-webkit-progress-bar {
-                background-color: var(--control);
-                border-radius: 999px;
-            }
-
-            .download-state progress::-webkit-progress-value {
-                background-color: var(--accent);
-                border-radius: 999px;
-            }
-
-            .download-state [hidden] {
-                display: none;
-            }
-
-            .download-segments {
-                display: flex;
-                gap: 1px;
-
-                width: 150px;
-                height: 4px;
-
-                background-color: var(--control);
-                border: 1px solid rgba(0, 0, 0, 0.5);
-                border-radius: 999px;
-                overflow: hidden;
-            }
-
-            .download-segment {
-                background-color: var(--control);
-            }
-
-            .download-segment-fill {
-                height: 100%;
-                background-color: var(--accent);
-            }
-
-            .download-status {
-                font-size: 13px;
-                font-weight: 600;
-                white-space: nowrap;
-            }
-
-            .download-status.completed {
-                color: var(--success);
-            }
-
-            .download-status.failed {
-                color: var(--error);
-            }
-
-            .download-status.canceled {
-                color: var(--secondary-text-color);
-            }
-
-            .download-status.paused {
-                color: var(--warning);
-            }
-
-            .download-actions {
-                display: flex;
-                align-items: flex-start;
-                gap: 8px;
-            }
-
-            .download-actions button {
-                white-space: nowrap;
-            }
-
-            @media (max-width: 640px) {
+            body { color: var(--text-color, CanvasText); }
+            header, .toolbar, .filters, .download-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
+            header { justify-content: space-between; }
+            .toolbar, .filters { margin-block: .5rem; }
+            .filters input { flex: 1 1 15rem; min-width: 0; max-width: 36rem; }
+            button, select, input { font: inherit; }
+            .downloads-status, .download-detail { color: var(--secondary-text-color); }
+            #downloads-status { margin: .5rem 0; }
+            .table-wrap { overflow-x: auto; border: 1px solid var(--separator-color); }
+            table { border-collapse: collapse; table-layout: fixed; width: 100%; font-size: .88rem; }
+            #downloads-list { display: table-row-group; }
+            th, td { padding: .35rem .5rem; border-bottom: 1px solid var(--separator-color); text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+            thead { background: var(--control); }
+            th:first-child { width: 2.5rem; }
+            th:nth-child(2) { width: 22%; } th:nth-child(3) { width: 12%; }
+            th:nth-child(4) { width: 15%; } th:nth-child(5), th:nth-child(6) { width: 8%; }
+            .download-entry:has(input:checked) { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+            .download-title { font-weight: 600; }
+            .hide-url th:last-child, .hide-url .download-url { display: none; }
+            .download-status.completed { color: var(--success); } .download-status.failed { color: var(--error); }
+            .download-status.paused { color: var(--warning); }
+            .download-progress progress { width: 100%; height: .48rem; accent-color: var(--accent); }
+            .download-segments { display: flex; gap: 1px; height: 3px; background: var(--control); }
+            .download-segment-fill { height: 100%; background: var(--accent); }
+            .download-segments[hidden], progress[hidden] { display: none; }
+            .download-detail { display: block; overflow: hidden; text-overflow: ellipsis; font-size: .85em; }
+            .downloads-empty { padding: 1rem; text-align: center; }
+            .download-actions { margin-block: .65rem; gap: .45rem .55rem; }
+            .download-actions button.secondary-button { min-height: 2rem; padding: .25rem .7rem; white-space: nowrap; }
+.download-actions button:disabled { color: var(--muted); background: var(--control); cursor: default; }
+            #select-all-label { display: none; }
+            @media (max-width: 620px) {
+                [data-layout-page="downloads"] body { padding: .6rem; }
+                header { align-items: flex-start; gap: .35rem; }
+                .toolbar, .filters { width: 100%; }
+                .toolbar button, .filters button, .filters input, .filters select,
+                .download-actions button.secondary-button { min-height: 44px; }
+                .filters { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+                .filters input { grid-column: 1 / -1; grid-row: 1; width: 100%; max-width: none; }
+                .download-actions button:disabled { display: none; }
+                .download-actions:not(:has(button:enabled)) { display: none; }
+                .table-wrap table, .table-wrap thead, .table-wrap thead tr,
+                .table-wrap #downloads-list { display: block; }
+                .table-wrap thead th { display: none; }
+                .table-wrap thead th:first-child { display: block; padding: 0; width: auto; }
+                thead label { display: flex; gap: .65rem; align-items: center; min-height: 44px; padding-inline: .7rem; }
+                #select-all-label { display: inline; }
+                .table-wrap input[type="checkbox"] { width: 1.15rem; height: 1.15rem; margin: 0; }
                 .download-entry {
-                    grid-template-columns: 1fr;
+                    position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .65rem;
+                    min-height: 44px; padding: .6rem .65rem .6rem 2.6rem; border-bottom: 1px solid var(--separator-color);
                 }
-
-                .download-actions {
-                    flex-wrap: wrap;
-                }
+                .download-entry:last-child { border-bottom: 0; }
+                .download-entry td { display: block; padding: 0; border: 0; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+                .download-entry td:first-child { position: absolute; inset-inline-start: .7rem; top: .7rem; }
+                .download-entry .download-title, .download-entry .download-progress { flex: 0 0 100%; }
+                .download-entry .download-title { font-size: 1rem; }
+                .download-entry .download-progress { order: 1; }
+                .download-entry .download-detail { font-size: inherit; }
+                .download-entry .download-status, .download-entry .download-speed, .download-entry .download-eta { order: 2; }
+                .download-entry .download-destination, .download-entry .download-url,
+                .download-entry [data-unavailable] { display: none; }
             }
         </style>
-    <link rel="stylesheet" href="resource://ladybird/about-pages/compact-layout.css" />
     </head>
     <body>
         <header>
             <h1>Downloads</h1>
-            <button id="prune-inactive-downloads" class="secondary-button" disabled>Clear finished</button>
+            <div class="toolbar">
+                <button id="new-download" class="primary-button">New downloads…</button>
+                <button id="quick-download" class="secondary-button">Quick download</button>
+                <button id="open-manager" class="secondary-button">Full download manager…</button>
+            </div>
         </header>
-
-        <div class="downloads-content">
+        <main>
+            <div class="filters">
+                <select id="state-filter" aria-label="Download status">
+                    <option value="all">All downloads</option><option value="in-progress">Active</option>
+                    <option value="queued">Queued</option><option value="paused">Paused</option>
+                    <option value="completed">Completed</option><option value="failed">Failed</option><option value="canceled">Canceled</option>
+                </select>
+                <input id="search-downloads" type="search" aria-label="Search downloads" placeholder="Search files, URLs, and destinations">
+                <button id="refresh-downloads" class="secondary-button">Refresh</button>
+            </div>
+            <div role="group" aria-label="Selected downloads" class="download-actions">
+                <button class="secondary-button" data-action="pause">Pause</button><button class="secondary-button" data-action="resume">Resume</button>
+                <button class="secondary-button" data-action="forceStart">Start now</button><button class="secondary-button" data-action="retry">Retry</button>
+                <button class="secondary-button" data-action="cancel">Cancel</button><button class="secondary-button" data-action="openDownload">Open</button>
+                <button class="secondary-button" data-action="showDownloadInFolder">Show in folder</button>
+                <button id="prune-inactive-downloads" class="secondary-button" disabled>Clear finished</button>
+            </div>
             <div id="downloads-status" class="downloads-status">Loading downloads…</div>
             <div id="downloads-empty" class="downloads-empty hidden"></div>
             <div id="downloads-error" class="downloads-status hidden" role="status">
                 <span></span>
                 <button class="secondary-button" type="button">Retry</button>
             </div>
-            <div id="downloads-list" class="downloads-list"></div>
-        </div>
+            <div class="table-wrap" role="region" aria-label="Download list" tabindex="0">
+                <table>
+                    <thead><tr><th><label><input id="select-all" type="checkbox" aria-label="Select all visible downloads"><span id="select-all-label">Select all</span></label></th>
+                        <th scope="col">File name</th><th scope="col">Status</th><th scope="col">Progress</th>
+                        <th scope="col">Speed</th><th scope="col">ETA</th><th scope="col">Destination</th><th scope="col">URL</th></tr></thead>
+                    <tbody id="downloads-list"></tbody>
+                </table>
+            </div>
+        </main>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script type="module">
             const downloadsStatus = document.querySelector("#downloads-status");
             const downloadsEmpty = document.querySelector("#downloads-empty");
@@ -198,7 +125,7 @@
             const downloadsList = document.querySelector("#downloads-list");
             const pruneInactiveDownloadsButton = document.querySelector("#prune-inactive-downloads");
 
-            const sizeFormatter = new Intl.NumberFormat([], {
+            const sizeFormatter = new Intl.NumberFormat(uiText.locale, {
                 maximumFractionDigits: 1,
             });
             const sizeUnits = [
@@ -210,6 +137,7 @@
             ];
 
             let downloads = [];
+            let showTooltips = true;
             const downloadRows = new Map();
 
             function createElement(tagName, properties = {}, children = []) {
@@ -220,7 +148,7 @@
             }
 
             function pluralize(count, singular, plural = `${singular}s`) {
-                return `${count} ${count === 1 ? singular : plural}`;
+                return `${count} ${uiText(count === 1 ? singular : plural)}`;
             }
 
             function unitForDownloadSize(size) {
@@ -236,44 +164,41 @@
             }
 
             function timeRemainingLabel(seconds) {
-                if (seconds < 60) return `${pluralize(Math.max(seconds, 1), "second")} left`;
+                if (seconds < 60) return uiText`${pluralize(Math.max(seconds, 1), "second")} left`;
 
                 const totalMinutes = Math.ceil(seconds / 60);
-                if (totalMinutes < 60) return `${pluralize(totalMinutes, "minute")} left`;
+                if (totalMinutes < 60) return uiText`${pluralize(totalMinutes, "minute")} left`;
 
                 const hours = Math.floor(totalMinutes / 60);
                 const minutes = totalMinutes % 60;
-                if (minutes === 0) return `${pluralize(hours, "hour")} left`;
-                return `${pluralize(hours, "hour")} ${pluralize(minutes, "minute")} left`;
+                if (minutes === 0) return uiText`${pluralize(hours, "hour")} left`;
+                return uiText`${pluralize(hours, "hour")} ${pluralize(minutes, "minute")} left`;
             }
 
             function statusLabel(download) {
-                if (download.status === "queued") return "Queued";
-                if (download.status === "completed") return "Completed";
-                if (download.status === "canceled") return "Canceled";
-                if (download.status === "failed") return "Failed";
-                if (download.status === "paused") return "Paused";
-                return "Downloading";
+                if (download.status === "queued") return uiText("Queued");
+                if (download.status === "completed") return uiText("Completed");
+                if (download.status === "canceled") return uiText("Canceled");
+                if (download.status === "failed") return uiText("Failed");
+                if (download.status === "paused") return uiText("Paused");
+                return uiText("Downloading");
             }
 
             function detailLabel(download) {
-                if (download.status === "queued") return "Waiting for a download slot.";
-                if (download.status === "canceled") return "Partial file removed.";
-                if (download.status === "failed") return download.error || "The download failed.";
+                if (download.status === "queued") return uiText("Waiting for a download slot.");
+                if (download.status === "canceled") return uiText("Partial file removed.");
+                if (download.status === "failed") return download.error || uiText("The download failed.");
                 if (download.status === "paused" && download.error) return download.error;
                 if (download.status === "in-progress" && download.isWaitingToRetry)
-                    return "The server asked us to slow down, so Gribble is waiting to retry.";
+                    return uiText("The server asked us to slow down, so Gribble is waiting to retry.");
                 if (download.status !== "completed" && download.totalSize > 0) {
                     const unit = unitForDownloadSize(download.totalSize);
                     const parts = [
-                        `${sizeFormatter.format(download.downloadedSize / unit.divisor)} of ${sizeFormatter.format(download.totalSize / unit.divisor)} ${unit.suffix}`,
+                        uiText`${sizeFormatter.format(download.downloadedSize / unit.divisor)} of ${sizeFormatter.format(download.totalSize / unit.divisor)} ${unit.suffix}`,
                     ];
 
                     if (download.status === "in-progress") {
-                        if (download.bytesPerSecond > 0) parts.push(rateLabel(download.bytesPerSecond));
-                        if (download.secondsRemaining !== null && download.secondsRemaining !== undefined)
-                            parts.push(timeRemainingLabel(download.secondsRemaining));
-                        if (download.connectionCount > 1) parts.push(`${download.connectionCount} connections`);
+                        if (download.connectionCount > 1) parts.push(uiText`${download.connectionCount} connections`);
                     }
 
                     return parts.join(" · ");
@@ -283,95 +208,87 @@
                 return `${sizeFormatter.format(download.downloadedSize / unit.divisor)} ${unit.suffix}`;
             }
 
-            function createActionButton(className, textContent, message, downloadId) {
-                return createElement("button", {
-                    className,
-                    textContent,
-                    onclick: () => ladybird.sendMessage(message, { id: downloadId }),
-                });
+            const selectedIds = new Set();
+            let visibleDownloads = [];
+            const stateFilter = document.querySelector("#state-filter");
+            const searchInput = document.querySelector("#search-downloads");
+            const selectAll = document.querySelector("#select-all");
+            const actionButtons = [...document.querySelectorAll("[data-action]")];
+
+            function canAct(action, download) {
+                switch (action) {
+                    case "pause": return download.status === "queued" || (download.status === "in-progress" && download.canResume);
+                    case "resume": return download.status === "paused";
+                    case "forceStart": return download.status === "queued" || download.status === "paused";
+                    case "retry": return download.id.startsWith("queue:") && ["failed", "canceled"].includes(download.status);
+                    case "cancel": return ["queued", "paused", "in-progress"].includes(download.status);
+                    case "openDownload":
+                    case "showDownloadInFolder": return download.status === "completed";
+                    default: return false;
+                }
             }
 
-            function updateActions(actions, download) {
-                const canResume = `${download.canResume === true}`;
-                if (
-                    actions.dataset.downloadId === `${download.id}` &&
-                    actions.dataset.status === download.status &&
-                    actions.dataset.canResume === canResume
-                )
-                    return;
-
-                actions.dataset.downloadId = download.id;
-                actions.dataset.status = download.status;
-                actions.dataset.canResume = canResume;
-
-                if (download.status === "in-progress") {
-                    const buttons = [];
-                    if (download.canResume)
-                        buttons.push(createActionButton("secondary-button", "Pause", "pauseDownload", download.id));
-                    buttons.push(createActionButton("secondary-button", "Cancel", "cancelDownload", download.id));
-
-                    actions.replaceChildren(...buttons);
-                    return;
+            function updateSelection() {
+                const selected = visibleDownloads.filter(item => selectedIds.has(item.id));
+                selectAll.disabled = !visibleDownloads.length;
+                selectAll.checked = visibleDownloads.length > 0 && selected.length === visibleDownloads.length;
+                selectAll.indeterminate = selected.length > 0 && !selectAll.checked;
+                for (const button of actionButtons) {
+                    const action = button.dataset.action;
+                    const single = action === "openDownload" || action === "showDownloadInFolder";
+                    button.disabled = !selected.length || (single && selected.length !== 1) || !selected.every(item => canAct(action, item));
                 }
-
-                if (download.status === "paused") {
-                    actions.replaceChildren(
-                        createActionButton("secondary-button", "Cancel", "cancelDownload", download.id),
-                        createActionButton("primary-button", "Resume", "resumeDownload", download.id)
-                    );
-                    return;
-                }
-
-                if (download.status === "queued") {
-                    actions.replaceChildren(
-                        createActionButton("secondary-button", "Pause", "pauseDownload", download.id),
-                        createActionButton("secondary-button", "Cancel", "cancelDownload", download.id)
-                    );
-                    return;
-                }
-                if ((download.status === "failed" || download.status === "canceled") && download.id.startsWith("queue:")) {
-                    actions.replaceChildren(createActionButton("primary-button", "Retry", "retryDownload", download.id));
-                    return;
-                }
-                if (download.status !== "completed") {
-                    actions.replaceChildren();
-                    return;
-                }
-
-                actions.replaceChildren(
-                    createActionButton("secondary-button", "Show in folder", "showDownloadInFolder", download.id),
-                    createActionButton("primary-button", "Open", "openDownload", download.id)
-                );
             }
 
             function createDownloadRow(download) {
-                const row = createElement("div", { className: "download-entry" }, [
-                    createElement("div", { className: "download-main" }, [
-                        createElement("div", {
-                            className: "download-title",
-                        }),
-                        createElement("div", {
-                            className: "download-url",
-                        }),
-                        createElement("div", {
-                            className: "download-destination",
-                        }),
-                        createElement("div", { className: "download-state" }, [
-                            createElement("div", { className: "download-progress" }, [
-                                createElement("progress"),
-                                createElement("div", { className: "download-segments" }),
-                            ]),
-                            createElement("span", {
-                                className: "download-status",
-                            }),
-                            createElement("span", {
-                                className: "download-detail",
-                            }),
-                        ]),
+                const checkbox = createElement("input", {type: "checkbox"});
+                const title = createElement("td", {className: "download-title"});
+                const row = createElement("tr", { className: "download-entry" }, [
+                    createElement("td", {}, [checkbox]), title,
+                    createElement("td", {className: "download-status"}),
+                    createElement("td", {className: "download-progress"}, [
+                        createElement("progress"), createElement("div", {className: "download-segments"}),
+                        createElement("span", {className: "download-detail"})
                     ]),
-                    createElement("div", { className: "download-actions" }),
+                    createElement("td", {className: "download-speed"}), createElement("td", {className: "download-eta"}),
+                    createElement("td", {className: "download-destination"}), createElement("td", {className: "download-url"})
                 ]);
-
+                row.addEventListener("click", event => {
+                    if (event.target !== checkbox) {
+                        if (!event.ctrlKey && !event.metaKey) selectedIds.clear();
+                        checkbox.checked = !selectedIds.has(download.id);
+                    }
+                    if (checkbox.checked) selectedIds.add(download.id);
+                    else selectedIds.delete(download.id);
+                    for (const [id, element] of downloadRows)
+                        element.querySelector("input").checked = selectedIds.has(id);
+                    updateSelection();
+                });
+                title.addEventListener("dblclick", () => {
+                    if (title.dataset.dragId) ladybird.sendMessage("openDownload", {id: download.id});
+                });
+                let origin;
+                title.addEventListener("mousedown", event => {
+                    origin = null;
+                    if (!event.isTrusted || event.button !== 0 || !title.dataset.dragId)
+                        return;
+                    event.preventDefault();
+                    origin = event;
+                });
+                row.addEventListener("mousemove", event => {
+                    if (!origin || !event.isTrusted)
+                        return;
+                    if (!(event.buttons & 1) || !title.dataset.dragId) {
+                        origin = null;
+                        return;
+                    }
+                    if (Math.hypot(event.clientX - origin.clientX, event.clientY - origin.clientY) < 5)
+                        return;
+                    origin = null;
+                    ladybird.sendMessage("dragDownload", { id: title.dataset.dragId });
+                });
+                row.addEventListener("mouseleave", () => { origin = null; });
+                row.addEventListener("mouseup", () => { origin = null; });
                 updateDownloadRow(row, download);
                 return row;
             }
@@ -409,15 +326,20 @@
             function updateDownloadRow(row, download) {
                 const title = row.querySelector(".download-title");
                 title.textContent = download.fileName;
-                title.title = download.fileName;
+                title.title = showTooltips ? download.fileName : "";
+                const checkbox = row.querySelector("input");
+                checkbox.checked = selectedIds.has(download.id);
+                checkbox.setAttribute("aria-label", uiText`Select ${download.fileName}`);
+                title.dataset.dragId = download.status === "completed" ? download.id : "";
+                title.style.cursor = title.dataset.dragId ? "grab" : "";
 
                 const url = row.querySelector(".download-url");
                 url.textContent = download.url;
-                url.title = download.url;
+                url.title = showTooltips ? download.url : "";
 
                 const destination = row.querySelector(".download-destination");
                 destination.textContent = download.destination;
-                destination.title = download.destination;
+                destination.title = showTooltips ? download.destination : "";
 
                 const progress = row.querySelector("progress");
                 const showProgress =
@@ -437,8 +359,17 @@
                 status.className = `download-status ${download.status}`;
                 status.textContent = statusLabel(download);
 
-                row.querySelector(".download-detail").textContent = detailLabel(download);
-                updateActions(row.querySelector(".download-actions"), download);
+                const detail = row.querySelector(".download-detail");
+                detail.textContent = detailLabel(download);
+                detail.title = showTooltips ? detail.textContent : "";
+                const speed = row.querySelector(".download-speed");
+                const eta = row.querySelector(".download-eta");
+                const hasSpeed = download.status === "in-progress" && download.bytesPerSecond > 0;
+                const hasEta = download.status === "in-progress" && download.secondsRemaining != null;
+                speed.textContent = hasSpeed ? rateLabel(download.bytesPerSecond) : "—";
+                eta.textContent = hasEta ? timeRemainingLabel(download.secondsRemaining) : "—";
+                speed.toggleAttribute("data-unavailable", !hasSpeed);
+                eta.toggleAttribute("data-unavailable", !hasEta);
             }
 
             function updateDownloadList(sortedDownloads) {
@@ -473,23 +404,30 @@
                 const queuedCount = downloads.filter(download => download.status === "queued").length;
                 const inactiveCount = downloads.length - activeCount - pausedCount - queuedCount;
 
-                updateDownloadList(sortedDownloads);
+                const query = searchInput.value.trim().toLocaleLowerCase();
+                visibleDownloads = sortedDownloads.filter(item =>
+                    (stateFilter.value === "all" || item.status === stateFilter.value) &&
+                    (!query || [item.fileName, item.url, item.destination].some(value => value?.toLocaleLowerCase().includes(query))));
+                const visibleIds = new Set(visibleDownloads.map(item => item.id));
+                for (const id of selectedIds) if (!visibleIds.has(id)) selectedIds.delete(id);
+                updateDownloadList(visibleDownloads);
+                updateSelection();
                 pruneInactiveDownloadsButton.disabled = inactiveCount === 0;
 
                 const isEmpty = downloads.length === 0;
-                downloadsEmpty.classList.toggle("hidden", !isEmpty);
-                downloadsEmpty.textContent = "Files you download will show up here.";
+                downloadsEmpty.classList.toggle("hidden", visibleDownloads.length > 0);
+                downloadsEmpty.textContent = uiText(isEmpty ? "Files you download will show up here." : "No matching downloads.");
 
                 if (isEmpty) {
-                    downloadsStatus.textContent = "No downloads yet.";
+                    downloadsStatus.textContent = uiText("No downloads yet.");
                 } else if (activeCount > 0) {
-                    const paused = pausedCount > 0 ? `, ${pausedCount} paused` : "";
-                    const queued = queuedCount > 0 ? `, ${queuedCount} queued` : "";
-                    downloadsStatus.textContent = `${pluralize(activeCount, "active download")}${paused}${queued} · ${pluralize(downloads.length, "item")} total.`;
+                    const paused = pausedCount > 0 ? uiText`, ${pausedCount} paused` : "";
+                    const queued = queuedCount > 0 ? uiText`, ${queuedCount} queued` : "";
+                    downloadsStatus.textContent = uiText`${pluralize(activeCount, "active download")}${paused}${queued} · ${pluralize(downloads.length, "item")} total.`;
                 } else if (pausedCount > 0) {
-                    downloadsStatus.textContent = `${pluralize(pausedCount, "paused download")} · ${pluralize(downloads.length, "item")} total.`;
+                    downloadsStatus.textContent = uiText`${pluralize(pausedCount, "paused download")} · ${pluralize(downloads.length, "item")} total.`;
                 } else if (queuedCount > 0) {
-                    downloadsStatus.textContent = `${pluralize(queuedCount, "queued download")} · ${pluralize(downloads.length, "item")} total.`;
+                    downloadsStatus.textContent = uiText`${pluralize(queuedCount, "queued download")} · ${pluralize(downloads.length, "item")} total.`;
                 } else {
                     downloadsStatus.textContent = `${pluralize(downloads.length, "download")}.`;
                 }
@@ -503,6 +441,34 @@
                     downloads[index] = download;
                 }
                 render();
+            }
+
+            stateFilter.addEventListener("change", render);
+            searchInput.addEventListener("input", render);
+            selectAll.addEventListener("change", () => {
+                for (const item of visibleDownloads) {
+                    if (selectAll.checked) selectedIds.add(item.id);
+                    else selectedIds.delete(item.id);
+                    downloadRows.get(item.id).querySelector("input").checked = selectAll.checked;
+                }
+                updateSelection();
+            });
+            for (const button of actionButtons) {
+                button.disabled = true;
+                button.addEventListener("click", () => {
+                    const action = button.dataset.action;
+                    const selected = visibleDownloads.filter(item => selectedIds.has(item.id));
+                    if (!selected.length || !selected.every(item => canAct(action, item))) return;
+                    if (action === "openDownload" || action === "showDownloadInFolder") {
+                        if (selected.length === 1) ladybird.sendMessage(action, {id: selected[0].id});
+                    } else {
+                        ladybird.sendMessage("selectedDownloadsAction", {action, ids: selected.map(item => item.id)});
+                    }
+                });
+            }
+            for (const [id, message] of [["refresh-downloads", "loadDownloads"], ["new-download", "newDownloads"],
+                ["quick-download", "quickDownload"], ["open-manager", "openDownloadManager"]]) {
+                document.getElementById(id).addEventListener("click", () => ladybird.sendMessage(message));
             }
 
             retryDownloadsButton.addEventListener("click", () => {
@@ -519,7 +485,10 @@
 
             document.addEventListener("WebUIMessage", event => {
                 const { name, data } = event.detail;
-                if (name === "loadDownloads") {
+                if (name === "downloadDisplayPreferences") {
+                    document.querySelector(".table-wrap").classList.toggle("hide-url", !data.showURL);
+                    showTooltips = data.showTooltips;
+                } else if (name === "loadDownloads") {
                     downloadsError.classList.add("hidden");
                     downloads = data;
                     render();

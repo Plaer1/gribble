@@ -18,10 +18,9 @@
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWebView/SearchEngine.h>
+#include <LibWebView/SearchFormNavigation.h>
 
 namespace WebView {
-
-static constexpr size_t MAX_FORM_BODY_BYTES = 4 * 1024 * 1024;
 
 static auto const& s_builtin_search_engines = *new auto([] {
     auto engines = to_array<SearchEngine>({
@@ -116,6 +115,18 @@ static ErrorOr<Web::HTML::PreparedNavigationDescriptor> make_search_navigation(U
     };
 }
 
+ErrorOr<Web::HTML::PreparedNavigationDescriptor> prepare_search_form_navigation(URL::URL url, ByteBuffer body)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv) || url.includes_credentials())
+        return Error::from_string_literal("Search URL must be credential-free HTTP or HTTPS");
+    if (body.size() > max_search_form_bytes)
+        return Error::from_string_literal("The search form request is too large");
+    return make_search_navigation(move(url), Web::HTML::POSTResource {
+        .request_body = move(body),
+        .request_content_type = Web::HTML::POSTResource::RequestContentType::ApplicationXWWWFormUrlencoded,
+    }, true);
+}
+
 static ErrorOr<ByteBuffer> encode_form_parameters(ReadonlySpan<SearchParameter> parameters, StringView query, Optional<StringView> image_url, Optional<StringView> image_data_base64)
 {
     static constexpr size_t MAX_QUERY_BYTES = 64 * 1024;
@@ -132,7 +143,7 @@ static ErrorOr<ByteBuffer> encode_form_parameters(ReadonlySpan<SearchParameter> 
         body.append('=');
         auto expanded = expand_template(parameter.value_template, query, image_url, image_data_base64);
         body.append(URL::percent_encode(expanded, URL::PercentEncodeSet::ApplicationXWWWFormUrlencoded, URL::SpaceAsPlus::Yes));
-        if (body.length() > MAX_FORM_BODY_BYTES)
+        if (body.length() > max_search_form_bytes)
             return Error::from_string_literal("Search form fields exceed the request size limit");
     }
     return ByteBuffer::copy(body.string_view().bytes());
@@ -153,9 +164,7 @@ ErrorOr<Web::HTML::PreparedNavigationDescriptor> prepare_search_navigation(Searc
     }
 
     auto body = TRY(encode_form_parameters(engine.query_parameters, query, {}, {}));
-    if (body.size() > 4 * 1024 * 1024)
-        return Error::from_string_literal("The search form request is too large");
-    return make_search_navigation(action.release_value(), Web::HTML::POSTResource { .request_body = body, .request_content_type = Web::HTML::POSTResource::RequestContentType::ApplicationXWWWFormUrlencoded }, true);
+    return prepare_search_form_navigation(action.release_value(), move(body));
 }
 
 ErrorOr<Web::HTML::PreparedNavigationDescriptor> prepare_image_search_navigation(SearchEngine const& engine, URL::URL const& image_url, Optional<ByteBuffer> const& png_image)
@@ -196,9 +205,7 @@ ErrorOr<Web::HTML::PreparedNavigationDescriptor> prepare_image_search_navigation
         return make_search_navigation(target.release_value(), {}, false);
     }
     auto body = TRY(encode_form_parameters(image_search.parameters, {}, image_url_text, encoded_image.has_value() ? Optional<StringView> { *encoded_image } : Optional<StringView> {}));
-    if (body.size() > MAX_FORM_BODY_BYTES)
-        return Error::from_string_literal("The selected image search request is too large");
-    return make_search_navigation(action.release_value(), Web::HTML::POSTResource { .request_body = body, .request_content_type = Web::HTML::POSTResource::RequestContentType::ApplicationXWWWFormUrlencoded }, true);
+    return prepare_search_form_navigation(action.release_value(), move(body));
 }
 
 Optional<URL::URL> SearchEngine::suggestions_url_for_query(StringView query) const

@@ -13,7 +13,9 @@ Vector<Attachment> adopt_raw_attachments(ReadonlySpan<RawAttachment> raw_attachm
 {
     Vector<Attachment> attachments;
     for (auto const& raw : raw_attachments) {
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+// macOS ships attachments as Mach port rights; iOS (unix-socket IPC) and
+// other POSIX platforms carry fds.
+#if defined(AK_OS_MACOS)
         auto disposition = static_cast<Core::MachPort::MessageRight>(raw.disposition);
         auto right = Core::MachPort::PortRight::Send;
         if (disposition == Core::MachPort::MessageRight::MoveReceive || disposition == Core::MachPort::MessageRight::MakeSend || disposition == Core::MachPort::MessageRight::MakeSendOnce)
@@ -34,7 +36,7 @@ Vector<RawAttachment> release_raw_attachments(Vector<Attachment> attachments)
 {
     Vector<RawAttachment> raw;
     for (auto& attachment : attachments) {
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
         auto disposition = to_underlying(attachment.message_right());
         raw.append({ static_cast<int>(attachment.release_mach_port().release()), disposition });
 #elif defined(AK_OS_WINDOWS)

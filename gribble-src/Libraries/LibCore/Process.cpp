@@ -149,6 +149,17 @@ Process::~Process()
 }
 
 #if defined(AK_OS_LINUX)
+// The clone child has its own descriptor table but shares memory until exec. On Android
+// libc close() would consult the parent's fdsan tags, which may already refer to other files.
+static void close_in_spawned_child(int fd)
+{
+#    if defined(AK_OS_ANDROID)
+    (void)syscall(__NR_close, fd);
+#    else
+    (void)close(fd);
+#    endif
+}
+
 static Optional<int> run_file_actions_in_child(ReadonlySpan<ProcessSpawnOptions::FileActionType> file_actions)
 {
     for (auto const& file_action : file_actions) {
@@ -164,15 +175,15 @@ static Optional<int> run_file_actions_in_child(ReadonlySpan<ProcessSpawnOptions:
                 if (fd != action.fd) {
                     if (dup2(fd, action.fd) < 0) {
                         auto saved_errno = errno;
-                        close(fd);
+                        close_in_spawned_child(fd);
                         return Optional<int> { saved_errno };
                     }
-                    close(fd);
+                    close_in_spawned_child(fd);
                 }
                 return Optional<int> {};
             },
             [&](FileAction::CloseFile const& action) {
-                close(action.fd);
+                close_in_spawned_child(action.fd);
                 return Optional<int> {};
             },
             [&](FileAction::DupFd const& action) {
@@ -247,7 +258,7 @@ static Optional<int> close_undeclared_descriptors_one_by_one(ReadonlySpan<int> d
         auto bytes_read = syscall(SYS_getdents64, directory_fd, buffer, sizeof(buffer));
         if (bytes_read < 0) {
             auto saved_errno = errno;
-            close(directory_fd);
+            close_in_spawned_child(directory_fd);
             return saved_errno;
         }
         if (bytes_read == 0)
@@ -268,10 +279,10 @@ static Optional<int> close_undeclared_descriptors_one_by_one(ReadonlySpan<int> d
                 fd = fd * 10 + (*character - '0');
             }
             if (is_number && fd > STDERR_FILENO && fd != directory_fd && !is_declared(declared_descriptors, fd))
-                close(fd);
+                close_in_spawned_child(fd);
         }
     }
-    close(directory_fd);
+    close_in_spawned_child(directory_fd);
     return {};
 }
 

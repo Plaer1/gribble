@@ -1749,11 +1749,60 @@
         </nav>
 
         <main class="settings-content">
+            <p id="settings-delay" class="save-failed-note" role="status" hidden>
+                Settings is taking longer than usual. <button type="button">Reload settings</button>
+            </p>
+            <script>
+                {
+                    const notice = document.querySelector("#settings-delay");
+                    notice.querySelector("button").addEventListener("click", () => location.reload());
+                    const timer = setTimeout(() => { notice.hidden = false; }, 5000);
+                    document.addEventListener("SettingsInitialized", () => {
+                        clearTimeout(timer);
+                        notice.hidden = true;
+                    }, { once: true });
+                }
+            </script>
             <p id="save-failed-note" class="save-failed-note" role="alert" hidden>
                 Ladybird couldn’t save your settings, so changes last only until you quit.
             </p>
             <p id="search-empty" class="search-empty" hidden>No settings match this search.</p>
             <div class="tab-panel active" id="tab-overview" data-title="All settings"><div class="category-index"></div></div>
+            <!-- Let the overview links work while the panel modules are still loading. -->
+            <script>
+            {
+                const categories = {
+                    appearance: ["settings/palette-icon", "Theme, fonts and page colors"],
+                    search: ["page-find", "Search engines and shortcuts"],
+                    tabs: ["new-tab", "Tab strips, sessions and startup"],
+                    memory: ["hibernate-background-tabs", "Sleeping tabs and memory use"],
+                    mouse: ["settings/mouse-icon", "Gestures and radial menus"],
+                    privacy: ["open-clear-browsing-data", "Browsing data and site security"],
+                    permissions: ["settings/key-icon", "Camera, microphone and location"],
+                    blocking: ["open-blocking-settings", "Filters, subscriptions and exceptions"],
+                    languages: ["page-translate", "Preferred languages and translation"],
+                    feedback: ["page-report-issue", "Issue reporting and diagnostics"],
+                    advanced: ["open-settings", "Network, DNS and experimental controls"],
+                };
+                for (const button of document.querySelectorAll(".tab-button")) {
+                    const category = categories[button.dataset.tab];
+                    if (!category) continue;
+                    const link = document.createElement("a");
+                    link.href = "#" + button.dataset.tab;
+                    const icon = document.createElement("span");
+                    icon.className = "category-icon";
+                    icon.setAttribute("aria-hidden", "true");
+                    const iconRoot = category[0].startsWith("settings/") ? "about-pages/" : "icons/commands/";
+                    icon.style.maskImage = `url("resource://ladybird/${iconRoot}${category[0]}.svg")`;
+                    const title = document.createElement("strong");
+                    title.textContent = button.textContent.trim();
+                    const detail = document.createElement("small");
+                    detail.textContent = category[1];
+                    link.append(icon, title, detail);
+                    document.querySelector(".category-index").append(link);
+                }
+            }
+            </script>
             <div class="tab-panel" hidden id="tab-appearance" data-title="Appearance">
                 <div class="card">
                     <div class="card-body settings-group-grid">
@@ -1848,7 +1897,7 @@
                             <input id="new-tab-background-enabled" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container new-tab-background-control" data-accent="lime"><label for="new-tab-background-pattern">Pattern<p class="description">Emoji effects use bundled standard and Kitchen artwork; no catalog is downloaded.</p></label><select id="new-tab-background-pattern">
-                            <option value="none">None</option><option value="dots">Dots</option><option value="clanker-routefield">Route field</option><option value="clanker-kene-weave">Kene weave</option><option value="clanker-signal-weave">Signal weave</option><option value="clanker-lcars">LCARS</option><option value="clanker-gem-drift">Gem drift</option><option value="clanker-emoji-drift">Emoji drift</option><option value="clanker-matrix-rain">Matrix rain</option><option value="clanker-emoji-rain">Emoji rain</option><option value="clanker-blueprint">Blueprint</option><option value="synapse">Synapse</option><option value="rain">Rain</option><option value="constellations">Constellations</option><option value="perlin-flow">Perlin flow</option><option value="petals">Petals</option><option value="sparkles">Sparkles</option><option value="embers">Embers</option>
+                            <option value="none">None</option><option value="dots">Dots</option><option value="clanker-routefield">Route field</option><option value="clanker-kene-weave">Kene weave</option><option value="clanker-signal-weave">Signal weave</option><option value="clanker-lcars" hidden>LCARS</option><option value="clanker-gem-drift" hidden>Gem drift</option><option value="clanker-emoji-drift">Emoji drift</option><option value="clanker-matrix-rain">Matrix rain</option><option value="clanker-emoji-rain">Emoji rain</option><option value="clanker-starfield">Starfield</option><option value="clanker-blueprint" hidden>Blueprint</option><option value="synapse">Synapse</option><option value="rain">Rain</option><option value="constellations">Constellations</option><option value="perlin-flow">Perlin flow</option><option value="petals">Petals</option><option value="sparkles">Sparkles</option><option value="embers">Embers</option>
                         </select></div>
                         <div class="card-group inline-container new-tab-background-control" data-accent="coral"><label for="new-tab-background-color">Pattern ink color<p class="description">Automatic uses the current theme-aware palette.</p></label><div class="setting-controls new-tab-background-controls"><label for="new-tab-background-auto-color"><input id="new-tab-background-auto-color" type="checkbox" switch />Automatic</label><input id="new-tab-background-color" type="color" /></div></div>
                         <div class="card-group inline-container new-tab-background-control" data-accent="pink"><label for="new-tab-background-intensity">Intensity gain<p class="description">100% is the tuned default intensity.</p></label><div class="setting-controls new-tab-background-controls"><input id="new-tab-background-intensity" type="range" min="0" max="1" step="0.01" /><output id="new-tab-background-intensity-value"></output></div></div>
@@ -1939,6 +1988,59 @@
                             <label for="always-show-scrollbars">Always show scrollbars</label>
                             <input id="always-show-scrollbars" type="checkbox" switch />
                         </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="video-upscaling">Video upscaling<p class="description">Eligible GPU surfaces use the selected algorithm. Other surfaces use standard scaling.</p></label>
+                            <select id="video-upscaling">
+                                <option value="0">Off</option>
+                                <option disabled value="1">FSR 1</option>
+                                <option disabled value="2">FSR 1 with sharpening</option>
+                                <option disabled value="3">NVIDIA Image Scaling</option>
+                                <option disabled value="7">RTX Video (Windows hardware decoding)</option>
+                                <option disabled value="8">MetalFX Spatial</option>
+                                <optgroup disabled label="Requires renderer motion and depth">
+                                    <option disabled value="4">FSR 2</option>
+                                    <option disabled value="fsr3">FSR 3.1</option>
+                                    <option disabled value="fsr4">FSR 4</option>
+                                    <option disabled value="5">XeSS</option>
+                                    <option disabled value="6">DLSS</option>
+                                    <option disabled value="metal-temporal">MetalFX Temporal</option>
+                                    <option disabled value="metal-denoise">MetalFX Temporal Denoising</option>
+                                </optgroup>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="canvas-upscaling">Canvas upscaling<p class="description">Eligible GPU surfaces use the selected algorithm. Other surfaces use standard scaling.</p></label>
+                            <select id="canvas-upscaling">
+                                <option value="0">Off</option>
+                                <option disabled value="1">FSR 1</option>
+                                <option disabled value="2">FSR 1 with sharpening</option>
+                                <option disabled value="3">NVIDIA Image Scaling</option>
+                                <option disabled value="8">MetalFX Spatial</option>
+                                <optgroup disabled label="Requires renderer motion and depth">
+                                    <option disabled value="4">FSR 2</option>
+                                    <option disabled value="fsr3">FSR 3.1</option>
+                                    <option disabled value="fsr4">FSR 4</option>
+                                    <option disabled value="5">XeSS</option>
+                                    <option disabled value="6">DLSS</option>
+                                    <option disabled value="metal-temporal">MetalFX Temporal</option>
+                                    <option disabled value="metal-denoise">MetalFX Temporal Denoising</option>
+                                </optgroup>
+                            </select>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="video-frame-generation">Video frame generation<p class="description">2× uses the CPU for 24–30 fps SDR video up to 1080p. Requires software decoding and a fast enough display.</p></label>
+                            <select id="video-frame-generation">
+                                <option value="0">Off</option>
+                                <option value="1">Motion interpolation (2×)</option>
+                                <optgroup disabled label="Requires renderer motion and depth">
+                                    <option disabled value="fsr3">FSR 3.1 Frame Generation</option>
+                                    <option disabled value="fsr4">FSR 4 Frame Generation</option>
+                                    <option disabled value="metal">MetalFX Frame Interpolation</option>
+                                    <option disabled value="xefg">XeSS Frame Generation</option>
+                                    <option disabled value="dlss">DLSS Frame Generation</option>
+                                </optgroup>
+                            </select>
+                        </div>
                         <div class="card-group inline-container control-row" id="show-menu-bar-group">
                             <label for="show-menu-bar">Show system menu bar</label>
                             <input id="show-menu-bar" type="checkbox" switch />
@@ -1962,7 +2064,7 @@
                             <label for="specify-edge-hardness">Specify edge hardness<p class="description">Turn off to use the theme's default corners.</p></label>
                             <input id="specify-edge-hardness" type="checkbox" switch />
                         </div>
-                        <div class="card-group inline-container"><label for="chrome-roundness">Chrome roundness<p class="description">Adjust the corners of browser tabs, fields, and buttons.</p></label><div class="paired-setting-controls"><input id="chrome-roundness-range" type="range" min="0" max="100" step="1" aria-label="Chrome roundness slider" /><input id="chrome-roundness" type="number" min="0" max="100" step="1" /></div></div>
+                        <div class="card-group inline-container"><label for="chrome-roundness">Chrome roundness<p class="description">Adjust corners on browser windows, menus, tabs and controls.</p></label><div class="paired-setting-controls"><input id="chrome-roundness-range" type="range" min="0" max="100" step="1" aria-label="Chrome roundness slider" /><input id="chrome-roundness" type="number" min="0" max="100" step="1" /></div></div>
                         <div class="card-group inline-container">
                             <label for="low-motion">Low motion<p class="description">Stops browser-interface and tab-strip animations and keeps browser-page backgrounds static.</p></label>
                             <input id="low-motion" type="checkbox" switch />
@@ -2034,18 +2136,16 @@
                 <section class="mouse-mode-card" id="mouse-radial-appearance" aria-labelledby="mouse-radial-appearance-heading">
                     <div>
                         <h3 id="mouse-radial-appearance-heading">Radial menu appearance</h3>
-                        <p class="description">
-                            Choose how the radial menu looks and behaves. The designer is still hidden for now; these
-                            are the settings worth choosing without it.
-                        </p>
+                        <p class="description">Choose a layout and try it below. Use Apply Mouse settings to save changes.</p>
                     </div>
                     <div id="mouse-radial-appearance-fields" class="mouse-fields"></div>
-                    <p class="description">
-                        Changes here are part of the same draft as the mode above — use
-                        <strong>Apply Mouse settings</strong> to save them.
-                    </p>
+                    <details id="radial-sample">
+                        <summary>Preview menu</summary>
+                        <div class="radial-sample-stage" inert>
+                            <svg id="mouse-radial-preview" viewBox="0 0 520 390" role="group" aria-label="Non-executing radial menu preview"></svg>
+                        </div>
+                    </details>
                 </section>
-                <p class="description">WARNING; RADIAL MENU BEST EDITED IN CODE FOR NOW. GUI WAS VERY UNSTABLE</p>
                 <section id="mouse-radial-editor" class="mouse-editor-card" aria-labelledby="mouse-radial-heading" hidden inert aria-hidden="true">
                     <div class="mouse-section-heading"><div><h3 id="mouse-radial-heading">Radial menu designer</h3><p class="description">Edit a draft, inspect the preview, then Apply. Preview items never run browser commands.</p></div><span id="mouse-radial-status" class="mouse-status" role="status" aria-live="polite">Loading Mouse settings…</span></div>
                     <div class="mouse-designer-layout">
@@ -2076,19 +2176,19 @@
                                 <div class="mouse-floating-menu" id="mouse-floating-menu" aria-label="Floating radial menu preview">
                                     <button id="mouse-preview-drag-handle" class="mouse-preview-drag-handle" type="button" aria-label="Drag the preview menu to a sample context; arrow keys also move it" title="Drag over a sample to change context; use arrow keys for small moves">Move preview</button>
                                     <div class="mouse-preview-frame">
-                                        <svg id="mouse-radial-preview" viewBox="0 0 520 390" role="group" aria-label="Non-executing radial menu preview"></svg>
                                     </div>
                                 </div>
                             </div>
                             <p class="description">Drag the menu by its handle over the page, link, photo, selected text, media, or editable sample. It stays parked while you edit. The preview never runs commands or opens links. New shortcuts use the selected sample context; choose All contexts in the inspector for every context.</p>
                             <p id="mouse-preview-flow-note" class="description" role="status">Flow preview shows the actions that fit around the parked menu. The tree keeps every entry available for editing.</p>
                             <details id="mouse-add-menu" class="mouse-add-entry mouse-quick-add">
-                                <summary>Add</summary>
+                                <summary>Add website shortcut, command or folder</summary>
                                 <label for="mouse-add-command-select">Browser command</label><select id="mouse-add-command-select"></select><button id="mouse-add-command" class="secondary-button" type="button">Add command to selected context</button>
                                 <button id="mouse-add-folder" class="secondary-button" type="button">Add folder to selected context</button>
                                 <label for="mouse-new-url-label">URL shortcut label</label><input id="mouse-new-url-label" maxlength="80" placeholder="Open project site" />
                                 <label for="mouse-new-url">URL (http, https, or about)</label><input id="mouse-new-url" maxlength="2048" inputmode="url" placeholder="https://example.com" />
-                                <label class="mouse-inline-control"><input id="mouse-new-url-background" type="checkbox" />Open in a background tab (off opens a foreground tab)</label><button id="mouse-add-url" class="secondary-button" type="button">Add URL shortcut</button>
+                                <label class="mouse-inline-control"><input id="mouse-url-all-contexts" type="checkbox" checked />Show on every context menu</label>
+                                    <label class="mouse-inline-control"><input id="mouse-new-url-background" type="checkbox" />Open in a background tab (off opens a foreground tab)</label><button id="mouse-add-url" class="secondary-button" type="button">Add website shortcut</button>
                                 <p id="mouse-command-catalog-status" class="description" role="status">Waiting for browser commands…</p>
                             </details>
                             <details id="mouse-library-details" class="mouse-library-details">
@@ -2344,6 +2444,10 @@
                             <label for="tab-inline-address-editing">Edit tab addresses in the tab strip (experimental)<p class="description">Double-click a tab to edit its address. A normal single-click selects it. Rename Tab stays in the context menu.</p></label>
                             <input id="tab-inline-address-editing" type="checkbox" switch />
                         </div>
+                        <div class="card-group inline-container">
+                            <label for="settings-new-window">Open Settings in a separate window</label>
+                            <input id="settings-new-window" type="checkbox" switch />
+                        </div>
                         <div class="card-group inline-container hidden" id="vertical-tabs-expand-row">
                             <label for="vertical-tabs-expand-on-hover">Expand the side tabs on hover when collapsed</label>
                             <input id="vertical-tabs-expand-on-hover" type="checkbox" switch />
@@ -2352,6 +2456,10 @@
                         <div class="card-group inline-container">
                             <label for="show-tab-close-button">Show close buttons</label>
                             <input id="show-tab-close-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container">
+                            <label for="reserve-tab-close-space">Always leave room for the close button</label>
+                            <input id="reserve-tab-close-space" type="checkbox" switch />
                         </div>
                         <div class="card-group inline-container">
                             <label for="tab-close-button-policy">Show close button</label>
@@ -2911,7 +3019,7 @@
                     <div id="content-blocker-disabled-sites" class="boxed-list"></div>
                 </div>
 
-                <h3 class="card-title">Custom filters</h3>
+                <h3 id="custom-filters-title" class="card-title">Custom filters</h3>
                 <div class="card card-body">
                     <div class="card-group inline-container control-row" data-content-blocker-preference-row hidden>
                         <label for="blocker-enable-my-filters">Enable my custom filters</label>
@@ -2930,7 +3038,7 @@
                     </div>
                 </div>
 
-                <details class="expandable-list">
+                <details id="advanced-dynamic-rules" class="expandable-list">
                     <summary>Advanced dynamic rules</summary>
                     <div class="card card-body">
                         <p class="description">
@@ -3242,6 +3350,8 @@
             </div>
         </dialog>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script>
             // FIXME: When we support per-glyph font fallbacks, replace these SVGs with analogous code points.
             //        https://github.com/LadybirdBrowser/ladybird/issues/864
@@ -3467,7 +3577,10 @@
                     tabPanel.hidden = !active;
                 });
 
-                button.scrollIntoView({ block: "nearest", inline: "nearest" });
+                if (name !== "overview" || document.activeElement === button)
+                    button.scrollIntoView({ block: "nearest", inline: "nearest" });
+                if (name === "privacy" && location.hash !== "#clearBrowsingData" && globalThis.ladybird?.sendMessage)
+                    document.dispatchEvent(new Event("PrivacyPanelShown"));
             }
 
             tabButtons.forEach((button, index) => {
@@ -3507,41 +3620,14 @@
                 const section = hash ? tabForDeepLink(hash) : "overview";
                 switchTab(MOVED_SECTIONS[section] ?? section);
             }
-            const categories = {
-                appearance: ["settings/palette-icon", "Theme, fonts and page colors"],
-                search: ["page-find", "Search engines and shortcuts"],
-                tabs: ["new-tab", "Tab strips, sessions and startup"],
-                memory: ["hibernate-background-tabs", "Sleeping tabs and memory use"],
-                mouse: ["settings/mouse-icon", "Gestures and radial menus"],
-                privacy: ["open-clear-browsing-data", "Browsing data and site security"],
-                permissions: ["settings/key-icon", "Camera, microphone and location"],
-                blocking: ["open-blocking-settings", "Filters, subscriptions and exceptions"],
-                languages: ["page-translate", "Preferred languages and translation"],
-                feedback: ["page-report-issue", "Issue reporting and diagnostics"],
-                advanced: ["open-settings", "Network, DNS and experimental controls"],
-            };
-            for (const button of tabButtons) {
-                const category = categories[button.dataset.tab];
-                if (!category) continue;
-                const link = document.createElement("a");
-                link.href = "#" + button.dataset.tab;
+            for (const link of document.querySelectorAll(".category-index a")) {
+                const button = document.getElementById("tab-button-" + link.hash.slice(1));
                 link.addEventListener("click", event => {
                     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
                     event.preventDefault();
                     button.click();
                     button.focus();
                 });
-                const icon = document.createElement("span");
-                icon.className = "category-icon";
-                icon.setAttribute("aria-hidden", "true");
-                const iconRoot = category[0].startsWith("settings/") ? "about-pages/" : "icons/commands/";
-                icon.style.maskImage = `url("resource://ladybird/${iconRoot}${category[0]}.svg")`;
-                const title = document.createElement("strong");
-                title.textContent = button.textContent.trim();
-                const detail = document.createElement("small");
-                detail.textContent = category[1];
-                link.append(icon, title, detail);
-                document.querySelector(".category-index").append(link);
             }
             switchTabForHash();
             window.addEventListener("hashchange", switchTabForHash);
@@ -3619,10 +3705,46 @@
                 }
             });
 
-            document.addEventListener("WebUILoaded", () => {
-                ladybird.sendMessage("loadFeatures");
-                ladybird.sendMessage("loadCurrentSettings");
+            // A missing startup reply must not strand a live Settings tab.
+            // Retry only missing reads, never user edits or the whole document.
+            const pending = new Map([
+                ["loadFeatures", "loadFeatures"],
+                ["loadSettings", "loadCurrentSettings"],
+                ["browserCommands", "loadBrowserCommands"],
+            ]);
+            let started = false;
+            let retryTimer;
+            document.addEventListener("WebUIMessage", function receiveStartup(event) {
+                const { name, data } = event.detail;
+                // A settings broadcast may contain just one changed section.
+                if (name === "loadSettings" && (!Object.hasOwn(data, "mouse") || !Object.hasOwn(data, "appearance")))
+                    return;
+                if (!pending.delete(name) || pending.size)
+                    return;
+                clearTimeout(retryTimer);
+                document.removeEventListener("WebUIMessage", receiveStartup);
+                document.dispatchEvent(new Event("SettingsInitialized"));
             });
+
+            function requestMissingSettings() {
+                if (!globalThis.ladybird?.sendMessage)
+                    return;
+                for (const request of pending.values())
+                    ladybird.sendMessage(request, {});
+                if (!started) {
+                    started = true;
+                    document.dispatchEvent(new Event("SettingsReady"));
+                }
+            }
+            if (globalThis.ladybird?.sendMessage)
+                requestMissingSettings();
+            else
+                document.addEventListener("WebUILoaded", requestMissingSettings, { once: true });
+            retryTimer = setTimeout(() => {
+                requestMissingSettings();
+                if (pending.size)
+                    retryTimer = setTimeout(requestMissingSettings, 3000);
+            }, 1500);
         </script>
     </body>
 </html>

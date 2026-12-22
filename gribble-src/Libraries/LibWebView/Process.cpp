@@ -6,6 +6,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
+#include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
@@ -338,6 +339,21 @@ static void apply_helper_spawn_options([[maybe_unused]] ProcessType type, Core::
     spawn_options.new_process_group = true;
 #if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
     spawn_options.environment = Process::helper_process_environment(type);
+#endif
+#if defined(AK_OS_ANDROID)
+    // The staged command-line runtime installs helpers in bin/ and their libraries in lib/.
+    // Never inherit arbitrary loader paths from the launching shell.
+    auto executable = Core::System::current_executable_path();
+    if (!executable.is_error() && executable.value().starts_with('/') && !executable.value().contains(':')) {
+        auto directory = LexicalPath(executable.value()).parent();
+        if (executable.value().starts_with("/data/app/"sv)) {
+            // Versioned SONAME links live in the application's private files directory.
+            auto home = Core::Environment::get("HOME"sv);
+            if (home.has_value() && home->starts_with('/') && !home->contains(':'))
+                spawn_options.environment->append(ByteString::formatted("LD_LIBRARY_PATH={}:{}/lib", directory.string(), *home));
+        } else if (directory.basename() == "bin"sv)
+            spawn_options.environment->append(ByteString::formatted("LD_LIBRARY_PATH={}/lib", directory.dirname()));
+    }
 #endif
 
 #if defined(AK_OS_WINDOWS)

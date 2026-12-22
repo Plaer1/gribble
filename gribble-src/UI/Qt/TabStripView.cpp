@@ -56,6 +56,8 @@
 namespace Ladybird {
 
 static constexpr int MINIMUM_HORIZONTAL_WIDTH_WITH_CLOSE = 72;
+static constexpr int TAB_ICON_SLOT = 16;
+static constexpr int COMPACT_TAB_WIDTH = 64;
 static constexpr auto tab_drag_mime_type = "application/x-ladybird-tab-drag";
 
 static QString show_on_screen_action()
@@ -63,7 +65,7 @@ static QString show_on_screen_action()
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
     return QAccessibleActionInterface::showOnScreenAction();
 #else
-    return QStringLiteral("Show on Screen");
+    return QObject::tr("Show on Screen");
 #endif
 }
 
@@ -168,7 +170,7 @@ public:
                 return {};
             if (!stack->name.is_empty() && stack->name != " "sv)
                 return qstring_from_string(stack->name);
-            return QStringLiteral("Tab stack");
+            return QObject::tr("Tab stack");
         }
         auto* tab = m_view.m_model.tab(m_item.value);
         if (!tab)
@@ -178,7 +180,7 @@ public:
         if (name.trimmed().isEmpty())
             name = tab->title.is_empty() ? qstring_from_string(tab->url.serialize()) : qstring_from_string(tab->title);
         if (m_view.m_presentation_options.show_unread_indicators && m_view.m_attention_provider && m_view.m_attention_provider(tab->id))
-            name.append(QStringLiteral(", unread"));
+            name.append(QObject::tr(", unread"));
         if (auto audio = m_view.audio_state_for(m_item); audio.has_value() && !audio->accessible_state.isEmpty())
             name.append(QStringLiteral(", ") + audio->accessible_state);
         return name;
@@ -233,9 +235,9 @@ public:
     {
         if (m_item.kind == WebView::ModelItemId::Kind::Stack)
             return { QAccessibleActionInterface::pressAction(), QAccessibleActionInterface::setFocusAction(), show_on_screen_action() };
-        auto actions = QStringList { QAccessibleActionInterface::pressAction(), QStringLiteral("Close tab"), QAccessibleActionInterface::setFocusAction(), show_on_screen_action() };
+        auto actions = QStringList { QAccessibleActionInterface::pressAction(), QObject::tr("Close tab"), QAccessibleActionInterface::setFocusAction(), show_on_screen_action() };
         if (m_view.audio_state_for(m_item).has_value())
-            actions.append(QStringLiteral("Toggle tab audio"));
+            actions.append(QObject::tr("Toggle tab audio"));
         return actions;
     }
 
@@ -253,10 +255,10 @@ public:
         } else if (action_name == QAccessibleActionInterface::pressAction()) {
             if (m_view.m_on_activate)
                 m_view.m_on_activate(m_item);
-        } else if (action_name == QStringLiteral("Close tab") && m_item.kind == WebView::ModelItemId::Kind::Tab) {
+        } else if (action_name == QObject::tr("Close tab") && m_item.kind == WebView::ModelItemId::Kind::Tab) {
             if (m_view.m_on_close_requested)
                 m_view.m_on_close_requested(m_item);
-        } else if (action_name == QStringLiteral("Toggle tab audio") && m_item.kind == WebView::ModelItemId::Kind::Tab && m_view.audio_state_for(m_item).has_value()) {
+        } else if (action_name == QObject::tr("Toggle tab audio") && m_item.kind == WebView::ModelItemId::Kind::Tab && m_view.audio_state_for(m_item).has_value()) {
             auto* tab = m_view.m_model.tab(m_item.value);
             if (tab && tab->window_id == m_view.m_window_id && m_view.m_on_audio_toggle)
                 m_view.m_on_audio_toggle(tab->id);
@@ -377,7 +379,7 @@ TabStripView::TabStripView(WebView::TabModel const& model, WebView::SessionWindo
     viewport()->setMouseTracking(true);
     viewport()->setAcceptDrops(true);
     setFrameShape(QFrame::NoFrame);
-    setAccessibleDescription(QStringLiteral("Tab strip. Use the wheel or Left and Right keys to reveal more tabs; click the edge arrows to page through the strip."));
+    setAccessibleDescription(QObject::tr("Tab strip. Use the wheel or Left and Right keys to reveal more tabs; click the edge arrows to page through the strip."));
     m_loading_activity_timer = new QTimer(this);
     m_loading_activity_timer->setInterval(90);
     QObject::connect(m_loading_activity_timer, &QTimer::timeout, this, [this] {
@@ -430,18 +432,19 @@ void TabStripView::set_projection(Axis axis, Optional<WebView::StackId> root, bo
     m_horizontal_nesting = expand_nested;
     setAccessibleDescription(axis == Axis::Horizontal
             ? QStringLiteral("Tab strip. Use the wheel, Shift+wheel, or Left and Right keys to reveal more tabs; click the edge arrows to page through the strip.")
-            : QStringLiteral("Tab list. Use the wheel or Up and Down keys to reveal more tabs."));
+            : QObject::tr("Tab list. Use the wheel or Up and Down keys to reveal more tabs."));
     rebuild_projection();
     notify_accessible_structure_changed();
     if (old_selection != m_selected || old_focus != m_focus_id)
         notify_accessible_selection_changed();
 }
 
-void TabStripView::set_horizontal_nesting(bool nesting)
+void TabStripView::set_horizontal_nesting(bool nesting, Optional<Vector<WebView::StackId>> expanded_stacks)
 {
-    if (m_horizontal_nesting == nesting)
+    if (m_horizontal_nesting == nesting && m_inline_expanded_stacks == expanded_stacks)
         return;
     m_horizontal_nesting = nesting;
+    m_inline_expanded_stacks = AK::move(expanded_stacks);
     if (m_axis != Axis::Horizontal)
         return;
     auto old_selection = m_selected;
@@ -477,6 +480,7 @@ void TabStripView::set_presentation_options(PresentationOptions options)
     }
     options.stacking_drop_delay_ms = clamp(options.stacking_drop_delay_ms, static_cast<u64>(100), static_cast<u64>(2000));
     if (m_presentation_options.show_close_button == options.show_close_button
+        && m_presentation_options.reserve_close_space == options.reserve_close_space
         && m_presentation_options.close_button_policy == options.close_button_policy
         && m_presentation_options.close_button_side == options.close_button_side
         && m_presentation_options.overflow_mode == options.overflow_mode
@@ -948,6 +952,9 @@ void TabStripView::rebuild_projection()
         bool expands_nested = m_axis == Axis::Vertical ? m_expand_nested : m_horizontal_nesting;
         if (!expands_nested || current.id.kind != WebView::ModelItemId::Kind::Stack || current.depth >= MAX_TREE_DEPTH)
             continue;
+        if (m_axis == Axis::Horizontal && m_inline_expanded_stacks.has_value()
+            && !m_inline_expanded_stacks->contains_slow(WebView::StackId { current.id.value }))
+            continue;
         auto children = m_model.children(m_window_id, WebView::StackId { current.id.value });
         for (size_t child_index = children.size(); child_index > 0; --child_index)
             pending.append({ children[child_index - 1], current.depth + 1, index });
@@ -1237,6 +1244,21 @@ QRect TabStripView::item_rect(size_t index) const
     return { 0, y, viewport()->width(), m_presentation_options.vertical_item_height };
 }
 
+// In a crowded strip, even a blank or pinned tab must give up its padded width.
+// Keep starts and extents on the same uniform grid without scanning the tabs.
+bool TabStripView::uses_dense_horizontal_layout() const
+{
+    if (m_presentation_options.overflow_mode == OverflowMode::FixedWidthScroll || m_projection.is_empty())
+        return false;
+    auto available = viewport_extent();
+    auto count = m_projection.size();
+    if (projected_horizontal_index(m_selected).has_value()) {
+        available -= min(available, m_selected_title_width);
+        --count;
+    }
+    return count && available / count < COMPACT_TAB_WIDTH;
+}
+
 size_t TabStripView::horizontal_item_extent() const
 {
     if (m_close_alignment_geometry_frozen && m_close_alignment_frozen_base_extent.has_value())
@@ -1245,13 +1267,14 @@ size_t TabStripView::horizontal_item_extent() const
     auto available = viewport_extent();
     if (m_projection.is_empty() || available == 0)
         return preferred;
-    auto count = m_projection.size() - m_short_count_prefix.last();
+    auto dense = uses_dense_horizontal_layout();
+    auto count = m_projection.size() - (dense ? 0 : m_short_count_prefix.last());
     if (!count)
         return preferred;
-    auto short_width = m_short_width_prefix.last();
+    auto short_width = dense ? 0 : m_short_width_prefix.last();
     available -= min(available, short_width);
     auto selected_index = projected_horizontal_index(m_selected);
-    auto selected_width = selected_index.has_value() && m_short_widths[selected_index.value()] == 0
+    auto selected_width = selected_index.has_value() && (dense || m_short_widths[selected_index.value()] == 0)
         ? min(m_selected_title_width, available)
         : 0;
     auto fit_width = available / count;
@@ -1259,7 +1282,7 @@ size_t TabStripView::horizontal_item_extent() const
         fit_width = (available - selected_width) / (count - 1);
     if (m_presentation_options.overflow_mode == OverflowMode::FixedWidthScroll)
         return m_presentation_options.expand_horizontal_items ? max(preferred, fit_width) : preferred;
-    auto minimum_unselected_width = static_cast<size_t>(m_presentation_options.show_close_button ? MINIMUM_HORIZONTAL_WIDTH_WITH_CLOSE : 36);
+    auto minimum_unselected_width = static_cast<size_t>(m_presentation_options.show_close_button && m_presentation_options.reserve_close_space ? 2 * TAB_ICON_SLOT : TAB_ICON_SLOT);
     auto width = m_presentation_options.expand_horizontal_items ? fit_width : min(preferred, fit_width);
     return max(minimum_unselected_width, width);
 }
@@ -1308,7 +1331,7 @@ size_t TabStripView::horizontal_item_extent_at(size_t index) const
     auto base = horizontal_item_extent();
     if (m_close_alignment_geometry_frozen && m_close_alignment_following_item == m_projection[index].id && m_close_alignment_frozen_target_extent.has_value())
         return m_close_alignment_frozen_target_extent.value();
-    if (m_short_widths[index] != 0)
+    if (m_short_widths[index] != 0 && !uses_dense_horizontal_layout())
         return m_short_widths[index];
     if (m_close_alignment_geometry_frozen) {
         if (projected_horizontal_index(m_close_alignment_preclose_selected) == index)
@@ -1342,8 +1365,9 @@ size_t TabStripView::horizontal_item_start(size_t index) const
 size_t TabStripView::unaligned_horizontal_item_start(size_t index) const
 {
     auto base = horizontal_item_extent();
-    auto start = (index - m_short_count_prefix[index]) * base + m_short_width_prefix[index];
-    auto nominal_extent = [&](size_t row) { return m_short_widths[row] ? m_short_widths[row] : base; };
+    auto dense = uses_dense_horizontal_layout();
+    auto start = dense ? index * base : (index - m_short_count_prefix[index]) * base + m_short_width_prefix[index];
+    auto nominal_extent = [&](size_t row) { return !dense && m_short_widths[row] ? m_short_widths[row] : base; };
     auto const& selected_for_geometry = m_close_alignment_geometry_frozen ? m_close_alignment_preclose_selected : m_selected;
     if (auto selected_index = projected_horizontal_index(selected_for_geometry); selected_index.has_value() && *selected_index < index
         && (!m_close_alignment_geometry_frozen || selected_for_geometry != m_close_alignment_following_item))
@@ -1363,6 +1387,12 @@ size_t TabStripView::unaligned_horizontal_item_start(size_t index) const
 QRect TabStripView::close_button_rect(size_t index) const
 {
     auto rect = item_rect(index);
+    if (m_axis == Axis::Horizontal && rect.width() < COMPACT_TAB_WIDTH) {
+        if (rect.width() < 2 * TAB_ICON_SLOT)
+            return {};
+        auto left = m_presentation_options.close_button_side == CloseButtonSide::Right ? rect.right() - TAB_ICON_SLOT + 1 : rect.left();
+        return { left, rect.center().y() - 8, TAB_ICON_SLOT, TAB_ICON_SLOT };
+    }
     auto edge = m_presentation_options.close_button_side == CloseButtonSide::Right ? rect.right() - 26 : rect.left() + 8;
     return { edge, rect.center().y() - 9, 18, 18 };
 }
@@ -1370,6 +1400,8 @@ QRect TabStripView::close_button_rect(size_t index) const
 QRect TabStripView::audio_button_rect(size_t index) const
 {
     auto rect = item_rect(index);
+    if (m_axis == Axis::Horizontal && rect.width() < COMPACT_TAB_WIDTH)
+        return {};
     if (rect.width() < 18 || rect.height() < 16)
         return {};
     auto audio_left = rect.right() - 23;
@@ -1402,8 +1434,10 @@ bool TabStripView::close_button_visible(WebView::ModelItemId item) const
         || m_selected == item || m_hovered == item || m_close_button_hovered == item || m_close_button_pressed == item;
     if (!visible)
         return false;
-    if (auto index = index_of(item); index.has_value() && audio_state_for(item).has_value()
-        && close_button_rect(index.value()).intersects(audio_button_rect(index.value())))
+    auto index = index_of(item);
+    if (!index.has_value() || close_button_rect(index.value()).isEmpty())
+        return false;
+    if (audio_state_for(item).has_value() && close_button_rect(index.value()).intersects(audio_button_rect(index.value())))
         return false;
     return true;
 }
@@ -1496,7 +1530,7 @@ void TabStripView::rebuild_short_widths()
         if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_close_button)
             width += 26;
         if (m_model.is_pinned(item.id))
-            width += 15;
+            width += 13;
         if (audio_state_for(item.id).has_value())
             width += 20;
         auto compact_width = label.isEmpty() || width < ordinary_minimum ? static_cast<size_t>(width) : 0;
@@ -1564,7 +1598,8 @@ void TabStripView::paintEvent(QPaintEvent* event)
         auto background = selected && !selected_stack_header ? palette().brush(QPalette::Highlight) : hovered || selected_stack_header ? palette().brush(QPalette::AlternateBase)
                                                                                                                                          : palette().brush(QPalette::Base);
         auto foreground = selected && !selected_stack_header ? palette().color(QPalette::HighlightedText) : palette().color(QPalette::Text);
-        auto horizontal_spacing = m_axis == Axis::Horizontal && m_presentation_options.remove_tab_spacing_when_maximized ? 0 : 2;
+        bool compact_icon = m_axis == Axis::Horizontal && rect.width() < COMPACT_TAB_WIDTH;
+        auto horizontal_spacing = m_axis == Axis::Horizontal && (compact_icon || m_presentation_options.remove_tab_spacing_when_maximized) ? 0 : 2;
         auto inset = rect.adjusted(horizontal_spacing, 2, -horizontal_spacing, -2);
         painter.setPen(Qt::NoPen);
         painter.setBrush(background);
@@ -1608,9 +1643,32 @@ void TabStripView::paintEvent(QPaintEvent* event)
             painter.setBrush(Qt::NoBrush);
             draw_card(card.adjusted(1, 0, -1, -1));
         }
-        if (m_axis == Axis::Horizontal && item.depth > 0) {
-            // NB: Inline (accordion) children carry an accent under the row so the stack's extent stays visible.
-            painter.fillRect(QRect { inset.left(), inset.bottom() - 2, inset.width(), 3 }, palette().color(QPalette::Highlight).lighter(110 + static_cast<int>(min<size_t>(item.depth, 4)) * 15));
+        auto stack_color = [&](WebView::StackId id) {
+            auto* stack = m_model.stack(id);
+            if (stack) {
+                auto bytes = stack->color.bytes_as_string_view();
+                auto color = QColor(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
+                if (color.isValid())
+                    return color;
+            }
+            return palette().color(QPalette::Highlight);
+        };
+        if (m_axis == Axis::Horizontal && m_inline_expanded_stacks.has_value()) {
+            Optional<WebView::StackId> accent_stack;
+            if (is_stack_header && m_inline_expanded_stacks->contains_slow(WebView::StackId { item.id.value }))
+                accent_stack = WebView::StackId { item.id.value };
+            else if (item.parent_projection_index.has_value())
+                accent_stack = WebView::StackId { m_projection[*item.parent_projection_index].id.value };
+            if (accent_stack.has_value()) {
+                auto color = stack_color(*accent_stack);
+                if (!selected || is_stack_header) {
+                    auto tint = color;
+                    tint.setAlpha(42);
+                    painter.setBrush(tint);
+                    draw_card(card);
+                }
+                painter.fillRect(QRect { inset.left(), inset.bottom() - 2, inset.width(), 3 }, color);
+            }
         }
         painter.setPen(foreground);
 
@@ -1629,14 +1687,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 if (auto const* active = m_model.tab(stack->last_active_tab.value()); active && active->window_id == m_window_id)
                     hibernated = active->lifecycle == WebView::TabLifecycle::Hibernated || active->lifecycle == WebView::TabLifecycle::Dormant;
             }
-            stack_accent = palette().color(QPalette::Highlight);
-            if (!stack->color.is_empty()) {
-                auto color_bytes = stack->color.bytes_as_string_view();
-                auto color_name = QString::fromUtf8(color_bytes.characters_without_null_termination(), static_cast<qsizetype>(color_bytes.length()));
-                auto configured_accent = QColor(color_name);
-                if (configured_accent.isValid())
-                    stack_accent = configured_accent;
-            }
+            stack_accent = stack_color(stack->id);
             // This bounded model lookup validates the cached last-active ID as a descendant and never materializes a tab.
             if (m_icon_provider) {
                 auto representative = m_model.preferred_descendant(stack->id, 64);
@@ -1666,6 +1717,18 @@ void TabStripView::paintEvent(QPaintEvent* event)
             else
                 text_rect.setLeft(close_button_rect(index).right() + 4);
         }
+        if (compact_icon) {
+            text_rect = rect;
+            if (reserve_close_space && rect.width() >= 2 * TAB_ICON_SLOT) {
+                if (m_presentation_options.close_button_side == CloseButtonSide::Right)
+                    text_rect.adjust(0, 0, -TAB_ICON_SLOT, 0);
+                else
+                    text_rect.adjust(TAB_ICON_SLOT, 0, 0, 0);
+            }
+            text_rect.setLeft(text_rect.left() + (text_rect.width() - TAB_ICON_SLOT) / 2);
+            label.clear();
+            audio_state.clear();
+        }
         if (audio_state.has_value()) {
             auto audio_rect = audio_button_rect(index);
             if (audio_rect.left() > text_rect.left())
@@ -1681,18 +1744,11 @@ void TabStripView::paintEvent(QPaintEvent* event)
             text_rect.setRight(docking_glyph_rect.left() - 3);
         }
         constexpr int icon_size = 16;
-        // Below the width of a favicon plus a usable title, drop the title and its ellipsis first and keep the icon.
-        constexpr int min_content_width_for_title = 56;
-        bool compact_icon_only = m_axis == Axis::Horizontal && (
-            (m_presentation_options.compact_tab_titles && !horizontal_item_is_active(index))
-            || (m_short_widths[index] == 0 && text_rect.width() < min_content_width_for_title))
-            && item.id.kind == WebView::ModelItemId::Kind::Tab;
-        // Crowded tabs give up the label (and the "…") before they give up the favicon.
-        if (m_model.is_pinned(item.id)) {
+        if (!compact_icon && m_model.is_pinned(item.id)) {
             QRect pin_rect { text_rect.left(), text_rect.center().y() - 7, 14, 14 };
             static auto const emoji_family = []() -> QString {
                 auto families = QFontDatabase::families();
-                for (auto const& name : { QStringLiteral("Apple Color Emoji"), QStringLiteral("Segoe UI Emoji"), QStringLiteral("Noto Color Emoji"), QStringLiteral("Noto Emoji"), QStringLiteral("Twemoji Mozilla") }) {
+                for (auto const& name : { QStringLiteral("Apple Color Emoji"), QStringLiteral("Segoe UI Emoji"), QStringLiteral("Noto Color Emoji"), QObject::tr("Noto Emoji"), QObject::tr("Twemoji Mozilla") }) {
                     if (families.contains(name))
                         return name;
                 }
@@ -1718,7 +1774,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 painter.drawLine(QPoint(0, 2), QPoint(0, 6));
                 painter.restore();
             }
-            text_rect.adjust(15, 0, 0, 0);
+            text_rect.adjust(13, 0, 0, 0);
         }
         bool draw_sleep_indicator = hibernated;
         bool draw_favicon = !icon.isNull() || item.id.kind == WebView::ModelItemId::Kind::Tab;
@@ -1758,12 +1814,10 @@ void TabStripView::paintEvent(QPaintEvent* event)
                 painter.drawArc(icon_rect.adjusted(1, 1, -1, -1), start_angle * 16, span * 16);
             }
             if (overlay_sleep_indicator) {
-                // Let the transparent sleep glyph peek out from the favicon's top-right corner.
-                // Its right edge stays within the six-pixel icon/title gap, even in narrow tabs.
-                auto sleep_rect = QRect(icon_rect.right() - 7, icon_rect.top() - 4, 14, 13);
+                auto sleep_rect = icon_rect.adjusted(-2, -3, 2, 2);
                 painter.save();
                 auto badge_font = painter.font();
-                badge_font.setPixelSize(reduced_emojis ? 11 : 13);
+                badge_font.setPixelSize(reduced_emojis ? 14 : 18);
                 painter.setFont(badge_font);
                 painter.setPen(foreground);
                 painter.drawText(sleep_rect, Qt::AlignCenter, reduced_emojis ? QStringLiteral("zZ") : QStringLiteral("💤"));
@@ -1772,7 +1826,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
             if (draw_favicon || draw_sleep_indicator || draw_stack_fallback)
                 text_rect.adjust(icon_size + 6, 0, 0, 0);
         }
-        if (item.id.kind == WebView::ModelItemId::Kind::Tab && m_presentation_options.show_tab_thumbnails && !m_short_widths[index]) {
+        if (item.id.kind == WebView::ModelItemId::Kind::Tab && !compact_icon && m_presentation_options.show_tab_thumbnails && !m_short_widths[index]) {
             auto desired_thumbnail_size = QSize(m_presentation_options.tab_thumbnail_height * 16 / 9, m_presentation_options.tab_thumbnail_height);
             auto available_width = max(0, text_rect.width() - 6);
             auto thumbnail_width = min(desired_thumbnail_size.width(), available_width);
@@ -1807,7 +1861,7 @@ void TabStripView::paintEvent(QPaintEvent* event)
                     painter.setBrush(palette().color(QPalette::AlternateBase));
                     painter.drawRoundedRect(thumbnail_rect, 3, 3);
                     painter.setPen(foreground);
-                    painter.drawText(thumbnail_rect, Qt::AlignCenter, QStringLiteral("Sleeping"));
+                    painter.drawText(thumbnail_rect, Qt::AlignCenter, QObject::tr("Sleeping"));
                 }
                 text_rect.adjust(thumbnail_size.width() + 6, 0, 0, 0);
             }
@@ -1817,7 +1871,11 @@ void TabStripView::paintEvent(QPaintEvent* event)
             dimmed.setAlphaF(0.6f);
             painter.setPen(dimmed);
         }
-        if (compact_icon_only)
+        // Horizontal tabs and stack headers keep their icon when the space left for text is too narrow.
+        constexpr int minimum_title_width = 24;
+        bool compact_inactive_tab = !is_stack_header && m_presentation_options.compact_tab_titles && !horizontal_item_is_active(index);
+        if (m_axis == Axis::Horizontal && (compact_inactive_tab
+                || (text_rect.width() < minimum_title_width && painter.fontMetrics().horizontalAdvance(label) > text_rect.width())))
             label.clear();
         if (!label.isEmpty()) {
             auto elided = painter.fontMetrics().elidedText(label, Qt::ElideRight, text_rect.width());
@@ -2322,17 +2380,17 @@ void TabStripView::mouseMoveEvent(QMouseEvent* event)
 
     auto pointer = event->position().toPoint();
     if (close_hovered.has_value())
-        setToolTip(QStringLiteral("Close tab"));
+        setToolTip(QObject::tr("Close tab"));
     else if (audio_hovered.has_value()) {
         if (auto state = audio_state_for(audio_hovered.value()); state.has_value())
             setToolTip(state->tooltip);
     }
     else if (m_axis == Axis::Horizontal && horizontalScrollBar()->maximum() > 0
         && pointer.x() < 12 && horizontalScrollBar()->value() > 0)
-        setToolTip(QStringLiteral("Scroll to earlier tabs"));
+        setToolTip(QObject::tr("Scroll to earlier tabs"));
     else if (m_axis == Axis::Horizontal && horizontalScrollBar()->maximum() > 0
         && pointer.x() >= viewport()->width() - 12 && horizontalScrollBar()->value() < horizontalScrollBar()->maximum())
-        setToolTip(QStringLiteral("Scroll to later tabs"));
+        setToolTip(QObject::tr("Scroll to later tabs"));
     else
         setToolTip(QString {});
     if (m_close_alignment_original_scroll_value.has_value()) {
@@ -2553,7 +2611,7 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
     if (source.kind == WebView::ModelItemId::Kind::Stack) {
         if (auto* stack = m_model.stack({ source.value })) {
             auto bytes = stack->name.bytes_as_string_view();
-            title = bytes.is_empty() ? QStringLiteral("Tab stack") : QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length()));
+            title = bytes.is_empty() ? QObject::tr("Tab stack") : QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length()));
             if (stack->last_active_tab.has_value()) {
                 if (auto* active = m_model.tab(stack->last_active_tab.value()); active && m_icon_provider)
                     icon = m_icon_provider(active->id);
@@ -2577,7 +2635,7 @@ QPixmap TabStripView::drag_preview(WebView::ModelItemId source, QPoint& hot_spot
             count = m_multi_selection.size();
     }
     if (title.isEmpty())
-        title = QStringLiteral("Tab");
+        title = QObject::tr("Tab");
     if (!icon.isNull())
         icon.paint(&painter, QRect(12, 12, 24, 24), Qt::AlignCenter);
     auto text_left = icon.isNull() ? 14 : 44;
@@ -2786,20 +2844,20 @@ void TabStripView::refresh_hover_preview()
     if (!m_hover_preview_popup) {
         m_hover_preview_popup = new QFrame(this, Qt::ToolTip | Qt::FramelessWindowHint);
         m_hover_preview_popup->setObjectName(QStringLiteral("TabStripHoverPreview"));
-        m_hover_preview_popup->setAccessibleName(QStringLiteral("Tab preview"));
+        m_hover_preview_popup->setAccessibleName(QObject::tr("Tab preview"));
         m_hover_preview_popup->setFrameShape(QFrame::StyledPanel);
         auto* layout = new QVBoxLayout(m_hover_preview_popup);
         layout->setContentsMargins(8, 8, 8, 8);
         layout->setSpacing(4);
         m_hover_preview_image = new QLabel(m_hover_preview_popup);
-        m_hover_preview_image->setAccessibleName(QStringLiteral("Page thumbnail"));
+        m_hover_preview_image->setAccessibleName(QObject::tr("Page thumbnail"));
         m_hover_preview_image->setAlignment(Qt::AlignCenter);
         m_hover_preview_image->setMinimumSize(160, 90);
         m_hover_preview_image->setMaximumSize(240, 135);
         m_hover_preview_image->hide();
         layout->addWidget(m_hover_preview_image);
         m_hover_preview_text = new QLabel(m_hover_preview_popup);
-        m_hover_preview_text->setAccessibleName(QStringLiteral("Tab title, address, and memory estimate"));
+        m_hover_preview_text->setAccessibleName(QObject::tr("Tab title, address, and memory estimate"));
         m_hover_preview_text->setWordWrap(true);
         m_hover_preview_text->setMaximumWidth(260);
         layout->addWidget(m_hover_preview_text);
@@ -2816,7 +2874,7 @@ void TabStripView::refresh_hover_preview()
         if (!memory.isEmpty())
             details.append(QStringLiteral("\n%1").arg(memory));
         else
-            details.append(QStringLiteral("\nMemory estimate unavailable"));
+            details.append(QObject::tr("\nMemory estimate unavailable"));
     }
     m_hover_preview_text->setText(QStringLiteral("%1\n%2").arg(title_text, details));
     auto preview = m_thumbnail_provider ? m_thumbnail_provider(tab_id, { 480, 270 }) : Optional<QPixmap> {};
@@ -2827,7 +2885,7 @@ void TabStripView::refresh_hover_preview()
         m_hover_preview_image->clear();
         m_hover_preview_image->hide();
         if (record->lifecycle == WebView::TabLifecycle::Dormant || record->lifecycle == WebView::TabLifecycle::Hibernated)
-            m_hover_preview_text->setText(QStringLiteral("%1\n%2\nSleeping tab; no live thumbnail is available.").arg(title_text, details));
+            m_hover_preview_text->setText(QObject::tr("%1\n%2\nSleeping tab; no live thumbnail is available.").arg(title_text, details));
     }
 
     m_hover_preview_popup->adjustSize();

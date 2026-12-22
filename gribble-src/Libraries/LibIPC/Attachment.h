@@ -54,9 +54,12 @@ public:
 #endif
 #if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_WINDOWS)
     int fd() const { return m_fd; }
+#elif defined(AK_OS_IOS)
+    // iOS IPC is over unix domain sockets (Porting.md); attachments are fds.
+    int fd() const { return m_fd; }
 #endif
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
     static Attachment from_mach_port(Core::MachPort, Core::MachPort::MessageRight);
     Core::MachPort const& mach_port() const { return m_port; }
     Core::MachPort::MessageRight message_right() const { return m_message_right; }
@@ -64,7 +67,7 @@ public:
 #endif
 
 private:
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
     Core::MachPort m_port;
     Core::MachPort::MessageRight m_message_right { Core::MachPort::MessageRight::MoveSend };
 #elif defined(AK_OS_WINDOWS)

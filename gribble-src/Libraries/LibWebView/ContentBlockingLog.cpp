@@ -6,6 +6,7 @@
 
 #include <AK/NumericLimits.h>
 #include <AK/StringBuilder.h>
+#include <AK/Time.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/ContentBlockingLog.h>
 
@@ -104,6 +105,12 @@ ErrorOr<String> ContentBlockingLog::sanitize_network_url(StringView input)
     if (!url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv) || url.serialized_host().is_empty())
         return Error::from_string_literal("Content-blocking log only retains network URLs");
 
+#if defined(AK_OS_ANDROID)
+    // Android retains only hosts, even when a sender supplies a full network URL.
+    if (url.serialized_host().bytes().size() > 255)
+        return Error::from_string_literal("Oversized network host");
+    return String::from_utf8(url.serialized_host());
+#else
     StringBuilder builder;
     builder.append(url.scheme());
     builder.append("://"sv);
@@ -115,6 +122,7 @@ ErrorOr<String> ContentBlockingLog::sanitize_network_url(StringView input)
     if (sanitized.bytes().size() > maximum_url_bytes)
         return Error::from_string_literal("Sanitized content-blocking log URL exceeds 4 KiB");
     return sanitized;
+#endif
 }
 
 ErrorOr<Optional<String>> ContentBlockingLog::copy_bounded_attribution(Optional<StringView> input)
@@ -148,6 +156,12 @@ ErrorOr<Optional<u64>> ContentBlockingLog::append(ContentBlockingLogInput const&
     Optional<String> source;
     if (input.source_url.has_value())
         source = TRY(sanitize_network_url(*input.source_url));
+#if defined(AK_OS_ANDROID)
+    if (input.matched_rule.has_value() || input.matched_list.has_value())
+        return Error::from_string_literal("Android request logs exclude attribution");
+    if (entry_count() >= 200)
+        evict_oldest();
+#endif
     auto matched_rule = TRY(copy_bounded_attribution(input.matched_rule));
     auto matched_list = TRY(copy_bounded_attribution(input.matched_list));
 
@@ -173,6 +187,9 @@ ErrorOr<Optional<u64>> ContentBlockingLog::append(ContentBlockingLogInput const&
 
     m_retained_text_bytes += row_text_bytes;
     m_entries.append(ContentBlockingLogEntry {
+#if defined(AK_OS_ANDROID)
+        .received_at_ms = UnixDateTime::now().milliseconds_since_epoch(),
+#endif
         .sequence = sequence,
         .action = input.action,
         .request_type = input.request_type,
@@ -269,6 +286,18 @@ void ContentBlockingLog::evict_oldest()
         m_head_index = 0;
     }
 }
+
+#if defined(AK_OS_ANDROID)
+void ContentBlockingLog::clear_since(i64 since)
+{
+    m_entries.remove_all_matching([since](auto const& entry) {
+        return !entry.sequence || entry.received_at_ms >= since;
+    });
+    m_head_index = 0;
+    m_retained_text_bytes = storage_text_bytes();
+    m_totals.dropped = 0;
+}
+#endif
 
 void ContentBlockingLog::clear()
 {

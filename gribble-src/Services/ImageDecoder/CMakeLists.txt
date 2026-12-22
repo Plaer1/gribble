@@ -11,7 +11,7 @@ add_library(imagedecoderservice STATIC ${SOURCES})
 
 add_executable(ImageDecoder main.cpp)
 
-if (LINUX)
+if (LINUX OR ANDROID)
     target_sources(ImageDecoder PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(ImageDecoder PRIVATE SandboxMacOS.cpp)

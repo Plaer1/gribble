@@ -10,22 +10,22 @@ const siteSettingsRemoveAll = document.querySelector("#site-settings-remove-all"
 const siteSettingsTitle = document.querySelector("#site-settings-title");
 
 const PERMISSION_POLICIES = [
-    { value: "allow", label: "Allow" },
-    { value: "block", label: "Block" },
+    { value: "allow", label: uiText("Allow") },
+    { value: "block", label: uiText("Block") },
 ];
 
 const SITE_SETTINGS = {
     autoplay: {
-        title: "Autoplay",
+        title: uiText("Autoplay"),
         policies: Array.from(document.querySelector("#autoplay-policy").options, option => ({
             value: option.value,
             label: option.textContent,
         })),
     },
-    camera: { title: "Camera", policies: PERMISSION_POLICIES },
-    geolocation: { title: "Location", policies: PERMISSION_POLICIES },
-    microphone: { title: "Microphone", policies: PERMISSION_POLICIES },
-    notifications: { title: "Notifications", policies: PERMISSION_POLICIES },
+    camera: { title: uiText("Camera"), policies: PERMISSION_POLICIES },
+    geolocation: { title: uiText("Location"), policies: PERMISSION_POLICIES },
+    microphone: { title: uiText("Microphone"), policies: PERMISSION_POLICIES },
+    notifications: { title: uiText("Notifications"), policies: PERMISSION_POLICIES },
 };
 
 let SETTINGS = {};
@@ -76,7 +76,7 @@ function populatePolicySelect(select, value) {
     if (value === "allow-once") {
         const option = document.createElement("option");
         option.value = value;
-        option.textContent = "Allow this time";
+        option.textContent = uiText("Allow this time");
         select.appendChild(option);
     }
 
@@ -91,7 +91,7 @@ function renderSiteSettings() {
     if (siteFilters.length === 0) {
         const placeholder = document.createElement("div");
         placeholder.className = "dialog-list-item-placeholder";
-        placeholder.textContent = "No sites added";
+        placeholder.textContent = uiText("No sites added");
         siteSettingsList.appendChild(placeholder);
     }
 
@@ -102,7 +102,7 @@ function renderSiteSettings() {
         filter.textContent = siteFilter;
 
         const select = document.createElement("select");
-        select.setAttribute("aria-label", `Policy for ${siteFilter}`);
+        select.setAttribute("aria-label", uiText`Policy for ${siteFilter}`);
         populatePolicySelect(select, site.policy);
         select.addEventListener("change", () => {
             ladybird.sendMessage("addSiteSettingFilter", {
@@ -114,7 +114,7 @@ function renderSiteSettings() {
 
         const remove = document.createElement("button");
         remove.className = "dialog-button";
-        remove.title = `Remove ${siteFilter}`;
+        remove.title = uiText`Remove ${siteFilter}`;
         remove.innerHTML =
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" /></svg>';
         remove.addEventListener("click", () => {
@@ -159,7 +159,7 @@ function addSiteSettingFilter() {
 
     const url = URL.parse(filter);
     if (!url || url.origin === "null") {
-        siteSettingsInput.setCustomValidity("Enter a site URL, such as https://example.com.");
+        siteSettingsInput.setCustomValidity(uiText("Enter a site URL, such as https://example.com."));
         siteSettingsInput.reportValidity();
         return;
     }
@@ -222,7 +222,7 @@ for (const setting of Object.keys(SITE_SETTINGS)) {
     });
 }
 
-document.addEventListener("WebUILoaded", () => {
+document.addEventListener("SettingsReady", () => {
     ladybird.sendMessage("loadForciblyEnabledSiteSettings");
 });
 

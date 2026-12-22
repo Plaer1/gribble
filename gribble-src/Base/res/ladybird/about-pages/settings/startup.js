@@ -51,7 +51,7 @@ startupPages.addEventListener("change", () => {
     startupPagesError.classList.add("hidden");
     const urls = startupPages.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
     if (urls.length > 32 || urls.some(value => { try { return value.length > 4096 || !new URL(value); } catch { return true; } })) {
-        startupPagesError.textContent = "Enter up to 32 valid URLs, one per line.";
+        startupPagesError.textContent = uiText("Enter up to 32 valid URLs, one per line.");
         startupPagesError.classList.remove("hidden");
         return;
     }

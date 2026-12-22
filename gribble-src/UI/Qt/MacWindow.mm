@@ -748,19 +748,6 @@ void reapply_appkit_window_control_offsets(QWidget& widget)
     [observer applyWindowControlOffsets];
 }
 
-void hide_appkit_window_controls(QWidget& widget)
-{
-    auto* view = reinterpret_cast<NSView*>(widget.internalWinId());
-    auto* window = view.window;
-    if (!window)
-        return;
-    // The system's fullscreen titlebar owns its transient controls. The Qt
-    // controls are hidden there and resume ownership on fullscreen exit.
-    BOOL replace_with_chrome = !widget.isFullScreen();
-    for (auto type : { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton })
-        [[window standardWindowButton:type] setHidden:replace_with_chrome];
-}
-
 bool start_appkit_window_drag(QWidget& widget)
 {
     auto* window_widget = widget.window();

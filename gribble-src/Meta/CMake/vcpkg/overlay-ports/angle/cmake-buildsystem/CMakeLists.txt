@@ -274,6 +274,15 @@ if (USE_ANGLE_EGL OR ENABLE_WEBGL)
     )
 
     target_link_libraries(GLESv2 PRIVATE ${ANGLEGLESv2_LIBRARIES} ${CMAKE_DL_LIBS})
+    if (ANDROID OR VCPKG_TARGET_IS_ANDROID)
+        # ANGLE debug.cpp calls __android_log_print (NDK liblog).
+        # android_util / AHardwareBuffer_* need libandroid (API 26+).
+        target_link_libraries(GLESv2 PRIVATE log android)
+        target_link_libraries(ANGLE PRIVATE log android)
+        if (TARGET EGL)
+            target_link_libraries(EGL PRIVATE log android)
+        endif()
+    endif()
 
     if (WIN32)
         # Output library name according to the .def

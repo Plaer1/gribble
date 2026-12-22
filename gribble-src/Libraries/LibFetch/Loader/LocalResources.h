@@ -18,6 +18,9 @@
 
 namespace Web {
 
+StringView ui_locale();
+ByteString localized_ui_string(StringView);
+
 // A response the browser makes from its own resources.
 struct LocalResource {
     ByteBuffer data;

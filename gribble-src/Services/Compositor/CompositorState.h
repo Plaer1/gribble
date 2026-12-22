@@ -109,6 +109,7 @@ public:
     void did_paint_contexts_for_screenshot(ConnectionFromWebContent& painter, u64 preparation_id);
     Function<void(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>)> on_screenshot_taken;
     Optional<Gfx::ShareableBitmap> take_frame_snapshot(Web::CompositorContextId);
+    void repaint_presentation(PresentationId);
     void presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
 
     struct PlaceholderCanvasAllocation {
@@ -315,9 +316,10 @@ private:
     u64 m_next_pending_screenshot_id { 1 };
     // The frame that a video sink of the client shows now, which is null for a sink that the client does not have or
     // that shows none.
-    RefPtr<Media::VideoFrame> current_video_frame(ConnectionFromWebContent&, Media::VideoSinkHandle);
+    RefPtr<Media::VideoFrame> current_video_frame(ConnectionFromWebContent&, Media::VideoSinkHandle, bool interpolate = false);
+    ConnectionFromPresentation const* root_presentation(Web::CompositorContextId) const;
     static bool video_sink_updates_are_needed(VideoSinkState const&);
-    bool video_sink_is_painted_by_any_context(ConnectionFromWebContent*, Media::VideoSinkHandle) const;
+    bool video_sink_is_painted_by_any_context(ConnectionFromWebContent*, Media::VideoSinkHandle, bool* interpolate = nullptr) const;
     void update_unpainted_video_update_scheduling();
     HashMap<ConnectionFromWebContent*, HashMap<Media::VideoSinkHandle, VideoSinkState>> m_video_sink_states;
 

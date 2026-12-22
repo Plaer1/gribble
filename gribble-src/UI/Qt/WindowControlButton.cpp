@@ -428,6 +428,8 @@ static DesktopWindowButtons& desktop_window_buttons()
 
 bool window_controls_on_left()
 {
+    if constexpr (uses_macos_titlebar())
+        return true;
     if (Application::is_initialized()) {
         auto const& appearance = Application::settings().appearance();
         if (appearance.mac_window_controls_on_left.has_value())
@@ -494,9 +496,17 @@ WindowControlButtons create_window_control_buttons(QWidget& parent, char const* 
     layout->setSpacing(0);
     layout->setContentsMargins(0, 0, 0, 0);
 
-    auto* minimize = new WindowControlButton(ControlButton::Minimize, "Minimize", icon_size, button_size, container);
-    auto* maximize = new WindowControlButton(ControlButton::Maximize, "Maximize", icon_size, button_size, container);
-    auto* close = new WindowControlButton(ControlButton::Close, "Close", icon_size, button_size, container);
+    if constexpr (uses_macos_titlebar()) {
+        // AppKit owns the traffic lights. Reserve their leading space in
+        // whichever row currently occupies the title bar.
+        container->setFixedSize(84, button_size.height());
+        container->setAttribute(Qt::WA_TransparentForMouseEvents);
+        return { container };
+    }
+
+    auto* minimize = new WindowControlButton(ControlButton::Minimize, QObject::tr("Minimize"), icon_size, button_size, container);
+    auto* maximize = new WindowControlButton(ControlButton::Maximize, QObject::tr("Maximize"), icon_size, button_size, container);
+    auto* close = new WindowControlButton(ControlButton::Close, QObject::tr("Close"), icon_size, button_size, container);
     auto const& desktop_buttons = desktop_window_buttons();
     for (auto* button : { minimize, maximize, close }) {
         button->setVisible(desktop_buttons.shows(button->type()));

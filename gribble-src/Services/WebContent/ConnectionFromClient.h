@@ -236,6 +236,7 @@ private:
     virtual void clear_grid_highlight(Web::PageId page_id, Web::UniqueNodeID node_id) override;
     virtual void inspect_accessibility_tree(Web::PageId page_id) override;
     virtual void request_accessibility_tree(Web::PageId page_id) override;
+    virtual void pairing_page(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, URL::URL url, i64 deadline, String method, String params_json) override;
     virtual void perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, Optional<double> value) override;
     virtual void get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position, bool include_bounds) override;
 

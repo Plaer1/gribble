@@ -36,7 +36,7 @@ impl RawAttachment {
     ///
     /// The raw attachment must hand over one owned descriptor or Mach right.
     unsafe fn into_attachment(self) -> Attachment {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
         {
             use crate::mach::{
                 MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_RECEIVE,
@@ -51,7 +51,7 @@ impl RawAttachment {
             };
             Attachment::from_mach_port(MachPort::adopt(self.value as u32, right), self.disposition)
         }
-        #[cfg(all(unix, not(target_vendor = "apple")))]
+        #[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
         {
             use std::os::fd::FromRawFd;
             // SAFETY: The caller hands over the descriptor.
@@ -83,7 +83,7 @@ impl RawAttachment {
     }
 
     pub fn from_attachment(attachment: Attachment) -> Self {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
         {
             let (port, disposition) = attachment.into_mach_port();
             Self {
@@ -91,7 +91,7 @@ impl RawAttachment {
                 disposition,
             }
         }
-        #[cfg(all(unix, not(target_vendor = "apple")))]
+        #[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
         {
             use std::os::fd::IntoRawFd;
             Self {

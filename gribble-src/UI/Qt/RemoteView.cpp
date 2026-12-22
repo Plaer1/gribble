@@ -86,7 +86,7 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
     m_reset_zoom_action = create_action(m_action_owner, "100%"sv, [this] {
         reset_zoom();
     });
-    m_reset_zoom_action->setToolTip(QStringLiteral("Reset zoom level"));
+    m_reset_zoom_action->setToolTip(QObject::tr("Reset zoom level"));
     m_copy_link_to_highlight_action = create_action(m_action_owner, "Copy Link to Highlight"sv, [this] {
         if (m_link_to_highlight.has_value())
             Application::the().set_clipboard_text(MUST(String::from_byte_string(WebView::url_text_to_copy(*m_link_to_highlight))));
@@ -426,7 +426,7 @@ RemoteView::~RemoteView()
 void RemoteView::update_bookmark_action()
 {
     auto is_bookmarked = Application::bookmark_store().is_bookmarked(url());
-    auto tooltip = is_bookmarked ? QStringLiteral("Remove bookmark") : QStringLiteral("Bookmark this page");
+    auto tooltip = is_bookmarked ? QObject::tr("Remove bookmark") : QObject::tr("Bookmark this page");
     if (tooltip != m_toggle_bookmark_action->toolTip()) {
         m_toggle_bookmark_action->setToolTip(tooltip);
         update_bookmark_icon(is_bookmarked);
@@ -1065,11 +1065,11 @@ void RemoteView::update_translation_actions()
         Q_EMIT m_translate_action->changed();
     }
     if (m_state.is_translated)
-        m_translate_action->setToolTip(QStringLiteral("Showing translation"));
+        m_translate_action->setToolTip(QObject::tr("Showing translation"));
     else if (downloading)
-        m_translate_action->setToolTip(QStringLiteral("Downloading a language to translate this page"));
+        m_translate_action->setToolTip(QObject::tr("Downloading a language to translate this page"));
     else
-        m_translate_action->setToolTip(QStringLiteral("Translate this page"));
+        m_translate_action->setToolTip(QObject::tr("Translate this page"));
 
     auto const& target_language = m_state.translation_target_language;
     for (size_t index = 0; index < m_translate_to_actions.size(); ++index) {
@@ -1085,32 +1085,32 @@ void RemoteView::update_translation_actions()
         auto name = language_display_name(target.language);
         // The item names the languages to download, and the target when it isn't one of them: "Download Dutch to
         // Translate to English…" for a Dutch page, but "Download Italian to Translate…" for an English one.
-        String download_names;
-        String download_target;
+        QString download_names;
+        QString download_target;
         if (target.languages_to_download.is_empty()) {
-            download_names = "Languages"_string;
-            download_target = MUST(String::formatted(" to {}", name));
+            download_names = QObject::tr("Languages");
+            download_target = ui_formatted(" to {}", name);
         } else {
-            Vector<String> names;
+            QStringList names;
             for (auto const& language : target.languages_to_download)
-                names.append(language_display_name(language));
-            download_names = MUST(String::join(" and "sv, names));
+                names.append(qstring_from_ak_string(language_display_name(language)));
+            download_names = names.join(QObject::tr(" and "));
             if (!any_of(target.languages_to_download, [&](auto const& language) { return WebView::is_same_language(language, target.language); }))
-                download_target = MUST(String::formatted(" to {}", name));
+                download_target = ui_formatted(" to {}", name);
         }
 
-        translate_to_action->setText(qformatted("Translate to {}", name));
+        translate_to_action->setText(ui_formatted("Translate to {}", name));
         translate_to_action->setChecked(target_language.has_value() && WebView::is_same_language(*target_language, target.language));
         translate_to_action->setVisible(!target.needs_download);
 
         if (target.needs_download && target.downloading)
-            download_languages_action->setText(qformatted("Downloading {} to Translate{}…", download_names, download_target));
+            download_languages_action->setText(ui_formatted("Downloading {} to Translate{}…", download_names, download_target));
         else if (target.needs_download)
-            download_languages_action->setText(qformatted("Download {} to Translate{}…", download_names, download_target));
+            download_languages_action->setText(ui_formatted("Download {} to Translate{}…", download_names, download_target));
         else if (target.downloading)
-            download_languages_action->setText(qformatted("Downloading {} for Faster Translation{}…", download_names, download_target));
+            download_languages_action->setText(ui_formatted("Downloading {} for Faster Translation{}…", download_names, download_target));
         else
-            download_languages_action->setText(qformatted("Download {} for Faster Translation{}…", download_names, download_target));
+            download_languages_action->setText(ui_formatted("Download {} for Faster Translation{}…", download_names, download_target));
         download_languages_action->setEnabled(!target.downloading);
         download_languages_action->setVisible(target.needs_download || target.faster_after_download);
     }
@@ -1120,7 +1120,7 @@ void RemoteView::update_translation_actions()
     auto* translator = Application::the().translator();
     auto higher_quality_models_name = translator ? translator->higher_quality_models_name() : Optional<StringView> {};
     if (higher_quality_models_name.has_value())
-        m_prefer_higher_quality_action->setText(qformatted("Use {} (Slower)", *higher_quality_models_name));
+        m_prefer_higher_quality_action->setText(ui_formatted("Use {} (Slower)", *higher_quality_models_name));
     m_prefer_higher_quality_action->setChecked(m_state.translation_prefers_higher_quality);
     m_prefer_higher_quality_action->setVisible(higher_quality_models_name.has_value() && any_of(targets, [](auto const& target) { return target.higher_quality_available; }));
 }

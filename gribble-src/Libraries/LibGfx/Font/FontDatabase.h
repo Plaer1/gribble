@@ -34,6 +34,8 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     static FontDatabase& the();
+    bool has_system_font_provider() const { return m_system_font_provider != nullptr; }
+    SystemFontProvider& system_font_provider() { return *m_system_font_provider; }
     SystemFontProvider& install_system_font_provider(NonnullOwnPtr<SystemFontProvider>);
 
     RefPtr<Gfx::Font> get(Utf16FlyString const& family, float point_size, unsigned weight, unsigned width, unsigned slope, Optional<FontVariationSettings> const& font_variation_settings = {}, Optional<Gfx::ShapeFeatures> const& shape_features = {});

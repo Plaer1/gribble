@@ -110,6 +110,16 @@ public:
     Optional<ContentBlockingLogEntry> content_blocking_log_entry_for_action_handle(StringView) const;
     ErrorOr<void> set_content_blocking_log_enabled(bool);
     ErrorOr<void> clear_content_blocking_log();
+#if defined(AK_OS_ANDROID)
+    ErrorOr<void> clear_android_log_since(i64 since)
+    {
+        if (m_content_blocking_log_capture_epoch == NumericLimits<u64>::max())
+            return Error::from_string_literal("Capture epoch exhausted");
+        ++m_content_blocking_log_capture_epoch;
+        m_content_blocking_log.clear_since(since);
+        return {};
+    }
+#endif
 
     Vector<TemporaryDynamicBlockingRule> const& temporary_dynamic_blocking_rules() const { return m_temporary_dynamic_blocking_rules; }
     ErrorOr<String> effective_dynamic_blocking_rules(StringView permanent_rules) const;

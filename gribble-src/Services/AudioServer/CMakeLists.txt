@@ -13,7 +13,7 @@ set(SOURCES
 add_library(audioserverservice STATIC ${SOURCES})
 add_executable(AudioServer main.cpp)
 
-if (LINUX)
+if (LINUX OR ANDROID)
     target_sources(AudioServer PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(AudioServer PRIVATE SandboxMacOS.cpp)

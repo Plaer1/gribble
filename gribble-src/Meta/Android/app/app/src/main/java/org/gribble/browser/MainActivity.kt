@@ -1,0 +1,178 @@
+package org.gribble.browser
+
+import android.os.Bundle
+import android.view.KeyEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Modifier
+import androidx.activity.viewModels
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.gribble.browser.pairing.alarms.PairingAlarms
+import org.gribble.browser.engine.observeSchedule
+import org.gribble.browser.engine.scheduleFields
+import org.gribble.browser.design.Design
+import org.gribble.browser.model.BrowserModel
+import org.gribble.browser.ui.AdaptiveBrowserRoot
+
+class MainActivity : ComponentActivity() {
+
+    private val model by viewModels<BrowserModel>()
+    internal val pairingAlarms by lazy { PairingAlarms(this) }
+    private fun acceptLink(intent: android.content.Intent) {
+        val uri = intent.data ?: return
+        if (intent.action == android.content.Intent.ACTION_VIEW && uri.scheme == "https" && !uri.host.isNullOrBlank()) {
+            model.newTab(uri.toString())
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        acceptLink(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        model.engine.access.foreground = {
+            model.openPage == org.gribble.browser.model.ChromePage.None &&
+                model.tabControls.cycle.isEmpty() && model.tabControls.pending == null && model.tabControls.previewing == null && !model.showTabsSheet && !model.showMenu && model.pendingDownload == null &&
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+        }
+    }
+
+    private fun handleTabKey(event: KeyEvent): Boolean {
+        if (model.tabControls.previewing!=null) return false
+        if (model.openPage == org.gribble.browser.model.ChromePage.None && !model.showTabsSheet &&
+            !model.showMenu && model.tabControls.pending == null && model.engine.access.pending == null &&
+            model.pendingDownload == null && model.pageFind.available) {
+            val open = event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_F
+            val advance = event.keyCode == KeyEvent.KEYCODE_F3 || (event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_G)
+            if (open || advance || (model.isFinding && event.keyCode == KeyEvent.KEYCODE_ESCAPE)) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) model.endFind()
+                    else if (advance && model.isFinding) model.pageFind.move(!event.isShiftPressed)
+                    else model.beginFind()
+                }
+                return true
+            }
+        }
+        val tabs = model.tabControls
+        if (tabs.keyboard && event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            tabs.end()
+            return true
+        }
+        if (tabs.keyboard && event.action == KeyEvent.ACTION_UP &&
+            event.keyCode in listOf(KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_CTRL_RIGHT)) {
+            tabs.end(tabs.highlight)
+            return true
+        }
+        if (event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_TAB && tabs.pending == null &&
+            model.engine.access.pending == null && model.pendingDownload == null) {
+            if (event.action == KeyEvent.ACTION_DOWN) tabs.begin(true,if (event.isShiftPressed) -1 else 1)
+            return true
+        }
+        return false
+    }
+
+    override fun onStop() {
+        model.newTabFocus = null
+        model.tabControls.previewing=null
+        model.tabControls.end()
+        model.engine.access.foreground = { false }
+        model.engine.access.cancel()
+        model.saveSession()
+        super.onStop()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        NativePageActivity.cleanAbandonedProfiles(cacheDir)
+        org.gribble.browser.engine.NativeTab.clean(cacheDir)
+        enableEdgeToEdge()
+        val original = window.callback
+        window.callback = object : android.view.Window.Callback by original {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+                handleTabKey(event) || original.dispatchKeyEvent(event)
+        }
+        org.gribble.browser.engine.GribbleEngineBox.attach(this)
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                kotlinx.coroutines.withContext(Dispatchers.IO) { pairingAlarms.reconcile() }
+            }
+        }
+        if (savedInstanceState == null) acceptLink(intent)
+        setContent {
+            val browserModel = model
+            val prefs = model.settings
+            val schedule = androidx.compose.runtime.remember(prefs.darkOptions) { org.json.JSONObject(prefs.darkOptions) }
+            val intervalDays = schedule.getJSONObject("updates").getInt("intervalDays")
+            androidx.compose.runtime.LaunchedEffect(prefs.allowDataChecks, prefs.automaticConnections, intervalDays) {
+                if (!prefs.canCheckDarkData) {
+                    model.compatibility.automatic(intervalDays) // Stop any in-flight automatic download.
+                    return@LaunchedEffect
+                }
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        model.compatibility.automatic(intervalDays)
+                        kotlinx.coroutines.delay(60_000L)
+                    }
+                }
+            }
+            androidx.compose.runtime.LaunchedEffect(prefs.discardMinutes) {
+                val minutes = prefs.discardMinutes.toInt()
+                if (minutes > 0) while (true) {
+                    model.discardInactive(minutes)
+                    kotlinx.coroutines.delay(30000L)
+                }
+            }
+            val night = androidx.compose.foundation.isSystemInDarkTheme()
+            androidx.compose.runtime.LaunchedEffect(night) {
+                if (prefs.websiteScheme == "system") model.engine.refreshWebsiteScheme()
+            }
+            val clockFields = androidx.compose.runtime.remember(schedule) { scheduleFields(schedule).toString() }
+            androidx.compose.runtime.LaunchedEffect(clockFields, night) {
+                val fields = org.json.JSONObject(clockFields)
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    observeSchedule(this@MainActivity,fields) { active ->
+                        if (model.scheduleActive != active) {
+                            model.scheduleActive = active
+                            model.engine.refreshAppearance()
+                        }
+                    }
+                }
+            }
+            Design.GribbleTheme(prefs, darkTheme = model.scheduleActive.takeIf { schedule.getBoolean("changeBrowserTheme") } ?: when (model.settings.appearance) {
+                "dark" -> true
+                "light" -> false
+                else -> androidx.compose.foundation.isSystemInDarkTheme()
+            }) {
+                val dark = Design.chrome().isDark
+                androidx.compose.runtime.SideEffect {
+                    val bars = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                    bars.isAppearanceLightStatusBars = !dark
+                    bars.isAppearanceLightNavigationBars = !dark
+                }
+                if (browserModel.quitRequested) {
+                    androidx.compose.runtime.LaunchedEffect(Unit) { finish() }
+                }
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Design.chrome().page,
+                ) {
+                    AdaptiveBrowserRoot(model = browserModel)
+                    org.gribble.browser.ui.shared.TabDialogs(model)
+                    org.gribble.browser.ui.pages.SiteAccessPrompt(model)
+                    model.pendingDownload?.let { (url, name) ->
+                        DownloadPrompt(url, name) { model.pendingDownload = null }
+                    }
+                }
+            }
+        }
+    }
+}

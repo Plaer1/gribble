@@ -46,7 +46,7 @@ DevToolsBanner::DevToolsBanner(QWidget* parent)
     m_label = new QLabel(this);
     layout->addWidget(m_label);
 
-    auto* help_link = new QPushButton("Learn more", this);
+    auto* help_link = new QPushButton(QObject::tr("Learn more"), this);
     help_link->setObjectName("LadybirdDevToolsBannerLink");
     help_link->setCursor(Qt::PointingHandCursor);
     connect(help_link, &QPushButton::clicked, this, &DevToolsBanner::help_requested);
@@ -54,19 +54,19 @@ DevToolsBanner::DevToolsBanner(QWidget* parent)
     layout->addStretch();
 
     if (can_launch_client()) {
-        auto* launch_client_button = new QPushButton("Open client", this);
+        auto* launch_client_button = new QPushButton(QObject::tr("Open client"), this);
         connect(launch_client_button, &QPushButton::clicked, this, &DevToolsBanner::launch_client_requested);
         layout->addWidget(launch_client_button);
     }
 
-    auto* disable_button = new QPushButton("Disable", this);
+    auto* disable_button = new QPushButton(QObject::tr("Disable"), this);
     connect(disable_button, &QPushButton::clicked, this, &DevToolsBanner::disable_requested);
     layout->addWidget(disable_button);
 }
 
 void DevToolsBanner::set_port(u16 port)
 {
-    m_label->setText(qformatted("DevTools is enabled on port {}", port));
+    m_label->setText(ui_formatted("DevTools is enabled on port {}", port));
 }
 
 bool DevToolsBanner::event(QEvent* event)

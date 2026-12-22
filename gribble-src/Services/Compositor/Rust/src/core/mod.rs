@@ -325,6 +325,19 @@ impl CompositorCore {
             .and_then(|context| context.borrow().bound_presentation())
     }
 
+    pub fn root_presentation(&self, context_id: CompositorContextId) -> Option<PresentationId> {
+        // Called by the raster host while the core is already painting.
+        let mut current = context_id;
+        for _ in 0..=self.contexts.len() {
+            let context = self.context_if_present(current)?.try_borrow().ok()?;
+            let Some(parent) = context.parent_context_id() else {
+                return context.bound_presentation();
+            };
+            current = parent;
+        }
+        None
+    }
+
     pub fn set_parent_context(
         &self,
         context_id: CompositorContextId,
@@ -474,6 +487,30 @@ impl CompositorCore {
             .collect();
         for context_id in bound_context_ids {
             self.invalidate_and_resize_backing_stores(context_id, now);
+        }
+        self.finish_entry(now);
+    }
+
+    pub fn repaint_presentation(&self, presentation_id: PresentationId, now: MonotonicTime) {
+        let _entered = self.enter();
+        let mut roots = Vec::new();
+        for &context_id in self.contexts.keys() {
+            let root = self.root_context_id_of(context_id);
+            let presentation = self
+                .context_if_present(root)
+                .and_then(|context| context.borrow().bound_presentation());
+            if presentation != Some(presentation_id) {
+                continue;
+            }
+            if let Some(presenting) = self.presenting_of(context_id) {
+                presenting.borrow_mut().drop_raster_tiles();
+            }
+            if root == context_id {
+                roots.push(root);
+            }
+        }
+        for root in roots {
+            self.present_current_frame(root, now);
         }
         self.finish_entry(now);
     }

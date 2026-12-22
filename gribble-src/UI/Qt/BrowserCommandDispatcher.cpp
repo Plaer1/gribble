@@ -295,7 +295,7 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
             name = "Stack"_string;
         auto created = window->create_stack_for_tab(tab.logical_tab_id(), move(name));
         if (created.is_error()) {
-            window->statusBar()->showMessage("Could not create a stack for this tab", 5000);
+            window->statusBar()->showMessage(QObject::tr("Could not create a stack for this tab"), 5000);
             return false;
         }
         window->maybe_open_stack_name_editor(created.value(), true);
@@ -353,7 +353,8 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
             url.set_fragment("permissions"sv);
         else if (command_id == "COMMAND_OPEN_LANGUAGE_SETTINGS"sv)
             url.set_fragment("editLanguages"sv);
-        return window->try_new_tab_from_url(url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab()) != nullptr;
+        Application::the().activate_or_open_tab_with_url(url);
+        return true;
     }
     if (command_id == "COMMAND_OPEN_BOOKMARKS"sv) {
         auto url = URL::Parser::basic_parse("about:bookmarks"sv);
@@ -497,24 +498,24 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
     if (site_gate_kind.has_value()) {
         auto url = tab.url();
         if (tab.view().is_private() == WebView::IsPrivate::Yes) {
-            window->statusBar()->showMessage("Site customization gates cannot be changed from a private window", 5000);
+            window->statusBar()->showMessage(QObject::tr("Site customization gates cannot be changed from a private window"), 5000);
             return false;
         }
         auto site = Web::content_blocking_site(url);
         if (!site.has_value()) {
-            window->statusBar()->showMessage("Site controls are unavailable for this page", 5000);
+            window->statusBar()->showMessage(QObject::tr("Site controls are unavailable for this page"), 5000);
             return false;
         }
         auto& settings = Application::settings();
         auto currently_enabled = settings.customization_site_enabled_for_host(*site_gate_kind, *site);
         auto result = settings.set_customization_site_enabled_for_site(tab.view().is_private(), *site_gate_kind, url, !currently_enabled);
         if (result.is_error()) {
-            window->statusBar()->showMessage("Could not save this site customization preference", 5000);
+            window->statusBar()->showMessage(QObject::tr("Could not save this site customization preference"), 5000);
             return false;
         }
         window->statusBar()->showMessage(*site_gate_kind == WebView::CustomizationSiteKind::Userscripts
-                ? (currently_enabled ? "Userscripts disabled for this site; reload to clear prior script changes" : "Userscripts enabled for this site; reload to run them")
-                : (currently_enabled ? "User styles disabled for this site" : "User styles enabled for this site"),
+                ? (currently_enabled ? QObject::tr("Userscripts disabled for this site; reload to clear prior script changes") : QObject::tr("Userscripts enabled for this site; reload to run them"))
+                : (currently_enabled ? QObject::tr("User styles disabled for this site") : QObject::tr("User styles enabled for this site")),
             5000);
         return true;
     }
@@ -684,7 +685,7 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         if (command_id == "COMMAND_STACK_OPEN_FOREGROUND_TAB"sv || command_id == "COMMAND_STACK_OPEN_BACKGROUND_TAB"sv) {
             auto created = window->create_tab_in_stack(stack_id, command_id == "COMMAND_STACK_OPEN_FOREGROUND_TAB"sv);
             if (created.is_error()) {
-                window->statusBar()->showMessage("Could not create a tab in this stack", 5000);
+                window->statusBar()->showMessage(QObject::tr("Could not create a tab in this stack"), 5000);
                 return false;
             }
             return true;
@@ -692,7 +693,7 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         if (command_id == "COMMAND_STACK_COPY_URLS"sv) {
             auto urls = window->stack_urls_for_copy(stack_id);
             if (urls.is_error()) {
-                window->statusBar()->showMessage("Could not copy URLs from this stack", 5000);
+                window->statusBar()->showMessage(QObject::tr("Could not copy URLs from this stack"), 5000);
                 return false;
             }
             QGuiApplication::clipboard()->setText(qstring_from_ak_string(urls.release_value()));
@@ -703,7 +704,7 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
                 return false;
             auto ungrouped = window->session().tab_model().ungroup_stack(stack_id);
             if (ungrouped.is_error()) {
-                window->statusBar()->showMessage("Could not ungroup this stack", 5000);
+                window->statusBar()->showMessage(QObject::tr("Could not ungroup this stack"), 5000);
                 return false;
             }
             window->persist_stack_mutation();

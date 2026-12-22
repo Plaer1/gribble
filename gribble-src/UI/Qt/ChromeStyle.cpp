@@ -2529,7 +2529,8 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
     if (selected) {
         painter.setPen(Qt::NoPen);
         painter.setBrush(Theme::selected_row());
-        painter.drawRoundedRect(QRectF(rect), MENU_ROW_RADIUS, MENU_ROW_RADIUS);
+        auto radius = Theme::chrome_corner_radius(MENU_ROW_RADIUS);
+        painter.drawRoundedRect(QRectF(rect), radius, radius);
     }
 
     auto text_color = !enabled ? Theme::chrome().disabled : (selected ? QColor(Qt::white) : panel.text);
@@ -2822,7 +2823,7 @@ QPushButton#LadybirdUpdateButton:pressed {{
     background: {2};
 }}
 )",
-        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)), static_cast<int>(CONTROL_FRAME_RADIUS), UPDATE_BUTTON_HEIGHT, top_trailing_radius, margins.right(), margins.left());
+        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)), qRound(Theme::chrome_corner_radius(CONTROL_FRAME_RADIUS)), UPDATE_BUTTON_HEIGHT, top_trailing_radius, margins.right(), margins.left());
 }
 
 static void paint_circular_control_frame(QPainter& painter, QRect const& rect, qreal device_pixel_ratio, QColor const& background, QColor const& border)

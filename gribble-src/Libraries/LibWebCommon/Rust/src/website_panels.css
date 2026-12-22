@@ -1,0 +1,16 @@
+/* Leave the gutters and navigation clear. A split layout owns the tint
+   in its columns. Cards inside a reading surface retain their site styles. */
+@media screen {
+    html:root body #discussion_bucket,
+    html:root body :is(.Layout-main, .Layout-sidebar, .vector-column-start, .vector-column-end, .mw-content-container),
+    html:root body :is(main, [role="main"], #main, #content, .mw-page-container):not(:has(
+        .Layout-main, .mw-content-container, #discussion_bucket)):not(:is(
+        main, [role="main"], #main, #content, .mw-page-container, .Layout-main,
+        .Layout-sidebar, .mw-content-container, #discussion_bucket) *),
+    html:root body :is(article, aside, [role="complementary"], #sidebar, .sidebar, .discussion-sidebar,
+        #center_col, #rhs, #search, .Dn7Fzd):not(:is(main, [role="main"], #main, #content, .mw-page-container,
+        #discussion_bucket, .Layout-main, .Layout-sidebar, .vector-column-start, .vector-column-end, .mw-content-container,
+        article, aside, [role="complementary"], #sidebar, .sidebar, .discussion-sidebar, #center_col, #rhs, #search, .Dn7Fzd) *) {
+        background-color: color-mix(in srgb, var(--gribble-panel-background, var(--gribble-appearance-background)) 64%, transparent) !important;
+    }
+}

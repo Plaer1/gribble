@@ -736,7 +736,7 @@ impl ContextPresenting {
     }
 
     /// Drops the tiles, and the surface the parent draws a nested context from, which the next frame rasters again.
-    pub fn drop_tiles_while_hidden(&mut self) {
+    pub fn drop_raster_tiles(&mut self) {
         self.layers.tiles = Default::default();
         self.surface_drawn_by_parent = None;
     }

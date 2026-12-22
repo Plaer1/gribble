@@ -121,10 +121,10 @@ pub fn options() -> Options {
         // NB: Only where compiled code can trap on memory faults (see `redirect_fault()`) and have executable memory.
         options.enabled &= cfg!(any(
             all(
-                any(target_os = "linux", target_os = "macos", windows),
+                any(target_os = "linux", target_os = "macos", target_os = "ios", windows),
                 target_arch = "x86_64"
             ),
-            all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64")
+            all(any(target_os = "linux", target_os = "macos", target_os = "ios"), target_arch = "aarch64")
         ));
         options.enabled &= super::interpreter::cpu_supports_jit();
         options
@@ -331,7 +331,7 @@ pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
 /// # Safety
 ///
 /// Only the fault handler calls this, with its context.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"))]
 pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
     unsafe {
         let context = context.cast::<libc::ucontext_t>();
@@ -353,7 +353,7 @@ pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
 /// # Safety
 ///
 /// Only the fault handler calls this, with its context.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
     unsafe {
         let context = context.cast::<libc::ucontext_t>();
@@ -375,7 +375,7 @@ pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
 /// # Safety
 ///
 /// Only the fault handler calls this, with its context.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), target_arch = "x86_64"))]
 pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
     unsafe {
         let context = context.cast::<libc::ucontext_t>();
@@ -419,8 +419,8 @@ pub unsafe fn redirect_fault(context: *mut libc::c_void) -> bool {
 }
 
 #[cfg(not(any(
-    all(any(target_os = "linux", target_os = "macos", windows), target_arch = "x86_64"),
-    all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64")
+    all(any(target_os = "linux", target_os = "macos", target_os = "ios", windows), target_arch = "x86_64"),
+    all(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"), target_arch = "aarch64")
 )))]
 pub unsafe fn redirect_fault(_context: *mut libc::c_void) -> bool {
     false
@@ -854,13 +854,14 @@ mod native {
     #[cfg(not(windows))]
     fn map_chunk(size: usize) -> Option<*mut u8> {
         // NB: macOS on Apple silicon maps code writable and executable at once, with MAP_JIT, and switches each
-        //     thread's view of it between the two with pthread_jit_write_protect_np().
-        #[cfg(target_os = "macos")]
+        //     thread's view of it between the two with pthread_jit_write_protect_np(). iOS uses the same Darwin
+        //     W^X switch (MAP_JIT / pthread_jit_write_protect_np).
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let (protection, flags) = (
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT,
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let (protection, flags) = (
             libc::PROT_READ | libc::PROT_EXEC,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
@@ -938,15 +939,19 @@ mod native {
         /// Copies `code` in and returns its address, or None if the pages could not be made writable, which leaves them
         /// as they were.
         // NB: On macOS, switching the thread's view of the code cannot fail.
-        #[cfg_attr(target_os = "macos", allow(clippy::unnecessary_wraps))]
+        #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(clippy::unnecessary_wraps))]
         fn add(&mut self, code: &[u8]) -> Option<u64> {
             let start = self.used.next_multiple_of(CODE_ALIGNMENT);
             debug_assert!(start + code.len() <= self.size);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             unsafe {
-                libc::pthread_jit_write_protect_np(0);
+                // libc exposes this only for the macOS target; iOS has the same Darwin symbol.
+                unsafe extern "C" {
+                    fn pthread_jit_write_protect_np(enable: libc::c_int);
+                }
+                pthread_jit_write_protect_np(0);
                 std::ptr::copy_nonoverlapping(code.as_ptr(), self.base.add(start), code.len());
-                libc::pthread_jit_write_protect_np(1);
+                pthread_jit_write_protect_np(1);
                 libwasm_jit::runtime::flush_instruction_cache(self.base as usize + start, code.len());
             }
             #[cfg(windows)]
@@ -969,7 +974,7 @@ mod native {
                     std::process::abort();
                 }
             }
-            #[cfg(not(any(target_os = "macos", windows)))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
             unsafe {
                 let page_size = page_size();
                 let first_page = start / page_size * page_size;

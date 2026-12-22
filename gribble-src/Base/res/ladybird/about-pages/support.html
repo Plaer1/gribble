@@ -226,6 +226,8 @@
             </div>
         </div>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script>
             const featuresElement = document.querySelector("#feature-grid");
             const headingRow = featuresElement.querySelector(".heading");
@@ -255,9 +257,9 @@
                     const blockingFeature = document.createElement("span");
                     blockingFeature.className = "status-feature";
                     blockingFeature.textContent = feature.blocked_by;
-                    state.append("Blocked by ", blockingFeature);
+                    state.append(uiText("Blocked by "), blockingFeature);
                 } else if (feature.forced) {
-                    state.textContent = "Enabled (forced)";
+                    state.textContent = uiText("Enabled (forced)");
                 } else {
                     state.textContent = feature.state;
                 }
@@ -301,7 +303,7 @@
                         if (feature.id === focusedFeatureId) toggleToFocus = toggle;
                         const isCollapsed = collapsed.has(feature.id);
                         toggle.textContent = isCollapsed ? "▸" : "▾";
-                        toggle.title = `${isCollapsed ? "Show" : "Hide"} the features that depend on this one`;
+                        toggle.title = uiText`${isCollapsed ? uiText("Show") : uiText("Hide")} the features that depend on this one`;
                         toggle.addEventListener("click", () => {
                             if (collapsed.has(feature.id)) collapsed.delete(feature.id);
                             else collapsed.add(feature.id);
@@ -350,8 +352,8 @@
             }
 
             function physicalDeviceType(value) {
-                const types = ["Other", "Integrated GPU", "Discrete GPU", "Virtual GPU", "CPU"];
-                return types[value] ?? `Unknown (${value})`;
+                const types = [uiText("Other"), uiText("Integrated GPU"), uiText("Discrete GPU"), uiText("Virtual GPU"), "CPU"];
+                return types[value] ?? uiText`Unknown (${value})`;
             }
 
             function vulkanVersion(value) {
@@ -373,7 +375,7 @@
             }
 
             function yesNo(value) {
-                return value ? "Yes" : "No";
+                return value ? uiText("Yes") : uiText("No");
             }
 
             function appendSection(title, entries) {
@@ -399,13 +401,13 @@
             // Asked through the Media Capabilities API, so that the answers are the ones pages get. Only hardware
             // decoders report that they decode power efficiently.
             const videoDecodingQueries = [
-                ["H.264 High", 'video/mp4; codecs="avc1.640028"'],
-                ["HEVC Main", 'video/mp4; codecs="hvc1.1.6.L123.B0"'],
-                ["HEVC Main 10", 'video/mp4; codecs="hvc1.2.4.L123.B0"'],
-                ["VP9 Profile 0", 'video/webm; codecs="vp09.00.40.08"'],
-                ["VP9 Profile 2 (10-bit)", 'video/webm; codecs="vp09.02.40.10"'],
-                ["AV1 Main (8-bit)", 'video/mp4; codecs="av01.0.08M.08"'],
-                ["AV1 Main (10-bit)", 'video/mp4; codecs="av01.0.08M.10"'],
+                [uiText("H.264 High"), 'video/mp4; codecs="avc1.640028"'],
+                [uiText("HEVC Main"), 'video/mp4; codecs="hvc1.1.6.L123.B0"'],
+                [uiText("HEVC Main 10"), 'video/mp4; codecs="hvc1.2.4.L123.B0"'],
+                [uiText("VP9 Profile 0"), 'video/webm; codecs="vp09.00.40.08"'],
+                [uiText("VP9 Profile 2 (10-bit)"), 'video/webm; codecs="vp09.02.40.10"'],
+                [uiText("AV1 Main (8-bit)"), 'video/mp4; codecs="av01.0.08M.08"'],
+                [uiText("AV1 Main (10-bit)"), 'video/mp4; codecs="av01.0.08M.10"'],
             ];
 
             async function describeVideoDecoding(contentType) {
@@ -414,17 +416,17 @@
                         type: "file",
                         video: { contentType, width: 1920, height: 1080, bitrate: 8_000_000, framerate: 30 },
                     });
-                    if (!info.supported) return "Not supported";
-                    return info.powerEfficient ? "Hardware" : "Software";
+                    if (!info.supported) return uiText("Not supported");
+                    return info.powerEfficient ? uiText("Hardware") : uiText("Software");
                 } catch {
-                    return "Unknown";
+                    return uiText("Unknown");
                 }
             }
 
             function appendVideoDecodingSection() {
                 const descriptions = appendSection(
-                    "Video decoding at 1080p",
-                    videoDecodingQueries.map(([name]) => [name, "Checking…"])
+                    uiText("Video decoding at 1080p"),
+                    videoDecodingQueries.map(([name]) => [name, uiText("Checking…")])
                 );
                 videoDecodingQueries.forEach(([, contentType], index) => {
                     describeVideoDecoding(contentType).then(text => {
@@ -436,22 +438,22 @@
             // What the GPU reported for decoding a codec through Vulkan, worded after Vulkan's flags, before any feature
             // decided whether to use it.
             function describeVulkanVideoDecoding(codec) {
-                if (!codec.supported) return "Not supported";
-                const capabilities = ["Supported"];
-                if (codec.dpb_and_output_coincide) capabilities.push("DPB and output coincide");
-                if (codec.dpb_and_output_distinct) capabilities.push("DPB and output distinct");
-                if (codec.dpb_supports_drm_format_modifiers) capabilities.push("DPB supports DRM format modifiers");
+                if (!codec.supported) return uiText("Not supported");
+                const capabilities = [uiText("Supported")];
+                if (codec.dpb_and_output_coincide) capabilities.push(uiText("DPB and output coincide"));
+                if (codec.dpb_and_output_distinct) capabilities.push(uiText("DPB and output distinct"));
+                if (codec.dpb_supports_drm_format_modifiers) capabilities.push(uiText("DPB supports DRM format modifiers"));
                 return capabilities.join(", ");
             }
 
             function describeGpuVideoDecoding(gpu) {
                 if (gpu.cannot_decode_video_because)
-                    return [["Vulkan video decoding", gpu.cannot_decode_video_because]];
+                    return [[uiText("Vulkan video decoding"), gpu.cannot_decode_video_because]];
                 return [
-                    ["H.264 through Vulkan", describeVulkanVideoDecoding(gpu.h264)],
-                    ["HEVC through Vulkan", describeVulkanVideoDecoding(gpu.h265)],
-                    ["VP9 through Vulkan", describeVulkanVideoDecoding(gpu.vp9)],
-                    ["AV1 through Vulkan", describeVulkanVideoDecoding(gpu.av1)],
+                    [uiText("H.264 through Vulkan"), describeVulkanVideoDecoding(gpu.h264)],
+                    [uiText("HEVC through Vulkan"), describeVulkanVideoDecoding(gpu.h265)],
+                    [uiText("VP9 through Vulkan"), describeVulkanVideoDecoding(gpu.vp9)],
+                    [uiText("AV1 through Vulkan"), describeVulkanVideoDecoding(gpu.av1)],
                 ];
             }
 
@@ -459,7 +461,7 @@
                 return [
                     ["libavcodec", libraryVersion(ffmpeg.avcodec_version)],
                     ["libavutil", libraryVersion(ffmpeg.avutil_version)],
-                    ["Has a Vulkan decoder built for its version", yesNo(ffmpeg.has_vulkan_decoder_for_its_version)],
+                    [uiText("Has a Vulkan decoder built for its version"), yesNo(ffmpeg.has_vulkan_decoder_for_its_version)],
                 ];
             }
 
@@ -467,35 +469,35 @@
                 systemElement.replaceChildren();
                 const facts = report.facts;
 
-                if (report.probe_failure) appendSection("Probe", [["Failure", report.probe_failure]]);
+                if (report.probe_failure) appendSection(uiText("Probe"), [[uiText("Failure"), report.probe_failure]]);
 
                 const gpu = facts.gpu;
                 if (!report.describes_gpu) {
-                    appendSection("GPU", [["Device", "Not described by this build"]]);
+                    appendSection(uiText("GPU"), [[uiText("Device"), uiText("Not described by this build")]]);
                 } else if (gpu) {
-                    appendSection("GPU", [
-                        ["Device", gpu.device_name],
-                        ["Device type", physicalDeviceType(gpu.device_type)],
-                        ["Vendor and device ID", `${hex(gpu.vendor_id)}:${hex(gpu.device_id)}`],
-                        ["Driver", `${gpu.driver_name} ${gpu.driver_info} (driver ID ${gpu.driver_id})`],
+                    appendSection(uiText("GPU"), [
+                        [uiText("Device"), gpu.device_name],
+                        [uiText("Device type"), physicalDeviceType(gpu.device_type)],
+                        [uiText("Vendor and device ID"), `${hex(gpu.vendor_id)}:${hex(gpu.device_id)}`],
+                        [uiText("Driver"), uiText`${gpu.driver_name} ${gpu.driver_info} (driver ID ${gpu.driver_id})`],
                         [
-                            "Driver version",
+                            uiText("Driver version"),
                             `${driverVersion(gpu.driver_id, gpu.driver_version)} (${hex(gpu.driver_version, 8)})`,
                         ],
-                        ["Vulkan", vulkanVersion(gpu.api_version)],
-                        ["Identity", gpu.device_identity],
-                        ["YCbCr sampling", yesNo(gpu.supports_ycbcr_sampling)],
-                        ["Video maintenance 2", yesNo(gpu.supports_video_maintenance2)],
+                        [uiText("Vulkan"), vulkanVersion(gpu.api_version)],
+                        [uiText("Identity"), gpu.device_identity],
+                        [uiText("YCbCr sampling"), yesNo(gpu.supports_ycbcr_sampling)],
+                        [uiText("Video maintenance 2"), yesNo(gpu.supports_video_maintenance2)],
                         ...describeGpuVideoDecoding(gpu),
                     ]);
                 } else if (!report.probe_failure) {
-                    appendSection("GPU", [["Device", "None described"]]);
+                    appendSection(uiText("GPU"), [[uiText("Device"), uiText("None described")]]);
                 }
 
                 if (report.describes_ffmpeg) {
-                    if (facts.bundled_ffmpeg) appendSection("Bundled FFmpeg", describeFFmpeg(facts.bundled_ffmpeg));
-                    if (facts.system_ffmpeg) appendSection("System FFmpeg", describeFFmpeg(facts.system_ffmpeg));
-                    else appendSection("System FFmpeg", [["Library", "None found"]]);
+                    if (facts.bundled_ffmpeg) appendSection(uiText("Bundled FFmpeg"), describeFFmpeg(facts.bundled_ffmpeg));
+                    if (facts.system_ffmpeg) appendSection(uiText("System FFmpeg"), describeFFmpeg(facts.system_ffmpeg));
+                    else appendSection(uiText("System FFmpeg"), [[uiText("Library"), uiText("None found")]]);
                 }
 
                 appendVideoDecodingSection();

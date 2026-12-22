@@ -97,9 +97,16 @@ static NonnullOwnPtr<HTML::Agent> create_agent(GC::Heap& heap, HTML::AgentType t
 
 HTML::SimilarOriginWindowAgent& main_thread_similar_origin_window_agent()
 {
+    // In-process WebContent hosts one window agent per tab, each on its own
+    // thread (Services/WebContent/Worker/WorkerThread.cpp:60 creates the same
+    // kind of agent for a worker). The thread that asks for "the main thread's"
+    // agent is running web code on that agent, so it is the right answer; the
+    // process-wide slot is only the fallback for a process with no agent of its
+    // own on this thread.
+    if (HTML::has_surrounding_agent())
+        return as<HTML::SimilarOriginWindowAgent>(HTML::surrounding_agent());
     auto* agent = main_thread_similar_origin_window_agent_ptr();
     VERIFY(agent);
-    VERIFY(&HTML::surrounding_agent() == agent);
     return *agent;
 }
 
@@ -194,8 +201,11 @@ void initialize_agent(HTML::AgentType type)
     web_rust_create_agent_vm();
     auto& heap = GC::Heap::the();
     if (type == HTML::AgentType::SimilarOriginWindow) {
-        VERIFY(!main_thread_similar_origin_window_agent_ptr());
-        DOM::register_rust_rooted_node_lists();
+        // In-process WebContent hosts one window agent per connection, each on
+        // its own thread (Services/WebContent/Worker/WorkerThread.cpp:60 does the
+        // same for worker agents). Only the first one owns the main-thread slot.
+        if (!main_thread_similar_origin_window_agent_ptr())
+            DOM::register_rust_rooted_node_lists();
     } else {
         ++s_worker_agent_count;
         ladybird_did_start_short_lived_thread();

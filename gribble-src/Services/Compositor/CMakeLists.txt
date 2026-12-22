@@ -47,18 +47,33 @@ test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
 add_library(compositorservice STATIC ${SOURCES} ${GENERATED_SOURCES})
 ladybird_generated_sources(compositorservice)
 
-add_executable(Compositor main.cpp)
+if(NOT IOS)
+    add_executable(Compositor main.cpp)
 
-if (LINUX)
-    target_sources(Compositor PRIVATE SandboxLinux.cpp)
-elseif (APPLE)
-    target_sources(Compositor PRIVATE SandboxMacOS.cpp)
+    if (LINUX OR ANDROID)
+        target_sources(Compositor PRIVATE SandboxLinux.cpp)
+    elseif (APPLE)
+        target_sources(Compositor PRIVATE SandboxMacOS.cpp)
+    endif()
 endif()
 
 target_include_directories(compositorservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
 target_include_directories(compositorservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
-target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMain LibPlatformFeatures LibSandbox)
+# iOS skia is built with the CoreText font manager only (no
+# SkFontMgr_New_Custom_Empty in the archive). FontSkia.cpp already has the
+# RefEmpty path behind SK_FONTMGR_CORETEXT_AVAILABLE — select it here.
+if(IOS)
+    target_compile_definitions(compositorservice PRIVATE SK_FONTMGR_CORETEXT_AVAILABLE=1)
+endif()
+
+if(NOT IOS)
+    if (ANDROID)
+        # The Rust core includes libcompositing_rust. Resolve it before the standalone archive.
+        target_link_libraries(Compositor PRIVATE compositor_core)
+    endif()
+    target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMain LibPlatformFeatures LibSandbox)
+endif()
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
 target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMedia LibCompositing compositor_core ${ANGLE_TARGETS} skia)
@@ -70,6 +85,20 @@ endif()
 if (HAS_FONTCONFIG)
     target_link_libraries(compositorservice PRIVATE Fontconfig::Fontconfig)
     target_link_libraries(Compositor PRIVATE Fontconfig::Fontconfig)
+endif()
+
+if (HAS_DIRECTX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$")
+    set(GRIBBLE_FIDELITYFX_ROOT "" CACHE PATH "AMD SDK Kits/FidelityFX directory")
+    set(GRIBBLE_XESS_ROOT "" CACHE PATH "Intel XeSS SDK directory containing inc/")
+    if (GRIBBLE_FIDELITYFX_ROOT)
+        target_sources(compositorservice PRIVATE FidelityFx.cpp)
+        target_include_directories(compositorservice SYSTEM PRIVATE "${GRIBBLE_FIDELITYFX_ROOT}")
+    endif()
+    if (GRIBBLE_XESS_ROOT)
+        target_sources(compositorservice PRIVATE XeFrameGeneration.cpp)
+        target_include_directories(compositorservice SYSTEM PRIVATE "${GRIBBLE_XESS_ROOT}/inc")
+        target_link_libraries(compositorservice PRIVATE user32)
+    endif()
 endif()
 
 if (HAS_DIRECTX)
@@ -86,11 +115,13 @@ if (USE_VULKAN_DMABUF_IMAGES)
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(compositorservice PRIVATE VideoFrameSkiaDirect3D.cpp)
+    target_sources(compositorservice PRIVATE VideoFrameSkiaDirect3D.cpp RtxVideoUpscaler.cpp RtxVideoUpscalerDirect3D.cpp)
+    target_link_libraries(compositorservice PRIVATE d3d11)
 endif()
 
-if (APPLE)
-    target_sources(compositorservice PRIVATE MainDispatchQueue.mm VideoFrameSkia.mm)
+if (APPLE AND NOT IOS)
+    target_sources(compositorservice PRIVATE MainDispatchQueue.mm VideoFrameSkia.mm MetalFx.mm)
+    target_link_libraries(compositorservice PRIVATE "-weak_framework MetalFX" "-framework Metal")
     target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
 endif()
 
@@ -99,5 +130,7 @@ if (WIN32)
     ladybird_windows_bin(Compositor CONSOLE)
 endif()
 
-set_target_properties(Compositor PROPERTIES OUTPUT_NAME ladybird-gpu)
-ladybird_sign_helper_process(Compositor)
+if(NOT IOS)
+    set_target_properties(Compositor PROPERTIES OUTPUT_NAME ladybird-gpu)
+    ladybird_sign_helper_process(Compositor)
+endif()

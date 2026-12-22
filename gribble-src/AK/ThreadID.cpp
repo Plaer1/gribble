@@ -24,7 +24,10 @@ static u64 query_current_thread_id()
     return static_cast<u64>(gettid());
 #elif defined(AK_OS_WINDOWS)
     return GetCurrentThreadId();
-#elif defined(AK_OS_MACOS)
+#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+    // pthread_threadid_np is available on both; iOS fell through to the
+    // #else (return 0) before, which made ThreadID::is_valid() false and
+    // every IPC Connection's owner-thread VERIFY trip (07-l4-abi-link.md).
     u64 thread_id { 0 };
     pthread_threadid_np(nullptr, &thread_id);
     return thread_id;

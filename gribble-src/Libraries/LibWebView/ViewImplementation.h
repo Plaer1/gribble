@@ -393,6 +393,7 @@ public:
     // loaded again, until the UI restores or forgets it. The UI asks the Hub to keep it as it discards the tab.
     Optional<u64> keep_state_for_discarding();
     void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
+    static void clear_discarded_session_storage_accessed_since(UnixDateTime);
     static void forget_state_of_discarded_tab(u64 discarded_tab_state_id);
     void update_state_of_discarded_tab();
 
@@ -797,6 +798,9 @@ public:
     Function<void(ByteString const&)> on_enter_tooltip_area;
     Function<void()> on_leave_tooltip_area;
     Function<void(ContentBlockingSnapshot const&)> on_content_blocking_change;
+#if defined(AK_OS_ANDROID)
+    Function<void(String const&)> on_picked_cosmetic_filter;
+#endif
     Function<void(u64 revision, URL::URL const&, u32 executed_script_count, u32 active_style_count, bool complete)> on_site_customizations_activity_changed;
     void publish_site_customization_activity(u32 executed_script_count, u32 active_style_count, bool complete);
     u64 site_customization_activity_revision() const { return m_site_customization_activity_revision; }
@@ -817,6 +821,7 @@ public:
     Function<void(JsonArray)> on_received_grid_layouts;
     Function<void(Optional<JsonObject>)> on_received_current_grid;
     Function<void(Optional<JsonObject>)> on_received_current_flexbox;
+    virtual void did_pairing_page(WebContentPage&, u64, Web::HTML::CrossProcessId, String) { }
     Function<void(JsonObject)> on_received_accessibility_tree;
     Function<void(u64 sequence, EncodedAccessibilityTree)> on_accessibility_tree_received;
     Function<void(u64 base_sequence, u64 sequence, EncodedAccessibilityTreeDelta)> on_accessibility_tree_changed;
@@ -1057,6 +1062,10 @@ protected:
     NonnullRefPtr<Core::Promise<Empty>> reset_state_for_testing();
 
     virtual void update_zoom();
+
+    // Whether a crashed WebContent connection may be replaced by a new process/page. An in-process
+    // port (iOS) has no respawn: a WebContent failure is an app failure. Default is the desktop spawn path.
+    virtual bool wants_web_content_respawn_after_crash() const { return true; }
 
     // The view to show a tab or window opened from this view in, or null for the application to open one of its own.
     virtual ViewImplementation* create_view_for_new_tab_or_window(IsPrivate) { return nullptr; }

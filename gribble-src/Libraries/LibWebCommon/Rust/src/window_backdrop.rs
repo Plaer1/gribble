@@ -23,6 +23,7 @@ pub struct BackdropOptions {
     pub rotation_variation: f64,
     pub intensity_variation: f64,
     pub glow_likelihood: f64,
+    pub scene_seed: u32,
 }
 
 #[repr(C)]
@@ -69,6 +70,7 @@ pub struct WindowBackdropScene {
     width: f64,
     height: f64,
     particles: Vec<Particle>,
+    noise_offset: f64,
 }
 
 fn noise(seed: f64) -> f64 {
@@ -83,9 +85,10 @@ fn interior_coordinate(extent: f64, half_sprite: f64, random: f64) -> f64 {
 
 impl WindowBackdropScene {
     pub fn new(options: BackdropOptions, count: usize, sprite_count: usize) -> Self {
+        let noise_offset = f64::from(options.scene_seed) / 65536.0;
         let mut particles = Vec::with_capacity(count);
         for i in 0..count {
-            let seed = i as f64 * 47.0 + 11.0;
+            let seed = noise_offset + i as f64 * 47.0 + 11.0;
             let phase = noise(seed + 23.0) * std::f64::consts::TAU;
             let brightness = noise(seed + 31.0) < options.glow_likelihood;
             let speed_noise = noise(seed + 43.0) * 2.0 - 1.0;
@@ -129,6 +132,7 @@ impl WindowBackdropScene {
             width: options.width,
             height: options.height,
             particles,
+            noise_offset,
         }
     }
 
@@ -170,7 +174,7 @@ impl WindowBackdropScene {
                 if !advance || reentered {
                     continue;
                 }
-                let seed = i as f64 * 67.0 + particle.arrivals as f64 * 97.0;
+                let seed = self.noise_offset + i as f64 * 67.0 + particle.arrivals as f64 * 97.0;
                 let next_x = interior_coordinate(self.width, half_width, noise(seed + 7.0));
                 let next_y = interior_coordinate(self.height, half_height, noise(seed + 13.0));
                 particle.origin_x = next_x - particle.phase.sin() * particle.amplitude;
@@ -239,6 +243,7 @@ mod tests {
             rotation_variation: 0.33,
             intensity_variation: 0.0,
             glow_likelihood: 0.11,
+            scene_seed: 0,
         }
     }
 
@@ -246,6 +251,9 @@ mod tests {
     fn construction_uses_live_options_and_reuses_sprite_slots() {
         let a = WindowBackdropScene::new(options(), 12, 8);
         let b = WindowBackdropScene::new(options(), 12, 8);
+        let other = WindowBackdropScene::new(BackdropOptions { scene_seed: 42, ..options() }, 12, 8);
+        assert_ne!(a.particles[0].origin_x, other.particles[0].origin_x);
+        assert_ne!(a.particles[0].phase, other.particles[0].phase);
         assert_eq!(a.particles.len(), 12);
         assert_eq!(a.particles[8].sprite, 0);
         assert_eq!(a.particles[0].origin_x, b.particles[0].origin_x);

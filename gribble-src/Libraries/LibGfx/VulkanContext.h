@@ -8,15 +8,15 @@
 
 #ifdef USE_VULKAN
 
+#    include <AK/ByteString.h>
 #    include <AK/Error.h>
+#    include <AK/Function.h>
+#    include <AK/Optional.h>
 #    include <AK/Span.h>
+#    include <AK/Vector.h>
 #    include <LibGfx/DrmRenderNode.h>
 #    include <LibGfx/GpuDeviceIdentity.h>
 #    include <vulkan/vulkan.h>
-
-#    ifdef USE_VULKAN_DMABUF_IMAGES
-#        include <AK/Optional.h>
-#    endif
 
 namespace Gfx {
 
@@ -31,7 +31,8 @@ struct VulkanContext {
     VkDevice logical_device { VK_NULL_HANDLE };
     VkQueue graphics_queue { VK_NULL_HANDLE };
     uint32_t graphics_queue_family { 0 };
-    ReadonlySpan<char const*> enabled_device_extensions;
+    Vector<ByteString> enabled_instance_extensions;
+    Vector<ByteString> enabled_device_extensions;
     bool can_sample_through_ycbcr_conversion { false };
 #    ifdef USE_VULKAN_DMABUF_IMAGES
     VkCommandPool command_pool { VK_NULL_HANDLE };
@@ -47,8 +48,13 @@ struct VulkanContext {
 #    endif
 };
 
+struct OptionalVulkanExtensions {
+    Function<Vector<ByteString>()> instance_requirements;
+    Function<Vector<ByteString>(VkInstance, VkPhysicalDevice)> device_requirements;
+};
+
 // The preferred device is picked when it is present, since memory the context shares can only be imported on the same one.
-ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& preferred_device = {});
+ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& preferred_device = {}, OptionalVulkanExtensions* extensions = nullptr);
 // The device a context would be created on, which the system probe describes without creating one.
 ErrorOr<VkPhysicalDevice> pick_physical_device(VkInstance, Optional<GpuDeviceIdentity> const& preferred_device);
 bool device_can_sample_through_ycbcr_conversion(VkPhysicalDevice);

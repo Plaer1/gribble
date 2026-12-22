@@ -98,7 +98,7 @@ void BookmarksPage::export_bookmarks(JsonValue const& data)
     if (!data.is_string())
         return;
 
-    auto* dialog = new QFileDialog(nullptr, "Select save location", QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+    auto* dialog = new QFileDialog(nullptr, QObject::tr("Select save location"), QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile("bookmarks.html");

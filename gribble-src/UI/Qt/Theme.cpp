@@ -20,7 +20,7 @@ namespace Ladybird::Theme {
 static WebView::ThemePreference s_interface_theme { WebView::ThemePreference::System };
 static Optional<bool> s_desktop_prefers_dark;
 
-static int s_chrome_roundness { 50 };
+static int s_chrome_roundness { WebView::Appearance::default_chrome_roundness };
 
 void set_chrome_roundness(int roundness)
 {

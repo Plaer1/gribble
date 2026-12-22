@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/StdLibExtras.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
@@ -711,6 +712,101 @@ TEST_CASE(horizontal_width_limit_and_alignment_share_paint_and_hit_geometry)
     EXPECT_EQ(view.viewport()->mapFromGlobal(overflow_rect->topLeft()).x(), 0);
 }
 
+TEST_CASE(narrow_horizontal_tabs_and_stacks_keep_titles_until_space_runs_out)
+{
+    using Ladybird::TabStripView;
+    auto render_strip = [](String const& name, int width, TabStripView::Axis axis, Optional<StackId> root, int pixel_ratio, bool hover_close = false) {
+        TabModel model;
+        if (root.has_value())
+            MUST(model.create_stack({ .id = *root, .window_id = 1, .name = "Parent"_string }));
+        MUST(model.insert_tabs({
+            { .id = 1, .window_id = 1, .parent_stack = root, .title = name, .url = strip_test_url() },
+            { .id = 2, .window_id = 1, .parent_stack = root, .title = "Child"_string, .url = strip_test_url() },
+            { .id = 3, .window_id = 1, .parent_stack = root, .title = "Sibling"_string, .url = strip_test_url() },
+        }));
+        MUST(model.create_stack_with_tabs({ .id = { 500 }, .window_id = 1, .parent_stack = root, .name = name, .collapsed = true }, { 2, 3 }));
+
+        TabStripView view(model, 1);
+        auto font = view.font();
+        font.setPixelSize(16);
+        view.setFont(font);
+        view.set_projection(axis, root, false);
+        auto options = view.presentation_options();
+        options.show_close_button = hover_close;
+        options.close_button_policy = TabStripView::CloseButtonPolicy::SelectedOrHover;
+        options.compact_tab_titles = false;
+        options.preferred_horizontal_item_width = width;
+        options.overflow_mode = TabStripView::OverflowMode::FixedWidthScroll;
+        view.set_presentation_options(options);
+        view.resize(axis == TabStripView::Axis::Horizontal ? width * 2 : width, 112);
+        view.show();
+        QApplication::processEvents();
+
+        QImage image(view.viewport()->size() * pixel_ratio, QImage::Format_ARGB32_Premultiplied);
+        image.setDevicePixelRatio(pixel_ratio);
+        image.fill(Qt::transparent);
+        view.viewport()->render(&image);
+
+        auto crop = [&](ModelItemId item) {
+            auto rect = view.item_rect_global(item).value();
+            return image.copy(QRect(view.viewport()->mapFromGlobal(rect.topLeft()) * pixel_ratio, rect.size() * pixel_ratio));
+        };
+        if (hover_close) {
+            using Ladybird::TabStripViewTestAccess;
+            auto tab = ModelItemId::tab(1);
+            auto original_rect = view.item_rect_global(tab).value();
+            auto index = TabStripViewTestAccess::index_of(view, tab).value();
+            auto close_rect = TabStripViewTestAccess::close_button_rect(view, index);
+            auto title_rect = TabStripViewTestAccess::item_rect(view, index);
+            title_rect.setRight(close_rect.left() - 4);
+            title_rect = title_rect.adjusted(30, 6, 0, -7);
+            auto region = QRect(title_rect.topLeft() * pixel_ratio, title_rect.size() * pixel_ratio);
+            auto before_hover = image.copy(region);
+            auto point = close_rect.center();
+            auto global = view.viewport()->mapToGlobal(point);
+            QMouseEvent move(QEvent::MouseMove, QPointF(point), QPointF(point), QPointF(global), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(view.viewport(), &move);
+            QApplication::processEvents();
+            EXPECT(TabStripViewTestAccess::close_button_visible(view, tab));
+            EXPECT_EQ(original_rect, view.item_rect_global(tab).value());
+            view.viewport()->render(&image);
+            // Hover can recolor the card. Compare the title pixels against each image's own fill.
+            auto foreground_pixels = [](QImage const& title) {
+                auto fill = title.pixelColor(0, 0);
+                size_t count = 0;
+                for (int y = 0; y < title.height(); ++y) {
+                    for (int x = 0; x < title.width(); ++x)
+                        count += title.pixelColor(x, y) != fill;
+                }
+                return count;
+            };
+            auto after_hover = image.copy(region);
+            EXPECT(foreground_pixels(before_hover) > 0);
+            EXPECT(foreground_pixels(after_hover) > 0);
+        }
+        return AK::Array { crop(ModelItemId::tab(1)), crop(ModelItemId::stack({ 500 })) };
+    };
+
+    auto const first = "AAAAAAAAAAAA"_string;
+    auto const second = "IIIIIIIIIIII"_string;
+    for (auto pixel_ratio : { 1, 2 }) {
+        for (auto root : { Optional<StackId> {}, Optional<StackId> { StackId { 501 } } }) {
+            auto narrow_first = render_strip(first, 63, TabStripView::Axis::Horizontal, root, pixel_ratio);
+            auto narrow_second = render_strip(second, 63, TabStripView::Axis::Horizontal, root, pixel_ratio);
+            auto wider_first = render_strip(first, 64, TabStripView::Axis::Horizontal, root, pixel_ratio);
+            auto wider_second = render_strip(second, 64, TabStripView::Axis::Horizontal, root, pixel_ratio);
+            auto vertical_first = render_strip(first, 80, TabStripView::Axis::Vertical, root, pixel_ratio);
+            auto vertical_second = render_strip(second, 80, TabStripView::Axis::Vertical, root, pixel_ratio);
+            for (size_t index = 0; index < narrow_first.size(); ++index) {
+                EXPECT(narrow_first[index] == narrow_second[index]);
+                EXPECT(wider_first[index] != wider_second[index]);
+                EXPECT(vertical_first[index] != vertical_second[index]);
+            }
+            render_strip(first, 98, TabStripView::Axis::Horizontal, root, pixel_ratio, true);
+        }
+    }
+}
+
 TEST_CASE(active_title_expands_past_the_cap_and_tracks_title_changes)
 {
     using Ladybird::TabStripView;
@@ -870,7 +966,7 @@ TEST_CASE(tab_strip_geometry_scales_across_root_and_child_projections)
     auto verify_projection = [](TabModel const& model, Optional<StackId> root, TabStripView::Axis axis, size_t count, bool exercise_close) {
         TabStripView view(model, 1);
         view.set_projection(axis, root, false);
-        view.set_presentation_options({ .align_next_close_button = false });
+        view.set_presentation_options({ .reserve_close_space = true, .align_next_close_button = false });
         if (axis == TabStripView::Axis::Horizontal)
             view.resize(900, 36);
         else
@@ -909,7 +1005,7 @@ TEST_CASE(tab_strip_geometry_scales_across_root_and_child_projections)
             previous_rect = rect;
         }
 
-        valid &= view.projection_content_extent() >= count * (axis == TabStripView::Axis::Horizontal ? 36u : static_cast<unsigned>(view.presentation_options().vertical_item_height));
+        valid &= view.projection_content_extent() >= count * (axis == TabStripView::Axis::Horizontal ? 32u : static_cast<unsigned>(view.presentation_options().vertical_item_height));
         if (count == 1) {
             if (axis == TabStripView::Axis::Horizontal)
                 valid &= view.horizontalScrollBar()->maximum() == 0;
@@ -971,6 +1067,46 @@ TEST_CASE(tab_strip_geometry_scales_across_root_and_child_projections)
     }
 }
 
+TEST_CASE(crowded_horizontal_tabs_keep_a_clickable_favicon_and_optional_close_slot)
+{
+    TabModel model;
+    Vector<TabModelRecord> records;
+    for (SessionTabId id = 1; id <= 40; ++id)
+        records.append({ .id = id, .window_id = 1, .title = id % 2 ? " "_string : "Visible tab"_string, .url = strip_test_url(), .lifecycle = TabLifecycle::Live });
+    MUST(model.insert_tabs(move(records)));
+    Ladybird::TabStripView view(model, 1);
+    view.resize(480, 40);
+    view.show();
+    view.set_selected(ModelItemId::tab(2));
+    QApplication::processEvents();
+    Ladybird::TabStripView::PresentationOptions options;
+    EXPECT(!options.reserve_close_space);
+    for (int width : { 16, 32 }) {
+        view.set_selected(ModelItemId::tab(2));
+        options.reserve_close_space = width == 32;
+        view.set_presentation_options(options);
+        auto first = view.item_rect_global(ModelItemId::tab(3));
+        auto next = view.item_rect_global(ModelItemId::tab(4));
+        ASSERT(first.has_value() && next.has_value());
+        EXPECT_EQ(first->width(), width);
+        EXPECT_EQ(next->width(), width);
+        EXPECT_EQ(next->left(), first->right() + 1);
+        auto point = first->topLeft() + QPoint(8, first->height() / 2);
+        auto local = view.viewport()->mapFromGlobal(point);
+        QMouseEvent hover(QEvent::MouseMove, QPointF(local), QPointF(point), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(view.viewport(), &hover);
+        EXPECT(view.item_rect_global(ModelItemId::tab(4)) == next);
+        size_t activated = 0;
+        view.set_on_activate([&](auto item) { activated = item.value; });
+        view.set_on_close_requested([](auto) { EXPECT(false); });
+        for (auto type : { QEvent::MouseButtonPress, QEvent::MouseButtonRelease }) {
+            QMouseEvent event(type, QPointF(local), QPointF(point), Qt::LeftButton, type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(view.viewport(), &event);
+        }
+        EXPECT_EQ(activated, 3u);
+    }
+}
+
 TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_keeps_viewport)
 {
     TabModel model;
@@ -980,7 +1116,10 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     MUST(model.insert_tabs(move(records)));
 
     Ladybird::TabStripView view(model, 1);
-    view.resize(360, 40);
+    Ladybird::TabStripView::PresentationOptions reserved;
+    reserved.reserve_close_space = true;
+    view.set_presentation_options(reserved);
+    view.resize(260, 40);
     view.show();
     view.set_selected(ModelItemId::tab(1));
     size_t activations = 0;
@@ -1004,7 +1143,7 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
 
     auto second_rect = view.item_rect_global(ModelItemId::tab(2));
     ASSERT(second_rect.has_value());
-    auto second_close_global = QPoint(second_rect->right() - 17, second_rect->center().y());
+    auto second_close_global = QPoint(second_rect->right() - 7, second_rect->center().y());
     auto second_close_point = view.viewport()->mapFromGlobal(second_close_global);
     auto second_close_local_global = view.viewport()->mapToGlobal(second_close_point);
     QMouseEvent hover(QEvent::MouseMove, QPointF(second_close_point), QPointF(second_close_point), QPointF(second_close_local_global), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
@@ -1017,9 +1156,9 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     auto selected_rect = view.item_rect_global(ModelItemId::tab(1));
     ASSERT(selected_rect.has_value());
     EXPECT(selected_rect->width() >= 60);
-    EXPECT(second_rect->width() >= 72);
-    EXPECT(view.projection_content_extent() >= 8u * 72u);
-    second_close_global = QPoint(second_rect->right() - 17, second_rect->center().y());
+    EXPECT(second_rect->width() >= 32);
+    EXPECT(view.projection_content_extent() >= 8u * 32u);
+    second_close_global = QPoint(second_rect->right() - 7, second_rect->center().y());
     second_close_point = view.viewport()->mapFromGlobal(second_close_global);
     second_close_local_global = view.viewport()->mapToGlobal(second_close_point);
     QMouseEvent hover_press(QEvent::MouseButtonPress, QPointF(second_close_point), QPointF(second_close_point), QPointF(second_close_local_global), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -1041,7 +1180,7 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     auto full_height = view.viewport()->height();
     EXPECT(view.horizontalScrollBar()->maximum() > 0);
     EXPECT(!view.horizontalScrollBar()->isVisible());
-    EXPECT(view.projection_content_extent() >= 7u * 36u + 60u);
+    EXPECT(view.projection_content_extent() >= 7u * 32u + 60u);
     EXPECT(first_rect->width() >= 60);
     EXPECT(full_height >= 36);
     EXPECT(view.accessibleDescription().contains(QStringLiteral("edge arrows")));
@@ -1086,6 +1225,7 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     EXPECT_EQ(activations, 0u);
 
     options.close_button_policy = Ladybird::TabStripView::CloseButtonPolicy::Always;
+    options.reserve_close_space = true;
     options.active_tab_minimum_width = 132;
     options.close_button_side = Ladybird::TabStripView::CloseButtonSide::Right;
     options.overflow_mode = Ladybird::TabStripView::OverflowMode::ShrinkThenScroll;
@@ -1094,7 +1234,7 @@ TEST_CASE(close_control_is_a_distinct_accessible_action_and_horizontal_overflow_
     auto inactive_width = view.item_rect_global(ModelItemId::tab(3));
     ASSERT(selected_minimum.has_value() && inactive_width.has_value());
     EXPECT(selected_minimum->width() >= 132);
-    EXPECT(inactive_width->width() >= 72);
+    EXPECT(inactive_width->width() >= 32);
     EXPECT(inactive_width->width() < 132);
 }
 
@@ -1263,7 +1403,7 @@ TEST_CASE(drag_preview_uses_leaf_favicon_and_stack_count)
     EXPECT_EQ(image.pixelColor(qRound(212 * device_ratio), card_center_y), view.palette().color(QPalette::Highlight));
 }
 
-TEST_CASE(sleep_glyph_peeks_out_of_favicon_top_right_in_normal_and_narrow_tabs)
+TEST_CASE(sleep_glyph_overlays_favicon_in_normal_and_narrow_tabs)
 {
     TabModel model;
     MUST(model.insert_tabs({
@@ -1276,6 +1416,7 @@ TEST_CASE(sleep_glyph_peeks_out_of_favicon_top_right_in_normal_and_narrow_tabs)
     options.preferred_horizontal_item_width = 140;
     options.active_tab_minimum_width = 50;
     options.reduced_emojis = true;
+    options.dim_hibernated_tabs = false;
     view.set_presentation_options(options);
     QPixmap favicon(16, 16);
     favicon.fill(Qt::red);
@@ -1292,26 +1433,24 @@ TEST_CASE(sleep_glyph_peeks_out_of_favicon_top_right_in_normal_and_narrow_tabs)
         auto image = QImage(view.viewport()->size(), QImage::Format_ARGB32_Premultiplied);
         view.viewport()->render(&image);
 
-        // The leading icon begins after the card's two-pixel inset and the text's eight-pixel inset.
-        auto icon_left = item_rect.left() + 10;
-        auto icon_top = item_rect.center().y() - 8;
-        auto base = view.palette().color(QPalette::Base);
-        bool glyph_peeks_above_icon = false;
-        bool glyph_peeks_right_of_icon = false;
-        for (int y = max(0, icon_top - 4); y < icon_top; ++y) {
-            for (int x = icon_left + 8; x <= icon_left + 21; ++x) {
-                if (image.rect().contains(x, y) && image.pixelColor(x, y) != base)
-                    glyph_peeks_above_icon = true;
+        // Compare the sleeping and live favicons without depending on glyph metrics.
+        auto live = view.item_rect_global(ModelItemId::tab(2));
+        ASSERT(live.has_value());
+        auto offset = live->left() - global_rect->left();
+        int red_pixels = 0;
+        int glyph_pixels = 0;
+        for (int y = item_rect.center().y() - 8; y < item_rect.center().y() + 8; ++y) {
+            for (int x = item_rect.left(); x <= item_rect.right(); ++x) {
+                if (image.pixelColor(x + offset, y) != QColor(Qt::red))
+                    continue;
+                if (image.pixelColor(x, y) == QColor(Qt::red))
+                    ++red_pixels;
+                else
+                    ++glyph_pixels;
             }
         }
-        for (int y = max(0, icon_top - 4); y <= icon_top + 8; ++y) {
-            for (int x = icon_left + 16; x <= icon_left + 21; ++x) {
-                if (image.rect().contains(x, y) && image.pixelColor(x, y) != base)
-                    glyph_peeks_right_of_icon = true;
-            }
-        }
-        EXPECT(glyph_peeks_above_icon);
-        EXPECT(glyph_peeks_right_of_icon);
+        EXPECT(red_pixels > 0);
+        EXPECT(glyph_pixels > 0);
     }
 }
 
@@ -1836,7 +1975,7 @@ TEST_CASE(multi_selection_uses_ordered_window_over_a_virtualized_three_thousand_
 
     EXPECT_EQ(view.projection_count(), 3000u);
     EXPECT_EQ(view.selected_tab_ids(), (Vector<SessionTabId> { 2998, 2999, 3000 }));
-    EXPECT(view.last_painted_count() < 32);
+    EXPECT(view.last_painted_count() <= static_cast<size_t>(view.viewport()->width() / 16 + 2));
     EXPECT_EQ(activations, 0u);
 }
 

@@ -5,6 +5,23 @@ const showSidebarButton = document.querySelector("#show-sidebar-button");
 const showHomeButton = document.querySelector("#show-home-button");
 const showMenuBar = document.querySelector("#show-menu-bar");
 const alwaysShowScrollbars = document.querySelector("#always-show-scrollbars");
+const videoUpscaling = document.querySelector("#video-upscaling");
+const canvasUpscaling = document.querySelector("#canvas-upscaling");
+const videoFrameGeneration = document.querySelector("#video-frame-generation");
+let upscalingMask = 1;
+
+function refreshUpscaling(select, requested) {
+    // The compositor reports a snapshot of the active device. Unknown modes
+    // stay disabled even if an older profile requested one.
+    for (const option of select.options) {
+        const id = Number(option.value);
+        option.disabled = id !== 0 && !([1, 2, 3, 7, 8].includes(id)
+            && (id !== 7 || select === videoUpscaling) && (upscalingMask & (1 << id)));
+    }
+    select.value = String(requested ?? 0);
+    if (!select.selectedOptions[0] || select.selectedOptions[0].disabled)
+        select.value = "0";
+}
 const showMenuBarGroup = document.querySelector("#show-menu-bar-group");
 const windowDecorations = document.querySelector("#use-client-side-window-decorations");
 const windowDecorationsGroup = document.querySelector("#window-decorations-group");
@@ -42,7 +59,7 @@ const newTabBackgroundControlList = document.querySelector("#new-tab-background-
 const newTabBackgroundControlsEmpty = document.querySelector("#new-tab-background-controls-empty");
 const newTabBackgroundResetControls = document.querySelector("#new-tab-background-reset-controls");
 const DEFAULT_NEW_TAB_BACKGROUND = Object.freeze({ baseColor: "", enabled: false, pattern: "clanker-signal-weave", color: "", intensity: 0.2, size: 1.8, controls: {} });
-const SUPPORTED_NEW_TAB_PATTERNS = new Set(["none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-signal-weave", "clanker-lcars", "clanker-gem-drift", "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-blueprint", "synapse", "rain", "constellations", "perlin-flow", "petals", "sparkles", "embers"]);
+const SUPPORTED_NEW_TAB_PATTERNS = new Set(["none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-signal-weave", "clanker-lcars", "clanker-gem-drift", "clanker-emoji-drift", "clanker-matrix-rain", "clanker-emoji-rain", "clanker-starfield", "clanker-blueprint", "synapse", "rain", "constellations", "perlin-flow", "petals", "sparkles", "embers"]);
 
 const WINDOW_DECORATIONS_VARIABLE = "ui.window.use_client_side_decorations";
 
@@ -81,6 +98,8 @@ let renderedBackgroundControlValues = "";
 const loadFeatures = features => {
     showMenuBarGroup.classList.toggle("hidden", !features?.menuBar);
     macWindowControlsByDefault = features?.macWindowControlsByDefault === true;
+    for (const control of [macWindowControlStyle, macWindowControlsOnLeft, resetWindowControls])
+        control.closest(".card-group").classList.toggle("hidden", macWindowControlsByDefault);
     updateWindowControls();
 };
 
@@ -132,6 +151,14 @@ function updateBackgroundControlValue(pattern, key, value, shouldSave)
     const background = currentNewTabBackground();
     const controls = normalizeBackgroundControls(background.controls);
     const patternValues = { ...(controls[pattern] || {}) };
+    if (key === "gemSizeVariation") {
+        delete patternValues.gemSizeFloor;
+        delete patternValues.gemSizeCeiling;
+    } else if (key === "gemSizeFloor" || key === "gemSizeCeiling") {
+        const bounds = getBackgroundControls(pattern, controls);
+        patternValues.gemSizeFloor = bounds.gemSizeFloor;
+        patternValues.gemSizeCeiling = bounds.gemSizeCeiling;
+    }
     patternValues[key] = value;
     controls[pattern] = patternValues;
     APPEARANCE.newTabBackground = { ...background, controls };
@@ -144,6 +171,8 @@ function updateBackgroundControlValue(pattern, key, value, shouldSave)
 
 function controlValueIsVisible(definition, values)
 {
+    if (definition.visibleWhen && !definition.visibleWhen(key => values[key]))
+        return false;
     if (!definition.showWhen)
         return true;
     return values[definition.showWhen.key] === definition.showWhen.value;
@@ -157,7 +186,9 @@ function renderBackgroundControls({ preserveFocused = true } = {})
     const serializedValues = JSON.stringify(values);
     const hasControls = definitions.length > 0;
     newTabBackgroundAdvancedControls.hidden = !hasControls;
-    const desiredOpen = hasControls && values.advancedSettings === true;
+    const desiredOpen = hasControls && (Object.hasOwn(values, "advancedSettings")
+        ? values.advancedSettings === true
+        : renderedBackgroundControlPattern !== pattern || newTabBackgroundAdvancedControls.open);
     if (newTabBackgroundAdvancedControls.open !== desiredOpen)
         newTabBackgroundAdvancedControls.open = desiredOpen;
     if (preserveFocused && renderedBackgroundControlPattern === pattern && renderedBackgroundControlValues === serializedValues)
@@ -183,13 +214,37 @@ function renderBackgroundControls({ preserveFocused = true } = {})
         row.id = `background-control-row-${pattern}-${definition.key}`;
         const label = document.createElement("label");
         label.htmlFor = `background-control-${pattern}-${definition.key}`;
-        label.textContent = definition.label;
+        label.textContent = uiText(definition.label);
+        if (definition.help) {
+            const hint = document.createElement("small");
+            hint.className = "description";
+            hint.textContent = uiText(definition.help);
+            label.append(document.createElement("br"), hint);
+        }
         row.append(label);
 
         const inputs = document.createElement("div");
         inputs.className = "control-inputs";
         const id = `background-control-${pattern}-${definition.key}`;
-        if (definition.type === "toggle") {
+        if (definition.type === "select" || definition.labels) {
+            const input = document.createElement("select");
+            input.id = id;
+            input.dataset.backgroundControlKey = definition.key;
+            input.dataset.backgroundControlPattern = pattern;
+            const choices = definition.options ?? Object.entries(definition.labels).map(([value, label]) => ({ value, label }));
+            for (const choice of choices)
+                input.add(new Option(uiText(choice.label), choice.value));
+            const selected = String(values[definition.key]);
+            if (!choices.some(choice => String(choice.value) === selected))
+                input.add(new Option(selected, selected));
+            input.value = selected;
+            input.addEventListener("change", () => {
+                const value = definition.type === "select" ? input.value : Number(input.value);
+                updateBackgroundControlValue(pattern, definition.key, value, true);
+                renderBackgroundControls({ preserveFocused: false });
+            });
+            inputs.append(input);
+        } else if (definition.type === "toggle") {
             const input = document.createElement("input");
             input.type = "checkbox";
             input.setAttribute("switch", "");
@@ -199,6 +254,23 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             input.dataset.backgroundControlPattern = pattern;
             input.addEventListener("change", () => {
                 updateBackgroundControlValue(pattern, definition.key, input.checked, true);
+                renderBackgroundControls({ preserveFocused: false });
+            });
+            inputs.append(input);
+        } else if (definition.type === "select") {
+            const input = document.createElement("select");
+            input.id = id;
+            input.dataset.backgroundControlKey = definition.key;
+            input.dataset.backgroundControlPattern = pattern;
+            for (const choice of definition.options) {
+                const option = document.createElement("option");
+                option.value = choice.value;
+                option.textContent = uiText(choice.label);
+                input.append(option);
+            }
+            input.value = values[definition.key];
+            input.addEventListener("change", () => {
+                updateBackgroundControlValue(pattern, definition.key, input.value, true);
                 renderBackgroundControls({ preserveFocused: false });
             });
             inputs.append(input);
@@ -221,7 +293,7 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             range.step = String(displayStep);
             range.value = String(toDisplay(values[definition.key]));
             range.id = `${id}-range`;
-            range.setAttribute("aria-label", `${definition.label} slider`);
+            range.setAttribute("aria-label", uiText`${uiText(definition.label)} slider`);
             range.dataset.backgroundControlKey = definition.key;
             range.dataset.backgroundControlPattern = pattern;
             const number = document.createElement("input");
@@ -231,7 +303,7 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             number.step = "any";
             number.value = String(toDisplay(values[definition.key]));
             number.id = id;
-            number.setAttribute("aria-label", `${definition.label} value`);
+            number.setAttribute("aria-label", uiText`${uiText(definition.label)} value`);
             number.dataset.backgroundControlKey = definition.key;
             number.dataset.backgroundControlPattern = pattern;
             const output = document.createElement("output");
@@ -339,7 +411,11 @@ function renderBackgroundControls({ preserveFocused = true } = {})
             number.addEventListener("change", () => {
                 const lastValid = getBackgroundControls(pattern, currentNewTabBackground().controls)[definition.key];
                 const raw = number.value.trim();
-                const parsed = raw ? Number(raw) : Number.NaN;
+                let parsed = raw ? Number(raw) : Number.NaN;
+                if (definition.wrap)
+                    parsed = ((parsed % definition.wrap) + definition.wrap) % definition.wrap;
+                if (definition.snap)
+                    parsed = Math.round(parsed / definition.step) * definition.step;
                 if (!Number.isFinite(parsed)) {
                     number.value = String(toDisplay(lastValid));
                     range.value = String(toDisplay(lastValid));
@@ -368,7 +444,7 @@ function renderBackgroundControls({ preserveFocused = true } = {})
 
 newTabBackgroundAdvancedControls.addEventListener("toggle", () => {
     const { pattern, definitions, values } = backgroundControlsForSelectedPattern();
-    if (definitions.length === 0)
+    if (!definitions.some(definition => definition.key === "advancedSettings"))
         return;
     const open = newTabBackgroundAdvancedControls.open;
     if (values.advancedSettings === open)
@@ -377,6 +453,11 @@ newTabBackgroundAdvancedControls.addEventListener("toggle", () => {
 });
 
 const loadSettings = settings => {
+    if (Object.hasOwn(settings, "upscalingMask")) {
+        upscalingMask = settings.upscalingMask;
+        refreshUpscaling(videoUpscaling, APPEARANCE.videoUpscaling);
+        refreshUpscaling(canvasUpscaling, APPEARANCE.canvasUpscaling);
+    }
     const windowDecorationsVariable = settings.configVariableDefinitions?.find(
         variable => variable.name === WINDOW_DECORATIONS_VARIABLE
     );
@@ -416,6 +497,9 @@ const loadSettings = settings => {
     showHomeButton.checked = !!APPEARANCE.showHomeButton;
     showMenuBar.checked = !!APPEARANCE.showMenuBar;
     alwaysShowScrollbars.checked = !!APPEARANCE.alwaysShowScrollbars;
+    refreshUpscaling(videoUpscaling, APPEARANCE.videoUpscaling);
+    refreshUpscaling(canvasUpscaling, APPEARANCE.canvasUpscaling);
+    videoFrameGeneration.value = APPEARANCE.videoFrameGeneration ? "1" : "0";
     showBookmarksBar.value = APPEARANCE.showBookmarksBar || "never";
     bookmarksBarOnlyOnNewTab.checked = !!APPEARANCE.bookmarksBarOnlyOnNewTab;
     setSegmentedValue(interfaceTheme, APPEARANCE.interfaceTheme || "system");
@@ -428,14 +512,14 @@ const loadSettings = settings => {
     }
     const hasSelectedFamily = typeof APPEARANCE.browserFontFamily === "string";
     const selectedFamily = APPEARANCE.browserFontFamily ?? "";
-    const themeFont = APPEARANCE.colorTheme === "open-clank" ? "Comic Clank" : "System";
+    const themeFont = APPEARANCE.colorTheme === "open-clank" ? "Comic Clank" : uiText("System");
     if (Object.hasOwn(settings, "availableBrowserFontFamilies") || browserUIFontFamily.options[0]?.value !== "theme") {
-        browserUIFontFamily.replaceChildren(new Option("", "theme"), new Option("System default", "system"));
+        browserUIFontFamily.replaceChildren(new Option("", "theme"), new Option(uiText("System default"), "system"));
         for (const family of AVAILABLE_BROWSER_FONT_FAMILIES) browserUIFontFamily.add(new Option(family, `family:${family}`));
     }
-    browserUIFontFamily.options[0].text = `Theme default (${themeFont})`;
+    browserUIFontFamily.options[0].text = uiText`Theme default (${themeFont})`;
     if (selectedFamily && !Array.from(browserUIFontFamily.options).some(option => option.value === `family:${selectedFamily}`))
-        browserUIFontFamily.add(new Option(`${selectedFamily} (unavailable; using fallback)`, `family:${selectedFamily}`));
+        browserUIFontFamily.add(new Option(uiText`${selectedFamily} (unavailable; using fallback)`, `family:${selectedFamily}`));
     browserUIFontFamily.value = hasSelectedFamily ? (selectedFamily ? `family:${selectedFamily}` : "system") : "theme";
     browserUIFontSize.value = APPEARANCE.browserFontSize ? String(APPEARANCE.browserFontSize) : "";
     browserUIDensity.value = APPEARANCE.density || "regular";
@@ -529,6 +613,19 @@ windowDecorations.addEventListener("change", () => {
     });
 });
 
+videoFrameGeneration.addEventListener("change", () => {
+    APPEARANCE.videoFrameGeneration = videoFrameGeneration.value === "1";
+    saveAppearance();
+});
+
+videoUpscaling.addEventListener("change", () => {
+    APPEARANCE.videoUpscaling = Number(videoUpscaling.value);
+    saveAppearance();
+});
+canvasUpscaling.addEventListener("change", () => {
+    APPEARANCE.canvasUpscaling = Number(canvasUpscaling.value);
+    saveAppearance();
+});
 alwaysShowScrollbars.addEventListener("change", () => {
     APPEARANCE.alwaysShowScrollbars = alwaysShowScrollbars.checked;
     saveAppearance();

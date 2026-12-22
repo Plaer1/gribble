@@ -4,9 +4,11 @@
 
 Gribble is a [Ladybird](https://ladybird.org/) fork with tab stacks, tiled pages, mouse gestures, and built-in tools for customizing websites.
 
-**[Download Alpha 1.0.1](https://github.com/Plaer1/gribble/releases/tag/v1.0.1-alpha)** for Linux x86-64, macOS Apple silicon, or Windows x64. The regular installers include the Emoji Drift artwork. The smaller `-without-emojis` builds use system emoji. The same release includes the standalone artwork pack and checksums.
+**[Download Gribble 0.1.1.1](https://github.com/Plaer1/gribble/releases/tag/v0.1.1.1)** for Windows x64, Linux x86-64, macOS (Apple silicon or Intel), or Android 15+ (ARM64).
 
-Alpha 1.0.1 improves tab stacks, download handling and window controls. The installers may still display the internal build version `0.1.0`.
+Regular builds include Emoji Drift artwork. Choose `-without-emojis` for a smaller download that uses system emoji. The release also includes the standalone pack and SHA-256 checksums.
+
+On [Android](gribble-src/Meta/Android/README.md), tabs sit above the bottom address bar by default. Hold text to select it, then hold the selection for more actions. The Android release uses System WebView.
 
 [Tabs](#tab-stacks) · [Appearance](#new-tab-and-appearance) · [Site tools](#site-tools) · [Screenshots](#screenshots) · [Downloads](#downloads) · [Mouse controls](#mouse-controls) · [Build](#build-from-source)
 

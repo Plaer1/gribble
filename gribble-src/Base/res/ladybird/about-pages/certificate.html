@@ -178,6 +178,8 @@
         <main id="nothing" hidden>
             <p class="secondary">There is no certificate to review.</p>
         </main>
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script>
             function formatFingerprint(fingerprint) {
                 return fingerprint
@@ -214,7 +216,7 @@
                 document.getElementById("reasons").replaceChildren(
                     ...warning.reasons.map(reason => {
                         const item = document.createElement("li");
-                        item.textContent = reason;
+                        item.textContent = uiText(reason);
                         return item;
                     })
                 );

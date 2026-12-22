@@ -192,6 +192,17 @@ ErrorOr<NonnullOwnPtr<Gfx::SharedFontProvider>> create_font_provider(IPC::Transp
 
 ErrorOr<Gfx::SystemFontProvider*> install_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
 {
+#if defined(AK_OS_MACOS) && defined(__clang__)
+#    pragma clang diagnostic push
+#    pragma clang diagnostic warning "-Wexit-time-destructors"
+#endif
+    static Mutex s_install_mutex;
+#if defined(AK_OS_MACOS) && defined(__clang__)
+#    pragma clang diagnostic pop
+#endif
+    MutexLocker locker(s_install_mutex);
+    if (Gfx::FontDatabase::the().has_system_font_provider())
+        return &Gfx::FontDatabase::the().system_font_provider();
     auto provider = TRY(create_font_provider(move(handle), move(catalog), catalog_size, generation));
     return &Gfx::FontDatabase::the().install_system_font_provider(move(provider));
 }

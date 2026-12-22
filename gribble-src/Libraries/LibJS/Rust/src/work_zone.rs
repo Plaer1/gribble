@@ -18,7 +18,9 @@ use ak::Zone;
 
 /// The most bytes that the work data of one job can take. It is address space, which costs nothing before it is
 /// used, and it is far above what the largest source takes.
-const LIMIT: usize = 1 << 34;
+// Concurrent script and regex parsing needs several zones per renderer. A 39-bit
+// Android process cannot reliably reserve 16 GiB per zone alongside its VM heaps.
+const LIMIT: usize = if cfg!(target_os = "android") { 1 << 31 } else { 1 << 34 };
 
 /// The most bytes of memory that the zone keeps for the next job, about what a tree of 2^16 nodes takes with the
 /// data of scope analysis. Nearly all jobs need less.

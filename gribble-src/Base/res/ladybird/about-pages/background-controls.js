@@ -155,7 +155,7 @@ const LCARS_CONTROLS = [
 const DRIFT_CONTROLS = [
     range("driftSpeed", "Drift speed", 25, 500, 5, 100, { unit: "%" }),
     range("driftSpeedVariation", "Drift speed variation", 0, 100, 1, 20, { unit: "%" }),
-    range("gemSizeVariation", "Size variation", 0, 999, 1, 100, { unit: "%" }),
+    range("gemSizeVariation", "Size variation", 0, 999, 1, 100, { unit: "%", hidden: true }),
     // Our deliberate extension over upstream `gemSizeVariation` (see
     // PROVENANCE.md): explicit lower/upper particle size bounds replace the
     // legacy symmetric spread so a saved floor/ceiling survives re-normalizing.
@@ -203,6 +203,207 @@ const CODE_RAIN_CONTROLS = [
     // bounce/gravity/collision model is gone.
 ];
 
+const starfieldPerspective = { key: "projection", value: "perspective" };
+const starfieldSymmetryVisible = read => read("projection") === "perspective" && read("symmetry") !== "none";
+const starfieldCenterVisible = read => read("projection") === "perspective" || read("center") !== "stars" || read("tunnelBackground") !== "none";
+
+const STARFIELD_CONTROLS = [
+    { key: 'projection', label: 'Projection', type: 'select', default: 'parallel',
+      options: [{ value: 'perspective', label: 'Perspective' }, { value: 'parallel', label: 'Parallel streaks' }] },
+    { key: 'direction', label: 'Travel direction', type: 'select', default: 'inward',
+      options: [{ value: 'outward', label: 'Outward' }, { value: 'inward', label: 'Inward' }] },
+    { key: 'flightTilt', label: 'Toward or away', min: -90, max: 90, step: 1, default: 90, unit: '°', snap: true, numericInput: true,
+      help: '0° travels across the screen. Positive angles come toward you. Negative angles move away.',
+      showWhen: { key: 'projection', value: 'parallel' } },
+    { key: 'heading', label: 'Direction around screen', min: 0, max: 359, step: 1, default: 0, unit: '°', snap: true, numericInput: true, wrap: 360,
+      help: 'Turn the field around the center. This also steers when looking straight ahead or back.',
+      showWhen: { key: 'projection', value: 'parallel' } },
+    { key: 'speed', label: 'Speed', min: 0, max: 3, step: 0.05, default: 1, unit: "x" },
+    { key: 'colorMode', label: 'Trail colors', type: 'select', default: 'theme',
+      options: [{ value: 'theme', label: 'Theme colors' }, { value: 'white', label: 'White only' }] },
+    { key: 'headStyle', label: 'Star heads', type: 'select', default: 'point',
+      options: [{ value: 'point', label: 'Point' }, { value: 'emoji', label: 'Emoji' }, { value: 'ascii', label: 'ASCII' }] },
+    { key: 'whiteTips', label: 'White tips', type: 'toggle', default: true },
+    { key: 'center', label: 'Center effect', type: 'select', default: 'stars',
+      options: [{ value: 'stars', label: 'Starfield' }, { value: 'light', label: 'Central light' }, { value: 'hole', label: 'Black hole' }] },
+    { key: 'tunnelBackground', label: 'Tunnel background', type: 'select', default: 'none',
+      options: [{ value: 'none', label: 'None' }, { value: 'rings', label: 'Rings' }, { value: 'grid', label: 'Tunnel grid' }] },
+    { key: 'thickness', label: 'Streak thickness', min: 0.25, max: 3, step: 0.05, default: 1.05, unit: "x" },
+    { key: 'trailLength', label: 'Trail length', min: 0.1, max: 5, step: 0.05, default: 1, unit: "x" },
+    { key: 'twist', label: 'Twist', min: -1, max: 1, step: 0.02, default: 0.12, showWhen: starfieldPerspective },
+    { key: 'noise', label: 'Perlin noise', min: 0, max: 1, step: 0.02, default: 0, showWhen: starfieldPerspective },
+    { key: 'symmetry', label: 'Symmetry', type: 'select', default: 'none', showWhen: starfieldPerspective,
+      options: [{ value: 'none', label: 'None' }, { value: 'radial', label: 'Radial' }, { value: 'kaleidoscope', label: 'Kaleidoscope' }] },
+    { key: 'orientation', label: 'Symmetry angle', min: -180, max: 180, step: 15, default: 0, unit: '°', snap: true, visibleWhen: starfieldSymmetryVisible },
+    { ...ADVANCED_SETTINGS, default: true },
+    { key: 'density', label: 'Star density', min: 0.1, max: 6, step: 0.05, default: 2, unit: "x", advanced: true },
+    { key: 'folds', label: 'Sectors', min: 2, max: 12, step: 1, default: 10, advanced: true, visibleWhen: starfieldSymmetryVisible },
+    { key: 'radialSpread', label: 'Radial spread', min: 0.25, max: 2, step: 0.05, default: 1, unit: "x", advanced: true, showWhen: starfieldPerspective },
+    { key: 'centerX', label: 'Center X', min: 0.05, max: 0.95, step: 0.05, default: 0.5, displayBase: 1, unit: "%", advanced: true, visibleWhen: starfieldCenterVisible },
+    { key: 'centerY', label: 'Center Y', min: 0.05, max: 0.95, step: 0.05, default: 0.5, displayBase: 1, unit: "%", advanced: true, visibleWhen: starfieldCenterVisible },
+    { key: 'animateTwist', label: 'Animate twist', type: 'toggle', default: false, advanced: true, showWhen: starfieldPerspective },
+    { key: 'animateNoise', label: 'Animate noise', type: 'toggle', default: false, advanced: true, showWhen: starfieldPerspective },
+    { key: 'animateSymmetry', label: 'Animate symmetry', type: 'toggle', default: true, advanced: true, visibleWhen: starfieldSymmetryVisible },
+];
+
+// Sanitized background controls from the live Open Clank theme.
+const EFFECT_DEFAULT_OVERRIDES = {
+    "clanker-routefield": {
+        "activity": 100,
+        "gridDensity": 100,
+        "speed": 100,
+        "trackBrightness": 100
+    },
+    "clanker-kene-weave": {
+        "advancedSettings": true,
+        "longerDisappearSooner": true,
+        "longerLifetimeScale": 65,
+        "pulseSnakes": false,
+        "pulseSpeed": 85,
+        "pulseVariation": 83,
+        "pulseWeave": true,
+        "shorterLastLonger": true,
+        "shorterLifetimeScale": 135,
+        "snakeCount": 8,
+        "snakeIntensity": 54,
+        "snakeLengthVariation": 0,
+        "snakeLifetimeVariation": 0,
+        "snakePaintTrail": true,
+        "snakeSpeed": 100,
+        "snakeSpeedVariation": 30,
+        "snakeSpeedVariationToggle": true,
+        "weaveIntensity": 13
+    },
+    "clanker-signal-weave": {
+        "advancedSettings": true,
+        "gridResolution": 100,
+        "longerDisappearSooner": false,
+        "longerLifetimeScale": 100,
+        "pulseSnakes": false,
+        "pulseSpeed": 100,
+        "pulseVariation": 30,
+        "pulseWeave": true,
+        "shorterLastLonger": false,
+        "shorterLifetimeScale": 100,
+        "signalActivity": 100,
+        "snakeCount": 7,
+        "snakeIntensity": 100,
+        "snakeLengthVariation": 0,
+        "snakeLifetimeVariation": 0,
+        "snakePaintTrail": false,
+        "snakeSpeed": 100,
+        "snakeSpeedVariation": 30,
+        "snakeSpeedVariationToggle": false,
+        "weaveIntensity": 56
+    },
+    "clanker-lcars": {
+        "advancedSettings": false,
+        "anomalyChance": 5,
+        "beamWidth": 20,
+        "contactDensity": 14,
+        "contactSize": 100,
+        "gridDetail": 35,
+        "mode": 0,
+        "persistence": 5,
+        "scanRange": 80,
+        "scanSpeed": 100,
+        "scannerHeight": 22,
+        "sensitivity": 65,
+        "showReadouts": true,
+        "showTrails": true,
+        "statusSweepDirection": "ltr",
+        "statusSweepSpeed": 100,
+        "sweepBrightness": 45,
+        "sweepStyle": 0,
+        "visualMode": "classic"
+    },
+    "clanker-gem-drift": {
+        "advancedSettings": false,
+        "driftSpeed": 100,
+        "driftSpeedVariation": 20,
+        "gemSizeVariation": 100,
+        "glowLikelihood": 11,
+        "intensityVariation": 100,
+        "middleIntensity": 100,
+        "rotationLikelihood": 35,
+        "rotationSpeed": 100,
+        "rotationSpeedVariation": 30,
+        "totalQuantity": 100
+    },
+    "clanker-emoji-drift": {
+        "advancedSettings": true,
+        "driftSpeed": 5,
+        "driftSpeedVariation": 12,
+        "emojiKitchenLikelihood": 50,
+        "gemSizeVariation": 100,
+        "glowLikelihood": 6,
+        "intensityVariation": 0,
+        "middleIntensity": 200,
+        "rotationLikelihood": 71,
+        "rotationSpeed": 5,
+        "rotationSpeedVariation": 18,
+        "totalQuantity": 115,
+        "useOneEmojiPool": true
+    },
+    "clanker-matrix-rain": {
+        "advancedSettings": true,
+        "emojiKitchenLikelihood": 50,
+        "splashCharVariety": 1,
+        "splashColorVariance": 0.32,
+        "splashColorVarianceEnabled": false,
+        "splashEmojiMix": false,
+        "splashEmojiRarity": 10000000,
+        "splashMaxOpacity": 1,
+        "splashMinOpacity": 0.2,
+        "splashQuantity": 4,
+        "splashRainDown": true,
+        "splashRainFlicker": 0.27,
+        "splashRainReverseChance": 0,
+        "splashRainSpeed": 1.6,
+        "splashRainSpread": 1,
+        "splashRainWaves": false,
+        "splashRareUpward": true,
+        "splashSizeVariance": 0.45,
+        "useOneEmojiPool": true
+    },
+    "clanker-emoji-rain": {
+        "advancedSettings": false,
+        "emojiKitchenLikelihood": 50,
+        "splashCharVariety": 1,
+        "splashColorVariance": 0.32,
+        "splashColorVarianceEnabled": false,
+        "splashMaxOpacity": 1,
+        "splashMinOpacity": 0.2,
+        "splashQuantity": 4,
+        "splashRainDown": true,
+        "splashRainFlicker": 0.27,
+        "splashRainReverseChance": 0,
+        "splashRainSpeed": 1.6,
+        "splashRainSpread": 1,
+        "splashRainWaves": false,
+        "splashRareUpward": true,
+        "splashSizeVariance": 0.45,
+        "useOneEmojiPool": true
+    },
+    "clanker-starfield": {
+        "advancedSettings": true,
+        "animateNoise": false,
+        "animateSymmetry": true,
+        "animateTwist": false,
+        "center": "stars",
+        "density": 2,
+        "direction": "inward",
+        "flightTilt": 90,
+        "folds": 10,
+        "heading": 0,
+        "noise": 0,
+        "projection": "parallel",
+        "symmetry": "none",
+        "thickness": 1.05,
+        "tunnelBackground": "none"
+    }
+};
+
 const BACKGROUND_CONTROL_DEFINITIONS = {
     "clanker-routefield": withSpeedGain([
         range("gridDensity", "Grid density", 50, 200, 5, 100, { unit: "%" }),
@@ -243,6 +444,7 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
     ])),
     // The classic built-ins animate too, so the shared speed multiplier is
     // registered for them as well. They have no other controls.
+    "clanker-starfield": STARFIELD_CONTROLS,
     "clanker-blueprint": withSpeedGain([]),
     "synapse": withSpeedGain([]),
     "rain": withSpeedGain([]),
@@ -253,10 +455,14 @@ const BACKGROUND_CONTROL_DEFINITIONS = {
     "embers": withSpeedGain([]),
 };
 
-for (const definitions of Object.values(BACKGROUND_CONTROL_DEFINITIONS)) {
-    for (const definition of definitions)
-        Object.freeze(definition);
-    Object.freeze(definitions);
+for (const [pattern, definitions] of Object.entries(BACKGROUND_CONTROL_DEFINITIONS)) {
+    const overrides = EFFECT_DEFAULT_OVERRIDES[pattern] ?? {};
+    BACKGROUND_CONTROL_DEFINITIONS[pattern] = Object.freeze(definitions.map(definition => {
+        const value = Object.hasOwn(overrides, definition.key)
+            ? normalizeValue(definition, overrides[definition.key])
+            : undefined;
+        return Object.freeze({ ...definition, default: value ?? definition.default });
+    }));
 }
 
 export const BACKGROUND_EFFECT_CONTROLS = Object.freeze(BACKGROUND_CONTROL_DEFINITIONS);

@@ -982,9 +982,15 @@ ErrorOr<void> restrict_filesystem(ReadonlySpan<PathRule> paths)
     if (TRY(count_threads()) != 1)
         return Error::from_string_literal("The file system must be restricted before the process starts a second thread");
 
+#if defined(AK_OS_ANDROID)
+    // Android app seccomp terminates the process even on the Landlock ABI query.
+    // Use the same file broker as on kernels without Landlock.
+    constexpr long landlock_abi = 0;
+#else
     // Any failure means we can't have Landlock here: a kernel without it says ENOSYS or EOPNOTSUPP, and a container's
     // own seccomp filter can say anything.
     auto landlock_abi = syscall(__NR_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+#endif
     if (landlock_abi > 0 && !sandbox_debugging_is_enabled())
         return restrict_filesystem_with_landlock(paths, landlock_abi);
 

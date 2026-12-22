@@ -9,10 +9,83 @@
 #include <LibMedia/PipelineStatus.h>
 #include <LibMedia/Producers/VideoProducer.h>
 #include <LibMediaCodecs/VideoFrame.h>
+#include <LibThreading/ThreadPool.h>
 
 #include "DisplayingVideoSink.h"
+#include "MotionInterpolation.h"
 
 namespace Media {
+
+// The worker never accesses the sink. Discarding the job on seek, stop or
+// replacement makes even an in-flight result unreachable by the presentation.
+struct DisplayingVideoSink::InterpolationJob : public AtomicRefCounted<InterpolationJob> {
+    RefPtr<VideoFrame> result;
+    Atomic<bool> ready { false };
+};
+
+void DisplayingVideoSink::reset_interpolation()
+{
+    m_interpolation.clear();
+    m_midpoint.clear();
+    m_interpolation_pool.clear();
+}
+
+bool DisplayingVideoSink::update_interpolation(MonotonicTime now, double refresh_hz)
+{
+    auto stop = [&] {
+        bool redraw = m_midpoint != nullptr;
+        reset_interpolation();
+        return redraw;
+    };
+    if (refresh_hz <= 0 || !is_ticking() || !m_input || !m_current_frame || !m_next_frame
+        || m_cached_frames_are_discontinuous || m_seek_status != SeekStatus::None
+        || m_seek_resolution_is_pending_frame_at_target || !MotionInterpolation::eligible(*m_current_frame, *m_next_frame, refresh_hz))
+        return stop();
+
+    auto clock = m_time_reader.time_state(now);
+    auto elapsed = clock.time - m_current_frame->timestamp();
+    auto interval = m_next_frame->timestamp() - m_current_frame->timestamp();
+    if (!clock.is_advancing || elapsed < AK::Duration::zero() || elapsed >= interval)
+        return stop();
+
+    // Start only during the first half of the interval. Never wait for a
+    // worker or queue a backlog when a decoder or display is running late.
+    auto halfway = interval.scaled_by(1, 2);
+    if (!m_interpolation && elapsed < halfway) {
+        static Atomic<unsigned> s_pending { 0 };
+        if (!m_interpolation_pool) {
+            auto pool = VideoFramePool::create(12 * MiB);
+            if (pool.is_error())
+                return false;
+            m_interpolation_pool = pool.release_value();
+        }
+        if (s_pending.fetch_add(1) >= 2) {
+            s_pending.fetch_sub(1);
+            return false;
+        }
+        m_interpolation = make_ref_counted<InterpolationJob>();
+        Threading::ThreadPool::the().submit([job = m_interpolation, first = m_current_frame, next = m_next_frame, pool = m_interpolation_pool] {
+            job->result = MotionInterpolation::midpoint(*pool, *first, *next);
+            job->ready.store(true);
+            s_pending.fetch_sub(1);
+        });
+        return false;
+    }
+    // Choose the nearest refresh to the midpoint, including 24 Hz material
+    // on a 60 Hz display. Do not replace the original on its first tick.
+    auto half_refresh = AK::Duration::from_seconds_f64(0.5 / refresh_hz);
+    if (!m_interpolation || m_midpoint || elapsed + half_refresh < halfway
+        || elapsed > interval.scaled_by(7, 8) || !m_interpolation->ready.load() || !m_interpolation->result)
+        return false;
+    m_midpoint = m_interpolation->result;
+    return true;
+}
+
+RefPtr<VideoFrame> DisplayingVideoSink::display_frame() const
+{
+    return m_midpoint ? m_midpoint : m_current_frame;
+}
+
 
 ErrorOr<NonnullRefPtr<DisplayingVideoSink>> DisplayingVideoSink::try_create(MediaTimeReader time_reader)
 {
@@ -33,6 +106,7 @@ DisplayingVideoSink::~DisplayingVideoSink()
 
 void DisplayingVideoSink::set_time_reader(MediaTimeReader time_reader)
 {
+    reset_interpolation();
     m_time_reader = move(time_reader);
 }
 
@@ -54,6 +128,7 @@ ErrorOr<void> DisplayingVideoSink::connect_input(NonnullRefPtr<VideoProducer> co
         auto output = m_input->peek();
         m_input_checkpoint = output.checkpoint;
         if (output.status == PipelineStatus::Suspended) {
+            reset_interpolation();
             m_next_frame = nullptr;
             // A ticking sink's update resumes the input if the time is moving, and reports the suspension otherwise.
             if (is_ticking()) {
@@ -103,6 +178,7 @@ void DisplayingVideoSink::disconnect_input(NonnullRefPtr<VideoProducer> const& i
 {
     VERIFY(m_input == input);
     m_input->set_wake_handler(nullptr);
+    reset_interpolation();
     m_input = nullptr;
 }
 
@@ -115,6 +191,7 @@ void DisplayingVideoSink::seek(AK::Duration timestamp, InvalidateHeldData invali
 void DisplayingVideoSink::begin_seek(AK::Duration timestamp, InvalidateHeldData invalidate_held_data, SeekStatus seek_status)
 {
     VERIFY(seek_status != SeekStatus::None);
+    reset_interpolation();
     m_seek_id++;
     m_latest_status = PipelineStatus::Pending;
     m_last_dispatched_status = PipelineStatus::Pending;
@@ -325,6 +402,11 @@ DisplayingVideoSinkUpdateResult DisplayingVideoSink::update(MonotonicTime now)
         }
     }
 
+    if (new_frame_available || !m_next_frame || m_cached_frames_are_discontinuous) {
+        m_interpolation.clear();
+        m_midpoint.clear();
+    }
+
     if (new_frame_available && m_on_present_needed)
         m_on_present_needed();
 
@@ -358,6 +440,7 @@ void DisplayingVideoSink::set_ticking(bool ticking)
     auto previous_ticking = exchange(m_ticking, new_ticking);
     if (previous_ticking == new_ticking)
         return;
+    reset_interpolation();
     if (ticking)
         m_has_updated_since_ticking_began = false;
     if (previous_ticking == VideoSinkTicking::Undecided) {

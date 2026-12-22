@@ -18,10 +18,10 @@ use core::ffi::c_void;
 use std::os::fd::{FromRawFd, OwnedFd};
 
 use crate::cpp_connection::RawAttachment;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 use crate::mach::{MachPort, PortRight};
 use crate::receive_queue::PayloadBytes;
-#[cfg(all(not(windows), not(target_vendor = "apple")))]
+#[cfg(all(not(windows), any(not(target_vendor = "apple"), target_os = "ios")))]
 use crate::transport::SocketHandle;
 use crate::transport::{IncomingMessageObserver, MonotonicDeadline, OutgoingPayload, OwnedPayload, Transport};
 
@@ -42,7 +42,7 @@ fn into_cpp_transport(transport: std::io::Result<Transport>) -> *mut RustTranspo
 }
 
 /// Raises the number of messages a receive right queues, before a transport takes it.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_mach_raise_receive_queue_limit(receive_right: u32) {
     // NB: The name only borrows the caller's right.
@@ -56,7 +56,7 @@ pub extern "C" fn ipc_mach_raise_receive_queue_limit(receive_right: u32) {
 /// # Safety
 ///
 /// The caller must hand over a receive right, a send right (which may be a dead name), and an open descriptor.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ipc_transport_create_from_mach_ports(
     receive_right: u32,
@@ -80,7 +80,7 @@ pub unsafe extern "C" fn ipc_transport_create_from_mach_ports(
 /// # Safety
 ///
 /// The caller must hand over two descriptors, each open or negative, and what each raw attachment names.
-#[cfg(all(not(windows), not(target_vendor = "apple")))]
+#[cfg(all(not(windows), any(not(target_vendor = "apple"), target_os = "ios")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ipc_transport_create_from_socket(
     socket: c_int,
@@ -314,7 +314,7 @@ pub extern "C" fn ipc_transport_schedule_read_notification_if_readable(transport
 }
 
 /// Hands both rights over for another transport to take this end's place, answering false if they are gone already.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn ipc_transport_release_mach_ports_for_transfer(
     transport: &RustTransport,
@@ -335,7 +335,7 @@ pub extern "C" fn ipc_transport_release_mach_ports_for_transfer(
 /// # Safety
 ///
 /// `on_released` must take over the socket and what each raw attachment names.
-#[cfg(all(not(windows), not(target_vendor = "apple")))]
+#[cfg(all(not(windows), any(not(target_vendor = "apple"), target_os = "ios")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ipc_transport_release_socket_for_transfer(
     transport: &RustTransport,

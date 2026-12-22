@@ -243,6 +243,10 @@ public:
     Web::HTML::MuteState page_mute_state() const { return m_state.page_mute_state; }
     bool audio_policy_suppressed() const { return m_state.audio_policy_suppressed; }
     bool site_skin_light() const { return m_state.site_skin_light; }
+    u64 pairing_commit() const { return m_state.pairing_commit; }
+    Web::HTML::CrossProcessId pairing_document() const { return { m_state.pairing_document_namespace, m_state.pairing_document_local }; }
+    u64 pairing_request { 0 };
+    Function<void(String)> on_pairing_page_ready;
     bool site_skin_active() const { return m_state.site_skin_active; }
     bool uses_window_backdrop() const { return m_state.uses_window_backdrop; }
     bool is_playing_audio() const { return m_state.plays_audio_indicator_active; }

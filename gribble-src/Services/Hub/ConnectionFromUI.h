@@ -255,6 +255,8 @@ private:
     virtual void view_find_in_page_previous_match(u64 view_id) override;
     virtual void view_find_in_page_end(u64 view_id) override;
     virtual void view_report_website_issue(u64 view_id) override;
+    virtual Messages::HubServer::ViewPairingNavigateResponse view_pairing_navigate(u64 view_id, u64 request_id, u64 document_namespace, u64 document_local, URL::URL, i64 deadline) override;
+    virtual void view_pairing_page(u64 view_id, u64 request_id, u64 document_namespace, u64 document_local, URL::URL, i64 deadline, String method, String params_json) override;
     virtual void view_request_accessibility_tree(u64 view_id) override;
     virtual void view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value) override;
     virtual void view_clear_node_picker(u64 view_id) override;

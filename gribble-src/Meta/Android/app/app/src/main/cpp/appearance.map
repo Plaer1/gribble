@@ -1,0 +1,1 @@
+{ global: Java_org_gribble_browser_engine_AppearancePolicy_process; Java_org_gribble_browser_engine_AppearancePolicy_validDashboard; local: *; };

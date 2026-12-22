@@ -43,6 +43,7 @@ private:
     QComboBox* m_override { nullptr };
     QPushButton* m_background_link { nullptr };
     QPushButton* m_invert_link { nullptr };
+    QPushButton* m_reset_styles { nullptr };
     QPushButton* m_appearance_link { nullptr };
     WebView::Settings& m_settings;
     String m_host;

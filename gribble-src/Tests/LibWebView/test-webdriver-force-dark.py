@@ -101,7 +101,12 @@ def run_test(default):
                         "websiteColorScheme": "light",
                         "newTabBackground": {"enabled": True, "pattern": "dots", "baseColor": "#191a1e"},
                     },
-                    "content": {"enableForceDark": default, "forceDarkPerHost": {"localhost": not default}},
+                    "content": {
+                        "enableForceDark": default,
+                        "forceDarkPerHost": {"localhost": not default},
+                        "elementInvertSelectorsPerHost": {"127.0.0.1": ["div.ofHStc.Dn7Fzd"]},
+                        "elementBackgroundSelectorsPerHost": {"127.0.0.1": ["div.ofHStc.Dn7Fzd"]},
+                    },
                 }
             )
         )
@@ -169,6 +174,17 @@ def run_test(default):
             wait_for_page(source_url)
             assert_force_dark("The tab's first page", default)
 
+            def evaluate(script):
+                status, payload, raw = command("POST", "execute/sync", {"script": script, "args": []})
+                assert status == 200, raw
+                return payload["value"]
+
+            # Recreate overlapping background and inversion picks on a dynamically inserted search panel.
+            evaluate("""document.body.insertAdjacentHTML('beforeend',
+                '<main style="background:white"><div class="ofHStc Dn7Fzd">Result<img></div></main><aside>Links</aside>')""")
+            assert evaluate("return getComputedStyle(document.querySelector('.Dn7Fzd')).filter.includes('invert')") == (not default)
+            assert evaluate("return getComputedStyle(document.querySelector('.Dn7Fzd img')).filter.includes('invert')") == (not default)
+
             # A cross-site navigation moves the tab into a page of another process.
             status, _, raw = command("POST", "url", {"url": target_url})
             assert status == 200, raw
@@ -191,11 +207,6 @@ def run_test(default):
             wait_for_page(target_url + "-same-host-next")
             assert_force_dark("Reload", not default)
             print(f"PASS: per-host force-dark across navigation (default={default})")
-
-            def evaluate(script):
-                status, payload, raw = command("POST", "execute/sync", {"script": script, "args": []})
-                assert status == 200, raw
-                return payload["value"]
 
             def wait_for_condition(script):
                 deadline = time.monotonic() + 10
@@ -358,6 +369,31 @@ def run_test(default):
             print(f"PASS: settings toggle and per-host reset (default={default})")
 
             if default:
+                def assert_themed_panels():
+                    assert evaluate("""const panel = document.createElement('aside');
+                        panel.style.backgroundColor = 'white';
+                        document.body.append(panel);
+                        return getComputedStyle(panel).backgroundColor.endsWith('/ 0.64)') && getComputedStyle(panel).opacity === '1'""")
+                    assert evaluate("return getComputedStyle(document.documentElement).backgroundColor") == "rgba(0, 0, 0, 0)"
+                    assert evaluate("return getComputedStyle(document.body).backgroundColor") == "rgba(0, 0, 0, 0)"
+                    assert evaluate("""const fixture = document.createElement('div');
+                        fixture.innerHTML = `<nav>Code</nav><main>
+                            <div class="Layout-main"><article class="timeline-comment">
+                                <div class="comment-body"><div class="markdown-body" style="color:#eee;font-family:monospace">Text</div></div>
+                            </article></div>
+                            <aside class="Layout-sidebar"><div class="discussion-sidebar">Labels</div></aside>
+                        </main><main><div id="discussion_bucket"><div class="markdown-body">Post</div></div></main>`;
+                        document.body.append(fixture);
+                        const clear = [...fixture.querySelectorAll('nav,main,article,.comment-body,.markdown-body,.discussion-sidebar')]
+                            .every(node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)');
+                        const columns = [...fixture.querySelectorAll('.Layout-main,.Layout-sidebar,#discussion_bucket')]
+                            .every(node => getComputedStyle(node).backgroundColor.endsWith('/ 0.64)'));
+                        const text = getComputedStyle(fixture.querySelector('.markdown-body'));
+                        const preserved = text.color === 'rgb(238, 238, 238)' && text.fontFamily === 'monospace';
+                        const palette = getComputedStyle(document.documentElement).getPropertyValue('--gribble-panel-background').trim();
+                        fixture.remove();
+                        return clear && columns && preserved && palette !== '' && palette !== '#ffffff'""")
+
                 has_effect = """return [...document.documentElement.children].some(node =>
                     node.getAttribute('aria-hidden') === 'true' && node.style.pointerEvents === 'none' &&
                     node.style.zIndex === '-1' && node.shadowRoot === null)"""
@@ -366,7 +402,7 @@ def run_test(default):
                 evaluate("document.querySelector('#fd-theme-useBrowserBackground').click()")
                 switch_to(site_handle)
                 wait_for_condition(has_effect)
-                assert evaluate("return getComputedStyle(document.body).backgroundColor") == "rgba(0, 0, 0, 0)"
+                assert_themed_panels()
                 assert evaluate("return getComputedStyle(document.querySelector('iframe').contentDocument.body).backgroundColor") != "rgba(0, 0, 0, 0)"
                 switch_to(settings_handle)
                 evaluate("document.querySelector('#fd-theme-useBrowserBackground').click()")
@@ -384,7 +420,7 @@ def run_test(default):
                 assert status == 200, raw
                 wait_for_page(dark_url)
                 wait_for_condition(has_effect)
-                assert evaluate("return getComputedStyle(document.body).backgroundColor") == "rgba(0, 0, 0, 0)"
+                assert_themed_panels()
                 switch_to(settings_handle)
                 evaluate("document.querySelector('#fd-detectDarkTheme').click()")
                 switch_to(site_handle)

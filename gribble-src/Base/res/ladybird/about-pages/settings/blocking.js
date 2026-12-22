@@ -56,16 +56,16 @@ function buildBlockingSettingsViews() {
     root.dataset.viewsBuilt = "true";
 
     const specs = [
-        ["overview", "Overview", "Global protection and compatibility choices."],
-        ["exceptions", "Site exceptions", "Sites where blocking is turned off."],
-        ["lists", "Filter lists", "Choose and update trusted filter lists."],
-        ["filters", "My filters", "Your saved Adblock-compatible rules."],
-        ["advanced", "Dynamic rules", "Advanced rules and session-only exceptions."],
-        ["log", "Request log", "Optional, session-only decision history."],
+        ["overview", uiText("Overview"), uiText("Global protection and compatibility choices.")],
+        ["exceptions", uiText("Site exceptions"), uiText("Sites where blocking is turned off.")],
+        ["lists", uiText("Filter lists"), uiText("Choose and update trusted filter lists.")],
+        ["filters", uiText("My filters"), uiText("Your saved Adblock-compatible rules.")],
+        ["advanced", uiText("Dynamic rules"), uiText("Advanced rules and session-only exceptions.")],
+        ["log", uiText("Request log"), uiText("Optional, session-only decision history.")],
     ];
     const nav = document.createElement("nav");
     nav.className = "blocking-settings-nav";
-    nav.setAttribute("aria-label", "Content blocking sections");
+    nav.setAttribute("aria-label", uiText("Content blocking sections"));
     nav.setAttribute("role", "tablist");
     const panels = new Map();
     const buttons = new Map();
@@ -115,7 +115,7 @@ function buildBlockingSettingsViews() {
     const emptyExceptions = document.createElement("p");
     emptyExceptions.className = "blocking-empty-state";
     emptyExceptions.id = "content-blocker-no-disabled-sites";
-    emptyExceptions.textContent = "No site exceptions. Blocking follows the global setting on every site.";
+    emptyExceptions.textContent = uiText("No site exceptions. Blocking follows the global setting on every site.");
     panels.get("exceptions").append(emptyExceptions);
     if (exceptions) panels.get("exceptions").append(exceptions);
 
@@ -125,13 +125,13 @@ function buildBlockingSettingsViews() {
     if (lists) panels.get("lists").append(lists);
     panels.get("lists").append(languageListsSection);
 
-    const customHeading = [...root.querySelectorAll(":scope > h3")].find(node => node.textContent.trim() === "Custom filters");
+    const customHeading = root.querySelector("#custom-filters-title");
     if (customHeading) {
         const customCard = customHeading.nextElementSibling;
         panels.get("filters").append(customHeading);
         if (customCard) panels.get("filters").append(customCard);
     }
-    const dynamicRules = [...root.querySelectorAll(":scope > details")].find(node => node.querySelector("summary")?.textContent.includes("Advanced dynamic rules"));
+    const dynamicRules = root.querySelector("#advanced-dynamic-rules");
     if (dynamicRules) panels.get("advanced").append(dynamicRules);
     const requestLog = root.querySelector(":scope > #content-blocking-log-panel");
     if (requestLog) panels.get("log").append(requestLog);
@@ -139,14 +139,14 @@ function buildBlockingSettingsViews() {
     const logTools = document.createElement("div");
     logTools.className = "blocking-list-tools";
     const logSearchLabel = document.createElement("label");
-    logSearchLabel.textContent = "Search loaded entries";
+    logSearchLabel.textContent = uiText("Search loaded entries");
     const logSearch = document.createElement("input");
     logSearch.id = "blocking-log-search";
     logSearch.type = "search";
     logSearch.autocomplete = "off";
     logSearchLabel.append(logSearch);
     const pageSizeLabel = document.createElement("label");
-    pageSizeLabel.textContent = "Rows per page";
+    pageSizeLabel.textContent = uiText("Rows per page");
     const pageSize = document.createElement("select");
     pageSize.id = "blocking-log-page-size";
     for (const size of [25, 50, 100]) {
@@ -187,18 +187,18 @@ function activateBlockingPanel(id) {
         document.getElementById(button.getAttribute("aria-controls")).hidden = !active;
     }
     if (id === "log") document.querySelector("#content-blocking-log-panel").open = true;
-    if (id === "advanced") [...document.querySelectorAll("#tab-blocking details")].find(node => node.querySelector("summary")?.textContent.includes("Advanced dynamic rules")).open = true;
+    if (id === "advanced") document.querySelector("#advanced-dynamic-rules").open = true;
 }
 
 function sourcesForList(list) {
     if (list.catalogSources?.length) return list.catalogSources;
-    return [list.builtIn ? "Ladybird" : list.url ? "Custom subscription" : "Local file"];
+    return [list.builtIn ? "Ladybird" : list.url ? uiText("Custom subscription") : uiText("Local file")];
 }
 
 function updateListSourceOptions(lists) {
     const selected = listSource.value;
     const sources = [...new Set(lists.flatMap(sourcesForList))].sort((a, b) => a.localeCompare(b));
-    listSource.replaceChildren(new Option("All sources", ""), ...sources.map(source => new Option(source, source)));
+    listSource.replaceChildren(new Option(uiText("All sources"), ""), ...sources.map(source => new Option(source, source)));
     listSource.value = sources.includes(selected) ? selected : "";
 }
 
@@ -220,7 +220,7 @@ function filterBlockingListRows(openLanguageMatches = false) {
     const generalCount = generalRows.filter(matches).length;
     const languageCount = languageRows.filter(matches).length;
     const count = generalCount + languageCount;
-    const description = count ? `${count} filter ${count === 1 ? "list" : "lists"} shown.` : "No filter lists match.";
+    const description = count ? (count === 1 ? uiText("1 filter list shown.") : uiText`${count} filter lists shown.`) : uiText("No filter lists match.");
     if (listCount.textContent !== description) listCount.textContent = description;
     contentBlockerLists.hidden = generalCount === 0;
     languageListsSection.hidden = languageCount === 0;
@@ -286,18 +286,18 @@ function createRequestLogRow(entry) {
     row.append(summary);
     const details = document.createElement("div");
     details.textContent = [
-        entry.source ? `From ${entry.source}` : "",
-        entry.filter ? `Filter ${entry.filter}` : "",
-        entry.tabId ? `Tab ${entry.tabId}` : "",
-        `Policy generation ${entry.generation}`,
+        entry.source ? uiText`From ${entry.source}` : "",
+        entry.filter ? uiText`Filter ${entry.filter}` : "",
+        entry.tabId ? uiText`Tab ${entry.tabId}` : "",
+        uiText`Policy generation ${entry.generation}`,
     ].filter(Boolean).join(" · ");
     row.append(details);
 
     const controls = document.createElement("div");
     controls.className = "inline-container";
     const action = document.createElement("select");
-    action.setAttribute("aria-label", "Dynamic action for this request");
-    for (const [value, label] of [["block", "Block"], ["allow", "Allow"], ["noop", "Noop"]]) {
+    action.setAttribute("aria-label", uiText("Dynamic action for this request"));
+    for (const [value, label] of [["block", uiText("Block")], ["allow", uiText("Allow")], ["noop", uiText("Noop")]]) {
         const option = document.createElement("option");
         option.value = value;
         option.textContent = label;
@@ -306,10 +306,10 @@ function createRequestLogRow(entry) {
     const review = document.createElement("button");
     review.type = "button";
     review.className = "secondary-button";
-    review.textContent = "Create rule…";
+    review.textContent = uiText("Create rule…");
     const lifetime = document.createElement("select");
-    lifetime.setAttribute("aria-label", "Dynamic rule lifetime");
-    for (const [value, label] of [["temporary", "This session"], ["permanent", "Profile"]]) {
+    lifetime.setAttribute("aria-label", uiText("Dynamic rule lifetime"));
+    for (const [value, label] of [["temporary", uiText("This session")], ["permanent", uiText("Profile")]]) {
         const option = document.createElement("option");
         option.value = value;
         option.textContent = label;
@@ -324,12 +324,12 @@ function createRequestLogRow(entry) {
     status.setAttribute("role", "status");
     review.addEventListener("click", () => {
         if (dynamicRules.value !== savedDynamicRules) {
-            status.textContent = "Save or discard the unsaved dynamic-rules draft before creating a rule.";
+            status.textContent = uiText("Save or discard the unsaved dynamic-rules draft before creating a rule.");
             return;
         }
         const requestId = nextLogRuleRequestId++;
         pendingLogRulePreviews.set(requestId, { entryHandle: entry.actionHandle, action: action.value, lifetime: lifetime.value, status, row });
-        status.textContent = "Checking this retained log entry…";
+        status.textContent = uiText("Checking this retained log entry…");
         ladybird.sendMessage("previewDynamicRuleFromContentBlockingLog", { requestId, entryHandle: entry.actionHandle });
     });
     controls.append(action, lifetime, review);
@@ -338,8 +338,8 @@ function createRequestLogRow(entry) {
 }
 
 function dynamicRuleHostPairSummary(sourceHost, destinationHost, action) {
-    const actionMeaning = action === "noop" ? "defer to static filters and less-specific dynamic rules" : action === "allow" ? "allow requests unless a more-specific dynamic rule overrides them" : "block requests unless a more-specific dynamic rule overrides them";
-    return `${action.toUpperCase()} (${actionMeaning}) for requests from ${sourceHost} and its subdomains (where applicable) to ${destinationHost} and its subdomains (where applicable), on any port and for any resource type. An existing rule for this same host-pair cell will be replaced. Continue?`;
+    const actionMeaning = action === "noop" ? uiText("defer to static filters and less-specific dynamic rules") : action === "allow" ? uiText("allow requests unless a more-specific dynamic rule overrides them") : uiText("block requests unless a more-specific dynamic rule overrides them");
+    return uiText`${action.toUpperCase()} (${actionMeaning}) for requests from ${sourceHost} and its subdomains (where applicable) to ${destinationHost} and its subdomains (where applicable), on any port and for any resource type. An existing rule for this same host-pair cell will be replaced. Continue?`;
 }
 
 function renderTemporaryDynamicRules(rules) {
@@ -353,7 +353,7 @@ function renderTemporaryDynamicRules(rules) {
         const revert = document.createElement("button");
         revert.type = "button";
         revert.className = "secondary-button";
-        revert.textContent = "Revert";
+        revert.textContent = uiText("Revert");
         revert.addEventListener("click", () => {
             const requestId = nextLogRuleRequestId++;
             revert.disabled = true;
@@ -365,13 +365,13 @@ function renderTemporaryDynamicRules(rules) {
 }
 
 function contentBlockingLogStatus(enabled, policySyncState) {
-    if (!enabled) return "Recording is off.";
-    if (policySyncState === "current") return "Recording is on for this browsing session.";
-    if (policySyncState === "updating") return "Recording is on; filter policy is still syncing.";
+    if (!enabled) return uiText("Recording is off.");
+    if (policySyncState === "current") return uiText("Recording is on for this browsing session.");
+    if (policySyncState === "updating") return uiText("Recording is on; filter policy is still syncing.");
     if (policySyncState === "degraded") {
-        return "Some active views could not apply the latest filter policy. Filtering continues with the last accepted rules; new changes or filter attribution may be incomplete.";
+        return uiText("Some active views could not apply the latest filter policy. Filtering continues with the last accepted rules; new changes or filter attribution may be incomplete.");
     }
-    return "Recording is on; filter policy status is unavailable.";
+    return uiText("Recording is on; filter policy status is unavailable.");
 }
 
 function createListRow(list, removable = false) {
@@ -397,17 +397,17 @@ function createListRow(list, removable = false) {
     const sources = sourcesForList(list);
     const status = [list.description || sourceUrl?.host, sources.join(", ")];
     if (list.lastUpdateError) {
-        status.push(`Update failed: ${list.lastUpdateError}`);
-        if (list.enabled && list.lastUpdatedAt) status.push("Using the last successful download.");
+        status.push(uiText`Update failed: ${list.lastUpdateError}`);
+        if (list.enabled && list.lastUpdatedAt) status.push(uiText("Using the last successful download."));
     }
     if (sourceUrl && Number.isFinite(list.lastUpdatedAt) && list.lastUpdatedAt > 0) {
         const updated = new Date(list.lastUpdatedAt);
-        status.push(`Updated ${new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(updated)}`);
+        status.push(uiText`Updated ${new Intl.DateTimeFormat(uiText.locale, { dateStyle: "medium" }).format(updated)}`);
     }
     if (list.enabled && sourceUrl && !list.lastUpdatedAt)
-        status.push("Waiting for the first successful download.");
+        status.push(uiText("Waiting for the first successful download."));
     if (list.compatibilityWarning)
-        status.push(`Compatibility: ${list.compatibilityWarning}`);
+        status.push(uiText`Compatibility: ${list.compatibilityWarning}`);
     details.textContent = status.filter(Boolean).join(" · ");
 
     row.dataset.sources = JSON.stringify(sources);
@@ -425,10 +425,10 @@ function createListRow(list, removable = false) {
     if (sourceUrl) {
         source.href = sourceUrl.href;
         source.hidden = false;
-        source.setAttribute("aria-label", `Open the filter source for ${name} in a new tab`);
+        source.setAttribute("aria-label", uiText`Open the filter source for ${name} in a new tab`);
         refresh.hidden = !list.enabled;
         refresh.disabled = listUpdateInProgress;
-        refresh.setAttribute("aria-label", `Refresh ${name}`);
+        refresh.setAttribute("aria-label", uiText`Refresh ${name}`);
         refresh.addEventListener("click", () => {
             ladybird.sendMessage("updateContentBlockerLists", { identifier: list.identifier });
         });
@@ -437,7 +437,7 @@ function createListRow(list, removable = false) {
     const remove = actions.querySelector("[data-list-remove]");
     if (removable) {
         remove.hidden = false;
-        remove.setAttribute("aria-label", `Remove ${name}`);
+        remove.setAttribute("aria-label", uiText`Remove ${name}`);
         remove.addEventListener("click", () => ladybird.sendMessage("removeContentBlockerList", list.identifier));
     }
 
@@ -459,8 +459,8 @@ function createDisabledSiteRow(site) {
 
     const turnBackOn = document.createElement("button");
     turnBackOn.className = "link-button";
-    turnBackOn.textContent = "Turn back on";
-    turnBackOn.setAttribute("aria-label", `Turn content blocking back on for ${site}`);
+    turnBackOn.textContent = uiText("Turn back on");
+    turnBackOn.setAttribute("aria-label", uiText`Turn content blocking back on for ${site}`);
     turnBackOn.addEventListener("click", () => {
         ladybird.sendMessage("setContentBlockerEnabledForSite", { site, enabled: true });
     });
@@ -480,7 +480,7 @@ function loadSettings(settings) {
         const networking = settings.backgroundNetworking;
         automaticListUpdates.checked = networking.features.contentBlockerSubscriptionUpdates;
         automaticListUpdates.disabled = !networking.enabled;
-        automaticListUpdatesStatus.textContent = networking.enabled ? "" : "Automatic updates are paused in Background services.";
+        automaticListUpdatesStatus.textContent = networking.enabled ? "" : uiText("Automatic updates are paused in Background services.");
     }
 
     if (Object.hasOwn(settings, "contentBlockerListUpdateInProgress")) {
@@ -519,7 +519,7 @@ function loadSettings(settings) {
         document.querySelector("#content-blocker-no-disabled-sites").hidden = savedSiteExceptions.length !== 0;
         exportSiteExceptions.disabled = savedSiteExceptions.length === 0;
         if (pendingSiteException && savedSiteExceptions.includes(pendingSiteException)) {
-            siteExceptionStatus.textContent = `Added ${pendingSiteException} to trusted hostnames.`;
+            siteExceptionStatus.textContent = uiText`Added ${pendingSiteException} to trusted hostnames.`;
             if (siteExceptionHostname.value.trim() === pendingSiteException) siteExceptionHostname.value = "";
             pendingSiteException = null;
         }
@@ -543,7 +543,7 @@ function loadSettings(settings) {
     if (Object.hasOwn(settings, "contentBlockerListUpdateInProgress")) {
         updateLists.disabled = listUpdateInProgress;
         for (const refresh of document.querySelectorAll("[data-list-refresh]")) refresh.disabled = listUpdateInProgress;
-        updateLists.innerText = settings.contentBlockerListUpdateInProgress ? "Updating…" : "Update enabled lists";
+        updateLists.innerText = settings.contentBlockerListUpdateInProgress ? uiText("Updating…") : uiText("Update enabled lists");
 
         syncUpdatePolling();
     }
@@ -552,16 +552,16 @@ function loadSettings(settings) {
         requestLogEnabled.checked = settings.contentBlockers.requestLogEnabled === true;
         switch (settings.contentBlockers.proceduralCosmeticsStatus) {
             case "updating":
-                proceduralCosmeticStatus.textContent = "Checking procedural cosmetic status for the current rule snapshot…";
+                proceduralCosmeticStatus.textContent = uiText("Checking procedural cosmetic status for the current rule snapshot…");
                 break;
             case "available":
-                proceduralCosmeticStatus.textContent = "Procedural cosmetic filtering is available for the acknowledged combined rules.";
+                proceduralCosmeticStatus.textContent = uiText("Procedural cosmetic filtering is available for the acknowledged combined rules.");
                 break;
             case "unavailable":
-                proceduralCosmeticStatus.textContent = "Procedural cosmetic filtering is unavailable for the acknowledged combined rules because a safety limit was exceeded. Standard CSS and network filtering remain active.";
+                proceduralCosmeticStatus.textContent = uiText("Procedural cosmetic filtering is unavailable for the acknowledged combined rules because a safety limit was exceeded. Standard CSS and network filtering remain active.");
                 break;
             default:
-                proceduralCosmeticStatus.textContent = "Procedural cosmetic status is unknown until the current rule snapshot is acknowledged.";
+                proceduralCosmeticStatus.textContent = uiText("Procedural cosmetic status is unknown until the current rule snapshot is acknowledged.");
                 break;
         }
         loadRequestLog(true);
@@ -587,7 +587,7 @@ for (const toggle of contentBlockerPreferences) {
         if (pendingContentBlockerPreferenceStatus) return;
         for (const status of contentBlockerPreferenceStatuses) status.textContent = "";
         pendingContentBlockerPreferenceStatus = toggle.closest(".blocking-panel").querySelector("[data-content-blocker-preference-status]");
-        pendingContentBlockerPreferenceStatus.textContent = "Saving settings…";
+        pendingContentBlockerPreferenceStatus.textContent = uiText("Saving settings…");
         updateContentBlockerPreferenceAvailability();
         ladybird.sendMessage("setContentBlockerPreferences", { [toggle.dataset.contentBlockerPreference]: toggle.checked });
     });
@@ -618,22 +618,22 @@ addSiteException.addEventListener("submit", event => {
         }
     }
     if (!site) {
-        siteExceptionStatus.textContent = "Enter a hostname such as example.com.";
+        siteExceptionStatus.textContent = uiText("Enter a hostname such as example.com.");
         return;
     }
     if (savedSiteExceptions.includes(site)) {
-        siteExceptionStatus.textContent = `${site} is already trusted.`;
+        siteExceptionStatus.textContent = uiText`${site} is already trusted.`;
         return;
     }
     pendingSiteException = site;
     siteExceptionHostname.value = site;
-    siteExceptionStatus.textContent = `Adding ${site}…`;
+    siteExceptionStatus.textContent = uiText`Adding ${site}…`;
     ladybird.sendMessage("setContentBlockerEnabledForSite", { site, enabled: false });
 });
 
 exportSiteExceptions.addEventListener("click", () => {
     downloadBlockingText("gribble-trusted-hostnames.txt", savedSiteExceptions.join("\n") + "\n");
-    siteExceptionStatus.textContent = "Trusted hostnames export requested.";
+    siteExceptionStatus.textContent = uiText("Trusted hostnames export requested.");
 });
 
 function setupBlockingEditorFiles(suffix, editor, status, maximumSize, getSaved, filename) {
@@ -641,32 +641,32 @@ function setupBlockingEditorFiles(suffix, editor, status, maximumSize, getSaved,
     document.getElementById(`import-${suffix}`).addEventListener("click", () => picker.click());
     document.getElementById(`export-${suffix}`).addEventListener("click", () => {
         downloadBlockingText(filename, getSaved());
-        status.textContent = "Export of saved text requested.";
+        status.textContent = uiText("Export of saved text requested.");
     });
     document.getElementById(`revert-${suffix}`).addEventListener("click", () => {
         editor.value = getSaved();
-        status.textContent = "Reverted to the saved text.";
+        status.textContent = uiText("Reverted to the saved text.");
     });
     picker.addEventListener("change", async () => {
         const file = picker.files[0];
         picker.value = "";
         if (!file) return;
         if (file.size > maximumSize) {
-            status.textContent = `Choose a text file smaller than ${maximumSize / (1024 * 1024)} MiB.`;
+            status.textContent = uiText`Choose a text file smaller than ${maximumSize / (1024 * 1024)} MiB.`;
             return;
         }
         try {
             const text = await file.text();
             if (new TextEncoder().encode(text).byteLength > maximumSize) {
-                status.textContent = "The decoded file is too large.";
+                status.textContent = uiText("The decoded file is too large.");
                 return;
             }
-            if (editor.value !== getSaved() && !confirm("Replace the unsaved text in this editor?")) return;
+            if (editor.value !== getSaved() && !confirm(uiText("Replace the unsaved text in this editor?"))) return;
             editor.value = text;
             editor.focus();
-            status.textContent = "Imported to the editor. Save changes to apply.";
+            status.textContent = uiText("Imported to the editor. Save changes to apply.");
         } catch {
-            status.textContent = "Unable to read the selected file.";
+            status.textContent = uiText("Unable to read the selected file.");
         }
     });
 }
@@ -678,7 +678,7 @@ setupBlockingEditorFiles("dynamic-content-blocker-rules", dynamicRules, dynamicR
 
 for (const toggle of socialEmbedToggles) {
     toggle.addEventListener("change", () => {
-        socialEmbedStatus.textContent = "Saving profile-wide setting…";
+        socialEmbedStatus.textContent = uiText("Saving profile-wide setting…");
         toggle.disabled = true;
         ladybird.sendMessage("setContentBlockerSocialEmbedTag", { tag: toggle.dataset.tag, enabled: toggle.checked });
     });
@@ -691,10 +691,10 @@ addSubscription.addEventListener("click", () => {
     }
     const url = new URL(subscriptionUrl.value);
     if (url.protocol !== "http:" && url.protocol !== "https:") {
-        subscriptionStatus.innerText = "Enter an HTTP or HTTPS URL.";
+        subscriptionStatus.innerText = uiText("Enter an HTTP or HTTPS URL.");
         return;
     }
-    subscriptionStatus.textContent = "Adding list…";
+    subscriptionStatus.textContent = uiText("Adding list…");
     ladybird.sendMessage("addCustomContentBlockerSubscription", subscriptionUrl.value);
 });
 
@@ -709,7 +709,7 @@ localListPicker.addEventListener("change", async () => {
         return;
     }
     if (file.size > 64 * 1024 * 1024) {
-        localListStatus.innerText = "The selected list is larger than 64 MiB.";
+        localListStatus.innerText = uiText("The selected list is larger than 64 MiB.");
         localListPicker.value = "";
         return;
     }
@@ -727,7 +727,7 @@ localListPicker.addEventListener("change", async () => {
         serialized.length > maximumPayloadSize ||
         new TextEncoder().encode(serialized).byteLength > maximumPayloadSize
     ) {
-        localListStatus.innerText = "The encoded list is too large to import.";
+        localListStatus.innerText = uiText("The encoded list is too large to import.");
         localListPicker.value = "";
         return;
     }
@@ -737,18 +737,18 @@ localListPicker.addEventListener("change", async () => {
 
 saveCustomFilters.addEventListener("click", () => {
     if (new TextEncoder().encode(customFilters.value).byteLength > maximumCustomFilterSize) {
-        customFiltersStatus.innerText = "Custom filters must be 4 MiB or smaller.";
+        customFiltersStatus.innerText = uiText("Custom filters must be 4 MiB or smaller.");
         customFilters.focus();
         return;
     }
     if (nextCustomFiltersRequestId > Number.MAX_SAFE_INTEGER) {
-        customFiltersStatus.textContent = "Unable to issue an update request. Reload this settings page and try again.";
+        customFiltersStatus.textContent = uiText("Unable to issue an update request. Reload this settings page and try again.");
         return;
     }
     const requestId = nextCustomFiltersRequestId++;
     pendingCustomFiltersRequest = { requestId, filters: customFilters.value };
     saveCustomFilters.disabled = true;
-    customFiltersStatus.textContent = "Updating filters…";
+    customFiltersStatus.textContent = uiText("Updating filters…");
     ladybird.sendMessage("setCustomContentBlockerFilters", {
         requestId,
         filters: pendingCustomFiltersRequest.filters,
@@ -757,17 +757,17 @@ saveCustomFilters.addEventListener("click", () => {
 
 saveDynamicRules.addEventListener("click", () => {
     if (new TextEncoder().encode(dynamicRules.value).byteLength > maximumDynamicRulesSize) {
-        dynamicRulesStatus.innerText = "Dynamic rules must be 1 MiB or smaller.";
+        dynamicRulesStatus.innerText = uiText("Dynamic rules must be 1 MiB or smaller.");
         dynamicRules.focus();
         return;
     }
-    dynamicRulesStatus.innerText = "Validating…";
+    dynamicRulesStatus.innerText = uiText("Validating…");
     ladybird.sendMessage("setDynamicContentBlockingRules", { requestId: nextDynamicRulesRequestId++, rules: dynamicRules.value });
 });
 
 requestLogEnabled.addEventListener("change", () => {
     const requestId = nextRequestLogRequestId++;
-    requestLogStatus.textContent = "Updating…";
+    requestLogStatus.textContent = uiText("Updating…");
     ladybird.sendMessage("setContentBlockingLogEnabled", { requestId, enabled: requestLogEnabled.checked });
 });
 
@@ -775,7 +775,7 @@ refreshRequestLog.addEventListener("click", () => loadRequestLog(true));
 loadMoreRequestLog.addEventListener("click", () => loadRequestLog(false));
 clearRequestLog.addEventListener("click", () => {
     const requestId = nextRequestLogRequestId++;
-    requestLogStatus.textContent = "Clearing…";
+    requestLogStatus.textContent = uiText("Clearing…");
     ladybird.sendMessage("clearContentBlockingLog", { requestId });
 });
 
@@ -785,14 +785,14 @@ document.addEventListener("WebUIMessage", event => {
     } else if (event.detail.name === "contentBlockerPreferencesResult") {
         if (!pendingContentBlockerPreferenceStatus) return;
         const result = event.detail.data;
-        pendingContentBlockerPreferenceStatus.textContent = result.message ||
-            (result.success ? "Protection settings saved." : "Unable to save protection settings.");
+        pendingContentBlockerPreferenceStatus.textContent = uiText(result.message) ||
+            (result.success ? uiText("Protection settings saved.") : uiText("Unable to save protection settings."));
         pendingContentBlockerPreferenceStatus = null;
         updateContentBlockerPreferenceAvailability();
     } else if (event.detail.name === "contentBlockerResult") {
         const result = event.detail.data;
         const status = result.operation === "subscription" ? subscriptionStatus : localListStatus;
-        status.innerText = result.message;
+        status.innerText = uiText(result.message);
         if (result.operation === "subscription" && result.message === "Subscription added.") subscriptionUrl.value = "";
     } else if (event.detail.name === "customContentBlockerFiltersResult") {
         const result = event.detail.data;
@@ -802,18 +802,18 @@ document.addEventListener("WebUIMessage", event => {
         saveCustomFilters.disabled = false;
         if (result.success) {
             savedCustomFilters = pending.filters;
-            customFiltersStatus.textContent = result.message || "Filters updated; reload pages to apply.";
+            customFiltersStatus.textContent = uiText(result.message) || uiText("Filters updated; reload pages to apply.");
         } else {
-            customFiltersStatus.textContent = result.message || "Unable to update custom filters.";
+            customFiltersStatus.textContent = uiText(result.message) || uiText("Unable to update custom filters.");
         }
     } else if (event.detail.name === "contentBlockerSocialEmbedTagResult") {
         const result = event.detail.data;
-        socialEmbedStatus.textContent = result.message;
+        socialEmbedStatus.textContent = uiText(result.message);
         for (const toggle of socialEmbedToggles) toggle.disabled = false;
         if (!result.accepted) ladybird.sendMessage("refreshSettings");
     } else if (event.detail.name === "dynamicContentBlockingRulesResult") {
         const result = event.detail.data;
-        dynamicRulesStatus.innerText = result.message;
+        dynamicRulesStatus.innerText = uiText(result.message);
         if (result.success) {
             savedDynamicRules = result.rules;
         }
@@ -821,7 +821,7 @@ document.addEventListener("WebUIMessage", event => {
         const result = event.detail.data;
         if (!activeRequestLogRequest || result.requestId !== activeRequestLogRequest.requestId) return;
         if (!result.success) {
-            requestLogStatus.textContent = result.message || "Unable to load request log.";
+            requestLogStatus.textContent = uiText(result.message) || uiText("Unable to load request log.");
             return;
         }
         // createRequestLogRow snapshots this capability when it creates the action button.
@@ -834,10 +834,10 @@ document.addEventListener("WebUIMessage", event => {
         window.filterContentBlockingLogEntries?.();
         requestLogCursor = result.nextCursor ?? null;
         loadMoreRequestLog.hidden = !result.hasMore;
-        requestLogSummary.textContent = `${result.entryCount ?? requestLogEntries.children.length} retained entries · ${result.dropped ?? 0} events omitted by transport limits${result.hasGap ? " · older entries were evicted" : ""}`;
+        requestLogSummary.textContent = uiText`${result.entryCount ?? requestLogEntries.children.length} retained entries · ${result.dropped ?? 0} events omitted by transport limits${result.hasGap ? uiText(" · older entries were evicted") : ""}`;
         requestLogStatus.textContent = contentBlockingLogStatus(result.enabled, result.policySyncState);
         if (result.enabled && !requestLogCanCreatePermanentDynamicRule)
-            requestLogStatus.textContent += " This private session can create temporary rules; profile-wide rules are unavailable here.";
+            requestLogStatus.textContent += uiText(" This private session can create temporary rules; profile-wide rules are unavailable here.");
         renderTemporaryDynamicRules(result.temporaryDynamicRules);
         activeRequestLogRequest = null;
     } else if (event.detail.name === "dynamicRuleFromLogPreview") {
@@ -846,26 +846,26 @@ document.addEventListener("WebUIMessage", event => {
         if (!pending) return;
         pendingLogRulePreviews.delete(result.requestId);
         if (!result.success) {
-            pending.status.textContent = result.message || "Unable to prepare a rule from this log entry.";
+            pending.status.textContent = uiText(result.message) || uiText("Unable to prepare a rule from this log entry.");
             return;
         }
         const review = document.createElement("div");
         review.className = "description content-blocking-log-rule-review";
         const lifetimeDescription = pending.lifetime === "temporary"
-            ? " This rule stays only in the current browsing session, applies to its tabs and workers, and disappears when that session ends."
-            : " This rule is saved to the profile and affects normal and private windows.";
+            ? uiText(" This rule stays only in the current browsing session, applies to its tabs and workers, and disappears when that session ends.")
+            : uiText(" This rule is saved to the profile and affects normal and private windows.");
         review.textContent = dynamicRuleHostPairSummary(result.sourceHost, result.destinationHost, pending.action) + lifetimeDescription;
         const apply = document.createElement("button");
         apply.type = "button";
         apply.className = "secondary-button";
-        apply.textContent = `${pending.lifetime === "temporary" ? "Apply session" : "Save profile"} ${pending.action.toUpperCase()} rule`;
+        apply.textContent = uiText`${pending.lifetime === "temporary" ? uiText("Apply session") : uiText("Save profile")} ${pending.action.toUpperCase()} rule`;
         const cancel = document.createElement("button");
         cancel.type = "button";
         cancel.className = "link-button";
-        cancel.textContent = "Cancel";
+        cancel.textContent = uiText("Cancel");
         apply.addEventListener("click", () => {
             if (dynamicRules.value !== savedDynamicRules) {
-                pending.status.textContent = "Save or discard the unsaved dynamic-rules draft before creating a rule.";
+                pending.status.textContent = uiText("Save or discard the unsaved dynamic-rules draft before creating a rule.");
                 review.remove();
                 apply.remove();
                 cancel.remove();
@@ -873,7 +873,7 @@ document.addEventListener("WebUIMessage", event => {
             }
             const requestId = nextLogRuleRequestId++;
             pendingLogRulePreviews.set(requestId, { ...pending, status: pending.status, row: pending.row, stage: "apply" });
-            pending.status.textContent = pending.lifetime === "temporary" ? "Applying the session rule…" : "Saving the profile rule…";
+            pending.status.textContent = pending.lifetime === "temporary" ? uiText("Applying the session rule…") : uiText("Saving the profile rule…");
             ladybird.sendMessage("createDynamicRuleFromContentBlockingLog", {
                 requestId,
                 entryHandle: pending.entryHandle,
@@ -888,16 +888,16 @@ document.addEventListener("WebUIMessage", event => {
             review.remove();
             apply.remove();
             cancel.remove();
-            pending.status.textContent = "Rule creation canceled.";
+            pending.status.textContent = uiText("Rule creation canceled.");
         });
         pending.row.append(review, apply, cancel);
-        pending.status.textContent = "Review the scope above before applying.";
+        pending.status.textContent = uiText("Review the scope above before applying.");
     } else if (event.detail.name === "dynamicRuleFromLogResult") {
         const result = event.detail.data;
         const pending = pendingLogRulePreviews.get(result.requestId);
         if (!pending) return;
         pendingLogRulePreviews.delete(result.requestId);
-        pending.status.textContent = result.message || (result.success ? "Rule saved." : "Unable to save the rule.");
+        pending.status.textContent = uiText(result.message) || (result.success ? uiText("Rule saved.") : uiText("Unable to save the rule."));
         if (!result.success) return;
         if (result.lifetime === "temporary") {
             renderTemporaryDynamicRules(result.temporaryRules);
@@ -906,27 +906,27 @@ document.addEventListener("WebUIMessage", event => {
             dynamicRules.value = result.rules;
         }
         dynamicRulesStatus.textContent = result.policySyncState === "current"
-            ? (result.lifetime === "temporary" ? "Session rule applied; the invoking session has acknowledged the current policy." : "Profile rule saved; the invoking session has acknowledged the current policy.")
+            ? (result.lifetime === "temporary" ? uiText("Session rule applied; the invoking session has acknowledged the current policy.") : uiText("Profile rule saved; the invoking session has acknowledged the current policy."))
             : result.policySyncState === "degraded"
-                ? (result.lifetime === "temporary" ? "Session rule applied; some views in this session still use their last accepted policy." : "Profile rule saved; some views in the invoking session still use their last accepted policy.")
-                : (result.lifetime === "temporary" ? "Session rule applied; this session is still applying the policy." : "Profile rule saved; the invoking session is still applying the policy.");
+                ? (result.lifetime === "temporary" ? uiText("Session rule applied; some views in this session still use their last accepted policy.") : uiText("Profile rule saved; some views in the invoking session still use their last accepted policy."))
+                : (result.lifetime === "temporary" ? uiText("Session rule applied; this session is still applying the policy.") : uiText("Profile rule saved; the invoking session is still applying the policy."));
         loadRequestLog(true);
     } else if (event.detail.name === "temporaryDynamicRuleResult") {
         const result = event.detail.data;
         if (!result.success) {
-            dynamicRulesStatus.textContent = result.message || "Unable to revert the temporary rule.";
+            dynamicRulesStatus.textContent = uiText(result.message) || uiText("Unable to revert the temporary rule.");
             loadRequestLog(true);
             return;
         }
         renderTemporaryDynamicRules(result.temporaryRules);
         dynamicRulesStatus.textContent = result.policySyncState === "current"
-            ? "Temporary rule reverted; the permanent cell is active and acknowledged in this session."
+            ? uiText("Temporary rule reverted; the permanent cell is active and acknowledged in this session.")
             : result.policySyncState === "degraded"
-                ? "Temporary rule reverted; some views still use their last accepted policy."
-                : "Temporary rule reverted; this session is still applying the policy.";
+                ? uiText("Temporary rule reverted; some views still use their last accepted policy.")
+                : uiText("Temporary rule reverted; this session is still applying the policy.");
     } else if (event.detail.name === "contentBlockingLogResult") {
         const result = event.detail.data;
-        requestLogStatus.textContent = result.message || (result.success ? "Request log updated." : "Unable to update request log.");
+        requestLogStatus.textContent = uiText(result.message) || (result.success ? uiText("Request log updated.") : uiText("Unable to update request log."));
         if (!result.success) return;
         if (Object.hasOwn(result, "enabled")) requestLogEnabled.checked = result.enabled;
         loadRequestLog(true);

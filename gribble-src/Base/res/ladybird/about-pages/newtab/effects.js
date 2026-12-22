@@ -15,12 +15,13 @@ import { createKeneTailBatch, traceKeneRange } from './graphics/kene-tail-batch.
 import { createLcarsStatusSweep } from './graphics/lcars-status-sweep.js';
 import { nativeDriftSprite, nativeEmojiSprite, rasterGem } from './graphics/drift-sprites.js';
 import { createMatrixGlyphCache } from './graphics/matrix-glyphs.js';
-import { themeAppearanceDefaults, themeControlDefaults } from './graphics/theme-defaults.js';
+import { createStarfieldRenderer } from './graphics/starfield.js';
+import { themeAppearanceDefaults } from './graphics/theme-defaults.js';
 
 export const OPEN_CLANK_EFFECT_PATTERNS = Object.freeze([
   'none', 'dots', 'clanker-routefield', 'clanker-kene-weave', 'clanker-signal-weave',
   'clanker-lcars', 'clanker-gem-drift', 'clanker-emoji-drift', 'clanker-matrix-rain',
-  'clanker-emoji-rain', 'clanker-blueprint', 'synapse', 'rain', 'constellations',
+  'clanker-emoji-rain', 'clanker-starfield', 'clanker-blueprint', 'synapse', 'rain', 'constellations',
   'perlin-flow', 'petals', 'sparkles', 'embers',
 ]);
 
@@ -87,7 +88,35 @@ function createEmojiLoadRepaintGate({ requestFrame, cancelFrame, canPaint, isCon
   };
 }
 
-function localEmojiAssetList(sceneSeed) {
+// A single 4 KiB buffer amortizes browser entropy calls across all effects.
+// Non-browser previews can still render without Web Crypto.
+const words = new Uint32Array(1024);
+let cursor = words.length;
+function backgroundRandom() {
+  if (cursor === words.length) {
+    if (!globalThis.crypto?.getRandomValues) return Math.random();
+    globalThis.crypto.getRandomValues(words);
+    cursor = 0;
+  }
+  return words[cursor++] / 0x100000000;
+}
+
+function shuffleBackground(items, random = backgroundRandom) {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    const tmp = items[i];
+    items[i] = items[j];
+    items[j] = tmp;
+  }
+  return items;
+}
+
+const noiseOffset = backgroundRandom() * 65536;
+
+function localEmojiAssetList() {
+  // A random starting slot and an odd stride walk the packed catalogue
+  // without allocating a list proportional to the installed pack.
+  const sceneSeed = Math.floor(backgroundRandom() * 0x100000000);
   const kitchen = Array.from({ length: 512 }, (_, index) => {
     const seed = (Math.imul(index + 1, 0x9e3779b9) + sceneSeed) >>> 0;
     const file = `pack/${seed}.webp`;
@@ -250,43 +279,44 @@ function createEmojiSpriteCache(documentObject, loadEmojiImage, loadLimit = MAX_
   };
 }
 
-function createEmojiDeck(items, seed) {
-  let cycle = 0;
-  let order = [];
+function createEmojiDeck(items, random, capacity) {
+  const order = shuffleBackground(items.slice(), random);
+  if (order.length > capacity) order.length = capacity;
   let cursor = 0;
-  const refill = () => {
-    order = items.slice();
-    let state = (Math.floor(seed * 65537 + cycle * 2654435761) >>> 0) || 1;
-    const random = () => { state = (state * 1664525 + 1013904223) >>> 0; return state / 0x100000000; };
-    for (let index = order.length - 1; index > 0; index--) {
-      const selected = Math.floor(random() * (index + 1));
-      [order[index], order[selected]] = [order[selected], order[index]];
-    }
-    cursor = 0;
-    cycle++;
-  };
   return {
     next() {
-      if (!items.length) return null;
-      if (cursor >= order.length) refill();
-      if (!order.length) refill();
+      if (!order.length) return null;
+      if (cursor === order.length) {
+        const last = order[cursor - 1];
+        shuffleBackground(order, random);
+        if (order.length > 1 && order[0] === last) {
+          const other = 1 + Math.floor(random() * (order.length - 1));
+          [order[0], order[other]] = [order[other], order[0]];
+        }
+        cursor = 0;
+      }
       return order[cursor++];
     },
   };
 }
 
-function createEmojiDecks(assets, controls, seed) {
+function createEmojiDecks(assets, controls, random = backgroundRandom, capacity = Infinity) {
+  if (controls.useOneEmojiPool) return { unified: createEmojiDeck(assets, random, capacity) };
   const standard = assets.filter(asset => asset.kind === 'standard');
   const kitchen = assets.filter(asset => asset.kind === 'kitchen');
-  if (controls.useOneEmojiPool) return { unified: createEmojiDeck([...standard, ...kitchen], seed), standard: null, kitchen: null };
-  return { unified: null, standard: createEmojiDeck(standard, seed + 101), kitchen: createEmojiDeck(kitchen, seed + 211) };
+  const mixed = standard.length && kitchen.length && controls.emojiKitchenLikelihood > 0 && controls.emojiKitchenLikelihood < 1;
+  const limit = mixed ? Math.ceil(capacity / 2) : capacity;
+  return {
+    standard: createEmojiDeck(standard, random, limit),
+    kitchen: createEmojiDeck(kitchen, random, limit),
+  };
 }
 
 function chooseEmojiArtwork(decks, controls, random) {
-  if (!decks) return null;
   if (decks.unified) return decks.unified.next();
-  const deck = random() < controls.emojiKitchenLikelihood ? decks.kitchen : decks.standard;
-  return deck?.next() || null;
+  return random() < controls.emojiKitchenLikelihood
+    ? decks.kitchen.next() ?? decks.standard.next()
+    : decks.standard.next() ?? decks.kitchen.next();
 }
 
 function createOwnedWidgetObstacleCache(documentObject, host) {
@@ -410,9 +440,9 @@ function sourceCharset(mode, charset, emojiCharset) {
   return graphemes(JUNCTION_KATAKANA);
 }
 
-function sourceVariety(charset, charVariety) {
+function sourceVariety(charset, charVariety, random) {
   const count = Math.max(1, Math.ceil(charset.length * charVariety));
-  return charset.slice(0, count);
+  return count >= charset.length ? charset : shuffleBackground(charset.slice(), random).slice(0, count);
 }
 
 function directionForSpawn(controls, random) {
@@ -503,7 +533,7 @@ function initialSplashDrop(index, scene, controls, random) {
  * Direct-port scene construction. Source `cols` becomes bounded `columns`;
  * both matrix and emoji follow the same viewport-font density formula.
  */
-function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', controls: rawControls = {}, emojiCharset = [], emojiAssets = [], random = Math.random } = {}) {
+function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', controls: rawControls = {}, emojiCharset = [], emojiAssets = [], random = backgroundRandom } = {}) {
   const controls = sourceControls(rawControls);
   const safeWidth = Math.max(1, number(width, 1));
   const safeHeight = Math.max(1, number(height, 1));
@@ -524,12 +554,13 @@ function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', con
     emojiCharset: emoji.length ? emoji : ['✨'],
     emojiIdentities: new Set(emoji.length ? emoji : ['✨']),
     emojiAssets,
-    emojiDecks: createEmojiDecks(emojiAssets, controls, safeWidth * 31 + safeHeight * 17 + fontSize),
+    // Rain recycles a bounded set of decoded images across columns.
+    emojiDecks: createEmojiDecks(emojiAssets, controls, random, 64),
     variety: [],
     drops: [],
     reducedFrameSeeded: false,
   };
-  scene.variety = sourceVariety(scene.charset, controls.charVariety);
+  scene.variety = sourceVariety(scene.charset, controls.charVariety, random);
   scene.drops = Array.from({ length: scene.columns }, (_, index) => initialSplashDrop(index, scene, controls, random));
   return scene;
 }
@@ -539,7 +570,7 @@ function createJunctionRainScene({ width, height, size = 1, mode = 'matrix', con
  * Constant-speed per-paint travel replaces the 60 Hz sub-step accumulator and
  * the gravity/friction/bounce model. DOM obstacle collision is gone.
  */
-function stepJunctionRain(scene, { controls: rawControls = scene.controls, deltaSeconds = 0, reduced = false, random = Math.random } = {}) {
+function stepJunctionRain(scene, { controls: rawControls = scene.controls, deltaSeconds = 0, reduced = false, random = backgroundRandom } = {}) {
   if (!scene) return;
   if (reduced) {
     if (!scene.reducedFrameSeeded) {
@@ -646,27 +677,15 @@ function controlValues(input = {}) {
   };
 }
 
-// A compact deterministic hash keeps the decorative pool stable without using
-// Math.random() or a per-frame allocation.
-function seed(index, salt) {
-  let value = (index + 1) * 0x9e3779b1 + salt * 0x85ebca6b;
-  value ^= value >>> 16;
-  value = Math.imul(value, 0x7feb352d);
-  value ^= value >>> 15;
-  value = Math.imul(value, 0x846ca68b);
-  value ^= value >>> 16;
-  return (value >>> 0) / 0x100000000;
-}
-
 function createContact(index) {
   return {
     id: index + 1,
-    x: .04 + seed(index, 1) * .92,
-    y: .12 + seed(index, 2) * .76,
-    strength: .12 + seed(index, 3) * .88,
-    depth: .05 + seed(index, 4) * .95,
-    anomaly: seed(index, 5),
-    tint: Math.floor(seed(index, 6) * 6),
+    x: .04 + backgroundRandom() * .92,
+    y: .12 + backgroundRandom() * .76,
+    strength: .12 + backgroundRandom() * .88,
+    depth: .05 + backgroundRandom() * .95,
+    anomaly: backgroundRandom(),
+    tint: Math.floor(backgroundRandom() * 6),
     discoveredAt: -Infinity,
     lastBeamX: -1,
   };
@@ -1048,15 +1067,6 @@ function normalizePreferences(value = {}, isLight = false) {
   };
 }
 
-// themeDefaults.js per-pattern values are the base layer under user-stored
-// controls. `getBackgroundControls` already starts from the registry defaults,
-// so the theme table is merged underneath the stored values here.
-function controlsWithThemeDefaults(isLight, pattern, storedControls) {
-  const base = themeControlDefaults(isLight, pattern);
-  if (!base || !Object.keys(base).length) return storedControls;
-  return { ...storedControls, [pattern]: { ...base, ...(storedControls && storedControls[pattern] || {}) } };
-}
-
 // One coherent user-facing speed control. `speedGain` (registry key, 0–200%,
 // default 100%) is a single multiplier composed ON TOP of the pattern's own
 // speed-ish control — routefield `speed`, drift `driftSpeed`, kene `snakeSpeed`
@@ -1152,12 +1162,12 @@ function effectPalette(host, documentObject, override) {
 }
 
 function sourceNoise(seed) {
-  const value = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  const value = Math.sin(seed * 12.9898 + noiseOffset) * 43758.5453;
   return value - Math.floor(value);
 }
 
 function sourceSmoothNoise2d(x, y) {
-  const n = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+  const n = Math.sin(x * 12.9898 + y * 78.233 + noiseOffset) * 43758.5453;
   return n - Math.floor(n);
 }
 
@@ -1521,7 +1531,7 @@ function makeKeneScene(width,height,size,documentObject,colors,staticScale,contr
   const graph=new Map(),key=point=>`${point.x.toFixed(3)}:${point.y.toFixed(3)}`,graphPoint=point=>{const k=key(point);if(!graph.has(k))graph.set(k,{x:point.x,y:point.y,key:k,neighbors:new Map()});return graph.get(k);};
   for(const path of paths)for(let i=1;i<path.points.length;i++){const a=graphPoint(path.points[i-1]),b=graphPoint(path.points[i]);a.neighbors.set(b.key,b);b.neighbors.set(a.key,a);}
   const junctionNodes=junctions.map(j=>graph.get(key(j))).filter(Boolean),outside=node=>node&&node.x>=safe.left-tileWidth&&node.x<=safe.right+tileWidth&&node.y>=safe.top-tileHeight&&node.y<=safe.bottom+tileHeight;
-  const sceneSeed=sourceNoise(width*31+height*17+Math.round(size*100))*10000,starts=junctionNodes.filter(outside);
+  const sceneSeed=backgroundRandom()*10000,starts=junctionNodes.filter(outside);
   const randomWalk=seed=>{let current=starts[Math.floor(sourceNoise(seed)*starts.length)];if(!current)return[];let previous=null,points=[{x:current.x,y:current.y}];for(let step=0;step<48;step++){let candidates=[...current.neighbors.values()].filter(node=>node!==previous&&outside(node));if(!candidates.length)candidates=[...current.neighbors.values()].filter(outside);if(!candidates.length)break;const choice=Math.floor(sourceNoise(seed+step*37+current.x*.013+current.y*.017)*candidates.length),next=candidates[Math.min(choice,candidates.length-1)];if(!next)break;points.push({x:next.x,y:next.y});previous=current;current=next;}return points;};
   const snakePoints=Array.from({length:36},(_,i)=>randomWalk(sceneSeed+i*113)).filter(route=>route.length>1).slice(0,24);
   // Longest single edge across the walks: bounds how far a successor search
@@ -1844,9 +1854,9 @@ function sourceDriftRadius(shard, size, controls) {
 
 function makeGemScene(width,height,size,controls) {
   const safe=sourceSafeBounds(width,height,size),baseCount=Math.max(140,Math.ceil(width*height/5600)),count=Math.min(MAX_DRIFT_SHARDS,Math.ceil(baseCount*2.5));
-  const shards=Array.from({length:count},(_,index)=>{const seed=index*47+11;return {
+  const shards=Array.from({length:count},(_,index)=>{const seed=index*67+11;return {
     x:safe.left+sourceNoise(seed)*safe.width,y:safe.top+sourceNoise(seed+5)*safe.height,baseRadius:9,radiusNoise:sourceNoise(seed+9)*2-1,
-    stretch:.7+sourceNoise(seed+13)*.55,rotation:sourceNoise(seed+17)*Math.PI*2,angle:0,color:index%6,shape:index%4,phase:sourceNoise(seed+23)*Math.PI*2,
+    stretch:.7+sourceNoise(seed+13)*.55,rotation:sourceNoise(seed+17)*Math.PI*2,angle:0,color:Math.floor(sourceNoise(seed+7)*6),shape:Math.floor(sourceNoise(seed+15)*4),phase:sourceNoise(seed+23)*Math.PI*2,
     drift:(3+sourceNoise(seed+29)*9)*size,driftSpeedNoise:sourceNoise(seed+43),rotationNoise:sourceNoise(seed+47),rotationSpeedNoise:sourceNoise(seed+53),
     rotationDirection:sourceNoise(seed+59)<.5?-1:1,glowNoise:sourceNoise(seed+31),intensityNoise:sourceNoise(seed+37)*2-1,renderX:null,renderY:null};});
   return {kind:'clanker-gem-drift',width,height,baseCount,driftRenderTime:null,shards,gemRasters:new Map(),gemRasterStyle:null};
@@ -1913,14 +1923,12 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
   const safeBounds = sourceSafeBounds(width, height, size);
   const baseCount = emojiDriftBaseCount(width, height);
   const count = Math.min(MAX_DRIFT_SHARDS, Math.ceil(baseCount * 2.5));
-  const emojiDecks = createEmojiDecks(emojiAssets, controls, width * 31 + height * 17 + Math.round(size * 100));
+  const emojiDecks = createEmojiDecks(emojiAssets, controls);
   return { kind: 'clanker-emoji-drift', width, height, baseCount: Math.min(baseCount, count), driftRenderTime: null, emojiAssets, emojiDecks,
     // Placeholder glyph rasters for the streaming preview slots.
     nativeSprites: new Map(),
     shards: Array.from({ length: count }, (_, index) => {
       const seed = index * 47 + 11;
-      let randomState = (Math.floor(seed * 8191 + index * 131) >>> 0) || 1;
-      const random = () => { randomState = (randomState * 1664525 + 1013904223) >>> 0; return randomState / 0x100000000; };
       const phase = sourceNoise(seed + 23) * Math.PI * 2;
       return { x: safeBounds.left + sourceNoise(seed) * safeBounds.width,
         y: safeBounds.top + sourceNoise(seed + 5) * safeBounds.height, baseRadius: 9,
@@ -1931,7 +1939,7 @@ function makeEmojiDriftScene(width, height, size, controls, emojiAssets) {
         rotationSpeedNoise: sourceNoise(seed + 53), rotationDirection: sourceNoise(seed + 59) < .5 ? -1 : 1,
         glowNoise: sourceNoise(seed + 31), intensityNoise: sourceNoise(seed + 37) * 2 - 1,
         driftMotionTime: 0,
-        artwork: chooseEmojiArtwork(emojiDecks, controls, random) };
+        artwork: chooseEmojiArtwork(emojiDecks, controls, backgroundRandom) };
     }) };
 }
 
@@ -1953,11 +1961,8 @@ function resizeEmojiDriftScene(scene, width, height) {
 
 function makeCodeRainScene(pattern, width, height, size, controls, emojiAssets) {
   const mode = pattern === 'clanker-emoji-rain' ? 'emoji' : 'matrix';
-  let seed = Math.floor(width * 65537 + height * 257 + size * 8191) >>> 0;
-  let artworkSeed = seed ^ 0x426e4b13;
-  const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000; };
-  const artworkRandom = () => { artworkSeed = (artworkSeed * 1664525 + 1013904223) >>> 0; return artworkSeed / 0x100000000; };
-  return { kind: pattern, width, height, mode, lastTime: null, random, artworkRandom, nativeSprites: new Map(),
+  const random = backgroundRandom;
+  return { kind: pattern, width, height, mode, lastTime: null, random, nativeSprites: new Map(),
     rain: createJunctionRainScene({ width, height, size, mode,
       controls: junctionRendererControls(pattern, controls),
       emojiCharset: CODE_RAIN_EMOJI, emojiAssets, random }) };
@@ -2004,6 +2009,10 @@ function sourceDriftState(shard, index, size, frame, controls) {
 }
 
 function makeSourceScene(pattern, width, height, documentObject, colors, size = 1, staticScale = 0, canvasDpr = 1, controls = {}, emojiAssets = []) {
+  if (pattern === 'clanker-starfield') {
+    const settings = { ...controls, size, light: themeIsLight(null, documentObject) };
+    return { kind: pattern, width, height, render: createStarfieldRenderer(backgroundRandom), settings };
+  }
   if (pattern === 'clanker-routefield') return makeRoutefieldScene(width, height, size, documentObject, canvasDpr, colors, controls);
   if (pattern === 'clanker-kene-weave') return makeKeneScene(width, height, size, documentObject, colors, staticScale, controls, false);
   if (pattern === 'clanker-signal-weave') return makeKeneScene(width, height, size, documentObject, colors, staticScale, controls, true);
@@ -2132,7 +2141,10 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
   const size = pref.size;
   const colors = palette;
   context.clearRect(0, 0, width, height);
-  if (scene.kind === 'clanker-kene-weave' || scene.kind === 'clanker-signal-weave') {
+  if (scene.kind === 'clanker-starfield') {
+    scene.settings.intensity = pref.intensity;
+    scene.render(context, width, height, now * .001, scene.settings, colors);
+  } else if (scene.kind === 'clanker-kene-weave' || scene.kind === 'clanker-signal-weave') {
     drawKene(context, scene, time, pref, colors, reducedMotion, controls);
   } else if (scene.kind === 'clanker-routefield') {
     drawRoutefield(context, scene, time, pref, colors, reducedMotion, controls);
@@ -2170,18 +2182,19 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
       const shard = scene.shards[index];
       if (shard.driftDeparted) {
         // Bring one departed shard back per frame at a random interior spot so
-        // the field stays populated without a mass pop-in. Artwork stays the
-        // local one this shard already owns: there is no network pool here.
+        // the field stays populated without a mass pop-in. Change artwork only while offscreen.
         if (!reentered && !reducedMotion && frame.elapsed > 0) {
           reentered = true;
           shard.driftDeparted = false;
+          shard.artwork = chooseEmojiArtwork(scene.emojiDecks, driftControls, backgroundRandom);
+          shard.loadedArtwork = null;
           shard.artworkArrivedAt = wallNow;
           shard.artworkArrivalMs = 800;
           shard.nativeEmojiFadeAt = null;
           shard.nativeEmojiVisible = false;
           const inset = 32;
-          shard.x = inset + Math.random() * Math.max(1, scene.width - inset * 2);
-          shard.y = inset + Math.random() * Math.max(1, scene.height - inset * 2);
+          shard.x = inset + backgroundRandom() * Math.max(1, scene.width - inset * 2);
+          shard.y = inset + backgroundRandom() * Math.max(1, scene.height - inset * 2);
           shard.renderX = shard.x; shard.renderY = shard.y;
           shard.driftMotionTime = 0;
         }
@@ -2212,7 +2225,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
       if (!artwork) shard.nativeEmojiFadeAt = null;
       const nativeAlpha = !artwork ? 1 : reducedMotion || shard.nativeEmojiFadeAt == null
         ? 0 : Math.max(0, 1 - (wallNow - shard.nativeEmojiFadeAt) / 220);
-      const native = previewSlot && nativeAlpha > 0 ? nativeDriftSprite(scene.nativeSprites, index) : null;
+      const native = previewSlot && nativeAlpha > 0 ? nativeDriftSprite(scene.nativeSprites, index / previewStride, shuffleBackground) : null;
       const asset = artwork || native;
       if (!asset) continue;
       const color = colors[shard.color];
@@ -2287,7 +2300,7 @@ function drawSourceScene(context, scene, now, pref, palette, reducedMotion, docu
         if (glyph.emoji && (context.globalAlpha <= 0 || glyph.y < 0 || glyph.y - drop.drawSize > height))
           return;
         if (head && glyph.emoji && !glyph.artwork && rain.emojiAssets.length)
-          glyph.artwork = chooseEmojiArtwork(rain.emojiDecks, rain.controls, scene.artworkRandom);
+          glyph.artwork = chooseEmojiArtwork(rain.emojiDecks, rain.controls, scene.random);
         // A trail records the visual presented at that position. Only heads
         // may request artwork; the trail cannot upgrade a historical fallback.
         const artwork = glyph.emoji ? emojiSprites?.get(glyph.artwork, head) : null;
@@ -2508,6 +2521,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     emojiInvalidator = null;
     obstacleCache?.dispose(); obstacleCache = null;
     emojiSprites?.clear(); emojiSprites = null;
+    state?.sourceScene?.render?.release?.();
     canvas?.remove(); canvas = null; context = null; state = null;
   };
   let current = normalizePreferences(preferences, themeIsLight(host, documentObject));
@@ -2583,10 +2597,9 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     const mainPixelBudget = backpressureActive ? pixelCeiling : Math.max(1, pixelCeiling - auxiliaryReserve);
     const dpr = Math.min(requestedDpr, Math.sqrt((kene ? pixelCeiling * .7 : mainPixelBudget) / area));
     const staticScale = kene ? Math.min(requestedDpr, Math.sqrt(pixelCeiling * .3 / area)) : 0;
-    const isLight = themeIsLight(host, documentObject);
     const palette = effectPalette(host, documentObject, current.color);
     const patternControls = applySpeedGain(current.pattern,
-      getBackgroundControls(current.pattern, controlsWithThemeDefaults(isLight, current.pattern, current.controls)));
+      getBackgroundControls(current.pattern, current.controls));
     const driftControls = current.pattern === 'clanker-gem-drift' || current.pattern === 'clanker-emoji-drift'
       ? driftRendererControls(patternControls) : null;
     const needsEmojiImages = current.pattern === 'clanker-emoji-drift' || current.pattern === 'clanker-emoji-rain'
@@ -2615,7 +2628,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     const emojiDriftKey = emojiDrift ? JSON.stringify([current.size, palette, emojiPackAvailable, driftControls.useOneEmojiPool, driftControls.emojiKitchenLikelihood]) : null;
     const reuseDrift = emojiDrift && state?.emojiDriftKey === emojiDriftKey;
     const emojiAssets = reuseDrift ? state.sourceScene.emojiAssets
-      : needsEmojiImages && emojiPackAvailable ? localEmojiAssetList(width * 31 + height * 17) : [];
+      : needsEmojiImages && emojiPackAvailable ? localEmojiAssetList() : [];
     const needsSprites = emojiDrift || emojiAssets.length > 0;
     if (emojiSprites && (!needsSprites || state?.preferences.pattern !== current.pattern || (emojiDrift && !reuseDrift))) {
       emojiSprites.clear();
@@ -2624,13 +2637,20 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     if (needsSprites && !emojiSprites)
       emojiSprites = createEmojiSpriteCache(documentObject, loadEmojiImage, emojiDrift ? EMOJI_DRIFT_IMAGE_LOADS : MAX_EMOJI_IMAGE_LOADS);
 
-    const sourceScene = reuseDrift ? state.sourceScene
+    const reuseStarfield = current.pattern === 'clanker-starfield' && state?.sourceScene?.kind === current.pattern;
+    if (!reuseDrift && !reuseStarfield) state?.sourceScene?.render?.release?.();
+    const sourceScene = reuseDrift || reuseStarfield ? state.sourceScene
       : makeSourceScene(current.pattern, width, height, documentObject, palette, current.size, staticScale, dpr, patternControls, emojiAssets);
     if (reuseDrift) {
       sourceScene.width = width;
       sourceScene.height = height;
       sourceScene.baseCount = Math.min(sourceScene.shards.length, emojiDriftBaseCount(width, height));
       resizeEmojiDriftScene(sourceScene, width, height);
+    }
+    if (reuseStarfield) {
+      sourceScene.width = width;
+      sourceScene.height = height;
+      sourceScene.settings = { ...patternControls, size: current.size, light: themeIsLight(host, documentObject) };
     }
     // DOM obstacle collision is removed at upstream HEAD: the rain core
     // travels at constant speed per paint and no longer shoves drops around
@@ -2643,7 +2663,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
       emojiLoadRepaintGate?.invalidate();
     } : null;
     if (emojiInvalidator) LOCAL_EMOJI_INVALIDATORS.add(emojiInvalidator);
-    if (current.enabled && current.pattern !== 'none') drawFrame(context, state, reuseDrift ? animationTime : 0, true);
+    if (current.enabled && current.pattern !== 'none') drawFrame(context, state, reuseDrift || reuseStarfield ? animationTime : 0, true);
     else context.clearRect(0, 0, width, height);
   }
 
@@ -2651,6 +2671,7 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     if (disposed || !visible || !current.enabled || current.pattern === 'none' || current.pattern === 'dots'
         || current.intensity <= 0 || speedGain(state?.controls ?? {}) === 0
         || documentObject.hidden || !hasFocus() || mediaQuery?.matches) return false;
+    if (current.pattern === 'clanker-starfield' && state?.controls.speed === 0) return false;
     if ((current.pattern === 'clanker-gem-drift' || current.pattern === 'clanker-emoji-drift') && state?.driftControls) {
       const controls = state.driftControls;
       return controls.driftSpeed > 0 || (current.pattern === 'clanker-gem-drift'
@@ -2744,7 +2765,9 @@ export function createDashboardEffect({ host, preferences, windowObject = global
     // Built-in effects have only a shared clock. LCARS classic also uses it
     // for its breathing geometry alongside the scanner's own speed control.
     const usesClockSpeed = !Object.hasOwn(SPEED_GAIN_FIELDS, current.pattern) || state.sourceScene?.kind === 'clanker-lcars';
-    animationTime += elapsed * (usesClockSpeed ? speedGain(state.controls) : 1);
+    const clockScale = current.pattern === 'clanker-starfield'
+      ? state.controls.speed : usesClockSpeed ? speedGain(state.controls) : 1;
+    animationTime += elapsed * clockScale;
     const submittedAt = windowObject.performance?.now?.() ?? 0;
     if (state?.sourceScene) {
       // Keep drift paints cheap enough to hold the smooth cadence: under

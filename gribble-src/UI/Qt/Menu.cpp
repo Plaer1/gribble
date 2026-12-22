@@ -40,7 +40,12 @@ static constexpr size_t RECENT_HISTORY_MENU_ITEM_LIMIT = 15;
 
 QAction* create_action(QObject& parent, StringView text, Function<void()> callback)
 {
-    auto* action = new QAction(qstring_from_ak_string(text), &parent);
+    return create_action_with_title(parent, translated_ui_text(text), move(callback));
+}
+
+QAction* create_action_with_title(QObject& parent, QString const& title, Function<void()> callback)
+{
+    auto* action = new QAction(title, &parent);
     action->setShortcutVisibleInContextMenu(true);
     if (callback) {
         QObject::connect(action, &QAction::triggered, action, [callback = move(callback)] {
@@ -193,7 +198,10 @@ void set_radial_action_id(QAction& action, ActionID id)
 
 QAction* add_menu_action(QMenu& menu, StringView text, ActionID id, Function<void()> callback)
 {
-    auto* action = add_menu_action(menu, text, move(callback));
+    // Suggestions and search labels contain page text or a user-defined engine.
+    bool const dynamic_title = id == ActionID::SpellingGuess || id == ActionID::SearchSelectedText || id == ActionID::SearchImage;
+    auto* action = create_action_with_title(menu, dynamic_title ? qstring_from_ak_string(text) : translated_ui_text(text), move(callback));
+    menu.addAction(action);
     set_radial_action_id(*action, id);
     return action;
 }
@@ -484,7 +492,7 @@ MenuZoomRow::MenuZoomRow(QMenu& menu, QAction& zoom_out, QAction& reset_zoom, QA
     auto* layout = new QHBoxLayout(row);
     layout->setContentsMargins(10, 3, 10, 3);
     layout->setSpacing(2);
-    layout->addWidget(new QLabel("Zoom", row), 1);
+    layout->addWidget(new QLabel(QObject::tr("Zoom"), row), 1);
 
     auto add_button = [&](char const* object_name, QString const& tooltip, QAction& action) {
         auto* button = new QPushButton(row);
@@ -496,13 +504,13 @@ MenuZoomRow::MenuZoomRow(QMenu& menu, QAction& zoom_out, QAction& reset_zoom, QA
         layout->addWidget(button);
         return button;
     };
-    m_zoom_out = add_button("LadybirdMenuZoomButton", "Zoom Out", zoom_out);
-    auto* level = add_button("LadybirdMenuZoomLevel", "Reset Zoom", reset_zoom);
+    m_zoom_out = add_button("LadybirdMenuZoomButton", QObject::tr("Zoom Out"), zoom_out);
+    auto* level = add_button("LadybirdMenuZoomLevel", QObject::tr("Reset Zoom"), reset_zoom);
     // NB: The level is drawn in figures of one width, so it doesn't shift as it changes.
     auto level_font = level->font();
     level_font.setFeature(QFont::Tag("tnum"), 1);
     level->setFont(level_font);
-    m_zoom_in = add_button("LadybirdMenuZoomButton", "Zoom In", zoom_in);
+    m_zoom_in = add_button("LadybirdMenuZoomButton", QObject::tr("Zoom In"), zoom_in);
 
     auto update_level = [&zoom_level, level] {
         // The address bar hides its zoom action at the default level and keeps its last text.
@@ -582,7 +590,7 @@ public:
 
     QSlider& slider() { return *m_slider; }
 
-    static QString title() { return QStringLiteral("Speed"); }
+    static QString title() { return QObject::tr("Speed"); }
 
     void set_speed_text(double playback_speed)
     {

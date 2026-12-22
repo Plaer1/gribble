@@ -3,7 +3,7 @@ set(SOURCES
     Sandbox.cpp
 )
 
-if (LINUX)
+if (LINUX OR ANDROID)
     list(APPEND SOURCES
         FileBroker.cpp
         GpuDriverPaths.cpp

@@ -70,9 +70,9 @@ enum class RadialEdgePolicy : u8 {
 
 enum class RadialMenuStyle : u8 {
     Web,
-    FullWeb,
-    TrueRadial,
+    TrueRadial = 2, // Preserve the previous numeric values for the ring styles.
     FullTrueRadial,
+    HexRadial,
 };
 
 enum class RadialEntryKind : u8 {

@@ -61,7 +61,7 @@ function showLanguages() {
         const moveUp = document.createElement("button");
         moveUp.className = "dialog-button";
         moveUp.innerHTML = upwardArrowSVG;
-        moveUp.title = "Move up";
+        moveUp.title = uiText("Move up");
 
         if (index === 0) {
             moveUp.disabled = true;
@@ -74,7 +74,7 @@ function showLanguages() {
         const moveDown = document.createElement("button");
         moveDown.className = "dialog-button";
         moveDown.innerHTML = downwardArrowSVG;
-        moveDown.title = "Move down";
+        moveDown.title = uiText("Move down");
 
         if (index === LANGUAGES.length - 1) {
             moveDown.disabled = true;
@@ -87,7 +87,7 @@ function showLanguages() {
         const remove = document.createElement("button");
         remove.className = "dialog-button";
         remove.innerHTML = "&times;";
-        remove.title = "Remove";
+        remove.title = uiText("Remove");
 
         if (LANGUAGES.length <= 1) {
             remove.disabled = true;
@@ -154,7 +154,7 @@ languagesSettings.addEventListener("click", () => {
     location.hash = "editLanguages";
 });
 
-document.addEventListener("WebUILoaded", () => {
+document.addEventListener("SettingsReady", () => {
     loadLanguages();
 });
 
@@ -170,7 +170,7 @@ document.addEventListener("WebUIMessage", event => {
 // https://github.com/chromium/chromium/blob/main/ui/base/l10n/l10n_util.cc (see kAcceptLanguageList)
 // https://github.com/mozilla/gecko-dev/blob/master/intl/locale/language.properties
 const AVAILABLE_LANGUAGES = (() => {
-    const display = new Intl.DisplayNames([], { type: "language", languageDisplay: "standard" });
+    const display = new Intl.DisplayNames(uiText.locale, { type: "language", languageDisplay: "standard" });
 
     const language = languageID => {
         return {

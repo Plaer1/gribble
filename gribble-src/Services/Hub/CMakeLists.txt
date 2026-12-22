@@ -35,6 +35,10 @@ target_link_libraries(hubservice PRIVATE LibCore LibFileSystem LibGfx LibHTTP Li
 
 add_executable(Hub main.cpp)
 target_include_directories(Hub PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
+if (ANDROID)
+    # libwebview_rust already contains the WebCommon Rust exports.
+    target_link_libraries(Hub PRIVATE libwebview_rust)
+endif()
 target_link_libraries(Hub PRIVATE hubservice hubipc LibCore LibHTTP LibIPC LibMain LibRequests LibThreading LibURL LibWebView)
 
 if (WIN32)

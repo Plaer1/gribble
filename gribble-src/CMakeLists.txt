@@ -19,7 +19,7 @@ if (APPLE AND NOT CMAKE_OSX_SYSROOT)
 endif()
 
 project(ladybird
-    VERSION 0.1.0
+    VERSION 0.1.1.1
     LANGUAGES C CXX
     DESCRIPTION "Gribble Web Browser"
     HOMEPAGE_URL "https://github.com/Plaer1/gribble"
@@ -132,11 +132,19 @@ endif()
 
 if (ENABLE_GUI_TARGETS)
     add_subdirectory(Services)
-    add_subdirectory(UI)
+    # Android hosts the browser in the Gradle application instead of Qt.
+    if (ANDROID)
+        add_subdirectory(Meta/Android)
+    else()
+        add_subdirectory(UI)
+    endif()
 
     include(check_skia_confinement)
     set(processes_without_skia ${ladybird_helper_processes} ladybird WebDriver)
     list(REMOVE_ITEM processes_without_skia Compositor)
+    if (ANDROID)
+        list(REMOVE_ITEM processes_without_skia ladybird)
+    endif()
     ladybird_check_skia_confinement(${processes_without_skia})
 endif()
 

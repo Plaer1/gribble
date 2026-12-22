@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/SiteCustomizationsButton.h>
 #include <UI/Qt/Theme.h>
 
@@ -24,7 +25,7 @@ SiteCustomizationsButton::SiteCustomizationsButton(QWidget* parent)
     setCursor(Qt::PointingHandCursor);
     setFocusPolicy(Qt::StrongFocus);
     setFixedSize(31, ICON_COORDINATE_SIZE);
-    setAccessibleName("Scripts and user CSS for this site");
+    setAccessibleName(QObject::tr("Scripts and user CSS for this site"));
     connect(this, &QToolButton::clicked, this, [this] {
         auto section = m_clicked_section;
         m_clicked_section = Section::Scripts;
@@ -54,14 +55,14 @@ static QString count_description(u32 count, QString const& singular, QString con
 void SiteCustomizationsButton::update_accessible_description()
 {
     if (!m_site_supported) {
-        setToolTip(QStringLiteral("Scripts and user CSS are available on HTTP and HTTPS pages."));
+        setToolTip(QObject::tr("Scripts and user CSS are available on HTTP and HTTPS pages."));
         setAccessibleDescription(toolTip());
         return;
     }
-    auto description = count_description(m_executed_scripts, QStringLiteral("script ran"), QStringLiteral("scripts ran"));
-    description += QStringLiteral(" · ") + count_description(m_active_styles, QStringLiteral("style applied"), QStringLiteral("styles applied"));
+    auto description = count_description(m_executed_scripts, QObject::tr("script ran"), QObject::tr("scripts ran"));
+    description += QStringLiteral(" · ") + count_description(m_active_styles, QObject::tr("style applied"), QObject::tr("styles applied"));
     if (!m_activity_complete)
-        description = QStringLiteral("At least ") + description + QStringLiteral(" · Some activity is unavailable");
+        description = QObject::tr("At least ") + description + QObject::tr(" · Some activity is unavailable");
     setToolTip(description);
     setAccessibleDescription(description);
 }
@@ -78,7 +79,7 @@ void SiteCustomizationsButton::paintEvent(QPaintEvent*)
     painter.setRenderHint(QPainter::Antialiasing, true);
 
     auto tile = QRectF(rect()).adjusted(1, 1, -1, -1);
-    auto corner_radius = Theme::chrome_roundness() * 5.0 / 100.0;
+    auto corner_radius = Theme::chrome_corner_radius(ChromeStyle::CONTROL_FRAME_RADIUS);
     if (underMouse() || isDown() || (hasFocus() && testAttribute(Qt::WA_KeyboardFocusChange))) {
         painter.setPen(hasFocus() && testAttribute(Qt::WA_KeyboardFocusChange) ? QPen(Theme::focus_edge()) : QPen(Qt::NoPen));
         painter.setBrush(underMouse() || isDown() ? QBrush(colors.hover) : QBrush(Qt::NoBrush));

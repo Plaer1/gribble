@@ -223,7 +223,7 @@ impl CompositorCore {
         context_ids
     }
 
-    fn root_context_id_of(&self, context_id: CompositorContextId) -> CompositorContextId {
+    pub(super) fn root_context_id_of(&self, context_id: CompositorContextId) -> CompositorContextId {
         let mut current = context_id;
         for _ in 0..=self.contexts.len() {
             let Some(parent) = self
@@ -1068,7 +1068,7 @@ impl CompositorCore {
             }
             self.raster.forget_images_of_image_frames(*id);
             if !keeps_tiles && let Some(presenting) = self.presenting_of(*id) {
-                presenting.borrow_mut().drop_tiles_while_hidden();
+                presenting.borrow_mut().drop_raster_tiles();
             }
         }
         // Skia keeps the surfaces of the tiles for the surfaces made next, and only lets go of them after a flush.

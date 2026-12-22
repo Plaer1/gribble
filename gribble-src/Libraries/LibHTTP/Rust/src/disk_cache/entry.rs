@@ -949,6 +949,7 @@ pub fn transfer_file_through_socket(
 ) -> io::Result<u64> {
     use std::os::fd::AsRawFd;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let invalid_range = |_| io::Error::from(io::ErrorKind::InvalidInput);
 
     #[cfg(target_os = "linux")]
@@ -989,8 +990,6 @@ pub fn transfer_file_through_socket(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         use std::os::unix::fs::FileExt;
-
-        let _ = invalid_range;
 
         let mut buffer = [0; 4096];
         let length = usize::try_from(source_length).map_or(buffer.len(), |length| length.min(buffer.len()));

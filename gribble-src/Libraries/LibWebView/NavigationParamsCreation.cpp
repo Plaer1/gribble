@@ -167,6 +167,7 @@ NavigationParamsCreation::NavigationParamsCreation(BrowsingSession& session, Can
     , m_expected_ongoing_navigation(move(expected_ongoing_navigation))
     , m_network_loader(move(network_loader))
     , m_other_process_steps(move(other_process_steps))
+    , m_pairing_navigation(navigable.is_pairing_navigation(request.navigation_id))
     , m_allow_POST(allow_POST)
     , m_completion_steps(move(completion_steps))
     , m_result(null_navigation_population_result())
@@ -619,6 +620,13 @@ void NavigationParamsCreation::continue_after_response()
 
     // 16. Assert: locationURL is a URL.
     auto location_url = m_location_url.value().value();
+    // Reject before processing the next manual redirect, including
+    // extension resources and external protocol handoffs.
+    if (m_pairing_navigation && (!Web::Fetch::Infrastructure::is_http_or_https_scheme(location_url.scheme()) || location_url.includes_credentials())) {
+        m_location_url = Error::from_string_literal("Blocked paired navigation redirect");
+        finish();
+        return;
+    }
 
     // NB: A fragment that the redirect names itself replaces the entry's fragment directive, which a fragment
     //     inherited from currentURL keeps.

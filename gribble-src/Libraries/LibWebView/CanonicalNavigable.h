@@ -265,6 +265,16 @@ public:
     void apply_history_entry_updates(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&);
     void did_commit_navigation(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&, Web::HTML::HostedNavigableState, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host);
 
+    // Set by the native Hub only. A page cannot relax a navigation policy.
+    void bind_pairing_navigation(Utf16String const& id, u64 request)
+    {
+        m_pairing_navigation_id = id;
+        m_pairing_request = request;
+        m_pairing_commit = 0;
+    }
+    bool is_pairing_navigation(Optional<Utf16String> const& id) const { return id.has_value() && m_pairing_navigation_id == id; }
+    u64 pairing_commit() const { return m_pairing_commit; }
+
     OngoingNavigation const& ongoing_navigation() const { return m_ongoing_navigation; }
     Optional<Utf16String const&> ongoing_navigation_id() const;
 
@@ -319,6 +329,9 @@ private:
     void cancel_uncommitted_navigation(CanonicalNavigation&);
     bool has_document_to_activate_in_another_page() const;
     void continue_navigation_waiting_for_worker();
+    Optional<Utf16String> m_pairing_navigation_id;
+    u64 m_pairing_request { 0 };
+    u64 m_pairing_commit { 0 };
     OngoingNavigation m_ongoing_navigation;
     Vector<NonnullRefPtr<CanonicalNavigation>> m_navigations;
 

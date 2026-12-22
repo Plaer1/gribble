@@ -5463,6 +5463,13 @@ void ViewImplementation::restore_state_of_discarded_tab(u64 discarded_tab_state_
     set_page_mute_state(state->mute_state);
 }
 
+void ViewImplementation::clear_discarded_session_storage_accessed_since(UnixDateTime since)
+{
+    // Discarded tabs keep a separate copy until their traversable is recreated.
+    for (auto& entry : discarded_tab_states())
+        entry.value.session_storage->remove_items_accessed_since(since);
+}
+
 void ViewImplementation::forget_state_of_discarded_tab(u64 discarded_tab_state_id)
 {
     discarded_tab_states().remove(discarded_tab_state_id);
@@ -5727,6 +5734,11 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
 
 bool ViewImplementation::respawn_web_content_process_after_crash()
 {
+    // In-process WebContent has no replacement process; a failure is an app failure (02-l1-view-port.md).
+    // Short-circuit here rather than fake a respawn that cannot be hosted.
+    if (!wants_web_content_respawn_after_crash())
+        return false;
+
     // Partial teardown: no traversable to host a replacement page, and no point launching one for a dying view.
     if (is_tearing_down() || !m_top_level_traversable)
         return false;

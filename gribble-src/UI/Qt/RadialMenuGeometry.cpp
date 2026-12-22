@@ -17,7 +17,8 @@ static constexpr qreal target_gutter = 12.0;
 
 static bool is_true_radial_style(Web::Interaction::RadialMenuStyle style)
 {
-    return style == Web::Interaction::RadialMenuStyle::TrueRadial
+    return style == Web::Interaction::RadialMenuStyle::HexRadial
+        || style == Web::Interaction::RadialMenuStyle::TrueRadial
         || style == Web::Interaction::RadialMenuStyle::FullTrueRadial;
 }
 
@@ -322,43 +323,68 @@ static RadialLayoutGeometry calculate_flow_layout(QRectF available_geometry, QPo
 
 // Keep the complete wheel on screen, moving its center inward near an edge.
 static RadialLayoutGeometry calculate_true_radial_layout(QRectF safe, QPointF anchor, int item_count,
-    Web::Interaction::RadialMenuConfiguration const& options, int page, bool is_submenu,
+    Web::Interaction::RadialMenuConfiguration const& options, int /*page*/, bool is_submenu,
     QPointF parent_node_center, QPointF /*parent_origin*/)
 {
     RadialLayoutGeometry result;
     if (safe.isEmpty() || item_count <= 0)
         return result;
 
-    auto screen_radius = std::min(safe.width(), safe.height()) / 2;
-    auto node_size = std::min(std::max(24.0, options.node_size), screen_radius);
-    auto rim = std::min(screen_radius, node_size / 2 + 5.0);
-    auto maximum_radius = screen_radius - rim;
-    auto minimum_radius = std::max(options.dead_zone, 16.0) + node_size / 2 + 8.0;
-    auto first_radius = std::min(maximum_radius, std::max(is_submenu ? options.ring_gap : options.radius, minimum_radius));
+    // Outer tracks have more circumference. Fill them before scaling the
+    // whole wheel, so the command order and every target survive resizing.
+    bool hex = options.style == Web::Interaction::RadialMenuStyle::HexRadial;
+    auto node_size = std::max(24.0, options.node_size);
     auto spacing = std::max(node_size + target_gutter, options.ring_gap);
-    auto rings = std::clamp(1 + static_cast<int>((maximum_radius - first_radius) / spacing), 1, 3);
-    auto per_ring = std::clamp(std::min(static_cast<int>(options.items_per_ring), max_separated_items_on_ring(first_radius, node_size)), 1, 16);
-    result.page_size = per_ring * rings;
-    result.first_visible_index = std::clamp(page, 0, (item_count - 1) / result.page_size) * result.page_size;
-    auto count = std::min(result.page_size, item_count - result.first_visible_index);
-    result.wheel_radius = std::min(screen_radius, first_radius + (count - 1) / per_ring * spacing + rim);
-    auto radius = result.wheel_radius;
+    auto first = std::max(is_submenu ? options.ring_gap : options.radius, std::max(options.dead_zone, 16.0) + node_size / 2 + 8.0);
+    auto hex_step = node_size + 4.0;
+    auto hex_start = std::max(1.22 * hex_step, options.dead_zone + hex_step / 2 + 4);
+    auto direction = options.clockwise ? 1.0 : -1.0;
+    auto unit = [&](qreal degrees) {
+        auto radians = degrees * pi / 180;
+        return QPointF(std::cos(radians), std::sin(radians));
+    };
+    result.page_size = item_count;
+    qreal extent = 0;
+    for (int ring = 1, index = 0; index < item_count; ++ring) {
+        // Six triangular clusters share a flat-topped footprint. Leave a
+        // channel between clusters and fill incomplete rows inside out.
+        auto distance = hex ? hex_start + (ring - 1) * hex_step * std::sqrt(3.0) / 2 : first + (ring - 1) * spacing;
+        auto capacity = hex ? 6 * ring : std::min(static_cast<int>(options.items_per_ring) * ring, max_separated_items_on_ring(distance, node_size));
+        auto remaining = item_count - index;
+        auto count = std::min(remaining, std::max(1, capacity));
+        // Share the last two tracks instead of stranding one icon on a rim.
+        if (!hex && remaining > capacity && remaining < 2 * capacity)
+            count = (remaining + 1) / 2;
+        for (int i = 0; i < count; ++i, ++index) {
+            auto angle = options.start_angle + direction * 360 * i / count;
+            auto offset = unit(angle) * distance;
+            if (hex) {
+                auto arm = count < 6 ? i * 6 / count : i % 6;
+                auto slot = i / 6;
+                auto lateral = ring % 2 == 0 ? slot / 2 + .5 : static_cast<double>((slot + 1) / 2);
+                if (slot % 2)
+                    lateral = -lateral;
+                auto axis = options.start_angle + 30 + direction * 60 * arm;
+                offset = unit(axis) * distance + unit(axis + direction * 90) * (lateral * hex_step);
+                angle = std::atan2(offset.y(), offset.x()) * 180 / pi;
+            }
+            extent = std::max(extent, std::hypot(offset.x(), offset.y()) + (hex ? node_size * 2 / 3 : node_size / 2) + 5);
+            result.nodes.append({ index, {}, offset, angle });
+        }
+    }
+    auto scale = std::min(1.0, std::min(safe.width(), safe.height()) / (2 * extent));
+    auto radius = std::min(extent * scale, std::min(safe.width(), safe.height()) / 2);
+    result.wheel_radius = radius;
     auto preferred = is_submenu ? parent_node_center : anchor;
     result.center = { std::clamp(preferred.x(), safe.left() + radius, safe.right() - radius),
         std::clamp(preferred.y(), safe.top() + radius, safe.bottom() - radius) };
     result.bounds = QRectF(result.center - QPointF(radius, radius), QSizeF(radius * 2, radius * 2));
-
-    for (int index = 0; index < count; ++index) {
-        auto ring = index / per_ring;
-        auto ring_count_on_page = std::min(per_ring, count - ring * per_ring);
-        auto angle = options.start_angle + (options.clockwise ? 360.0 : -360.0) * (index % per_ring) / ring_count_on_page;
-        auto radians = angle * pi / 180.0;
-        auto target = result.center + QPointF(std::cos(radians), std::sin(radians)) * (first_radius + ring * spacing);
-        QRectF rect(0, 0, node_size, node_size);
-        rect.moveCenter(target);
-        result.nodes.append({ result.first_visible_index + index, rect, target, angle });
+    for (auto& node : result.nodes) {
+        node.target_center = result.center + node.target_center * scale;
+        node.rect.setSize(QSizeF(node_size * scale, node_size * scale));
+        node.rect.moveCenter(node.target_center);
         if (options.show_labels)
-            result.bounds = result.bounds.united(caption_rect(rect, options.label_width, options));
+            result.bounds = result.bounds.united(caption_rect(node.rect, options.label_width, options));
     }
     result.bounds = result.bounds.intersected(safe);
     return result;

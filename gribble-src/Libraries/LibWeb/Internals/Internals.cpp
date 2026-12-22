@@ -2167,7 +2167,7 @@ String Internals::dump_accessibility_node_data(GC::Ref<DOM::Node> node)
     HashMap<i64, size_t> label_by_id;
     Vector<size_t> order;
     Vector<size_t> depths;
-    auto label = [&](this auto const& self, size_t index, size_t depth) -> void {
+    auto label = [&](auto const& self, size_t index, size_t depth) -> void {
         if (label_by_id.contains(nodes[index].id))
             return;
         label_by_id.set(nodes[index].id, label_by_id.size());
@@ -2175,10 +2175,10 @@ String Internals::dump_accessibility_node_data(GC::Ref<DOM::Node> node)
         depths.append(depth);
         for (auto child_id : nodes[index].child_ids) {
             if (auto child_index = index_by_id.get(child_id); child_index.has_value())
-                self(*child_index, depth + 1);
+                self(self, *child_index, depth + 1);
         }
     };
-    label(*root_index, 0);
+    label(label, *root_index, 0);
 
     auto reference = [&](i64 id) -> String {
         if (id == -1)

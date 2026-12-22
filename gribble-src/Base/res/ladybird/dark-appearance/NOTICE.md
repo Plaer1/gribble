@@ -1,7 +1,7 @@
 # Compatibility data and generator provenance
 
 The six compatibility datasets in this directory are copied from Dark Reader
-4.9.137, commit `f5fef637a4dfa5d80e70191484ccf05f0d7f74a0`, under its MIT
+4.9.137, commit `ab711aa8dda6c5adf810d0afc9c6cd5d56d9d0d1`, under its MIT
 license. They are data inputs to Ladybird's native policy and may be refreshed
 by the bounded data-only updater. Ladybird does not fetch or execute the
 upstream add-on runtime. The upstream license is included as `LICENSE`.

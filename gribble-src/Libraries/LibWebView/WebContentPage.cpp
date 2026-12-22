@@ -1346,6 +1346,12 @@ void WebContentPage::did_inspect_indexed_database(u64 request_id, String result)
         view().did_receive_indexed_database_inspection(request_id, parse_json(result, "IndexedDB inspection result"sv));
 }
 
+void WebContentPage::did_pairing_page(u64 request_id, Web::HTML::CrossProcessId document_id, String response_json)
+{
+    if (displays_tab() && response_json.bytes_as_string_view().length() <= 65536)
+        view().did_pairing_page(*this, request_id, document_id, move(response_json));
+}
+
 void WebContentPage::did_inspect_accessibility_tree(String accessibility_tree)
 {
     if (displays_tab()) {
@@ -1556,6 +1562,13 @@ void WebContentPage::did_create_content_blocker_filter(String filter)
         dbgln("Ignoring element picker rule: {}", filters.error());
         return;
     }
+#if defined(AK_OS_ANDROID)
+    // The browser owns My filters across independent Android Hub sessions.
+    if (view().on_picked_cosmetic_filter) {
+        view().on_picked_cosmetic_filter(filter);
+        return;
+    }
+#endif
     settings.set_custom_content_blocker_filters(filters.release_value());
 }
 
@@ -1569,7 +1582,7 @@ void WebContentPage::did_create_site_element_style(u8 mode, String selector)
     auto host = url.serialized_host().to_byte_string();
     auto& settings = Application::settings();
     // mode 2 = Background, mode 3 = Invert (matches DocumentCosmeticRuntime::PickerMode).
-    settings.add_site_element_style(host, mode, selector);
+    settings.toggle_site_element_style(host, mode, selector);
 }
 
 

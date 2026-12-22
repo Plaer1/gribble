@@ -27,6 +27,8 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/ClockPlan.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <cstdio>
+#include <cstdlib>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -194,6 +196,13 @@ namespace Web::HTML {
 
 EventLoop& main_thread_event_loop()
 {
+    // In-process WebContent runs one window agent per tab, each on its own
+    // thread, and the code that asks for "the main thread's" event loop runs on
+    // that same thread. The current thread's agent is therefore the right one;
+    // the process-wide main-thread agent is the fallback for a process that
+    // hosts only workers (Services/WebContent/Worker/WorkerThread.cpp:60).
+    if (HTML::has_surrounding_agent())
+        return *surrounding_agent().event_loop;
     return *Bindings::main_thread_similar_origin_window_agent().event_loop;
 }
 
@@ -557,6 +566,8 @@ static InputRoutingDecision input_routing_decision_for_finished_input_event(Even
 
 void EventLoop::process_input_events() const
 {
+    if (getenv("GRIBBLE_INPUT_LOG"))
+        fprintf(stderr, "[GribbleInput] webcontent process_input_events\n");
     auto process_input_events_queue = [&](Page& page) {
         auto& page_client = page.client();
         auto& input_events_queue = page_client.input_event_queue();
@@ -578,6 +589,9 @@ void EventLoop::process_input_events() const
 
         while (!input_events_queue.is_empty()) {
             auto event = input_events_queue.dequeue();
+            if (getenv("GRIBBLE_INPUT_LOG"))
+                fprintf(stderr, "[GribbleInput] webcontent dequeued page=%llu mine=%llu\n",
+                    (unsigned long long)event.page_id.value(), (unsigned long long)page_client.id().value());
 
             // Skip events that are not intended for this page
             if (event.page_id != page_client.id()) {
@@ -596,6 +610,9 @@ void EventLoop::process_input_events() const
                 root = page.local_traversable();
 
             if (!root) {
+                if (getenv("GRIBBLE_INPUT_LOG"))
+                    fprintf(stderr, "[GribbleInput] drop_no_root page=%llu has_traversable=%d\n",
+                        (unsigned long long)page_client.id().value(), (int)page.has_local_traversable());
                 finish_handling_coalesced_input_events(event);
                 finish_handling_input_event(input_event_id(event.event), EventResult::Dropped, InputRoutingDecision::DroppedWithoutLocalRoot);
                 continue;
@@ -638,6 +655,10 @@ void EventLoop::process_input_events() const
                     VERIFY_NOT_REACHED();
                 },
                 [&](Web::MouseEvent const& mouse_event) {
+                    if (getenv("GRIBBLE_INPUT_LOG"))
+                        fprintf(stderr, "[GribbleInput] visit mouse type=%d ptr=%p ptr_type=%d\n",
+                            (int)mouse_event.type, static_cast<void const*>(mouse_event.pointer_data.ptr()),
+                            mouse_event.pointer_data.ptr() ? (int)mouse_event.pointer_data.ptr()->pointer_type : -1);
                     if (auto* pointer = mouse_event.pointer_data.ptr(); pointer && pointer->pointer_type != PointerType::Mouse)
                         return root->event_handler().handle_pointer_event(mouse_event, page.device_to_css_point(mouse_event.position), page.device_to_css_point(mouse_event.screen_position), &remote_target);
                     // NB: The event of a lock that ended before the UI heard of it is not where the pointer is. The
@@ -1030,6 +1051,8 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
 //     flight holds what it would read.
 void EventLoop::queue_task_to_process_input_events()
 {
+    if (getenv("GRIBBLE_INPUT_LOG"))
+        fprintf(stderr, "[GribbleInput] webcontent queue_input_task already=%d\n", (int)m_input_events_task_queued);
     if (m_input_events_task_queued)
         return;
     m_input_events_task_queued = true;

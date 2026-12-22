@@ -87,6 +87,18 @@ struct NewTabBackground {
     JsonObject controls;
 };
 
+enum class UpscalingAlgorithm : u8 {
+    Off,
+    Fsr1,
+    Fsr1Rcas,
+    NvidiaImageScaling,
+    Fsr2,
+    XeSS,
+    Dlss,
+    RtxVideo,
+    MetalFxSpatial,
+};
+
 struct Appearance {
     bool show_all_tabs_button { true };
     bool show_sidebar_button { true };
@@ -111,7 +123,11 @@ struct Appearance {
     Optional<u8> browser_font_size;
     u8 chrome_roundness { 50 };
     bool specify_edge_hardness { false };
-    u8 effective_chrome_roundness() const { return specify_edge_hardness ? chrome_roundness : 50; }
+    bool video_frame_generation { false };
+    UpscalingAlgorithm video_upscaling { UpscalingAlgorithm::Off };
+    UpscalingAlgorithm canvas_upscaling { UpscalingAlgorithm::Off };
+    static constexpr u8 default_chrome_roundness = 25;
+    u8 effective_chrome_roundness() const { return specify_edge_hardness ? chrome_roundness : default_chrome_roundness; }
 #if defined(AK_OS_MACOS)
     static constexpr bool default_mac_window_controls = true;
 #else
@@ -260,6 +276,7 @@ struct TabSettings {
     // Keep the navigation/address row above tabs by default; this option restores the older tabs-first layout.
     bool tabs_on_top { false };
     bool show_tab_close_button { true };
+    bool reserve_tab_close_space { false };
     TabCloseButtonPolicy tab_close_button_policy { TabCloseButtonPolicy::SelectedOrHover };
     TabCloseButtonSide tab_close_button_side { TabCloseButtonSide::Right };
     TabOverflowMode tab_overflow_mode { TabOverflowMode::ShrinkThenScroll };
@@ -338,6 +355,7 @@ struct TabSettings {
     static constexpr u32 maximum_automatic_hibernation_timeout_minutes = 7 * 24 * 60;
     TabStackPresentation stack_presentation { TabStackPresentation::TwoLevel };
     bool automatic_hibernation_enabled { false };
+    bool open_settings_in_new_window { false };
     u32 automatic_hibernation_timeout_minutes { default_automatic_hibernation_timeout_minutes };
     // Exact canonical HTTP(S) hostnames protected from automatic and manual hibernation.
     // These are user preferences, not browsing history, and are never modified by private windows.
@@ -667,7 +685,8 @@ public:
 
     bool force_dark_for_host(StringView host) const;
     void set_force_dark_for_host(String const& host, bool enabled);
-    void add_site_element_style(StringView host, u8 mode, String const& selector);
+    void toggle_site_element_style(StringView host, u8 mode, String const& selector);
+    void reset_site_element_styles(StringView host);
     String site_element_styles_css(StringView host) const;
 
     // Private windows start from the profile's choices, and keep their own in memory only, for as long as the private

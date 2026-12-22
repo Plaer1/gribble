@@ -4,13 +4,57 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <LibTest/TestCase.h>
 #include <LibWebView/HistoryStore.h>
+#include <LibWebView/Settings.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/Theme.h>
 
 #include <QAction>
+#include <QApplication>
+#include <QImage>
 #include <QMenu>
+#include <QPainter>
 #include <QPushButton>
+#include <QStyleOption>
+
+TEST_CASE(menu_and_popover_follow_effective_roundness)
+{
+    auto original_style = QApplication::style()->name();
+    Ladybird::ChromeStyle::install_application_style();
+    auto original_roundness = Ladybird::Theme::chrome_roundness();
+    ScopeGuard restore_style = [&] {
+        Ladybird::Theme::set_chrome_roundness(original_roundness);
+        QApplication::setStyle(original_style);
+    };
+
+    WebView::Appearance appearance;
+    EXPECT_EQ(appearance.effective_chrome_roundness(), 25);
+    QMenu menu;
+    QImage image(80, 60, QImage::Format_ARGB32_Premultiplied);
+    auto render_panel = [&](int roundness) {
+        Ladybird::Theme::set_chrome_roundness(roundness);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        QStyleOption option;
+        option.initFrom(&menu);
+        option.rect = image.rect();
+        menu.style()->drawPrimitive(QStyle::PE_PanelMenu, &option, &painter, &menu);
+        painter.end();
+        return image.pixelColor(0, 0).alpha();
+    };
+
+    EXPECT(render_panel(0) > 0);
+    EXPECT_EQ(render_panel(appearance.effective_chrome_roundness()), 0);
+    EXPECT_EQ(render_panel(100), 0);
+    auto popover_style = Ladybird::ChromeStyle::site_settings_popover_style_sheet(menu.palette());
+    EXPECT(popover_style.contains(QStringLiteral("border-radius: 24px;")));
+    Ladybird::Theme::set_chrome_roundness(appearance.effective_chrome_roundness());
+    popover_style = Ladybird::ChromeStyle::site_settings_popover_style_sheet(menu.palette());
+    EXPECT(popover_style.contains(QStringLiteral("border-radius: 6px;")));
+}
 
 TEST_CASE(zoom_percentage_updates_while_menu_is_open)
 {

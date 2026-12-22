@@ -74,6 +74,7 @@ public:
     // The RequestServer request the response body arrives through, once the navigation params name one.
     RefPtr<Requests::Request> response_body_request() const;
     // The same-site context of the navigation's request, which a download of the response resumes with.
+    bool is_pairing_navigation() const { return m_pairing_navigation; }
     HTTP::Cookie::SameSiteContext same_site_context() const;
 
     // Stops creating the navigation params unless the completion steps have run. They do not run after it.
@@ -110,6 +111,7 @@ private:
     OngoingNavigation m_expected_ongoing_navigation;
     NonnullRefPtr<NetworkLoader> m_network_loader;
     OtherProcessSteps m_other_process_steps;
+    bool m_pairing_navigation { false };
     AllowPOST m_allow_POST { AllowPOST::Yes };
     CompletionSteps m_completion_steps;
 

@@ -237,7 +237,7 @@ void Popover::place_arrow()
 
     auto card_rect = QRect(QPoint(POPOVER_SHADOW_MARGINS.left(), POPOVER_SHADOW_MARGINS.top()), size().shrunkBy(POPOVER_SHADOW_MARGINS));
     auto tip = *m_anchor_point - pos();
-    auto corner_room = static_cast<int>(POPOVER_CARD_CORNER_RADIUS);
+    auto corner_room = qRound(Theme::chrome_corner_radius(POPOVER_CARD_CORNER_RADIUS));
     auto x = clamp(tip.x() - POPOVER_ARROW_HALF_WIDTH, card_rect.left() + corner_room, card_rect.right() + 1 - corner_room - m_arrow->width());
     auto y = m_card_is_below_arrow_tip ? card_rect.top() - POPOVER_ARROW_HEIGHT : card_rect.bottom();
     m_arrow->move(x, y);
@@ -503,7 +503,8 @@ void Popover::mousePressEvent(QMouseEvent* event)
     }
 #endif
     QPainterPath card_shape;
-    card_shape.addRoundedRect(QRectF(m_card->geometry()), POPOVER_CARD_CORNER_RADIUS, POPOVER_CARD_CORNER_RADIUS);
+    auto radius = qRound(Theme::chrome_corner_radius(POPOVER_CARD_CORNER_RADIUS));
+    card_shape.addRoundedRect(QRectF(m_card->geometry()), radius, radius);
     if (!card_shape.contains(event->position())) {
         close();
         event->accept();
@@ -684,7 +685,7 @@ PastePopover::PastePopover(QWidget* parent)
     auto* layout = new QVBoxLayout(&card());
     layout->setContentsMargins(6, 6, 6, 6);
 
-    m_paste_button = new QPushButton("Paste", &card());
+    m_paste_button = new QPushButton(QObject::tr("Paste"), &card());
     m_paste_button->setObjectName("LadybirdMessagePopoverAcceptButton");
     m_paste_button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     m_paste_button->setDefault(true);
@@ -1152,10 +1153,11 @@ void PopoverCheckBox::paintEvent(QPaintEvent*)
     painter.setRenderHint(QPainter::Antialiasing);
     QRectF box { 0, (height() - CHECK_BOX_SIZE) / 2.0, CHECK_BOX_SIZE, CHECK_BOX_SIZE };
     auto const& panel = Theme::panel();
+    auto radius = Theme::chrome_corner_radius(4);
     if (isChecked()) {
         painter.setPen(Qt::NoPen);
         painter.setBrush(Theme::accent());
-        painter.drawRoundedRect(box, 4, 4);
+        painter.drawRoundedRect(box, radius, radius);
         // The check is drawn on a 16 px grid, scaled into the middle of the box.
         painter.save();
         painter.translate(box.center());
@@ -1168,10 +1170,11 @@ void PopoverCheckBox::paintEvent(QPaintEvent*)
     } else {
         painter.setPen(QPen(panel.shortcut, 1.5));
         painter.setBrush(panel.page);
-        painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), 3.25, 3.25);
+        auto inner_radius = max(0.0, radius - 0.75);
+        painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), inner_radius, inner_radius);
     }
     if (hasFocus() && m_has_keyboard_focus)
-        ChromeStyle::paint_focus_ring(painter, box, 4);
+        ChromeStyle::paint_focus_ring(painter, box, radius);
 
     painter.setPen(isEnabled() ? panel.body : panel.muted);
     painter.drawText(QRectF(CHECK_BOX_SIZE + CHECK_BOX_TEXT_GAP, 0, width() - CHECK_BOX_SIZE - CHECK_BOX_TEXT_GAP, height()), Qt::AlignLeft | Qt::AlignVCenter, text());

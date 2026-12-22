@@ -16,17 +16,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 pub use crate::receive_queue::ReceivedMessage;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub use crate::transport_mach_port::{MachPortPair, TransportMachPort};
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 pub use crate::transport_socket::{SocketHandle, TransportSocket};
 #[cfg(windows)]
 pub use crate::transport_windows::{PipeHandle, TransportWindows};
 
 /// The transport of this platform.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 pub type Transport = TransportMachPort;
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 pub type Transport = TransportSocket;
 #[cfg(windows)]
 pub type Transport = TransportWindows;

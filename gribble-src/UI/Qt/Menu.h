@@ -36,6 +36,7 @@ static constexpr auto RADIAL_ACTION_ID_PROPERTY = "LadybirdRadialActionID";
 void set_radial_action_id(QAction&, ActionID);
 QAction* add_menu_action(QMenu&, StringView, ActionID, Function<void()> = {});
 
+QAction* create_action_with_title(QObject&, QString const&, Function<void()>);
 QAction* create_action(QObject& parent, StringView text, Function<void()> = {});
 QAction* add_menu_action(QMenu&, StringView text, Function<void()> = {});
 QAction* add_checkable_menu_action(QMenu&, StringView text, Function<void(bool)>, QActionGroup* = nullptr);

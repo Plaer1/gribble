@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#102331;color:#e7f8f5;font:17px sans-serif}
+main{margin:auto;max-width:570px;padding:32px 24px}
+header{display:flex;justify-content:space-between;color:#94ebd4;font-size:14px}
+h1{font-size:36px;margin:36px 0 12px}
+p{color:#b2cbd9;line-height:1.5}
+button,input,a{display:block;width:100%;margin:16px 0;border-radius:16px;padding:18px;font:18px sans-serif}
+button{background:#94ebd4;border:0;color:#102331}
+input{background:#1a3446;border:1px solid #547084;color:#fff}
+a{color:#94ebd4;text-align:center}
+#track{background:#203f52;border-radius:6px;height:10px;overflow:hidden}
+#bar{height:100%;background:#fbb973;width:5%}
+#end{margin-top:65vh;padding-bottom:65vh}
+</style>
+<main id="start">
+<header><strong>GRIBBLE</strong><span id="size"></span></header>
+<h1>Live viewport</h1>
+<p>Each tap changes the page in place.</p>
+<div id="track"><div id="bar"></div></div>
+<button id="counter">Tap to count</button>
+<input id="text" placeholder="Type here" aria-label="Test typing">
+<p id="echo">Waiting for text</p>
+<a href="#end">Jump to the end ↓</a>
+<section id="end"><h1>End of page</h1><p id="result"></p><a href="#start">Back to top ↑</a></section>
+</main>
+<script>
+let count=0,step=0
+const byId=id=>document.getElementById(id)
+function resize(){byId('size').textContent=innerWidth+' × '+innerHeight}
+resize(); addEventListener('resize',resize)
+setInterval(()=>byId('bar').style.width=(5+5*(++step%20))+'%',120)
+function update(){
+  byId('counter').textContent='Taps · '+count
+  byId('echo').textContent=byId('text').value||'Waiting for text'
+  byId('result').textContent=count+' taps · '+byId('echo').textContent
+}
+byId('counter').onclick=()=>{count++;update()}
+byId('text').oninput=update
+update()
+</script>

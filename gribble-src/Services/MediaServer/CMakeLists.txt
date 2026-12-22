@@ -6,7 +6,7 @@ set(SOURCES
 add_library(mediaserverservice STATIC ${SOURCES})
 add_executable(MediaServer main.cpp)
 
-if (LINUX)
+if (LINUX OR ANDROID)
     target_sources(MediaServer PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(MediaServer PRIVATE SandboxMacOS.cpp)

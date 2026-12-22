@@ -1,3 +1,5 @@
+// Match the five rings on the native Buddy hub (UI/Qt/OpenClankAccents.h).
+const ringColors = ["#f6be48", "#62c7e8", "#a8de53", "#ff776e", "#ed6ab0"];
 const SVG = "http://www.w3.org/2000/svg";
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -13,6 +15,51 @@ function node(name, attributes = {}, text = null)
     return element;
 }
 
+function hexPoints(radius)
+{
+    return Array.from({ length: 6 }, (_, i) => `${radius * Math.cos(i * Math.PI / 3)},${radius * Math.sin(i * Math.PI / 3)}`).join(" ");
+}
+
+// The inert appearance sample shows one expanded branch at a time.
+function drawTabsSample(svg, center, radius, radial)
+{
+    const actions = [
+        [uiText("New tab"), "new-tab"], [uiText("Reopen closed tab"), "tab-reopen-recently-closed"],
+        [uiText("Duplicate tab"), "tab-duplicate"], [uiText("Toggle pin"), "tab-toggle-pin"],
+        [uiText("Toggle mute"), "tab-toggle-mute"], [uiText("Rename tab"), "tab-rename"], [uiText("Create stack"), "tab-create-stack"],
+    ];
+    const depth = radial.style === "hex-radial" ? 124 : 92;
+    const outer = radius + depth;
+    const step = 360 / actions.length;
+    const group = node("g", { transform: `translate(${center.x} ${center.y})`, class: "tabs-sample" });
+    actions.forEach(([label, icon], i) => {
+        const hex = radial.style === "hex-radial";
+        const direction = radial.clockwise ? 1 : -1;
+        const angle = (radial.startAngle + (hex ? 30 : 0) + direction * i * step) * Math.PI / 180;
+        const x = (radius + depth / 2) * Math.cos(angle);
+        const y = (radius + depth / 2) * Math.sin(angle);
+        if (hex) {
+            group.append(node("polygon", { points: hexPoints(104 / Math.sqrt(3)),
+                transform: `translate(${x} ${y}) rotate(${radial.startAngle + 30})`, class: "radial-preview-wheel" }));
+        } else {
+            const edge = angle - step * Math.PI / 360;
+            group.append(node("line", { x1: radius * Math.cos(edge), y1: radius * Math.sin(edge),
+                x2: outer * Math.cos(edge), y2: outer * Math.sin(edge), stroke: "var(--mouse-line)" }));
+        }
+        if (radial.viewMode !== "labels")
+            group.append(node("image", { x: x - 11, y: y - (radial.viewMode === "icons" ? 11 : 26), width: 22, height: 22,
+                href: `resource://ladybird/icons/commands/${icon}.svg`, class: "radial-preview-icon" }));
+        if (radial.viewMode !== "icons") {
+            const split = label.length > 13 ? label.indexOf(" ") : -1;
+            const lines = split > 0 ? [label.slice(0, split), label.slice(split + 1)] : [label];
+            lines.forEach((line, n) => group.append(node("text", { x, y: y + (radial.viewMode === "labels" ? 4 : 15) + n * 14,
+                fill: "var(--mouse-text)", "font-size": 12, "text-anchor": "middle" }, line)));
+        }
+    });
+    svg.append(group);
+    return outer;
+}
+
 function clamp(value, minimum, maximum)
 {
     return Math.max(minimum, Math.min(maximum, value));
@@ -22,8 +69,8 @@ function previewStyle(radial)
 {
     const style = radial.style ?? "web";
     return {
-        flat: style === "full-web" || style === "full-true-radial",
-        rings: style === "true-radial" || style === "full-true-radial",
+        flat: style === "full-true-radial",
+        rings: style === "hex-radial" || style === "true-radial" || style === "full-true-radial",
     };
 }
 
@@ -81,6 +128,30 @@ function layoutPositions(config, entries, width, height, submenu)
 {
     const radial = config;
     const center = { x: width / 2, y: height / 2 };
+    if (previewStyle(radial).rings) {
+        const hex = radial.style === "hex-radial";
+        const size = Math.max(24, radial.nodeSize);
+        const pitch = Math.max(size + 12, radial.ringGap);
+        const first = Math.max(submenu ? radial.ringGap : radial.radius, Math.max(radial.deadZone, 16) + size / 2 + 8);
+        const direction = radial.clockwise ? 1 : -1;
+        const points = [];
+        for (let ring = 1; points.length < entries.length; ++ring) {
+            const radius = hex ? Math.max(1.22 * (size + 4), radial.deadZone + (size + 4) / 2 + 4) + (ring - 1) * (size + 4) * Math.sqrt(3) / 2 : first + (ring - 1) * pitch;
+            const capacity = hex ? 6 * ring : Math.min(ring * radial.itemsPerRing, Math.floor(Math.PI / Math.asin(Math.min(1, (size + 12) / (2 * radius)))));
+            const left = entries.length - points.length;
+            const count = !hex && left > capacity && left < 2 * capacity ? Math.ceil(left / 2) : Math.min(left, Math.max(1, capacity));
+            for (let i = 0; i < count; ++i) {
+                const arm = count < 6 ? Math.floor(i * 6 / count) : i % 6;
+                const slot = Math.floor(i / 6);
+                const lateral = ring % 2 === 0 ? Math.floor(slot / 2) + .5 : Math.ceil(slot / 2);
+                const offset = hex ? lateral * (slot % 2 ? -1 : 1) * (size + 4) * direction : 0;
+                const angle = (radial.startAngle + (hex ? 30 + direction * arm * 60 : direction * 360 * i / count)) * Math.PI / 180;
+                points.push({ x: center.x + radius * Math.cos(angle) - offset * Math.sin(angle),
+                    y: center.y + radius * Math.sin(angle) + offset * Math.cos(angle), radius: Math.hypot(radius, offset) });
+            }
+        }
+        return points;
+    }
     const density = densityLayout(radial, entries.length, submenu);
     const positions = [];
     for (let index = 0; index < entries.length; ++index) {
@@ -377,12 +448,12 @@ export function createRadialPreview(svg, callbacks)
     const pager = document.createElement("nav");
     pager.className = "radial-preview-pager";
     pager.id = "radial-preview-pager";
-    pager.setAttribute("aria-label", "Radial preview pages");
+    pager.setAttribute("aria-label", uiText("Radial preview pages"));
     const previousPageButton = document.createElement("button");
     previousPageButton.type = "button";
     previousPageButton.id = "radial-preview-page-back";
     previousPageButton.className = "secondary-button";
-    previousPageButton.setAttribute("aria-label", "Previous preview page");
+    previousPageButton.setAttribute("aria-label", uiText("Previous preview page"));
     previousPageButton.textContent = "‹";
     const pageStatus = document.createElement("span");
     pageStatus.id = "radial-preview-page-status";
@@ -391,7 +462,7 @@ export function createRadialPreview(svg, callbacks)
     nextPageButton.type = "button";
     nextPageButton.id = "radial-preview-page-next";
     nextPageButton.className = "secondary-button";
-    nextPageButton.setAttribute("aria-label", "Next preview page");
+    nextPageButton.setAttribute("aria-label", uiText("Next preview page"));
     nextPageButton.textContent = "›";
     pager.append(previousPageButton, pageStatus, nextPageButton);
     svg.parentElement?.parentElement?.append(pager);
@@ -520,6 +591,8 @@ export function createRadialPreview(svg, callbacks)
             items = flattenPreviewEntries(items);
         if (style.rings)
             radial = { ...radial, layout: "wheel", submenuLayout: "rings", edgePolicy: "fit" };
+        else
+            radial = { ...radial, submenuLayout: "fan", edgePolicy: "flow" };
         config = radial;
         lastCompact = compact;
         allEntries = items;
@@ -535,7 +608,7 @@ export function createRadialPreview(svg, callbacks)
             lastAnchor = previewAnchor;
         }
         resizeArtboard(config, allEntries, submenu, compact);
-        const { width, height } = dimensions();
+        let { width, height } = dimensions();
         const viewport = svg.parentElement;
         let submenuOutwardAngle = null;
         if (isSubmenu && radial.submenuLayout !== "replace" && lastCenterPoint) {
@@ -564,16 +637,19 @@ export function createRadialPreview(svg, callbacks)
         let viewportGeometry = null;
         if (config.edgePolicy === "flow") {
             if (compact) {
-                // Measure real viewport capacity first, then render a stable slice. Pager buttons
-                // keep every home and every native sample reachable at narrow/headless sizes.
-                canvasGeometry = flowSlots(config, pageBudget, width, height, previewAnchor, pageBudget, submenuOutwardAngle);
+                // Enlarge the SVG coordinate space, never the visible editor.
+                // Keep all Web folders on one canvas even in narrow Settings.
+                for (let pass = 0; pass < 12; ++pass) {
+                    canvasGeometry = flowSlots(config, allEntries.length, width, height, previewAnchor, allEntries.length, submenuOutwardAngle);
+                    if (canvasGeometry.positions.length >= allEntries.length || !width || !height)
+                        break;
+                    width *= 1.2;
+                    height *= 1.2;
+                }
                 viewportGeometry = canvasGeometry;
-                pageCapacity = Math.min(pageBudget, viewportGeometry.pageCapacity);
-                pageCount = pageCapacity > 0 ? Math.max(1, Math.ceil(allEntries.length / pageCapacity)) : 1;
-                pageIndex = Math.min(pageIndex, pageCount - 1);
-                pageEntries = pageCapacity > 0 ? allEntries.slice(pageIndex * pageCapacity, (pageIndex + 1) * pageCapacity) : [];
-                positions = canvasGeometry.positions.slice(0, pageEntries.length);
-                canvasGeometry.positions = positions;
+                positions = canvasGeometry.positions;
+                pageCapacity = allEntries.length;
+                pageIndex = 0;
             } else {
                 canvasGeometry = flowSlots(config, allEntries.length, width, height, previewAnchor, allEntries.length, submenuOutwardAngle);
                 viewportGeometry = keepTemplate
@@ -607,7 +683,7 @@ export function createRadialPreview(svg, callbacks)
         svg.dataset.flowAvailableSlots = String(viewportGeometry?.totalSlots ?? entries.length);
         svg.dataset.flowCanvasEntries = String(positions.length);
         pager.hidden = !(config.edgePolicy === "flow" && compact && pageCount > 1);
-        pageStatus.textContent = `Page ${pageIndex + 1} of ${pageCount} · ${allEntries.length} entries`;
+        pageStatus.textContent = uiText`Page ${pageIndex + 1} of ${pageCount} · ${allEntries.length} entries`;
         previousPageButton.disabled = pageIndex <= 0;
         nextPageButton.disabled = pageIndex >= pageCount - 1;
         callbacks.pageChanged?.(pageIndex, pageCount);
@@ -638,7 +714,7 @@ export function createRadialPreview(svg, callbacks)
         const fixedHitTargets = [];
         svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
         svg.setAttribute("role", "group");
-        svg.setAttribute("aria-label", "Non-executing radial menu preview");
+        svg.setAttribute("aria-label", uiText("Non-executing radial menu preview"));
         svg.style.setProperty("--preview-opacity", String(radial.menuOpacity));
         svg.style.setProperty("--preview-dim", "0");
         const veil = node("rect", { x: 0, y: 0, width, height, class: "radial-preview-veil" });
@@ -647,11 +723,28 @@ export function createRadialPreview(svg, callbacks)
             svg.append(node("line", { x1: canvasGeometry.rawAnchor.x, y1: canvasGeometry.rawAnchor.y, x2: center.x, y2: center.y, class: "radial-preview-anchor-tether" }));
         const hoverLabels = style.rings && radial.hoverRingLabels !== false && radial.viewMode === "icons-labels";
         svg.classList.toggle("hover-ring-labels", hoverLabels);
+        function paintRim(radius) {
+            const circumference = 2 * Math.PI * radius;
+            ringColors.forEach((stroke, i) => {
+                svg.append(node("circle", { cx: center.x, cy: center.y, r: radius, fill: "none", stroke,
+                    "stroke-width": 2, "stroke-linecap": "round", "stroke-dasharray": `${circumference / ringColors.length - 3} ${circumference}`,
+                    transform: `rotate(${-360 * i / ringColors.length} ${center.x} ${center.y}) scale(1 -1) translate(0 ${-2 * center.y})`, "pointer-events": "none" }));
+            });
+        }
         if (style.rings && positions.length) {
-            const rings = new Set(positions.map(p => Math.round(Math.hypot(p.x - center.x, p.y - center.y))));
+            const rings = new Set(positions.map(p => p.radius));
+            const hex = radial.style === "hex-radial";
             const radius = Math.max(...rings);
-            svg.append(node("circle", { cx: center.x, cy: center.y, r: radius + clamp(radial.nodeSize * scale / 2, 14, 54) + 5, class: "radial-preview-wheel" }));
-            if (radial.showConnections) {
+            const outer = radius + (hex ? radial.nodeSize * 2 / 3 : clamp(radial.nodeSize * scale / 2, 14, 54)) + 5;
+            const expanded = !style.flat && !submenu && entries.some(entry => entry.id === "preview-home-tabs");
+            if (!hex)
+                svg.append(node("circle", { cx: center.x, cy: center.y, r: outer, class: "radial-preview-wheel" }));
+            const rim = expanded ? drawTabsSample(svg, center, outer, radial) : outer;
+            const factor = Math.max(1, (rim + 6) * 2 / Math.min(width, height));
+            svg.setAttribute("viewBox", `${center.x * (1 - factor)} ${center.y * (1 - factor)} ${width * factor} ${height * factor}`);
+            if (!hex)
+                paintRim(rim - 2);
+            if (!hex && radial.showConnections) {
                 for (const r of rings)
                     svg.append(node("circle", { cx: center.x, cy: center.y, r, class: "radial-preview-ring" }));
             }
@@ -670,7 +763,7 @@ export function createRadialPreview(svg, callbacks)
         const showLabels = viewMode !== "icons";
         const showIcons = viewMode !== "labels";
         const centerAction = submenu || radial.centerAction === "cancel";
-        const centerNode = node("circle", { cx: center.x, cy: center.y, r: Math.max(17, radial.nodeSize * scale * 0.38), class: "radial-preview-center", role: centerAction ? "button" : "img", tabindex: centerAction ? 0 : -1, "aria-label": submenu ? (radial.centerAction === "cancel" ? "Cancel preview" : "Back to parent") : (radial.centerAction === "cancel" ? "Dismiss preview" : "Preview origin") });
+        const centerNode = node("circle", { cx: center.x, cy: center.y, r: Math.max(17, radial.nodeSize * scale * 0.38), class: "radial-preview-center", role: centerAction ? "button" : "img", tabindex: centerAction ? 0 : -1, "aria-label": submenu ? (radial.centerAction === "cancel" ? uiText("Cancel preview") : uiText("Back to parent")) : (radial.centerAction === "cancel" ? uiText("Dismiss preview") : uiText("Preview origin")) });
         const activateCenter = () => {
             if (submenu && radial.centerAction !== "cancel") callbacks.back();
             else if (radial.centerAction === "cancel") callbacks.cancel?.();
@@ -680,7 +773,19 @@ export function createRadialPreview(svg, callbacks)
             if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activateCenter(); }
         });
         svg.append(centerNode);
-        svg.append(node("text", { x: center.x, y: center.y + 4, class: "radial-preview-center-label", "text-anchor": "middle" }, submenu ? (radial.centerAction === "cancel" ? "Cancel" : "Back") : (radial.centerAction === "cancel" ? "Cancel" : "Origin")));
+        const hubRadius = Number(centerNode.getAttribute("r")) - 2;
+        if (radial.style === "hex-radial")
+            svg.append(node("polygon", { points: hexPoints(radial.nodeSize / Math.sqrt(3)), transform: `translate(${center.x} ${center.y}) rotate(${radial.startAngle + 30})`, class: "radial-preview-wheel", "pointer-events": "none" }));
+        else
+            paintRim(hubRadius);
+        if (centerAction) {
+            svg.append(node("text", { x: center.x, y: center.y + 4, class: "radial-preview-center-label", "text-anchor": "middle" }, radial.centerAction === "cancel" ? "×" : "↶"));
+        } else {
+            const buddy = node("g", { transform: `translate(${center.x} ${center.y}) scale(${hubRadius / 20})`, fill: "none", stroke: "var(--mouse-accent)", "stroke-width": 2, "stroke-linejoin": "round", "pointer-events": "none" });
+            buddy.append(node("path", { d: "M0 -15 L15 10 H-15 Z M-9 0 Q0 -9 9 0 Q0 10 -9 0 Z" }));
+            buddy.append(node("circle", { r: 2, fill: "var(--mouse-accent)" }));
+            svg.append(buddy);
+        }
         entries.forEach((entry, index) => {
             const position = positions[index];
             if (!position && radial.edgePolicy === "flow")
@@ -700,9 +805,9 @@ export function createRadialPreview(svg, callbacks)
             if (entry.previewOnly && !entry.previewHome) groupClasses.push("is-native-sample");
             if (entry.previewHome) groupClasses.push("is-preview-home");
             if (entry.previewDisabled) groupClasses.push("is-disabled-home");
-            const entryName = entry.label || entry.command || entry.url || "Untitled shortcut";
+            const entryName = entry.label || entry.command || entry.url || uiText("Untitled shortcut");
             const previewDescription = entry.previewDescription
-                || (entry.previewNativeAlias ? "Saved shortcut remains editable; a matching native action is shown only once." : undefined);
+                || (entry.previewNativeAlias ? uiText("Saved shortcut remains editable; a matching native action is shown only once.") : undefined);
             const group = node("g", {
                 class: groupClasses.join(" "), transform: `translate(${initial.x} ${initial.y})`,
                 "data-target-x": safePosition.x, "data-target-y": safePosition.y, ...captionBounds,
@@ -713,12 +818,29 @@ export function createRadialPreview(svg, callbacks)
                 "data-entry-id": entry.previewOnly ? undefined : entry.id,
                 "aria-pressed": !entry.previewOnly && entry.id === selectedId,
                 "aria-disabled": entry.previewDisabled ? "true" : undefined,
-                "aria-label": entry.kind === "command" && entry.available === false ? `${entryName}, unavailable` : entryName,
+                "aria-label": entry.kind === "command" && entry.available === false ? uiText`${entryName}, unavailable` : entryName,
                 "aria-description": previewDescription,
                 title: previewDescription,
             });
+            if (style.rings && !style.flat && entry.id === "preview-home-tabs")
+                group.classList.add("is-open-branch");
             group.style.setProperty("--hover-scale", String(radial.hoverScale));
-            group.append(node("circle", { r: clamp(radial.nodeSize * scale / 2, 14, 54), class: "radial-preview-node" }));
+            const radius = clamp(radial.nodeSize * scale / 2, 14, 54);
+            group.style.setProperty("--ring", ringColors[index % ringColors.length]);
+            const hex = radial.style === "hex-radial";
+            group.append(hex ? node("polygon", { points: hexPoints(radial.nodeSize / Math.sqrt(3)), transform: `rotate(${radial.startAngle + 30})`, class: "radial-preview-node" })
+                : node("circle", { r: radius - 1, class: "radial-preview-node" }));
+            if (showIcons) {
+                group.append(hex ? node("polygon", { points: hexPoints(radial.nodeSize / Math.sqrt(3)), transform: `rotate(${radial.startAngle + 30})`, class: "radial-preview-arc" })
+                    : node("circle", { r: radius - 3, class: "radial-preview-arc", transform: "rotate(-145)",
+                    "stroke-dasharray": `${(radius - 3) * Math.PI * 110 / 180} ${radius * Math.PI * 2}` }));
+                if (entry.kind === "submenu" || isNavigablePreview) {
+                    const badge = node("g", { transform: `translate(${radius * .54} ${radius * .54}) scale(${radius / 27})`, "pointer-events": "none" });
+                    badge.append(node("circle", { r: 6, fill: "var(--ring)", stroke: "var(--mouse-surface)" }));
+                    badge.append(node("path", { d: "M-1 -2.5 L1.5 0 L-1 2.5", fill: "none", stroke: "#1c1e23", "stroke-width": 2 }));
+                    group.append(badge);
+                }
+            }
             const marker = entry.kind === "submenu" ? "›" : entry.kind === "url" ? "↗" : entry.available === false ? "?" : "•";
             let iconPath = null;
             if (entry.kind === "submenu")
@@ -738,8 +860,8 @@ export function createRadialPreview(svg, callbacks)
                 group.append(node("text", { x: 0, y: 5, class: "radial-preview-glyph", "text-anchor": "middle" }, marker));
             }
             if (showLabels) {
-                const fullLabel = entry.label || entry.command || entry.url || (entry.kind === "submenu" ? "Folder" : "Untitled");
-                const label = entry.previewOnly && fullLabel.startsWith("Native sample · ") ? fullLabel.slice("Native sample · ".length) : fullLabel;
+                const fullLabel = entry.label || entry.command || entry.url || (entry.kind === "submenu" ? uiText("Folder") : uiText("Untitled"));
+                const label = entry.previewOnly && fullLabel.startsWith("Native sample · ") ? uiText(fullLabel.slice("Native sample · ".length)) : fullLabel;
                 const max = Math.max(8, Math.min(radial.edgePolicy === "flow" ? 80 : (entries.length > 10 ? 12 : 80), Math.floor(radial.labelWidth / 7)));
                 const display = label.length > max ? `${label.slice(0, max - 1)}…` : label;
                 const flowLabel = style.rings || radial.edgePolicy === "flow";

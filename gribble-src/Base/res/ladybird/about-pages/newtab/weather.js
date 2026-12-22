@@ -56,11 +56,11 @@ function readPreferences(value = {}) {
 }
 
 async function readBoundedJSON(response) {
-  if (!response.ok) throw new Error(`Weather service returned ${response.status}.`);
+  if (!response.ok) throw new Error(uiText`Weather service returned ${response.status}.`);
   const declaredLength = Number(response.headers?.get('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES)
-    throw new Error('Weather response was too large.');
-  if (!response.body?.getReader) throw new Error('Weather response streaming is unavailable.');
+    throw new Error(uiText('Weather response was too large.'));
+  if (!response.body?.getReader) throw new Error(uiText('Weather response streaming is unavailable.'));
   const reader = response.body.getReader();
   const chunks = [];
   let total = 0;
@@ -71,7 +71,7 @@ async function readBoundedJSON(response) {
       total += value.byteLength;
       if (total > MAX_RESPONSE_BYTES) {
         await reader.cancel();
-        throw new Error('Weather response was too large.');
+        throw new Error(uiText('Weather response was too large.'));
       }
       chunks.push(value);
     }
@@ -85,15 +85,15 @@ async function readBoundedJSON(response) {
 }
 
 function describeCode(code) {
-  if (code === 0) return 'Clear';
-  if ([1, 2].includes(code)) return 'Mostly clear';
-  if (code === 3) return 'Overcast';
-  if ([45, 48].includes(code)) return 'Fog';
-  if ([51, 53, 55, 56, 57].includes(code)) return 'Drizzle';
-  if ([61, 63, 65, 66, 67, 80, 81, 82].includes(code)) return 'Rain';
-  if ([71, 73, 75, 77, 85, 86].includes(code)) return 'Snow';
-  if ([95, 96, 99].includes(code)) return 'Thunderstorms';
-  return 'Current conditions';
+  if (code === 0) return uiText('Clear');
+  if ([1, 2].includes(code)) return uiText('Mostly clear');
+  if (code === 3) return uiText('Overcast');
+  if ([45, 48].includes(code)) return uiText('Fog');
+  if ([51, 53, 55, 56, 57].includes(code)) return uiText('Drizzle');
+  if ([61, 63, 65, 66, 67, 80, 81, 82].includes(code)) return uiText('Rain');
+  if ([71, 73, 75, 77, 85, 86].includes(code)) return uiText('Snow');
+  if ([95, 96, 99].includes(code)) return uiText('Thunderstorms');
+  return uiText('Current conditions');
 }
 
 function normalizeForecast(data) {
@@ -139,7 +139,7 @@ function formatTemperature(value, unit) {
 
 export function createWeatherWidget({ root, preferences, enabled, onPreferencesChange = () => {}, fetchImpl = globalThis.fetch } = {}) {
   if (!root || typeof root.replaceChildren !== 'function' || typeof fetchImpl !== 'function')
-    throw new TypeError('A weather widget root and fetch implementation are required.');
+    throw new TypeError(uiText('A weather widget root and fetch implementation are required.'));
   const documentObject = root.ownerDocument;
   const cache = new Map();
   let current = readPreferences(preferences);
@@ -153,7 +153,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
 
   const heading = documentObject.createElement('h2');
   heading.className = 'dashboard-weather-title';
-  heading.textContent = 'Weather';
+  heading.textContent = uiText('Weather');
   const locationLabel = documentObject.createElement('p');
   locationLabel.className = 'dashboard-weather-location';
   const status = documentObject.createElement('p');
@@ -165,11 +165,11 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
   searchInput.type = 'search';
   searchInput.maxLength = 100;
   searchInput.autocomplete = 'off';
-  searchInput.placeholder = 'Choose a city';
-  searchInput.setAttribute('aria-label', 'Search for a city');
+  searchInput.placeholder = uiText('Choose a city');
+  searchInput.setAttribute('aria-label', uiText('Search for a city'));
   const searchButton = documentObject.createElement('button');
   searchButton.type = 'submit';
-  searchButton.textContent = 'Search';
+  searchButton.textContent = uiText('Search');
   const resultList = documentObject.createElement('div');
   resultList.className = 'dashboard-weather-results';
   const unitButton = documentObject.createElement('button');
@@ -190,7 +190,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
   credit.href = 'https://open-meteo.com/';
   credit.target = '_blank';
   credit.rel = 'noopener noreferrer';
-  credit.textContent = 'Weather data by Open-Meteo';
+  credit.textContent = uiText('Weather data by Open-Meteo');
   searchForm.append(searchInput, searchButton);
   root.replaceChildren(heading, locationLabel, unitButton, currentConditions, days, searchForm, resultList, status, credit);
 
@@ -206,7 +206,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
     activeController = new AbortController();
     const controller = activeController;
     activeTimeout = setTimeout(() => {
-      const timeout = new Error('Weather request timed out.');
+      const timeout = new Error(uiText('Weather request timed out.'));
       timeout.name = 'TimeoutError';
       controller.abort(timeout);
     }, REQUEST_TIMEOUT_MS);
@@ -230,9 +230,9 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
     const place = current.location;
     locationLabel.textContent = place
       ? [place.name, place.admin1, place.country].filter(Boolean).join(', ')
-      : 'Choose a city to see local weather.';
+      : uiText('Choose a city to see local weather.');
     unitButton.hidden = !place;
-    unitButton.textContent = current.temperatureUnit === 'celsius' ? '°C · switch to °F' : '°F · switch to °C';
+    unitButton.textContent = current.temperatureUnit === 'celsius' ? uiText('°C · switch to °F') : uiText('°F · switch to °C');
     searchForm.hidden = !isEnabled;
     resultList.hidden = !isEnabled;
     currentConditions.replaceChildren();
@@ -243,13 +243,13 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
       summary.className = 'dashboard-weather-summary';
       summary.textContent = `${formatTemperature(currentData.temperature_2m, current.temperatureUnit)} · ${describeCode(currentData.weather_code)}`;
       const detail = documentObject.createElement('p');
-      detail.textContent = `Feels like ${formatTemperature(currentData.apparent_temperature, current.temperatureUnit)} · Wind ${Number.isFinite(currentData.wind_speed_10m) ? Math.round(currentData.wind_speed_10m) : "—"} km/h`;
+      detail.textContent = uiText`Feels like ${formatTemperature(currentData.apparent_temperature, current.temperatureUnit)} · Wind ${Number.isFinite(currentData.wind_speed_10m) ? Math.round(currentData.wind_speed_10m) : "—"} km/h`;
       currentConditions.append(summary, detail);
       const daily = forecast.daily;
       for (let index = 0; index < Math.min(3, daily.time.length); index++) {
         const item = documentObject.createElement('li');
         const date = new Date(`${daily.time[index]}T12:00:00Z`);
-        const dayName = new Intl.DateTimeFormat(undefined, { weekday: 'short', timeZone: 'UTC' }).format(date);
+        const dayName = new Intl.DateTimeFormat(uiText.locale, { weekday: 'short', timeZone: 'UTC' }).format(date);
         item.textContent = `${dayName}: ${formatTemperature(daily.temperature_2m_min[index], current.temperatureUnit)}–${formatTemperature(daily.temperature_2m_max[index], current.temperatureUnit)} · ${describeCode(daily.weather_code[index])}`;
         days.append(item);
       }
@@ -260,12 +260,12 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
     abortRequest();
     const name = boundedText(query, MAX_LOCATION_BYTES);
     if (name.length < 2) {
-      setStatus('Enter at least two characters.', true);
+      setStatus(uiText('Enter at least two characters.'), true);
       return;
     }
     const requestGeneration = generation;
     const controller = beginRequest();
-    setStatus('Searching…');
+    setStatus(uiText('Searching…'));
     resultList.replaceChildren();
     try {
       const url = new URL(GEOCODING_ENDPOINT);
@@ -295,10 +295,10 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
         });
         resultList.append(choice);
       }
-      setStatus(results.length ? 'Choose a matching city.' : 'No matching cities were found.');
+      setStatus(results.length ? uiText('Choose a matching city.') : uiText('No matching cities were found.'));
     } catch (error) {
       if (error?.name !== 'AbortError' && requestGeneration === generation)
-        setStatus(error?.name === 'TimeoutError' ? 'City search timed out. Try again.' : 'City search is unavailable. Check your connection and try again.', true);
+        setStatus(error?.name === 'TimeoutError' ? uiText('City search timed out. Try again.') : uiText('City search is unavailable. Check your connection and try again.'), true);
     } finally {
       finishRequest(requestGeneration, controller);
     }
@@ -318,7 +318,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
     }
     const requestGeneration = generation;
     const controller = beginRequest();
-    setStatus('Loading forecast…');
+    setStatus(uiText('Loading forecast…'));
     try {
       const url = new URL(FORECAST_ENDPOINT);
       url.search = new URLSearchParams({
@@ -330,7 +330,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
       const data = await readBoundedJSON(await fetchImpl(url, { signal: controller.signal, mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer' }));
       if (disposed || requestGeneration !== generation || !visible || !isEnabled) return;
       const normalized = normalizeForecast(data);
-      if (!normalized) throw new Error('Incomplete forecast.');
+      if (!normalized) throw new Error(uiText('Incomplete forecast.'));
       forecast = normalized;
       cache.delete(key);
       cache.set(key, { savedAt: Date.now(), value: normalized });
@@ -339,7 +339,7 @@ export function createWeatherWidget({ root, preferences, enabled, onPreferencesC
       render();
     } catch (error) {
       if (error?.name !== 'AbortError' && requestGeneration === generation)
-        setStatus(error?.name === 'TimeoutError' ? 'Weather request timed out. Try again later.' : 'Weather is unavailable right now. Try again later.', true);
+        setStatus(error?.name === 'TimeoutError' ? uiText('Weather request timed out. Try again later.') : uiText('Weather is unavailable right now. Try again later.'), true);
     } finally {
       finishRequest(requestGeneration, controller);
     }

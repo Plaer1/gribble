@@ -35,15 +35,25 @@ const DEFAULT_MOUSE = {
 
 const CONTEXTS = ["all", "page", "link", "image", "media", "editable", "selection"];
 const PREVIEW_HOMES = [
-    { id: "preview-home-navigation", label: "Navigation", icon: "page-refresh.svg", entryIds: ["default-back", "default-reload"] },
-    { id: "preview-home-context", label: "Context", icon: "browser-action.svg", entryIds: ["default-collect-selection", "default-download-selection", "default-copy-links-selection"] },
-    { id: "preview-home-page", label: "Page", icon: "page-view-source.svg", entryIds: ["default-screenshot", "default-reset-zoom"] },
-    { id: "preview-home-tabs", label: "Tabs & stacks", icon: "new-tab.svg", entryIds: ["default-new-tab"] },
-    { id: "preview-home-site", label: "Site controls", icon: "page-toggle-force-dark.svg", entryIds: ["default-block-site"] },
-    { id: "preview-home-tools", label: "Tools", icon: "open-settings.svg", entryIds: ["default-settings", "default-quick-download", "default-open-downloads"] },
-    { id: "preview-home-shortcuts", label: "Shortcuts", icon: "folder.svg" },
+    { id: "preview-home-navigation", label: uiText("Navigation"), icon: "page-refresh.svg", entryIds: ["default-back", "default-reload"] },
+    { id: "preview-home-context", label: uiText("Context"), icon: "browser-action.svg", entryIds: ["default-collect-selection", "default-download-selection", "default-copy-links-selection"] },
+    { id: "preview-home-page", label: uiText("Page"), icon: "page-view-source.svg", entryIds: ["default-screenshot", "default-reset-zoom"] },
+    { id: "preview-home-tabs", label: uiText("Tabs & stacks"), icon: "new-tab.svg", entryIds: ["default-new-tab"] },
+    { id: "preview-home-site", label: uiText("Site controls"), icon: "page-toggle-force-dark.svg", entryIds: ["default-block-site"] },
+    { id: "preview-home-tools", label: uiText("Tools"), icon: "open-settings.svg", entryIds: ["default-settings", "default-quick-download", "default-open-downloads"] },
+    { id: "preview-home-shortcuts", label: uiText("Shortcuts"), icon: "folder.svg" },
 ];
-const PREVIEW_HOME_BY_ID = new Map(PREVIEW_HOMES.map(home => [home.id, home]));
+const WEB_FOLDERS = [
+    { id: "web-downloads", label: uiText("Downloads"), commands: ["COMMAND_OPEN_DOWNLOADS", "COMMAND_QUICK_DOWNLOAD", "COMMAND_COLLECT_LINKS_FROM_SELECTION", "COMMAND_DOWNLOAD_ALL_FILES_FROM_SELECTION", "COMMAND_DOWNLOAD_ALL_MEDIA_FROM_SELECTION", "COMMAND_DOWNLOAD_HOVERED_LINK", "COMMAND_SAVE_HOVERED_LINK_AS"] },
+    { id: "web-bookmarks", label: uiText("Bookmarks"), commands: ["COMMAND_OPEN_BOOKMARKS", "COMMAND_PAGE_TOGGLE_BOOKMARK", "COMMAND_ADD_BOOKMARK_ALL_TABS", "COMMAND_TOGGLE_BOOKMARKS_BAR"] },
+    { id: "web-zoom", label: uiText("Zoom"), commands: ["COMMAND_PAGE_ZOOM_IN", "COMMAND_PAGE_ZOOM_OUT", "COMMAND_PAGE_ZOOM_RESET"] },
+    { id: "web-site", label: uiText("Site controls"), commands: ["COMMAND_PAGE_SITE_SETTINGS", "COMMAND_OPEN_PERMISSIONS_SETTINGS", "COMMAND_OPEN_BLOCKING_SETTINGS", "COMMAND_SITE_TOGGLE_CONTENT_BLOCKER"] },
+    { id: "web-scripts", label: uiText("Scripts & styles"), commands: ["COMMAND_OPEN_CUSTOMIZATIONS", "COMMAND_SITE_TOGGLE_USERSCRIPTS", "COMMAND_SITE_TOGGLE_USER_STYLES"] },
+    { id: "web-windows", label: uiText("Windows"), commands: ["COMMAND_OPEN_NEW_WINDOW", "COMMAND_OPEN_NEW_PRIVATE_WINDOW", "COMMAND_TOGGLE_FULLSCREEN", "COMMAND_TOGGLE_SIDEBAR", "COMMAND_TOGGLE_MENU_BAR"] },
+    { id: "web-tools", label: uiText("Tools"), commands: ["COMMAND_OPEN_TASK_MANAGER", "COMMAND_TOGGLE_DEVTOOLS", "COMMAND_HIBERNATE_BACKGROUND_TABS"] },
+    { id: "web-selection", label: uiText("Selection"), commands: ["COMMAND_COPY_ALL_LINKS_FROM_SELECTION", "COMMAND_COPY_ALL_MEDIA_URLS_FROM_SELECTION", "COMMAND_OPEN_ALL_LINKS_FROM_SELECTION"] },
+];
+const PREVIEW_HOME_BY_ID = new Map([...PREVIEW_HOMES, ...WEB_FOLDERS].map(home => [home.id, home]));
 const SHORTCUTS_HOME_ID = "preview-home-shortcuts";
 const BUILTIN_ALIAS_COMMANDS = new Map([
     ["default-back", "COMMAND_PAGE_BACK"],
@@ -90,54 +100,54 @@ const NATIVE_HOME_SAMPLES = new Map([
     ]],
 ]);
 const FIELD_MENUS = [
-    { id: "motion", title: "Motion" },
-    { id: "more", title: "More", open: true },
+    { id: "motion", title: uiText("Motion") },
+    { id: "more", title: uiText("More"), open: true },
 ];
 const FIELD_GROUPS = [
-    { id: "activation", menu: "more", title: "Activation and selection", fields: ["holdDelayMs", "selectionMode", "includeChromeMenus"] },
-    { id: "layout", menu: "more", title: "Layout and placement", fields: ["layout", "radius", "nodeSize", "itemsPerRing", "startAngle", "clockwise", "edgePolicy"] },
-    { id: "submenus", menu: "more", title: "Submenus and targeting", fields: ["submenuLayout", "ringGap", "fanSweep", "submenuCurve", "submenuDistance", "submenuDelayMs", "deadZone", "hysteresis", "centerAction"] },
-    { id: "motion", menu: "motion", title: "Motion and gravity", fields: ["motionEnabled", "stiffness", "damping", "mass", "attraction", "repulsion", "respectReducedMotion"] },
-    { id: "advanced", menu: "more", title: "Advanced", fields: ["animatedHitTargets", "showCustomWhenPageSuppressesMenu"] },
+    { id: "activation", menu: "more", title: uiText("Activation and selection"), fields: ["holdDelayMs", "selectionMode", "includeChromeMenus"] },
+    { id: "layout", menu: "more", title: uiText("Layout and placement"), fields: ["layout", "radius", "nodeSize", "itemsPerRing", "startAngle", "clockwise", "edgePolicy"] },
+    { id: "submenus", menu: "more", title: uiText("Submenus and targeting"), fields: ["submenuLayout", "ringGap", "fanSweep", "submenuCurve", "submenuDistance", "submenuDelayMs", "deadZone", "hysteresis", "centerAction"] },
+    { id: "motion", menu: "motion", title: uiText("Motion and gravity"), fields: ["motionEnabled", "stiffness", "damping", "mass", "attraction", "repulsion", "respectReducedMotion"] },
+    { id: "advanced", menu: "more", title: uiText("Advanced"), fields: ["animatedHitTargets", "showCustomWhenPageSuppressesMenu"] },
 ];
 const FIELDS = {
-    holdDelayMs: { label: "Hold before opening", type: "range", min: 0, max: 1200, step: 10, unit: "ms", help: "Shorter waits open the custom menu sooner; 0 opens on press." },
-    quickClick: { label: "Quick right-click", type: "select", values: ["native", "radial"], labels: ["Use the native menu", "Open the radial menu"] , help: "A quick click does not wait for the hold timer." },
-    selectionMode: { label: "Choose an item", type: "select", values: ["hybrid", "release", "click"], labels: ["Hybrid: release a chosen item; click to keep open", "Release to choose", "Click to choose"] , help: "Hybrid preserves fast release selection and supports deliberate submenu browsing." },
-    includeChromeMenus: { label: "Include native page context actions", type: "bool", help: "Keeps page, link, image, media, selection, and editing actions in the radial hierarchy. Toolbar, tab, and stack menus remain conventional." },
-    style: { label: "Menu style", type: "select", values: ["web", "full-web", "true-radial", "full-true-radial"], labels: ["Web", "Full web", "True radial", "Full true radial"], help: "Web uses curved connections. True radial arranges items in rings. The Full styles flatten commands into one menu." },
-    layout: { label: "Root layout", type: "select", values: ["wheel", "petals", "curved", "spiral"], labels: ["Wheel", "Petals", "Curved fan", "Spiral"], help: "Changes root item placement in the preview and radial menu." },
-    submenuLayout: { label: "Submenu layout", type: "select", values: ["fan", "rings", "replace"], labels: ["Fan outward", "Concentric rings", "Replace current items"], help: "Controls how a folder's children are placed." },
-    radius: { label: "Root radius", type: "range", min: 48, max: 260, step: 1, unit: "px", help: "Distance from the press origin to the first item ring." },
-    nodeSize: { label: "Item size", type: "range", min: 28, max: 100, step: 1, unit: "px", help: "Larger targets are easier to hit but occupy more screen space." },
-    ringGap: { label: "Ring spacing", type: "range", min: 28, max: 160, step: 1, unit: "px", help: "Distance between rings and submenu levels." },
-    itemsPerRing: { label: "Items per ring", type: "range", min: 4, max: 16, step: 1, unit: "items", integer: true, help: "Additional entries continue onto another ring." },
-    startAngle: { label: "Starting angle", type: "range", min: -360, max: 360, step: 1, unit: "deg", help: "Rotates the first item around the pointer origin." },
-    clockwise: { label: "Arrange clockwise", type: "bool", help: "Turn off to arrange items counterclockwise." },
-    fanSweep: { label: "Fan sweep", type: "range", min: 45, max: 300, step: 1, unit: "deg", help: "Angular spread of a curved fan or submenu." },
-    submenuCurve: { label: "Submenu curve", type: "range", min: -1, max: 1, step: 0.01, help: "Bends child placement toward or away from the root path." },
-    submenuDistance: { label: "Submenu distance", type: "range", min: 48, max: 300, step: 1, unit: "px", help: "Travel distance from a folder to its child menu." },
-    submenuDelayMs: { label: "Open submenu after", type: "range", min: 0, max: 1000, step: 10, unit: "ms", help: "Dwell time before opening a submenu." },
-    deadZone: { label: "Center dead zone", type: "range", min: 8, max: 100, step: 1, unit: "px", help: "Pointer radius around the origin that does not select an item." },
-    hysteresis: { label: "Selection hysteresis", type: "range", min: 0, max: 48, step: 1, unit: "px", help: "Keeps a choice stable near item boundaries." },
-    centerAction: { label: "Center action", type: "select", values: ["back", "cancel"], labels: ["Go back", "Cancel menu"], help: "The center node remains a safe way to leave the current level." },
-    edgePolicy: { label: "Near screen edges", type: "select", values: ["flow", "fit", "clamp"], labels: ["Soft space-filling flow", "Fit menu on screen", "Clamp the origin"], help: "Flow packs full-size targets into available edge or corner space. Preview the origin at an edge or corner above." },
-    hoverRingLabels: { label: "Reveal true radial labels on hover", type: "bool", help: "With icons and labels, show the label of the pointed or keyboard-focused action." },
-    viewMode: { label: "Icon and label layout", type: "select", values: ["icons-labels", "icons", "labels"], labels: ["Icons and labels", "Icons only", "Labels only"], help: "Controls how radial targets are presented. Native actions keep their own icon when available." },
-    showConnections: { label: "Show radial connections", type: "bool", help: "Draw subtle connectors between the menu origin and its targets." },
-    labelWidth: { label: "Maximum label width", type: "range", min: 72, max: 240, step: 1, unit: "px", help: "Wraps long names instead of clipping them." },
-    showDisabled: { label: "Show unavailable actions", type: "bool", help: "Keep actions visible when their current context cannot use them." },
-    menuOpacity: { label: "Menu opacity", type: "range", min: 0.4, max: 1, step: 0.01, help: "Controls menu surface transparency." },
-    motionEnabled: { label: "Animate menu motion", type: "bool", help: "Use bounded spring motion when the menu opens and items change." },
-    stiffness: { label: "Spring stiffness", type: "range", min: 40, max: 700, step: 1, help: "Higher values settle toward the target position faster." },
-    damping: { label: "Spring damping", type: "range", min: 1, max: 70, step: 1, help: "Higher values reduce overshoot and bouncing." },
-    mass: { label: "Motion mass", type: "range", min: 0.2, max: 4, step: 0.1, help: "Heavier motion accelerates more slowly." },
-    attraction: { label: "Attraction", type: "range", min: 0, max: 1, step: 0.01, help: "Strength of preview attraction toward the active pointer/selection." },
-    repulsion: { label: "Repulsion", type: "range", min: 0, max: 1, step: 0.01, help: "Separates items that approach each other during spring motion." },
-    hoverScale: { label: "Hover scale", type: "range", min: 1, max: 1.6, step: 0.01, help: "Size multiplier for the currently highlighted item." },
-    animatedHitTargets: { label: "Move hit targets with animation (experimental)", type: "bool", help: "By default hit targets stay in logical positions while artwork animates." },
-    respectReducedMotion: { label: "Respect reduced-motion preference", type: "bool", help: "Uses static menu placement when the system requests reduced motion." },
-    showCustomWhenPageSuppressesMenu: { label: "Show shortcuts if the page suppresses its menu", type: "bool", help: "Opt-in shortcuts-only fallback; it never fabricates page resource actions." },
+    holdDelayMs: { label: uiText("Hold before opening"), type: "range", min: 0, max: 1200, step: 10, unit: "ms", help: uiText("Shorter waits open the custom menu sooner; 0 opens on press.") },
+    quickClick: { label: uiText("Quick right-click"), type: "select", values: ["native", "radial"], labels: [uiText("Use the native menu"), uiText("Open the radial menu")] , help: uiText("A quick click does not wait for the hold timer.") },
+    selectionMode: { label: uiText("Choose an item"), type: "select", values: ["hybrid", "release", "click"], labels: [uiText("Hybrid: release a chosen item; click to keep open"), uiText("Release to choose"), uiText("Click to choose")] , help: uiText("Hybrid preserves fast release selection and supports deliberate submenu browsing.") },
+    includeChromeMenus: { label: uiText("Include native page context actions"), type: "bool", help: uiText("Keeps page, link, image, media, selection, and editing actions in the radial hierarchy. Toolbar, tab, and stack menus remain conventional.") },
+    style: { label: uiText("Menu style"), type: "select", values: ["web", "true-radial", "full-true-radial", "hex-radial"], labels: [uiText("Web"), uiText("True radial"), uiText("Full true radial"), uiText("Hex radial")], help: uiText("Web expands folders around their parent. True radial uses rings. Hex radial groups commands in honeycomb rings. Full true radial puts commands directly on the rings.") },
+    layout: { label: uiText("Root layout"), type: "select", values: ["wheel", "petals", "curved", "spiral"], labels: [uiText("Wheel"), uiText("Petals"), uiText("Curved fan"), uiText("Spiral")], help: uiText("Changes root item placement in the preview and radial menu.") },
+    submenuLayout: { label: uiText("Submenu layout"), type: "select", values: ["fan", "rings", "replace"], labels: [uiText("Fan outward"), uiText("Concentric rings"), uiText("Replace current items")], help: uiText("Controls how a folder's children are placed.") },
+    radius: { label: uiText("Root radius"), type: "range", min: 48, max: 260, step: 1, unit: "px", help: uiText("Distance from the press origin to the first item ring.") },
+    nodeSize: { label: uiText("Item size"), type: "range", min: 28, max: 100, step: 1, unit: "px", help: uiText("Larger targets are easier to hit but occupy more screen space.") },
+    ringGap: { label: uiText("Ring spacing"), type: "range", min: 28, max: 160, step: 1, unit: "px", help: uiText("Distance between rings and submenu levels.") },
+    itemsPerRing: { label: uiText("Items per ring"), type: "range", min: 4, max: 16, step: 1, unit: "items", integer: true, help: uiText("Additional entries continue onto another ring.") },
+    startAngle: { label: uiText("Starting angle"), type: "range", min: -360, max: 360, step: 1, unit: "deg", help: uiText("Rotates the first item around the pointer origin.") },
+    clockwise: { label: uiText("Arrange clockwise"), type: "bool", help: uiText("Turn off to arrange items counterclockwise.") },
+    fanSweep: { label: uiText("Fan sweep"), type: "range", min: 45, max: 300, step: 1, unit: "deg", help: uiText("Angular spread of a curved fan or submenu.") },
+    submenuCurve: { label: uiText("Submenu curve"), type: "range", min: -1, max: 1, step: 0.01, help: uiText("Bends child placement toward or away from the root path.") },
+    submenuDistance: { label: uiText("Submenu distance"), type: "range", min: 48, max: 300, step: 1, unit: "px", help: uiText("Travel distance from a folder to its child menu.") },
+    submenuDelayMs: { label: uiText("Open submenu after"), type: "range", min: 0, max: 1000, step: 10, unit: "ms", help: uiText("Dwell time before opening a submenu.") },
+    deadZone: { label: uiText("Center dead zone"), type: "range", min: 8, max: 100, step: 1, unit: "px", help: uiText("Pointer radius around the origin that does not select an item.") },
+    hysteresis: { label: uiText("Selection hysteresis"), type: "range", min: 0, max: 48, step: 1, unit: "px", help: uiText("Keeps a choice stable near item boundaries.") },
+    centerAction: { label: uiText("Center action"), type: "select", values: ["back", "cancel"], labels: [uiText("Go back"), uiText("Cancel menu")], help: uiText("The center node remains a safe way to leave the current level.") },
+    edgePolicy: { label: uiText("Near screen edges"), type: "select", values: ["flow", "fit", "clamp"], labels: [uiText("Soft space-filling flow"), uiText("Fit menu on screen"), uiText("Clamp the origin")], help: uiText("Flow packs full-size targets into available edge or corner space. Preview the origin at an edge or corner above.") },
+    hoverRingLabels: { label: uiText("Reveal true radial labels on hover"), type: "bool", help: uiText("With icons and labels, show the label of the pointed or keyboard-focused action.") },
+    viewMode: { label: uiText("Icon and label layout"), type: "select", values: ["icons-labels", "icons", "labels"], labels: [uiText("Icons and labels"), uiText("Icons only"), uiText("Labels only")], help: uiText("Controls how radial targets are presented. Native actions keep their own icon when available.") },
+    showConnections: { label: uiText("Show radial connections"), type: "bool", help: uiText("Draw subtle connectors between the menu origin and its targets.") },
+    labelWidth: { label: uiText("Maximum label width"), type: "range", min: 72, max: 240, step: 1, unit: "px", help: uiText("Wraps long names instead of clipping them.") },
+    showDisabled: { label: uiText("Show unavailable actions"), type: "bool", help: uiText("Keep actions visible when their current context cannot use them.") },
+    menuOpacity: { label: uiText("Menu opacity"), type: "range", min: 0.4, max: 1, step: 0.01, help: uiText("Controls menu surface transparency.") },
+    motionEnabled: { label: uiText("Animate menu motion"), type: "bool", help: uiText("Use bounded spring motion when the menu opens and items change.") },
+    stiffness: { label: uiText("Spring stiffness"), type: "range", min: 40, max: 700, step: 1, help: uiText("Higher values settle toward the target position faster.") },
+    damping: { label: uiText("Spring damping"), type: "range", min: 1, max: 70, step: 1, help: uiText("Higher values reduce overshoot and bouncing.") },
+    mass: { label: uiText("Motion mass"), type: "range", min: 0.2, max: 4, step: 0.1, help: uiText("Heavier motion accelerates more slowly.") },
+    attraction: { label: uiText("Attraction"), type: "range", min: 0, max: 1, step: 0.01, help: uiText("Strength of preview attraction toward the active pointer/selection.") },
+    repulsion: { label: uiText("Repulsion"), type: "range", min: 0, max: 1, step: 0.01, help: uiText("Separates items that approach each other during spring motion.") },
+    hoverScale: { label: uiText("Hover scale"), type: "range", min: 1, max: 1.6, step: 0.01, help: uiText("Size multiplier for the currently highlighted item.") },
+    animatedHitTargets: { label: uiText("Move hit targets with animation (experimental)"), type: "bool", help: uiText("By default hit targets stay in logical positions while artwork animates.") },
+    respectReducedMotion: { label: uiText("Respect reduced-motion preference"), type: "bool", help: uiText("Uses static menu placement when the system requests reduced motion.") },
+    showCustomWhenPageSuppressesMenu: { label: uiText("Show shortcuts if the page suppresses its menu"), type: "bool", help: uiText("Opt-in shortcuts-only fallback; it never fabricates page resource actions.") },
 };
 
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -190,37 +200,37 @@ const preview = createRadialPreview(previewSvg, {
     pageChanged: updatePreviewFlowNote,
     enter: id => enterPreviewBranch(id),
     back: () => leaveFolder(),
-    cancel: () => { previewParentId = null; previewHomeId = null; selectedEntryId = null; renderEditor(); setStatus("Preview closed. No browser command was run."); },
+    cancel: () => { previewParentId = null; previewHomeId = null; selectedEntryId = null; renderEditor(); setStatus(uiText("Preview closed. No browser command was run.")); },
 });
 
 function updatePreviewFlowNote()
 {
-    const capacity = Number(previewSvg.dataset.flowPageCapacity) || 0;
     const total = Number(previewSvg.dataset.flowTotalEntries) || 0;
     const canvasCount = Number(previewSvg.dataset.flowCanvasEntries) || 0;
     const canvasSummary = canvasCount === total
-        ? `The preview lays out all ${total} visible entries.`
-        : `The preview lays out ${canvasCount} entries; all ${total} remain available through the preview pages and shortcut tree.`;
-    const pageIndex = Number(previewSvg.dataset.flowPageIndex) || 0;
-    const pageCount = Number(previewSvg.dataset.flowPageCount) || 1;
+        ? uiText`The preview lays out all ${total} visible entries.`
+        : uiText`The preview lays out ${canvasCount} entries; all ${total} remain available through the preview pages and shortcut tree.`;
     const style = draft.radial.style ?? "web";
-    const flatStyle = style === "full-web" || style === "full-true-radial";
-    const ringStyle = style === "true-radial" || style === "full-true-radial";
-    const flatNote = flatStyle ? "Every command is shown flat with no submenu entries. " : "";
+    const flatStyle = style === "full-true-radial";
+    const ringStyle = style === "hex-radial" || style === "true-radial" || style === "full-true-radial";
+    const flatNote = flatStyle ? uiText("Full true radial shows every command directly.") : style === "hex-radial" ? uiText("Hex radial groups commands in honeycomb rings.") : uiText("True radial uses circular rings.")
     if (ringStyle) {
-        previewFlowNote.textContent = `${flatNote}True radial: items sit on rings without the curved spoke web. The wheel moves inward near screen edges to keep every button visible. ${canvasSummary}`;
+        previewFlowNote.textContent = uiText`${flatNote} The wheel fits on one page. ${canvasSummary}`;
         return;
     }
-    previewFlowNote.textContent = draft.radial.edgePolicy === "flow"
-        ? (capacity === 0
-            ? `${flatNote}No full-size target fits in this preview viewport. ${canvasSummary}`
-            : `${flatNote}Native Flow preview · page ${pageIndex + 1} of ${pageCount}: up to ${capacity} full-size targets per page. Use the menu pager to reach ${flatStyle ? "every entry" : "every home and sample"} on later pages. ${canvasSummary}`)
-        : `${flatNote}The canvas keeps all ${total} entries visible for editing. Native ${draft.radial.edgePolicy === "fit" ? "Fit" : "Clamp"} placement can show a different number of actions for each context.`;
+    previewFlowNote.textContent = uiText`Web keeps commands around the pointer. Open a folder to see its actions. ${canvasSummary}`;
 }
+
+const sample = document.querySelector("#radial-sample");
+sample.addEventListener("toggle", renderPreview);
 
 function renderPreview()
 {
-    preview.render(draft.radial, currentPreviewEntries(), selectedEntryId, previewContext.value, previewParentId !== null || previewHomeId !== null, previewAnchor.value, true);
+    if (!sample.open || !hasLoaded) {
+        preview.stop();
+        return;
+    }
+    preview.render(draft.radial, currentPreviewEntries(), null, previewContext.value, previewParentId !== null || previewHomeId !== null, previewAnchor.value, true);
     updatePreviewFlowNote();
 }
 
@@ -310,37 +320,37 @@ function numberOfEntries(nodes = draft.radial.entries)
 function validateEntry(entry, ids, depth, count)
 {
     if (!entry || typeof entry !== "object" || Array.isArray(entry))
-        return "A shortcut entry is malformed.";
+        return uiText("A shortcut entry is malformed.");
     count.value++;
     if (count.value > 128 || depth > 8)
-        return "The shortcut tree is limited to 128 items and 8 levels.";
+        return uiText("The shortcut tree is limited to 128 items and 8 levels.");
     if (typeof entry.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(entry.id) || new TextEncoder().encode(entry.id).byteLength > 64 || ids.has(entry.id))
-        return "Shortcut IDs must be unique and contain 1–64 letters, numbers, underscores, or hyphens.";
+        return uiText("Shortcut IDs must be unique and contain 1–64 letters, numbers, underscores, or hyphens.");
     ids.add(entry.id);
     if (!["command", "url", "submenu"].includes(entry.kind))
-        return `Shortcut ${entry.id} has an unsupported item type.`;
+        return uiText`Shortcut ${entry.id} has an unsupported item type.`;
     if (typeof entry.label !== "string" || new TextEncoder().encode(entry.label).byteLength > 80)
-        return `Shortcut ${entry.id} has a label longer than 80 UTF-8 bytes.`;
+        return uiText`Shortcut ${entry.id} has a label longer than 80 UTF-8 bytes.`;
     if (typeof entry.background !== "boolean")
-        return `Shortcut ${entry.id} has an invalid background-tab setting.`;
+        return uiText`Shortcut ${entry.id} has an invalid background-tab setting.`;
     if (!Array.isArray(entry.contexts) || entry.contexts.length === 0 || entry.contexts.length > CONTEXTS.length || entry.contexts.some(context => !CONTEXTS.includes(context)) || new Set(entry.contexts).size !== entry.contexts.length || (entry.contexts.includes("all") && entry.contexts.length !== 1))
-        return `Shortcut ${entry.id} has invalid context choices. Choose one or more contexts, or All by itself.`;
+        return uiText`Shortcut ${entry.id} has invalid context choices. Choose one or more contexts, or All by itself.`;
     if (entry.kind === "command") {
         if (typeof entry.command !== "string" || !/^[A-Z0-9_]{1,128}$/.test(entry.command) || entry.url !== "" || !Array.isArray(entry.children) || entry.children.length !== 0)
-            return `Shortcut ${entry.id} has an invalid command payload.`;
+            return uiText`Shortcut ${entry.id} has an invalid command payload.`;
     } else if (entry.kind === "url") {
         if (typeof entry.url !== "string" || new TextEncoder().encode(entry.url).byteLength > 2048 || entry.command !== "" || !Array.isArray(entry.children) || entry.children.length !== 0)
-            return `Shortcut ${entry.id} has an invalid URL payload.`;
+            return uiText`Shortcut ${entry.id} has an invalid URL payload.`;
         try {
             const url = new URL(entry.url);
             if (!["http:", "https:", "about:"].includes(url.protocol) || (["http:", "https:"].includes(url.protocol) && (!url.hostname || url.username || url.password)))
-                return `Shortcut ${entry.id} must use an http, https, or about URL without credentials.`;
+                return uiText`Shortcut ${entry.id} must use an http, https, or about URL without credentials.`;
         } catch {
-            return `Shortcut ${entry.id} must use a valid http, https, or about URL.`;
+            return uiText`Shortcut ${entry.id} must use a valid http, https, or about URL.`;
         }
     } else {
         if (entry.command !== "" || entry.url !== "" || !Array.isArray(entry.children))
-            return `Folder ${entry.label || entry.id} has invalid command, URL, or child fields.`;
+            return uiText`Folder ${entry.label || entry.id} has invalid command, URL, or child fields.`;
         for (const child of entry.children) {
             const error = validateEntry(child, ids, depth + 1, count);
             if (error)
@@ -369,7 +379,7 @@ function normalizeConfiguration(configuration)
     if (!config || typeof config !== "object" || !config.radial || typeof config.radial !== "object")
         return config;
     const radial = config.radial;
-    if (!Object.hasOwn(radial, "style"))
+    if (!Object.hasOwn(radial, "style") || radial.style === "full-web")
         radial.style = "web";
     if (!Object.hasOwn(radial, "viewMode"))
         radial.viewMode = radial.showLabels === false ? "icons" : "icons-labels";
@@ -386,28 +396,28 @@ function normalizeConfiguration(configuration)
 function validateConfiguration(config)
 {
     if (!config || typeof config !== "object" || Array.isArray(config) || config.version !== 1 || !["native", "gestures", "radial", "combined"].includes(config.mode))
-        return "Mouse settings have an unsupported version or mode.";
+        return uiText("Mouse settings have an unsupported version or mode.");
     const radial = config.radial;
     if (!radial || typeof radial !== "object" || Array.isArray(radial))
-        return "Mouse radial settings are missing.";
+        return uiText("Mouse radial settings are missing.");
     if (Object.hasOwn(radial, "nativePlacement") && !["mixed", "branch"].includes(radial.nativePlacement))
-        return "Legacy native action placement has an unsupported choice.";
+        return uiText("Legacy native action placement has an unsupported choice.");
     for (const [key, definition] of Object.entries(FIELDS)) {
         const value = radial[key];
         if (definition.type === "bool") {
             if (typeof value !== "boolean")
-                return `${definition.label} must be on or off.`;
+                return uiText`${definition.label} must be on or off.`;
         } else if (definition.type === "select") {
             if (!definition.values.includes(value))
-                return `${definition.label} has an unsupported choice.`;
+                return uiText`${definition.label} has an unsupported choice.`;
         } else if (typeof value !== "number" || !Number.isFinite(value) || value < definition.min || value > definition.max || (definition.integer && !Number.isInteger(value))) {
-            return `${definition.label} must be between ${definition.min} and ${definition.max}${definition.unit ? ` ${definition.unit}` : ""}.`;
+            return uiText`${definition.label} must be between ${definition.min} and ${definition.max}${definition.unit ? ` ${definition.unit}` : ""}.`;
         }
     }
     if (typeof radial.dimOpacity !== "number" || !Number.isFinite(radial.dimOpacity) || radial.dimOpacity < 0 || radial.dimOpacity > 0.65)
-        return "The retained legacy background-dim value must be between 0 and 0.65.";
+        return uiText("The retained legacy background-dim value must be between 0 and 0.65.");
     if (!Array.isArray(radial.entries))
-        return "The shortcut tree must be a list.";
+        return uiText("The shortcut tree must be a list.");
     const ids = new Set();
     const count = { value: 0 };
     for (const entry of radial.entries) {
@@ -416,7 +426,7 @@ function validateConfiguration(config)
             return error;
     }
     if (new TextEncoder().encode(JSON.stringify(config)).byteLength > 64 * 1024)
-        return "Mouse settings exceed 64 KiB.";
+        return uiText("Mouse settings exceed 64 KiB.");
     return null;
 }
 
@@ -430,13 +440,13 @@ function updateApplyButton()
         setStatus(error, true);
 }
 
-function markDirty(message = "Mouse changes are a draft until Apply.")
+function markDirty(message = uiText("Mouse changes are a draft until Apply."))
 {
     draft.radial.showLabels = draft.radial.viewMode !== "icons";
     dirty = JSON.stringify(draft) !== JSON.stringify(saved);
     updateApplyButton();
     if (!validateConfiguration(draft))
-        setStatus(dirty ? message : "Draft matches saved Mouse settings.");
+        setStatus(dirty ? message : uiText("Draft matches saved Mouse settings."));
     renderModeStatus();
     renderPreview();
 }
@@ -447,14 +457,22 @@ function renderModeStatus()
         input.checked = input.value === draft.mode;
     quickRadialToggle.checked = draft.radial.quickClick === "radial";
     quickRadialToggle.disabled = draft.mode !== "radial";
-    previewAnchor.disabled = draft.radial.edgePolicy !== "flow";
-    const label = draft.mode === "radial" ? "Radial menu" : draft.mode === "native" ? "Native context menus" : draft.mode === "combined" ? "Combined gestures and radial menu" : "Mouse gestures";
-    modeStatus.textContent = `Selected mode: ${label}. Gesture bindings stay saved and available when you switch modes.`;
+    const web = draft.radial.style === "web";
+    previewAnchor.disabled = !web;
+    for (const key of ["submenuLayout", "edgePolicy"]) {
+        const input = fieldInputs.get(key)?.primary;
+        if (input) {
+            input.disabled = web;
+            input.value = web ? (key === "edgePolicy" ? "flow" : "fan") : draft.radial[key];
+        }
+    }
+    const label = draft.mode === "radial" ? uiText("Radial menu") : draft.mode === "native" ? uiText("Native context menus") : draft.mode === "combined" ? uiText("Combined gestures and radial menu") : uiText("Mouse gestures");
+    modeStatus.textContent = uiText`Selected mode: ${label}. Gesture bindings stay saved and available when you switch modes.`;
     const note = draft.mode === "combined"
-        ? "Combined uses a quick tap for the native menu, a hold for Radial, and movement during the hold for a gesture. Shift + right-click always opens the native menu."
+        ? uiText("Combined uses a quick tap for the native menu, a hold for Radial, and movement during the hold for a gesture. Shift + right-click always opens the native menu.")
         : draft.mode === "radial"
-            ? "Radial mode uses the quick-click option above. Shift + right-click bypasses the radial menu and opens the native context menu."
-            : "Switching modes does not delete or rewrite saved gesture mappings.";
+            ? uiText("Radial mode uses the quick-click option above. Shift + right-click bypasses the radial menu and opens the native context menu.")
+            : uiText("Switching modes does not delete or rewrite saved gesture mappings.");
     document.querySelector("#mouse-mode-note").textContent = note;
 }
 
@@ -500,7 +518,7 @@ function createFieldControl(key, definition, container)
         range.min = String(definition.min);
         range.max = String(definition.max);
         range.step = String(definition.step);
-        range.setAttribute("aria-label", `${definition.label} slider`);
+        range.setAttribute("aria-label", uiText`${definition.label} slider`);
         const number = document.createElement("input");
         number.type = "number";
         number.id = `mouse-field-${key}`;
@@ -526,7 +544,7 @@ function createFieldControl(key, definition, container)
     } else if (definition.type === "select") {
         primary.addEventListener("change", () => {
             draft.radial[key] = primary.value;
-            if (key === "style" && (primary.value === "full-web" || primary.value === "full-true-radial")) {
+            if (key === "style") {
                 previewParentId = null;
                 previewHomeId = null;
             }
@@ -587,7 +605,7 @@ function updateNumericField(key, value, fromRange)
     controls.primary.value = String(value);
     if (controls.range)
         controls.range.value = String(value);
-    markDirty(`${definition.label} updated in the draft.`);
+    markDirty(uiText`${definition.label} updated in the draft.`);
 }
 
 function syncFieldControls()
@@ -605,7 +623,7 @@ function syncFieldControls()
 
 function commandTitle(commandId)
 {
-    return catalogById.get(commandId)?.label ?? `Unavailable command (${commandId || "missing ID"})`;
+    return catalogById.has(commandId) ? uiText(catalogById.get(commandId).label) : uiText`Unavailable command (${commandId || uiText("missing ID")})`;
 }
 
 function fillCommandSelect(select, selected)
@@ -614,13 +632,13 @@ function fillCommandSelect(select, selected)
     for (const command of catalog) {
         const option = document.createElement("option");
         option.value = command.id;
-        option.textContent = `${command.category} · ${command.label}`;
+        option.textContent = `${uiText(command.category)} · ${uiText(command.label)}`;
         select.append(option);
     }
     if (selected && !catalogById.has(selected)) {
         const option = document.createElement("option");
         option.value = selected;
-        option.textContent = `Unavailable command (${selected}); preserved`;
+        option.textContent = uiText`Unavailable command (${selected}); preserved`;
         option.disabled = true;
         select.append(option);
     }
@@ -646,9 +664,9 @@ function renderEntryTree()
             button.dataset.entryId = entry.id;
             const title = document.createElement("span");
             title.className = "mouse-entry-row-title";
-            title.textContent = entry.label || (entry.kind === "command" ? commandTitle(entry.command) : "Untitled item");
+            title.textContent = entry.label || (entry.kind === "command" ? commandTitle(entry.command) : uiText("Untitled item"));
             const kind = document.createElement("small");
-            kind.textContent = entry.kind === "command" ? (catalogById.has(entry.command) ? "Command" : `Unavailable · ${entry.command}`) : entry.kind === "url" ? "URL shortcut" : `${entry.children?.length ?? 0} child items`;
+            kind.textContent = entry.kind === "command" ? (catalogById.has(entry.command) ? uiText("Command") : uiText`Unavailable · ${entry.command}`) : entry.kind === "url" ? uiText("URL shortcut") : uiText`${entry.children?.length ?? 0} child items`;
             button.append(title, kind);
             button.addEventListener("click", () => { libraryDetails.open = true; selectedEntryId = entry.id; renderEditor(); });
             item.append(button);
@@ -670,7 +688,7 @@ function renderInspector()
         control.disabled = disabled;
     document.querySelector("#mouse-entry-empty").hidden = !disabled;
     document.querySelector("#mouse-entry-fields").hidden = disabled;
-    document.querySelector("#mouse-entry-kind-label").textContent = entry ? `${entry.kind === "submenu" ? "Folder" : entry.kind === "url" ? "URL shortcut" : "Browser command"}` : "No item selected";
+    document.querySelector("#mouse-entry-kind-label").textContent = entry ? `${entry.kind === "submenu" ? uiText("Folder") : entry.kind === "url" ? uiText("URL shortcut") : uiText("Browser command")}` : uiText("No item selected");
     if (!entry)
         return;
     inspectorLabel.value = entry.label;
@@ -683,7 +701,7 @@ function renderInspector()
     parentSelect.replaceChildren();
     const rootOption = document.createElement("option");
     rootOption.value = "";
-    rootOption.textContent = "Top level";
+    rootOption.textContent = uiText("Top level");
     parentSelect.append(rootOption);
     const blocked = descendantsOf(entry.id);
     walkEntries(draft.radial.entries, (candidate, _parent, depth) => {
@@ -691,14 +709,14 @@ function renderInspector()
             return;
         const option = document.createElement("option");
         option.value = candidate.id;
-        option.textContent = `${"· ".repeat(depth)}${candidate.label || "Untitled folder"}`;
+        option.textContent = `${"· ".repeat(depth)}${candidate.label || uiText("Untitled folder")}`;
         parentSelect.append(option);
     });
     parentSelect.value = found.parent?.id ?? "";
     inspectorContexts.replaceChildren();
     const contextLegend = document.createElement("span");
     contextLegend.className = "mouse-context-legend";
-    contextLegend.textContent = "Choose where this shortcut appears. New shortcuts use the selected sample context.";
+    contextLegend.textContent = uiText("Choose where this shortcut appears. New shortcuts use the selected sample context.");
     inspectorContexts.append(contextLegend);
     for (const context of CONTEXTS) {
         const label = document.createElement("label");
@@ -720,10 +738,10 @@ function renderInspector()
                 entry.contexts = entry.contexts.filter(item => item !== context);
             }
             renderInspector();
-            markDirty("Shortcut contexts updated in the draft.");
+            markDirty(uiText("Shortcut contexts updated in the draft."));
         });
         const text = document.createElement("span");
-        text.textContent = context === "all" ? "All contexts" : context[0].toUpperCase() + context.slice(1);
+        text.textContent = context === "all" ? uiText("All contexts") : context[0].toUpperCase() + context.slice(1);
         label.append(checkbox, text);
         inspectorContexts.append(label);
     }
@@ -744,7 +762,7 @@ function nativeSample(id, label, icon)
         icon,
         previewOnly: true,
         available: true,
-        previewDescription: "Representative native menu action; actual availability and state depend on the browser context.",
+        previewDescription: uiText("Representative native menu action; actual availability and state depend on the browser context."),
     };
 }
 
@@ -803,6 +821,62 @@ function nativeHomeSample(sample)
     return { ...nativeSample(sample.id, sample.label, sample.icon), aliasId: sample.aliasId };
 }
 
+// Read-only samples mirror RadialMenuWidget's built-in Web shortcuts.
+const BROWSER_ACTIONS = [
+    ["COMMAND_OPEN_DOWNLOADS", uiText("Downloads")],
+    ["COMMAND_QUICK_DOWNLOAD", uiText("Quick download")],
+    ["COMMAND_PAGE_FIND", uiText("Find in page")],
+    ["COMMAND_PAGE_TOGGLE_BOOKMARK", uiText("Toggle bookmark")],
+    ["COMMAND_OPEN_HISTORY", uiText("History")],
+    ["COMMAND_OPEN_BOOKMARKS", uiText("Bookmarks")],
+    ["COMMAND_PAGE_ZOOM_IN", uiText("Zoom in")],
+    ["COMMAND_PAGE_ZOOM_OUT", uiText("Zoom out")],
+    ["COMMAND_OPEN_CUSTOMIZATIONS", uiText("Scripts & styles")],
+    ["COMMAND_OPEN_TASK_MANAGER", uiText("Task manager")],
+    ["COMMAND_OPEN_NEW_WINDOW", uiText("New window")],
+    ["COMMAND_OPEN_NEW_PRIVATE_WINDOW", uiText("Private window")],
+    ["COMMAND_OPEN_MAGIC_BOX", uiText("Magic box")],
+    ["COMMAND_PAGE_TOGGLE_FORCE_DARK", uiText("Force dark mode")],
+    ["COMMAND_OPEN_BLOCKING_SETTINGS", uiText("Ad blocking")],
+    ["COMMAND_SITE_TOGGLE_CONTENT_BLOCKER", uiText("Toggle blocker")],
+    ["COMMAND_SITE_TOGGLE_USERSCRIPTS", uiText("Toggle scripts")],
+    ["COMMAND_SITE_TOGGLE_USER_STYLES", uiText("Toggle styles")],
+    ["COMMAND_PAGE_ZOOM_RESET", uiText("Reset zoom")],
+    ["COMMAND_ADD_BOOKMARK_ALL_TABS", uiText("Bookmark all tabs")],
+    ["COMMAND_TOGGLE_BOOKMARKS_BAR", uiText("Bookmarks bar")],
+    ["COMMAND_OPEN_SETTINGS", uiText("Settings")],
+    ["COMMAND_OPEN_PERMISSIONS_SETTINGS", uiText("Permissions")],
+    ["COMMAND_PAGE_SITE_SETTINGS", uiText("Site settings")],
+    ["COMMAND_TOGGLE_FULLSCREEN", uiText("Fullscreen")],
+    ["COMMAND_TOGGLE_DEVTOOLS", uiText("Developer tools")],
+    ["COMMAND_HIBERNATE_BACKGROUND_TABS", uiText("Hibernate others")],
+    ["COMMAND_TOGGLE_SIDEBAR", uiText("Sidebar")],
+    ["COMMAND_TOGGLE_MENU_BAR", uiText("Menu bar")],
+    ["COMMAND_COLLECT_LINKS_FROM_SELECTION", uiText("Collect links"), "selection"],
+    ["COMMAND_DOWNLOAD_ALL_FILES_FROM_SELECTION", uiText("Download files"), "selection"],
+    ["COMMAND_DOWNLOAD_ALL_MEDIA_FROM_SELECTION", uiText("Download media"), "selection"],
+    ["COMMAND_COPY_ALL_LINKS_FROM_SELECTION", uiText("Copy links"), "selection"],
+    ["COMMAND_COPY_ALL_MEDIA_URLS_FROM_SELECTION", uiText("Copy media URLs"), "selection"],
+    ["COMMAND_OPEN_ALL_LINKS_FROM_SELECTION", uiText("Open links"), "selection"],
+    ["COMMAND_DOWNLOAD_HOVERED_LINK", uiText("Download link"), "link"],
+    ["COMMAND_SAVE_HOVERED_LINK_AS", uiText("Save link as"), "link"],
+];
+const TAB_ACTIONS = [
+    ["COMMAND_NEW_TAB", uiText("New tab")],
+    ["COMMAND_TAB_REOPEN_RECENTLY_CLOSED", uiText("Reopen closed tab")],
+    ["COMMAND_TAB_DUPLICATE", uiText("Duplicate tab")],
+    ["COMMAND_TAB_TOGGLE_PIN", uiText("Toggle pin")],
+    ["COMMAND_TAB_TOGGLE_MUTE", uiText("Toggle mute")],
+    ["COMMAND_TAB_RENAME", uiText("Rename tab")],
+    ["COMMAND_TAB_CREATE_STACK", uiText("Create stack")],
+];
+
+function webSamples(actions)
+{
+    return actions.filter(([command, , context]) => (!context || context === previewContext.value) && !draft.radial.entries.some(entry => entry.command === command && contextMatches(entry, previewContext.value)))
+        .map(([command, label]) => ({ command, ...nativeSample(`web-${command}`, label, command.slice(8).toLowerCase().replaceAll("_", "-") + ".svg") }));
+}
+
 function previewHomeEntries(homeId)
 {
     if (homeId === SHORTCUTS_HOME_ID) {
@@ -813,6 +887,8 @@ function previewHomeEntries(homeId)
     }
 
     const home = PREVIEW_HOME_BY_ID.get(homeId);
+    if (home?.commands)
+        return currentPreviewEntries(true).find(entry => entry.id === homeId)?.children ?? [];
     if (!home)
         return [];
     const entries = [];
@@ -829,10 +905,12 @@ function previewHomeEntries(homeId)
         if (draft.radial.showDisabled || available)
             entries.push(availablePreviewEntry(entry));
     }
+    if (homeId === "preview-home-tabs" && (entries.length || draft.radial.includeChromeMenus))
+        entries.push(...webSamples(TAB_ACTIONS));
     return entries;
 }
 
-function currentPreviewEntries()
+function currentPreviewEntries(rootOnly = false)
 {
     if (previewParentId !== null) {
         const nodes = parentEntries(previewParentId) ?? [];
@@ -840,7 +918,7 @@ function currentPreviewEntries()
             .filter(entry => draft.radial.showDisabled || entry.kind !== "command" || catalogById.has(entry.command))
             .map(availablePreviewEntry);
     }
-    if (previewHomeId !== null)
+    if (!rootOnly && previewHomeId !== null)
         return previewHomeEntries(previewHomeId);
 
     const roots = nativeRootPreviewEntries(previewContext.value);
@@ -848,6 +926,10 @@ function currentPreviewEntries()
         const children = previewHomeEntries(home.id);
         if (children.length === 0)
             continue;
+        if (["web", "hex-radial"].includes(draft.radial.style) && home.id !== "preview-home-tabs") {
+            roots.push(...children);
+            continue;
+        }
         roots.push({
             id: home.id,
             kind: "submenu",
@@ -856,8 +938,21 @@ function currentPreviewEntries()
             icon: home.icon,
             previewOnly: true,
             previewHome: true,
-            previewDescription: `Open the configured ${home.label} shortcuts.`,
+            previewDescription: uiText`Open the configured ${home.label} shortcuts.`,
         });
+    }
+    if (draft.radial.includeChromeMenus)
+        roots.push(nativeSample("main-menu", uiText("Main menu"), "toggle-menu-bar.svg"), ...webSamples(BROWSER_ACTIONS));
+    if (["web", "hex-radial"].includes(draft.radial.style) && draft.radial.includeChromeMenus) {
+        for (const folder of WEB_FOLDERS) {
+            const children = folder.commands.map(command => roots.find(entry => entry.command === command && (entry.previewOnly || isStockAlias(entry)))).filter(Boolean);
+            if (children.length < 2)
+                continue;
+            for (const child of children)
+                roots.splice(roots.indexOf(child), 1);
+            const icon = folder.commands[0].slice(8).toLowerCase().replaceAll("_", "-") + ".svg";
+            roots.push({ ...nativeSample(folder.id, folder.label, icon), kind: "submenu", previewHome: true, children });
+        }
     }
     return roots;
 }
@@ -866,23 +961,23 @@ function updateBreadcrumb()
 {
     const names = [];
     if (previewHomeId)
-        names.push(PREVIEW_HOME_BY_ID.get(previewHomeId)?.label ?? "Preview home");
+        names.push(PREVIEW_HOME_BY_ID.get(previewHomeId)?.label ?? uiText("Preview home"));
     if (previewParentId) {
         let parent = previewParentId;
         while (parent) {
             const found = findEntry(parent);
             if (!found)
                 break;
-            names.unshift(found.entry.label || "Untitled folder");
+            names.unshift(found.entry.label || uiText("Untitled folder"));
             parent = found.parent?.id ?? null;
         }
         if (!findEntry(previewParentId)?.parent)
-            names.unshift("Shortcuts");
+            names.unshift(uiText("Shortcuts"));
     }
-    const contextLabel = previewContext.options[previewContext.selectedIndex]?.textContent ?? "Page background";
+    const contextLabel = previewContext.options[previewContext.selectedIndex]?.textContent ?? uiText("Page background");
     document.querySelector("#mouse-preview-breadcrumb").textContent = names.length
-        ? `Preview · ${contextLabel} · ${names.join(" / ")}`
-        : `Preview · ${contextLabel} · Native actions and configured shortcuts`;
+        ? uiText`Preview · ${contextLabel} · ${names.join(" / ")}`
+        : uiText`Preview · ${contextLabel} · Native actions and configured shortcuts`;
     document.querySelector("#mouse-preview-back").disabled = previewParentId === null && previewHomeId === null;
 }
 
@@ -913,7 +1008,7 @@ function reorderEntries(sourceId, targetId)
     const [entry] = source.siblings.splice(source.index, 1);
     const nextTarget = source.siblings.findIndex(item => item.id === targetId);
     source.siblings.splice(nextTarget < 0 ? source.siblings.length : nextTarget, 0, entry);
-    markDirtyTree("Shortcut order changed in the draft.");
+    markDirtyTree(uiText("Shortcut order changed in the draft."));
 }
 
 function moveSelected(delta)
@@ -925,23 +1020,23 @@ function moveSelected(delta)
     if (next < 0 || next >= found.siblings.length)
         return;
     [found.siblings[found.index], found.siblings[next]] = [found.siblings[next], found.siblings[found.index]];
-    markDirtyTree("Shortcut order changed in the draft.");
+    markDirtyTree(uiText("Shortcut order changed in the draft."));
 }
 
 function addEntry(entry, parentId)
 {
     if (numberOfEntries() >= 128) {
-        setStatus("The shortcut tree limit of 128 items has been reached.", true);
+        setStatus(uiText("The shortcut tree limit of 128 items has been reached."), true);
         return false;
     }
     const target = parentEntries(parentId);
     if (!target) {
-        setStatus("Select a valid parent folder first.", true);
+        setStatus(uiText("Select a valid parent folder first."), true);
         return false;
     }
     const depth = parentId ? (findEntry(parentId)?.depth ?? 8) + 1 : 1;
     if (depth > 8) {
-        setStatus("The shortcut tree is limited to 8 levels.", true);
+        setStatus(uiText("The shortcut tree is limited to 8 levels."), true);
         return false;
     }
     target.push(entry);
@@ -949,7 +1044,7 @@ function addEntry(entry, parentId)
     document.querySelector("#mouse-add-menu").open = false;
     selectedEntryId = entry.id;
     selectedParentId = parentId;
-    markDirtyTree("Shortcut added to the draft.");
+    markDirtyTree(uiText("Shortcut added to the draft."));
     return true;
 }
 
@@ -1019,7 +1114,7 @@ function removeSelected()
     selectedEntryId = found.siblings[Math.min(found.index, found.siblings.length - 1)]?.id ?? found.parent?.id ?? null;
     if (previewParentId === found.entry.id)
         previewParentId = found.parent?.id ?? null;
-    markDirtyTree("Shortcut removed from the draft.");
+    markDirtyTree(uiText("Shortcut removed from the draft."));
 }
 
 function updateEntryFromInspector()
@@ -1035,7 +1130,7 @@ function updateEntryFromInspector()
     if (entry.kind === "command")
         entry.command = inspectorCommand.value;
     renderPreview();
-    markDirty("Shortcut details updated in the draft.");
+    markDirty(uiText("Shortcut details updated in the draft."));
 }
 
 function renderCommandCatalog(data)
@@ -1045,7 +1140,7 @@ function renderCommandCatalog(data)
     catalog = data.commands.filter(command => command && typeof command.id === "string" && /^[A-Z0-9_]{1,128}$/.test(command.id));
     catalogById = new Map(catalog.map(command => [command.id, command]));
     fillCommandSelect(commandSelect, commandSelect.value || "COMMAND_PAGE_BACK");
-    document.querySelector("#mouse-command-catalog-status").textContent = `${catalog.length} native commands available. Unknown saved IDs remain unavailable and are preserved.`;
+    document.querySelector("#mouse-command-catalog-status").textContent = uiText`${catalog.length} native commands available. Unknown saved IDs remain unavailable and are preserved.`;
     renderEditor();
 }
 
@@ -1054,7 +1149,7 @@ function loadMouseSettings(configuration)
     configuration = normalizeConfiguration(configuration);
     const error = validateConfiguration(configuration);
     if (error) {
-        setStatus(`Stored Mouse settings could not be loaded: ${error}`, true);
+        setStatus(uiText`Stored Mouse settings could not be loaded: ${error}`, true);
         hasLoaded = false;
         updateApplyButton();
         return;
@@ -1074,9 +1169,9 @@ function loadMouseSettings(configuration)
         previewHomeId = null;
         renderEditor();
         preview.centerView();
-        setStatus("Mouse settings loaded.");
+        setStatus(uiText("Mouse settings loaded."));
     } else {
-        setStatus("Saved Mouse settings changed elsewhere; your current draft is preserved. Review before Apply.", true);
+        setStatus(uiText("Saved Mouse settings changed elsewhere; your current draft is preserved. Review before Apply."), true);
     }
     updateApplyButton();
 }
@@ -1084,12 +1179,12 @@ function loadMouseSettings(configuration)
 function importConfiguration(text)
 {
     if (new TextEncoder().encode(text).byteLength > 64 * 1024) {
-        setStatus("Mouse JSON exceeds 64 KiB.", true);
+        setStatus(uiText("Mouse JSON exceeds 64 KiB."), true);
         return;
     }
     let candidate;
     try { candidate = JSON.parse(text); }
-    catch { setStatus("Could not parse Mouse settings JSON.", true); return; }
+    catch { setStatus(uiText("Could not parse Mouse settings JSON."), true); return; }
     candidate = normalizeConfiguration(candidate);
     if (candidate && typeof candidate === "object" && candidate.radial && Array.isArray(candidate.radial.entries))
         candidate.radial.entries.forEach(normalizeDecodedEntry);
@@ -1105,7 +1200,7 @@ function importConfiguration(text)
     previewHomeId = null;
     renderEditor();
     updateApplyButton();
-    setStatus("Imported to the Mouse draft. Select Apply to save.");
+    setStatus(uiText("Imported to the Mouse draft. Select Apply to save."));
 }
 
 function applyDraft()
@@ -1120,7 +1215,7 @@ function applyDraft()
     pendingRevision = ++revision;
     pendingConfiguration = clone(draft);
     updateApplyButton();
-    setStatus("Applying Mouse settings…");
+    setStatus(uiText("Applying Mouse settings…"));
     ladybird.sendMessage("setMouseSettings", { revision: pendingRevision, settings: pendingConfiguration });
 }
 
@@ -1131,23 +1226,23 @@ for (const input of modeInputs) {
         if (!input.checked)
             return;
         draft.mode = input.value;
-        markDirty(`Mode changed to ${input.value}; saved gesture bindings remain unchanged.`);
+        markDirty(uiText`Mode changed to ${input.value}; saved gesture bindings remain unchanged.`);
     });
 }
 document.querySelector("#mouse-preset-snappy").addEventListener("click", () => {
     Object.assign(draft.radial, { holdDelayMs: 140, stiffness: 360, damping: 32, mass: 0.75, attraction: 0.38, repulsion: 0.22, hoverScale: 1.1, motionEnabled: true });
     syncFieldControls();
-    markDirty("Snappy motion preset applied to the draft; the shortcut tree was kept.");
+    markDirty(uiText("Snappy motion preset applied to the draft; the shortcut tree was kept."));
 });
 document.querySelector("#mouse-preset-bouncy").addEventListener("click", () => {
     Object.assign(draft.radial, { holdDelayMs: 220, stiffness: 300, damping: 10, mass: 1.2, attraction: 0.3, repulsion: 0.18, hoverScale: 1.32, motionEnabled: true });
     syncFieldControls();
-    markDirty("Bouncy motion preset applied to the draft; the shortcut tree was kept.");
+    markDirty(uiText("Bouncy motion preset applied to the draft; the shortcut tree was kept."));
 });
 document.querySelector("#mouse-preset-floaty").addEventListener("click", () => {
     Object.assign(draft.radial, { holdDelayMs: 300, stiffness: 120, damping: 20, mass: 1.8, attraction: 0.2, repulsion: 0.2, hoverScale: 1.24, motionEnabled: true });
     syncFieldControls();
-    markDirty("Floaty motion preset applied to the draft; the shortcut tree was kept.");
+    markDirty(uiText("Floaty motion preset applied to the draft; the shortcut tree was kept."));
 });
 document.querySelector("#mouse-reset-tuning").addEventListener("click", () => {
     const entries = draft.radial.entries;
@@ -1160,7 +1255,7 @@ document.querySelector("#mouse-reset-tuning").addEventListener("click", () => {
     previewHomeId = null;
     syncFieldControls();
     renderEditor();
-    markDirty("Default layout and motion values restored; your shortcut tree and active mode were kept.");
+    markDirty(uiText("Default layout and motion values restored; your shortcut tree and active mode were kept."));
 });
 document.querySelector("#mouse-reset-defaults").addEventListener("click", () => document.querySelector("#mouse-reset-dialog").showModal());
 document.querySelector("#mouse-reset-cancel").addEventListener("click", () => document.querySelector("#mouse-reset-dialog").close());
@@ -1172,7 +1267,7 @@ document.querySelector("#mouse-reset-confirm").addEventListener("click", () => {
     previewHomeId = null;
     document.querySelector("#mouse-reset-dialog").close();
     renderEditor();
-    markDirty("Built-in Mouse defaults restored to the draft. Select Apply to save.");
+    markDirty(uiText("Built-in Mouse defaults restored to the draft. Select Apply to save."));
 });
 document.querySelector("#mouse-add-folder").addEventListener("click", () => {
     addEntry({ id: newId(), kind: "submenu", label: "New folder", command: "", url: "", background: false, contexts: defaultEntryContexts(), children: [] }, destinationParent());
@@ -1180,7 +1275,7 @@ document.querySelector("#mouse-add-folder").addEventListener("click", () => {
 document.querySelector("#mouse-add-command").addEventListener("click", () => {
     const command = commandSelect.value;
     if (!catalogById.has(command)) {
-        setStatus("Choose an available native command first.", true);
+        setStatus(uiText("Choose an available native command first."), true);
         return;
     }
     addEntry({ id: newId(), kind: "command", label: catalogById.get(command).label, command, url: "", background: false, contexts: defaultEntryContexts(), children: [] }, destinationParent());
@@ -1188,7 +1283,7 @@ document.querySelector("#mouse-add-command").addEventListener("click", () => {
 document.querySelector("#mouse-add-url").addEventListener("click", () => {
     const label = document.querySelector("#mouse-new-url-label").value.trim();
     const url = document.querySelector("#mouse-new-url").value.trim();
-    const candidate = { id: newId(), kind: "url", label, command: "", url, background: document.querySelector("#mouse-new-url-background").checked, contexts: defaultEntryContexts(), children: [] };
+    const candidate = { id: newId(), kind: "url", label, command: "", url, background: document.querySelector("#mouse-new-url-background").checked, contexts: document.querySelector("#mouse-url-all-contexts").checked ? ["all"] : defaultEntryContexts(), children: [] };
     const error = validateEntry(candidate, new Set(), 1, { value: 0 });
     if (error) {
         setStatus(error, true);
@@ -1205,8 +1300,8 @@ document.querySelector("#mouse-entry-delete").addEventListener("click", () => {
     pendingDeleteId = selectedEntryId;
     const entry = findEntry(selectedEntryId).entry;
     document.querySelector("#mouse-delete-entry-description").textContent = entry.kind === "submenu" && entry.children.length
-        ? `Remove “${entry.label || "Untitled folder"}” and its ${entry.children.length} child item(s) from the draft?`
-        : `Remove “${entry.label || commandTitle(entry.command)}” from the draft?`;
+        ? uiText`Remove “${entry.label || uiText("Untitled folder")}” and its ${entry.children.length} child item(s) from the draft?`
+        : uiText`Remove “${entry.label || commandTitle(entry.command)}” from the draft?`;
     document.querySelector("#mouse-delete-dialog").showModal();
 });
 document.querySelector("#mouse-delete-cancel").addEventListener("click", () => { pendingDeleteId = null; document.querySelector("#mouse-delete-dialog").close(); });
@@ -1226,20 +1321,20 @@ document.querySelector("#mouse-entry-move-to-folder").addEventListener("click", 
         return;
     const targetId = folderTarget.value || null;
     if (targetId && descendantsOf(selectedEntryId).has(targetId)) {
-        setStatus("A folder cannot be moved into itself or one of its children.", true);
+        setStatus(uiText("A folder cannot be moved into itself or one of its children."), true);
         return;
     }
     const destination = parentEntries(targetId);
     const depth = targetId ? (findEntry(targetId)?.depth ?? 8) + 1 : 1;
     const subtreeDepth = entry => entry.kind === "submenu" ? 1 + Math.max(0, ...entry.children.map(subtreeDepth)) : 1;
     if (!destination || depth + subtreeDepth(found.entry) - 1 > 8) {
-        setStatus("Moving this item would exceed the 8-level tree limit.", true);
+        setStatus(uiText("Moving this item would exceed the 8-level tree limit."), true);
         return;
     }
     found.siblings.splice(found.index, 1);
     destination.push(found.entry);
     selectedParentId = targetId;
-    markDirtyTree("Shortcut moved to another level in the draft.");
+    markDirtyTree(uiText("Shortcut moved to another level in the draft."));
 });
 document.querySelector("#mouse-entry-inspector").addEventListener("change", event => {
     if (event.target === inspectorContexts || inspectorContexts.contains(event.target))
@@ -1377,7 +1472,7 @@ document.querySelector("#mouse-export").addEventListener("click", () => {
     if (error) { setStatus(error, true); return; }
     jsonEditor.value = JSON.stringify(draft, null, 2);
     jsonEditor.focus();
-    setStatus("Complete Mouse configuration copied into the JSON field.");
+    setStatus(uiText("Complete Mouse configuration copied into the JSON field."));
 });
 document.querySelector("#mouse-import").addEventListener("click", () => importConfiguration(jsonEditor.value));
 document.querySelector("#mouse-apply").addEventListener("click", applyDraft);
@@ -1386,11 +1481,10 @@ quickRadialToggle.addEventListener("change", () => {
     draft.radial.quickClick = quickRadialToggle.checked ? "radial" : "native";
     syncFieldControls();
     markDirty(quickRadialToggle.checked
-        ? "A regular right-click opens the radial menu immediately when Radial mode is active."
-        : "A regular right-click uses the native menu when Radial mode is active.");
+        ? uiText("A regular right-click opens the radial menu immediately when Radial mode is active.")
+        : uiText("A regular right-click uses the native menu when Radial mode is active."));
 });
 previewAnchor.addEventListener("change", () => { preview.centerView(); renderPreview(); });
-document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadBrowserCommands", {}));
 document.addEventListener("WebUIMessage", event => {
     if (event.detail.name === "browserCommands")
         renderCommandCatalog(event.detail.data);
@@ -1404,10 +1498,10 @@ document.addEventListener("WebUIMessage", event => {
         if (result.success) {
             saved = pendingConfiguration;
             dirty = JSON.stringify(draft) !== JSON.stringify(saved);
-            setStatus(dirty ? "Applied. Additional Mouse edits are still unsaved." : result.message || "Mouse settings applied.");
+            setStatus(dirty ? uiText("Applied. Additional Mouse edits are still unsaved.") : uiText(result.message) || uiText("Mouse settings applied."));
         } else {
             dirty = JSON.stringify(draft) !== JSON.stringify(saved);
-            setStatus(result.message || "Mouse settings could not be applied.", true);
+            setStatus(uiText(result.message) || uiText("Mouse settings could not be applied."), true);
         }
         pendingConfiguration = null;
         updateApplyButton();
@@ -1416,4 +1510,4 @@ document.addEventListener("WebUIMessage", event => {
 
 renderModeStatus();
 renderEditor();
-setStatus("Loading Mouse settings…");
+setStatus(uiText("Loading Mouse settings…"));

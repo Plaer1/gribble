@@ -1,0 +1,16 @@
+[package]
+name = "gribble_appearance"
+edition = "2024"
+version = "0.1.0"
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ak = { path = "../../../AK/Rust" }
+liburl_rust = {path = "../../../Libraries/LibURL/Rust", default-features = false}
+regex = "1"
+serde_json = "1"
+idna = "1.1"

@@ -505,8 +505,8 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
             on_zoom_requested();
     });
 
-    m_location_in_use_chip = new InUseChip(this, ChromeIcon::Location, "Using your location", "This page is using your location");
-    m_microphone_in_use_chip = new InUseChip(this, ChromeIcon::Microphone, "Using your microphone", "This page is using your microphone");
+    m_location_in_use_chip = new InUseChip(this, ChromeIcon::Location, QObject::tr("Using your location"), QObject::tr("This page is using your location"));
+    m_microphone_in_use_chip = new InUseChip(this, ChromeIcon::Microphone, QObject::tr("Using your microphone"), QObject::tr("This page is using your microphone"));
     m_site_skin_chip = new InUseChip(this, ChromeIcon::Moon, tr("Force dark mode"), tr("Open Force dark controls for this site."));
     m_site_skin_chip->setAccessibleName(tr("Force dark mode. Open site controls"));
     m_site_skin_chip->setFocusPolicy(Qt::TabFocus);
@@ -523,7 +523,7 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
     m_scripts_styles_button->setCursor(Qt::PointingHandCursor);
     m_scripts_styles_button->setFixedHeight(LOCATION_PILL_HEIGHT);
     m_scripts_styles_button->show();
-    m_camera_in_use_chip = new InUseChip(this, ChromeIcon::Camera, "Using your camera", "This page is using your camera");
+    m_camera_in_use_chip = new InUseChip(this, ChromeIcon::Camera, QObject::tr("Using your camera"), QObject::tr("This page is using your camera"));
     for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip }) {
         chip->on_size_change = [this] {
             update_text_margins();
@@ -555,7 +555,7 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
         button->installEventFilter(this);
 
     update_text_margins();
-    setPlaceholderText("Search or enter address");
+    setPlaceholderText(QObject::tr("Search or enter address"));
     update_location_icon();
 
     m_omnibox.on_display_change = [this](WebView::Omnibox::Display const& display) {
@@ -1553,8 +1553,8 @@ void LocationEdit::update_location_icon()
         m_shows_site_settings_button = true;
         m_leading_icon_button->setIconSize({ 16, 16 });
         m_leading_icon_button->setFixedSize(LOCATION_SITE_SETTINGS_BUTTON_WIDTH, LOCATION_PILL_HEIGHT);
-        m_leading_icon_button->setAccessibleName("Site settings");
-        m_leading_icon_button->setToolTip("Site settings");
+        m_leading_icon_button->setAccessibleName(QObject::tr("Site settings"));
+        m_leading_icon_button->setToolTip(QObject::tr("Site settings"));
         show_indicator(LOCATION_TEXT_MARGIN_FOR_TEXT_X);
     };
 
@@ -1564,7 +1564,7 @@ void LocationEdit::update_location_icon()
         auto font = m_leading_icon_button->font();
         font.setPixelSize(12);
         font.setWeight(QFont::Medium);
-        auto pill_width = QFontMetrics(font).horizontalAdvance("Not secure") + 14 + 5 + LOCATION_PILL_HORIZONTAL_PADDING;
+        auto pill_width = QFontMetrics(font).horizontalAdvance(QObject::tr("Not secure")) + 14 + 5 + LOCATION_PILL_HORIZONTAL_PADDING;
 
         auto feedback_width = m_embedded_leading_control && m_embedded_leading_control_enabled && !m_is_editing_location
             ? m_embedded_leading_control->width()
@@ -1575,8 +1575,8 @@ void LocationEdit::update_location_icon()
         auto available_text_width = width() - leading_text_start - trailing_text_margin() - LOCATION_TEXT_PADDING;
         auto use_icon_only_warning = available_text_width < 24;
 
-        m_leading_icon_button->setAccessibleName("Connection is not secure");
-        m_leading_icon_button->setToolTip("The connection to this site is not secure");
+        m_leading_icon_button->setAccessibleName(QObject::tr("Connection is not secure"));
+        m_leading_icon_button->setToolTip(QObject::tr("The connection to this site is not secure"));
         m_leading_icon_button->setIcon(warning_icon);
         m_leading_icon_button->setIconSize({ 14, 14 });
         if (use_icon_only_warning) {
@@ -1588,7 +1588,7 @@ void LocationEdit::update_location_icon()
         }
 
         m_leading_icon_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        m_leading_icon_button->setText("Not secure");
+        m_leading_icon_button->setText(QObject::tr("Not secure"));
         m_leading_icon_button->setFont(font);
         m_leading_icon_button->setFixedSize(pill_width, LOCATION_PILL_HEIGHT);
         show_indicator(pill_width);

@@ -39,7 +39,7 @@ export function registerDialogDeepLink({ hash, tab, dialog, onOpen }) {
 
     window.addEventListener("hashchange", syncDialogs);
 
-    document.addEventListener("WebUILoaded", () => {
+    document.addEventListener("SettingsReady", () => {
         const hash = location.hash.slice(1);
         const config = REGISTRY.get(hash);
         if (!config) {

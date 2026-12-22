@@ -12,6 +12,7 @@
 #include <LibCore/Resource.h>
 #include <LibCore/System.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
+#include <LibFetch/Loader/LocalResources.h>
 #include <LibURL/URL.h>
 
 namespace Web {
@@ -30,13 +31,18 @@ ErrorOr<String> load_error_page(URL::URL const& url, StringView error_message, M
     ByteString failed_host = host.is_empty() ? url.to_byte_string() : ByteString { host };
     if (!host.is_empty() && url.port().has_value())
         failed_host = ByteString::formatted("{}:{}", failed_host, *url.port());
-    generator.set("failed_host", escape_html_entities(failed_host));
+    generator.set("language", escape_html_entities(ui_locale()));
+    auto heading = localized_ui_string(is_certificate_error ? "Can’t connect securely to %1"sv : "Can’t reach %1"sv);
+    generator.set("heading", escape_html_entities(heading.replace("%1"sv, failed_host, ReplaceMode::FirstOnly)));
     generator.set("page_class", is_certificate_error ? "certificate-error"sv : "network-error"sv);
-    generator.set("action_label", is_certificate_error ? "Go back"sv : "Try again"sv);
+    generator.set("action_label", escape_html_entities(localized_ui_string(is_certificate_error ? "Go back"sv : "Try again"sv)));
     // NB: The engine handles a click on the "Go back" button.
     generator.set("action_id", is_certificate_error ? "go-back"sv : "try-again"sv);
     generator.set("action_handler", is_certificate_error ? ""sv : "location.href = this.dataset.url"sv);
-    generator.set("heading", is_certificate_error ? "Can’t connect securely to"sv : "Can’t reach"sv);
+    generator.set("identity_warning", escape_html_entities(localized_ui_string("Ladybird blocked this connection because it couldn’t verify the site’s identity."sv)));
+    generator.set("security_warning", escape_html_entities(localized_ui_string("Someone could be trying to read your passwords or messages."sv)));
+    generator.set("show_details", escape_html_entities(localized_ui_string("Show details"sv)));
+    generator.set("hide_details", escape_html_entities(localized_ui_string("Hide details"sv)));
     generator.set("error_message", is_certificate_error ? ByteString {} : escape_html_entities(error_message));
     generator.set("certificate_details", is_certificate_error ? escape_html_entities(error_message) : ByteString {});
     generator.set("certificate_details_hidden", is_certificate_error ? ""sv : "hidden"sv);
@@ -54,7 +60,7 @@ ErrorOr<String> load_error_page(URL::URL const& url, StringView error_message, M
         certificate_setting_hint = "To review certificates like this one, turn on “Offer to trust self-signed certificates” and then “Offer to trust any certificate that fails verification” in Settings, under Advanced."sv;
         break;
     }
-    generator.set("certificate_setting_hint", certificate_setting_hint);
+    generator.set("certificate_setting_hint", certificate_setting_hint.is_empty() ? ByteString {} : escape_html_entities(localized_ui_string(certificate_setting_hint)));
     generator.set("certificate_setting_hidden", certificate_setting_hint.is_empty() ? "hidden"sv : ""sv);
     generator.append(template_file->data());
     return TRY(String::from_utf8(generator.as_string_view()));
@@ -122,7 +128,11 @@ ErrorOr<String> load_file_directory_page(URL::URL const& url)
     auto template_file = TRY(Core::Resource::load_from_uri("resource://ladybird/templates/directory.html"sv));
     StringBuilder builder;
     SourceGenerator generator { builder, '%', '%' };
-    generator.set("path", escape_html_entities(display_name(lexical_path.string())));
+    generator.set("language", escape_html_entities(ui_locale()));
+    auto title = localized_ui_string("Index of %1"sv);
+    auto directory_name = display_name(lexical_path.string());
+    generator.set("title", escape_html_entities(title.replace("%1"sv, directory_name.bytes_as_string_view(), ReplaceMode::FirstOnly)));
+    generator.set("open_parent", escape_html_entities(localized_ui_string("Open Parent Directory"sv)));
     generator.set("parent_url", escape_html_entities(file_url_for_path(lexical_path.parent())));
     generator.set("contents", contents.to_string_without_validation());
     generator.append(template_file->data());

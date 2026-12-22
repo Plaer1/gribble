@@ -46,7 +46,13 @@ set(SOURCES
 )
 
 if (APPLE)
-    list(APPEND SOURCES Font/TypefaceCoreText.cpp MetalContext.mm VideoSurfaceImage.mm)
+    list(APPEND SOURCES Font/TypefaceCoreText.cpp)
+    # MetalContext.mm / VideoSurfaceImage.mm are macOS-only: both use
+    # Core::IOSurfaceHandle (LibCore/IOSurface is gated APPLE AND NOT IOS) and
+    # MetalContext.h static_asserts AK_OS_MACOS. CoreText works on iOS.
+    if (NOT IOS)
+        list(APPEND SOURCES MetalContext.mm VideoSurfaceImage.mm)
+    endif()
 endif()
 
 if (HAS_DIRECTX)
@@ -66,6 +72,8 @@ elseif (APPLE)
     list(APPEND SOURCES Font/SystemFontMatcherCoreText.cpp)
 elseif (WIN32)
     list(APPEND SOURCES Font/SystemFontMatcherDirectWrite.cpp)
+elseif (ANDROID)
+    list(APPEND SOURCES Font/SystemFontMatcherAndroid.cpp)
 else()
     list(APPEND SOURCES Font/SystemFontMatcherNone.cpp)
 endif()

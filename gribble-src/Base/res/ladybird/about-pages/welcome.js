@@ -50,7 +50,7 @@ function updateSearchSuggestions() {
     searchSuggestions.classList.toggle("hidden", !engine?.supportsSuggestions);
     searchSuggestionsEnabled.checked = settings.searchEngine.suggestions;
     if (engine)
-        searchSuggestionsDescription.textContent = `Your typing in the address bar is sent to ${name} before you press Enter.`;
+        searchSuggestionsDescription.textContent = uiText`Your typing in the address bar is sent to ${name} before you press Enter.`;
 }
 
 function renderSearchEngines() {
@@ -116,7 +116,7 @@ function updateDefaultBrowser() {
     defaultBrowser.classList.toggle("hidden", !isDefault && !canMakeDefault);
     defaultBrowserDescription.textContent =
         defaultBrowserFailure ??
-        (isDefault ? "Links from other apps open in Ladybird." : "Open links from other apps in Ladybird.");
+        (isDefault ? uiText("Links from other apps open in Ladybird.") : uiText("Open links from other apps in Ladybird."));
     makeDefaultBrowser.classList.toggle("hidden", !canMakeDefault);
 
     // A control row is filled under the pointer, and a click anywhere on it reaches the control its label names. This
@@ -139,7 +139,9 @@ function updateForceDark() {
 // The slider reads as edge hardness, where squarer corners are harder. The setting is stored
 // as chrome roundness, which is the same thing the other way around.
 function updateEdgeHardness() {
-    const roundness = Number.isInteger(settings.appearance?.chromeRoundness) ? settings.appearance.chromeRoundness : 50;
+    const roundness = settings.appearance?.specifyEdgeHardness && Number.isInteger(settings.appearance.chromeRoundness)
+        ? settings.appearance.chromeRoundness
+        : 25;
     edgeHardness.value = String(100 - roundness);
 }
 
@@ -221,7 +223,7 @@ enableForceDark.addEventListener("change", () => {
 
 edgeHardness.addEventListener("input", () => {
     if (!initialized) return;
-    settings.appearance = { ...settings.appearance, chromeRoundness: 100 - edgeHardness.valueAsNumber };
+    settings.appearance = { ...settings.appearance, specifyEdgeHardness: true, chromeRoundness: 100 - edgeHardness.valueAsNumber };
     ladybird.sendMessage("setAppearance", settings.appearance);
 });
 
@@ -296,7 +298,7 @@ document.addEventListener("WebUIMessage", event => {
         features = data;
         applyWelcomeBackground();
     } else if (name === "mouseSettingsResult" && data.revision === mouseRevision && !data.success) {
-        saveStatus.textContent = data.message;
+        saveStatus.textContent = uiText(data.message);
         ladybird.sendMessage("loadCurrentSettings");
     } else if (name === "defaultBrowserResult") {
         makeDefaultBrowser.disabled = false;
@@ -305,7 +307,7 @@ document.addEventListener("WebUIMessage", event => {
     } else if (name === "firstRunCompleted") {
         location.replace(data);
     } else if (name === "firstRunError") {
-        saveStatus.textContent = data;
+        saveStatus.textContent = uiText(data);
         setupOptions.disabled = false;
         startBrowsing.disabled = false;
     }

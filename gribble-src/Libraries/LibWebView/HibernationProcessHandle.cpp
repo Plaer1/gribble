@@ -14,7 +14,9 @@
 #include <errno.h>
 #include <sys/stat.h>
 
-#if defined(__linux__)
+// Android lacks name_to_handle_at for verifying pidfs identities. Keep hibernation unsupported.
+#if defined(__linux__) && !defined(AK_OS_ANDROID)
+#    define WEBVIEW_HAS_PIDFS
 #    include <fcntl.h>
 #    include <linux/magic.h>
 #    include <poll.h>
@@ -32,7 +34,7 @@ static constexpr size_t max_proc_stat_bytes = 4096;
 
 static void close_pidfd_if_open(int fd)
 {
-#if defined(__linux__)
+#if defined(WEBVIEW_HAS_PIDFS)
     if (fd >= 0)
         (void)::close(fd);
 #else
@@ -40,7 +42,7 @@ static void close_pidfd_if_open(int fd)
 #endif
 }
 
-#if defined(__linux__)
+#if defined(WEBVIEW_HAS_PIDFS)
 static constexpr size_t max_boot_id_bytes = 64;
 
 static bool is_canonical_boot_id(StringView view)
@@ -264,7 +266,7 @@ HibernationProcessHandle::~HibernationProcessHandle()
 
 ErrorOr<HibernationProcessHandle> HibernationProcessHandle::capture(ChildIdentity child)
 {
-#if defined(__linux__)
+#if defined(WEBVIEW_HAS_PIDFS)
     if (child.child_id == 0 || child.pid <= 0)
         return Error::from_errno(EINVAL);
     if (!AK::is_within_range<i64>(child.child_id))
@@ -312,7 +314,7 @@ ErrorOr<HibernationProcessHandle> HibernationProcessHandle::capture(ChildIdentit
 
 ErrorOr<Optional<HibernationProcessHandle>> HibernationProcessHandle::probe(HibernationVerifiedProcessIdentity const& identity)
 {
-#if defined(__linux__)
+#if defined(WEBVIEW_HAS_PIDFS)
     auto const& birth = identity.birth;
     if (sizeof(void*) != 8 || identity.pidfs_inode == 0 || birth.child_id == 0 || !AK::is_within_range<i64>(birth.child_id) || birth.pid <= 0 || birth.start_time_ticks == 0
         || birth.start_time_ticks > static_cast<u64>(NumericLimits<i64>::max()) || !is_canonical_boot_id(birth.boot_id))
@@ -387,7 +389,7 @@ ErrorOr<Optional<HibernationProcessHandle>> HibernationProcessHandle::probe(Hibe
 
 ErrorOr<bool> HibernationProcessHandle::is_close_on_exec() const
 {
-#if defined(__linux__)
+#if defined(WEBVIEW_HAS_PIDFS)
     if (m_pidfd < 0)
         return Error::from_errno(EBADF);
     auto flags = ::fcntl(m_pidfd, F_GETFD);
@@ -401,7 +403,7 @@ ErrorOr<bool> HibernationProcessHandle::is_close_on_exec() const
 
 ErrorOr<bool> HibernationProcessHandle::is_terminal() const
 {
-#if defined(__linux__)
+#if defined(WEBVIEW_HAS_PIDFS)
     if (m_pidfd < 0)
         return Error::from_errno(EBADF);
     return pidfd_reports_terminal(m_pidfd);
@@ -412,7 +414,7 @@ ErrorOr<bool> HibernationProcessHandle::is_terminal() const
 
 ErrorOr<bool> HibernationProcessHandle::wait_until_terminal(u32 timeout_milliseconds) const
 {
-#if defined(__linux__)
+#if defined(WEBVIEW_HAS_PIDFS)
     if (m_pidfd < 0)
         return Error::from_errno(EBADF);
     auto deadline = MonotonicTime::now() + AK::Duration::from_milliseconds(timeout_milliseconds);
@@ -441,7 +443,7 @@ ErrorOr<void> HibernationProcessHandle::request_forceful_termination()
 {
     if (m_pidfd < 0)
         return Error::from_errno(EBADF);
-#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+#if defined(WEBVIEW_HAS_PIDFS) && defined(SYS_pidfd_send_signal)
     if (::syscall(SYS_pidfd_send_signal, m_pidfd, SIGKILL, nullptr, 0) < 0)
         return Error::from_errno(errno);
     return {};
@@ -454,7 +456,7 @@ ErrorOr<void> HibernationProcessHandle::request_continue()
 {
     if (m_pidfd < 0)
         return Error::from_errno(EBADF);
-#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+#if defined(WEBVIEW_HAS_PIDFS) && defined(SYS_pidfd_send_signal)
     if (::syscall(SYS_pidfd_send_signal, m_pidfd, SIGCONT, nullptr, 0) < 0)
         return Error::from_errno(errno);
     return {};

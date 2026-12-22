@@ -42,7 +42,25 @@ static ErrorOr<ReadNotificationPipe> create_read_notification_pipe()
     return ReadNotificationPipe { move(ends[0]), move(ends[1]) };
 }
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
+
+ErrorOr<NonnullOwnPtr<Transport>> Transport::create(Core::MachPort receive_right, Core::MachPort send_right)
+{
+    auto pipe = TRY(create_read_notification_pipe());
+    auto* transport = FFI::ipc_transport_create_from_mach_ports(receive_right.release(), send_right.release(), release_into_descriptor(move(pipe.write_end)));
+    if (!transport)
+        return Error::from_string_literal("Transport: Unable to take over the ports");
+    return adopt_own(*new Transport(transport, move(pipe.read_end)));
+}
+
+void Transport::raise_receive_queue_limit(Core::MachPort const& receive_right)
+{
+    FFI::ipc_mach_raise_receive_queue_limit(receive_right.port());
+}
+
+#endif
+
+#if defined(AK_OS_MACOS)
 
 ErrorOr<Transport::Paired> Transport::create_paired()
 {
@@ -59,20 +77,6 @@ ErrorOr<Transport::Paired> Transport::create_paired()
         TRY(create(move(port_a_recv), move(port_b_send))),
         TransportHandle { move(port_b_recv), move(port_a_send) },
     };
-}
-
-ErrorOr<NonnullOwnPtr<Transport>> Transport::create(Core::MachPort receive_right, Core::MachPort send_right)
-{
-    auto pipe = TRY(create_read_notification_pipe());
-    auto* transport = FFI::ipc_transport_create_from_mach_ports(receive_right.release(), send_right.release(), release_into_descriptor(move(pipe.write_end)));
-    if (!transport)
-        return Error::from_string_literal("Transport: Unable to take over the ports");
-    return adopt_own(*new Transport(transport, move(pipe.read_end)));
-}
-
-void Transport::raise_receive_queue_limit(Core::MachPort const& receive_right)
-{
-    FFI::ipc_mach_raise_receive_queue_limit(receive_right.port());
 }
 
 ErrorOr<TransportHandle> Transport::release_for_transfer()
@@ -309,7 +313,7 @@ ErrorOr<void> Transport::post_message(MessageDataType bytes, Vector<Attachment>&
     // NB: Every descriptor goes to the Rust transport, which can't hold an invalid one.
     if (!all_of(attachments, [](auto const& attachment) { return attachment.is_valid(); }))
         return Error::from_errno(EBADF);
-#elif !defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
+#elif !defined(AK_OS_MACOS)
     // NB: Every descriptor goes to the Rust transport, which can't hold an invalid one.
     if (!all_descriptors_are_valid(attachments))
         return Error::from_errno(EBADF);

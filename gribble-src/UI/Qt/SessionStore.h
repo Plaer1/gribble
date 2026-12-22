@@ -236,7 +236,7 @@ public:
 
     bool has_closed_units() const;
     ErrorOr<Optional<ClosedSessionUnit>> take_most_recently_closed();
-    ErrorOr<Optional<RestoredSessionWindow>> reopen_recovery_window(SessionWindowId);
+    ErrorOr<Optional<RestoredSessionWindow>> reopen_closed_window(SessionWindowId);
     ErrorOr<Optional<ClosedSessionUnit>> reserve_closed_unit(SessionWindowId);
     ErrorOr<void> complete_closed_unit_restore(SessionWindowId, Vector<SessionTabId> const& restored_tab_ids);
     void cancel_closed_unit_restore(SessionWindowId);
@@ -500,7 +500,7 @@ private:
         ErrorOr<void> close_window(ClosedWindowWrite const&);
         ErrorOr<void> discard_tab(DiscardTabWrite const&);
         ErrorOr<void> clear_closed_units(ClearClosedUnitsWrite const&);
-        ErrorOr<Vector<RecoveredTab>> reopen_recovery_tabs(SessionWindowId);
+        ErrorOr<Vector<RecoveredTab>> reopen_window_tabs(SessionWindowId);
         ErrorOr<RecoveryResult> recover_open_windows(RecoveryWrite const&, IdAllocator& session_id_allocator, IdAllocator& close_sequence_allocator);
         ErrorOr<void> clear_restore_at_launch();
         ErrorOr<void> delete_session_rows(SessionWindowId);

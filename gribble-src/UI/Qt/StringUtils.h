@@ -25,6 +25,7 @@ AK::ByteString ak_byte_string_from_qbytearray(QByteArray const&);
 
 String ak_string_from_qstring(QString const&);
 QString qstring_from_ak_string(StringView);
+QString translated_ui_text(StringView);
 
 Utf16String utf16_string_from_qstring(QString const&);
 QString qstring_from_utf16_string(Utf16View const&);
@@ -33,6 +34,14 @@ QString escape_ampersands(QString);
 QString unescape_ampersands(QString);
 
 QString vqformatted(StringView, AK::TypeErasedFormatParams&);
+QString translated_ui_format(StringView, AK::TypeErasedFormatParams&);
+
+template<typename... Parameters>
+QString ui_formatted(CheckedFormatString<Parameters...>&& format, Parameters const&... parameters)
+{
+    AK::VariadicFormatParams<AK::AllowDebugOnlyFormatters::No, Parameters...> variadic_format_parameters { parameters... };
+    return translated_ui_format(format.view(), variadic_format_parameters);
+}
 
 template<typename... Parameters>
 QString qformatted(CheckedFormatString<Parameters...>&& format, Parameters const&... parameters)

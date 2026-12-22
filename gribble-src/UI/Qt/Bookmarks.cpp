@@ -136,7 +136,7 @@ void Bookmarks::create_actions()
 
 void Bookmarks::add_show_bookmarks_bar_menu(QMenu& parent)
 {
-    auto* menu = parent.addMenu("Show Bookmarks Bar");
+    auto* menu = parent.addMenu(QObject::tr("Show Bookmarks Bar"));
     menu->addAction(m_show_bookmarks_bar_always_action);
     menu->addAction(m_show_bookmarks_bar_never_action);
     menu->addAction(m_show_bookmarks_bar_on_hover_action);
@@ -151,7 +151,7 @@ void Bookmarks::add_show_bookmarks_bar_menu(QMenu& parent)
 
 QMenu& Bookmarks::create_menu(QWidget& parent)
 {
-    auto* menu = ChromeStyle::create_width_limited_menu("&Bookmarks", parent);
+    auto* menu = ChromeStyle::create_width_limited_menu(QObject::tr("&Bookmarks"), parent);
     menu->addAction(m_manage_bookmarks_action);
     add_show_bookmarks_bar_menu(*menu);
     menu->addSeparator();
@@ -238,13 +238,13 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
 
     switch (type) {
     case ContextMenuType::Bar:
-        menu->setTitle("Bookmarks Bar Context Menu");
+        menu->setTitle(QObject::tr("Bookmarks Bar Context Menu"));
         add_menu_action(*menu, "Add Bookmark…"sv, move(add_bookmark));
         add_menu_action(*menu, "New Folder…"sv, move(add_folder));
         break;
 
     case ContextMenuType::Bookmark: {
-        menu->setTitle("Bookmark Context Menu");
+        menu->setTitle(QObject::tr("Bookmark Context Menu"));
 
         add_menu_action(*menu, "Open in New Tab"sv, [this, id]() { open_in_new_tab(id, Web::HTML::ActivateTab::Yes); });
         if (auto* tab = Application::the().active_tab(); !tab || tab->view().is_private() == WebView::IsPrivate::No) {
@@ -285,7 +285,7 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
     }
 
     case ContextMenuType::Folder: {
-        menu->setTitle("Bookmark Folder Context Menu");
+        menu->setTitle(QObject::tr("Bookmark Folder Context Menu"));
         add_menu_action(*menu, "Open All in Tabs"sv, ActionID::OpenAllBookmarksInTabs, [this, id]() { open_folder_in_new_tabs(id); });
         QPointer<BrowserWindow> origin;
         for (auto* widget = &parent; widget && !origin; widget = widget->parentWidget())
@@ -331,7 +331,7 @@ QAction& Bookmarks::create_bookmark_action(QWidget& parent, BookmarkItem const& 
 {
     auto const& bookmark = item.bookmark();
 
-    auto* action = create_action(parent, bookmark_menu_title(bookmark.title.value_or({})), [this, url = bookmark.url] {
+    auto* action = create_action_with_title(parent, qstring_from_ak_string(bookmark_menu_title(bookmark.title.value_or({}))), [this, url = bookmark.url] {
         open_url(url);
         if (auto* tab = Application::the().active_tab())
             tab->view().setFocus();
@@ -378,7 +378,7 @@ QMenu& Bookmarks::create_folder_menu(QWidget& parent, BookmarkItem const& item, 
 
         if (bookmark_count > 0) {
             menu->addSeparator();
-            add_menu_action(*menu, MUST(String::formatted("Open All in Tabs ({})", bookmark_count)), [this, id] {
+            add_menu_action(*menu, ak_string_from_qstring(ui_formatted("Open All in Tabs ({})", bookmark_count)), [this, id] {
                 open_folder_in_new_tabs(id);
             });
         }
@@ -461,7 +461,7 @@ void Bookmarks::update_toggle_bookmark_action()
     auto* tab = Application::the().active_tab();
     auto is_bookmarked = tab && m_store.is_bookmarked(tab->view().url());
 
-    m_toggle_bookmark_action->setText(is_bookmarked ? QStringLiteral("Remove Bookmark") : QStringLiteral("Add Bookmark"));
+    m_toggle_bookmark_action->setText(is_bookmarked ? QObject::tr("Remove Bookmark") : QObject::tr("Add Bookmark"));
 }
 
 void Bookmarks::open_url(URL::URL const& url) const

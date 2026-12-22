@@ -103,8 +103,8 @@ ENUM_CODEC(native_placement, RadialNativePlacement,
     case RadialNativePlacement::Branch: return "branch"sv;)
 ENUM_CODEC(style, RadialMenuStyle,
     case RadialMenuStyle::Web: return "web"sv;
-    case RadialMenuStyle::FullWeb: return "full-web"sv;
     case RadialMenuStyle::TrueRadial: return "true-radial"sv;
+    case RadialMenuStyle::HexRadial: return "hex-radial"sv;
     case RadialMenuStyle::FullTrueRadial: return "full-true-radial"sv;)
 #undef ENUM_CODEC
 
@@ -143,8 +143,9 @@ ENUM_PARSER(native_placement, RadialNativePlacement,
     if (value == "branch"sv) return RadialNativePlacement::Branch;)
 ENUM_PARSER(style, RadialMenuStyle,
     if (value == "web"sv) return RadialMenuStyle::Web;
-    if (value == "full-web"sv) return RadialMenuStyle::FullWeb;
+    if (value == "full-web"sv) return RadialMenuStyle::Web;
     if (value == "true-radial"sv) return RadialMenuStyle::TrueRadial;
+    if (value == "hex-radial"sv) return RadialMenuStyle::HexRadial;
     if (value == "full-true-radial"sv) return RadialMenuStyle::FullTrueRadial;)
 #undef ENUM_PARSER
 
@@ -363,8 +364,8 @@ ErrorOr<void> validate_mouse_configuration(MouseConfiguration const& configurati
     }
     switch (radial.style) {
     case RadialMenuStyle::Web:
-    case RadialMenuStyle::FullWeb:
     case RadialMenuStyle::TrueRadial:
+    case RadialMenuStyle::HexRadial:
     case RadialMenuStyle::FullTrueRadial:
         break;
     default:

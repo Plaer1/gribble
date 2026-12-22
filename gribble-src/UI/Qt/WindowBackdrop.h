@@ -67,6 +67,7 @@ private:
     };
 
     QWidget& m_window;
+    u32 const m_scene_seed;
     QList<QPointer<QWidget>> m_views;
     std::unique_ptr<Web::FFI::WindowBackdropScene, SceneDeleter> m_scene;
     QVector<Sprite> m_sprites;

@@ -27,7 +27,7 @@ static QPushButton* make_blocking_link(QWidget& parent, QString const& title)
 ContentBlockingPopover::ContentBlockingPopover(QWidget* parent)
     : Popover(parent)
 {
-    setAccessibleName("Content blocking");
+    setAccessibleName(QObject::tr("Content blocking"));
     card().setObjectName("LadybirdSiteSettingsPopover");
 
     auto* outer = new QVBoxLayout(&card());
@@ -46,7 +46,7 @@ ContentBlockingPopover::ContentBlockingPopover(QWidget* parent)
     header_layout->addWidget(icon);
     auto* title_stack = new QVBoxLayout;
     title_stack->setSpacing(2);
-    auto* title = new QLabel(QStringLiteral("Content blocking"), header);
+    auto* title = new QLabel(QObject::tr("Content blocking"), header);
     title->setObjectName("LadybirdPopoverHeading");
     title->setWordWrap(true);
     title->setMinimumWidth(0);
@@ -64,12 +64,12 @@ ContentBlockingPopover::ContentBlockingPopover(QWidget* parent)
     auto* switch_layout = new QHBoxLayout(switch_row);
     switch_layout->setContentsMargins(16, 4, 16, 2);
     switch_layout->setSpacing(10);
-    auto* switch_label = new QLabel(QStringLiteral("Block content on this site"), switch_row);
+    auto* switch_label = new QLabel(QObject::tr("Block content on this site"), switch_row);
     switch_label->setWordWrap(true);
     switch_label->setMinimumWidth(0);
     switch_layout->addWidget(switch_label, 1);
     m_toggle = new PopoverSwitch(switch_row);
-    m_toggle->setAccessibleName(QStringLiteral("Content blocking on this site"));
+    m_toggle->setAccessibleName(QObject::tr("Content blocking on this site"));
     QObject::connect(m_toggle, &QCheckBox::toggled, this, [this](bool enabled) {
         if (m_site_supported && on_content_blocking_toggle)
             on_content_blocking_toggle(enabled);
@@ -93,24 +93,24 @@ ContentBlockingPopover::ContentBlockingPopover(QWidget* parent)
     auto* links_layout = new QVBoxLayout(links);
     links_layout->setContentsMargins(16, 2, 16, 10);
     links_layout->setSpacing(2);
-    m_block_element = make_blocking_link(*links, QStringLiteral("Block element…"));
-    m_block_element->setAccessibleName(QStringLiteral("Block an element on this page"));
+    m_block_element = make_blocking_link(*links, QObject::tr("Block element…"));
+    m_block_element->setAccessibleName(QObject::tr("Block an element on this page"));
     QObject::connect(m_block_element, &QPushButton::clicked, this, [this] {
         close();
         if (m_site_supported && on_pick_element)
             on_pick_element();
     });
     links_layout->addWidget(m_block_element);
-    m_zap_element = make_blocking_link(*links, QStringLiteral("Temporarily hide…"));
-    m_zap_element->setAccessibleName(QStringLiteral("Temporarily hide elements until this page reloads"));
+    m_zap_element = make_blocking_link(*links, QObject::tr("Temporarily hide…"));
+    m_zap_element->setAccessibleName(QObject::tr("Temporarily hide elements until this page reloads"));
     QObject::connect(m_zap_element, &QPushButton::clicked, this, [this] {
         close();
         if (m_site_supported && on_zap_element)
             on_zap_element();
     });
     links_layout->addWidget(m_zap_element);
-    m_filter_settings = make_blocking_link(*links, QStringLiteral("Filter settings…"));
-    m_filter_settings->setAccessibleName(QStringLiteral("Open filter settings"));
+    m_filter_settings = make_blocking_link(*links, QObject::tr("Filter settings…"));
+    m_filter_settings->setAccessibleName(QObject::tr("Open filter settings"));
     QObject::connect(m_filter_settings, &QPushButton::clicked, this, [this] {
         close();
         if (on_open_filter_settings)
@@ -128,7 +128,7 @@ void ContentBlockingPopover::set_site(String const& host, bool site_supported, b
     m_site_supported = site_supported;
     m_private_window = private_window;
     m_browser_page = browser_page;
-    m_host_label->setText(m_host.is_empty() ? QStringLiteral("This page") : qstring_from_ak_string(m_host));
+    m_host_label->setText(m_host.is_empty() ? QObject::tr("This page") : qstring_from_ak_string(m_host));
     update_status();
 }
 
@@ -140,7 +140,7 @@ void ContentBlockingPopover::set_content_blocking(WebView::ContentBlockingSnapsh
     m_toggle->setEnabled(m_site_supported && blocking.can_toggle());
     auto count = qformatted("{}", blocking.blocked_resources.size());
     m_blocked_label->setText(blocking.enabled() && m_site_supported
-            ? qformatted("{} blocked on this page", count)
+            ? ui_formatted("{} blocked on this page", count)
             : QString {});
     m_block_element->setEnabled(m_site_supported && blocking.enabled());
     m_zap_element->setEnabled(m_site_supported && blocking.enabled());
@@ -152,24 +152,24 @@ void ContentBlockingPopover::update_status()
     QString status;
     if (!m_site_supported) {
         status = m_browser_page
-            ? QStringLiteral("Site-specific controls are unavailable on browser pages.")
-            : QStringLiteral("This page has no site-specific controls.");
+            ? QObject::tr("Site-specific controls are unavailable on browser pages.")
+            : QObject::tr("This page has no site-specific controls.");
     } else {
         switch (m_blocking.state) {
         case WebView::ContentBlockingState::Unavailable:
-            status = QStringLiteral("Blocking controls are unavailable for this page.");
+            status = QObject::tr("Blocking controls are unavailable for this page.");
             break;
         case WebView::ContentBlockingState::Disabled:
-            status = QStringLiteral("Blocking is off globally. Turn it on in Filter settings to use element filters.");
+            status = QObject::tr("Blocking is off globally. Turn it on in Filter settings to use element filters.");
             break;
         case WebView::ContentBlockingState::SiteDisabled:
-            status = QStringLiteral("Blocking is turned off for this site. Turn it on above to use element filters.");
+            status = QObject::tr("Blocking is turned off for this site. Turn it on above to use element filters.");
             break;
         case WebView::ContentBlockingState::Enabled:
-            status = QStringLiteral("Saved filters apply to this site. Temporary hides last until this page reloads.");
+            status = QObject::tr("Saved filters apply to this site. Temporary hides last until this page reloads.");
             break;
         case WebView::ContentBlockingState::NoRules:
-            status = QStringLiteral("Blocking is on, but no filter rules are active yet.");
+            status = QObject::tr("Blocking is on, but no filter rules are active yet.");
             break;
         }
     }

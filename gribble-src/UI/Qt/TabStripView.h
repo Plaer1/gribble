@@ -71,6 +71,7 @@ public:
 
     struct PresentationOptions {
         bool show_close_button { true };
+        bool reserve_close_space { false };
         CloseButtonPolicy close_button_policy { CloseButtonPolicy::SelectedOrHover };
         CloseButtonSide close_button_side { CloseButtonSide::Right };
         OverflowMode overflow_mode { OverflowMode::ShrinkThenScroll };
@@ -149,7 +150,7 @@ public:
     void set_projection(Axis, Optional<WebView::StackId> root = {}, bool expand_nested = true);
     // Horizontal projections list direct children unless nesting is enabled, which shows descendants inline
     // (accordion). Persisted collapse bits do not control the open navigation path.
-    void set_horizontal_nesting(bool);
+    void set_horizontal_nesting(bool, Optional<Vector<WebView::StackId>> expanded_stacks = {});
     bool horizontal_nesting() const { return m_horizontal_nesting; }
     // A compact stack header names the tab it would activate, so the hidden children stay identifiable.
     void set_stack_headers_show_active_tab(bool);
@@ -301,6 +302,7 @@ private:
     void discard_close_alignment();
     void align_next_close_target(QPoint global_position);
     size_t horizontal_item_extent() const;
+    bool uses_dense_horizontal_layout() const;
     size_t active_horizontal_extent(size_t base, size_t title_width) const;
     QString label_for(ProjectionItem const&) const;
     QString painted_label_for(ProjectionItem const&) const;
@@ -320,6 +322,7 @@ private:
     Optional<WebView::StackId> m_root_stack;
     bool m_expand_nested { true };
     bool m_horizontal_nesting { true };
+    Optional<Vector<WebView::StackId>> m_inline_expanded_stacks;
     bool m_stack_headers_show_active_tab { false };
     bool m_drag_autoscroll_enabled { true };
     bool m_horizontal_tabs_at_bottom { false };

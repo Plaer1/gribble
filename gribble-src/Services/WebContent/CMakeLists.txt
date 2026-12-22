@@ -31,9 +31,15 @@ target_link_libraries(webcontentservice PUBLIC LibCompositing LibCore LibCrypto 
 target_link_libraries(webcontentservice PRIVATE OpenSSL::Crypto OpenSSL::SSL)
 target_compile_options(webcontentservice PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-Wexit-time-destructors>)
 
+# iOS hosts WebContent in-process (Services/WebContent as a library over a
+# paired IPC::Transport; see .clanker/robonotes/ios-ladybird-render/06). The
+# ladybird-render helper executable cannot be spawned there and must not be
+# built (LibMain's main() would also clash with the app entry point).
+if(NOT IOS)
+
 add_executable(WebContent main.cpp)
 
-if (LINUX)
+if (LINUX OR ANDROID)
     target_sources(WebContent PRIVATE ../RendererSandboxLinux.cpp)
 elseif (APPLE)
     target_sources(WebContent PRIVATE ../RendererSandboxMacOS.cpp)
@@ -48,6 +54,10 @@ if(WIN32)
     ladybird_windows_bin(WebContent CONSOLE)
 endif()
 
+set_target_properties(WebContent PROPERTIES OUTPUT_NAME ladybird-render)
+ladybird_sign_helper_process(WebContent ALLOW_JIT)
+
+endif()
 
 target_sources(webcontentservice PUBLIC FILE_SET server TYPE HEADERS
     BASE_DIRS ${LADYBIRD_SOURCE_DIR}/Services
@@ -59,6 +69,3 @@ target_sources(webcontentservice PUBLIC FILE_SET server TYPE HEADERS
           WebContentCompositorHost.h
           WebDriverConnection.h
 )
-
-set_target_properties(WebContent PROPERTIES OUTPUT_NAME ladybird-render)
-ladybird_sign_helper_process(WebContent ALLOW_JIT)

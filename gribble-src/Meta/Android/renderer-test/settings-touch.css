@@ -1,0 +1,371 @@
+
+/* Android viewport uses density-independent coordinates. Retain the page's
+   own typography, theme variables, control state and responsive column grid. */
+[data-layout-page="settings"] .settings-sidebar .tab-button {
+    min-height: 44px;
+    padding-inline: 10px;
+}
+[data-layout-page="settings"] .settings-mast input,
+[data-layout-page="settings"] .settings-content :is(select, input[type="color"], input[type="range"], .segmented label) {
+    box-sizing: border-box;
+    min-height: 44px;
+    max-width: 100%;
+}
+[data-layout-page="settings"] .segmented {
+    max-width: 100%;
+    flex-wrap: wrap;
+}
+[data-layout-page="settings"] .segmented label {
+    justify-content: center;
+    padding-inline: 12px;
+    flex: 1 0 auto;
+}
+[data-layout-page="settings"] #color-theme {
+    gap: 12px;
+    padding-block: 6px;
+}
+[data-layout-page="settings"] #color-theme .color-swatch {
+    width: 36px;
+    height: 36px;
+}
+[data-layout-page="settings"] input[type="checkbox"][switch] {
+    width: 48px;
+    height: 28px;
+    flex-shrink: 0;
+}
+[data-layout-page="settings"] input[type="checkbox"][switch]::before {
+    border-width: 11px;
+    left: 3px;
+}
+[data-layout-page="settings"] input[type="checkbox"][switch]:checked::before {
+    left: calc(100% - 25px);
+}
+[data-layout-page="settings"] .new-tab-background-controls label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+[data-layout-page="settings"] .settings-content select {
+    padding-block: 11px;
+}
+[data-layout-page="settings"] #new-tab-background-pattern {
+    width: 100%;
+}
+
+/* Keep the active site editor visible when the keyboard shrinks the viewport. */
+[data-layout-page="settings"] #site-settings .dialog-body {
+    height: min(450px, calc(100vh - 174px));
+    min-height: 172px;
+    padding: 12px 16px;
+}
+[data-layout-page="settings"] #site-settings .dialog-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    margin-top: 8px;
+}
+[data-layout-page="settings"] #site-settings-input {
+    grid-column: 1 / -1;
+    width: 100%;
+    box-sizing: border-box;
+}
+[data-layout-page="settings"] #site-settings :is(input, select, button) {
+    min-height: 40px;
+    min-width: 0;
+}
+[data-layout-page="settings"] #site-settings .dialog-list-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 40px;
+    gap: 4px;
+}
+[data-layout-page="settings"] #site-settings .dialog-list-item-label {
+    grid-column: 1 / -1;
+    overflow-wrap: anywhere;
+}
+
+[data-layout-page="settings"] #languages-dialog .dialog-body {
+    height: min(480px, calc(100vh - 130px));
+    padding: 12px 14px;
+}
+[data-layout-page="settings"] #languages-list .dialog-list-item {
+    padding: 6px;
+    flex-wrap: wrap;
+}
+[data-layout-page="settings"] #languages-list .dialog-list-item-label {
+    flex: 1 1 120px;
+    overflow-wrap: anywhere;
+}
+[data-layout-page="settings"] #languages-list .dialog-button {
+    min-width: 40px;
+    min-height: 44px;
+}
+[data-layout-page="settings"] #languages-select {
+    flex: 1;
+    min-width: 0;
+}
+[data-layout-page="settings"] :is(#languages-select, #languages-add, #languages-settings) {
+    min-height: 44px;
+}
+
+/* Keep file actions, exception editors and Android handoffs usable by touch. */
+[data-layout-page="settings"] .settings-content button.secondary-button {
+    box-sizing: border-box;
+    min-height: 46px;
+    min-width: 46px;
+    max-width: 100%;
+    height: auto;
+    padding-block: 9px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+[data-layout-page="settings"] .settings-content :is(.force-dark-actions, .force-dark-inline-form) {
+    gap: 10px;
+}
+[data-layout-page="settings"] .settings-content .force-dark-actions button.secondary-button {
+    flex: 1 1 142px;
+}
+
+.android-theme-color {
+    display: grid;
+    gap: .5rem;
+    min-width: 0;
+}
+.android-theme-color .force-dark-range-pair {
+    grid-template-columns: 4rem minmax(0, 1fr);
+}
+.android-theme-color :is(input, select) {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 44px;
+}
+.android-theme-color [hidden], .android-theme-color .description:empty,
+.android-theme-priority .description:empty {
+    display: none !important;
+}
+.android-theme-priority {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: .4rem;
+}
+.android-theme-priority .description {
+    flex-basis: 100%;
+}
+.android-theme-priority button {
+    min-height: 44px;
+    flex: 1;
+}
+.force-dark-editor-heading .description {
+    display: block;
+    margin-top: .25rem;
+}
+.android-theme-priority strong {
+    flex-basis: 100%;
+}
+.android-theme-priority button:disabled {
+    opacity: .42;
+}
+.force-dark-profile-row + .force-dark-profile-row,
+.force-dark-preset-row + .force-dark-preset-row {
+    margin-top: .75rem;
+}
+
+[data-layout-page="settings"] .phone-jump-target:not(.tab-panel) {
+    scroll-margin-block-start: 6px;
+    outline: 2px solid var(--accent, Highlight);
+    outline-offset: 2px;
+}
+
+.phone-widget-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+    gap: .6rem;
+}
+.phone-widget {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: .35rem .65rem;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--separator-soft);
+    border-radius: var(--radius, .7rem);
+    padding: .5rem .75rem;
+}
+.phone-widget > label {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    overflow-wrap: anywhere;
+}
+.phone-widget > input { justify-self: end; }
+.phone-widget > div { display: flex; gap: .4rem; }
+.phone-widget > select { min-width: 0; width: 100%; }
+.phone-widget button { font-size: 1.15rem; }
+.phone-widget :disabled { opacity: .48; }
+
+[data-layout-page="settings"] #phone-pattern-preview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    padding: 8px;
+    gap: 6px;
+}
+#phone-pattern-preview .phone-pattern-art {
+    position: relative;
+    overflow: hidden;
+    height: clamp(112px, 23vh, 208px);
+    border: 1px solid var(--separator-soft);
+    border-radius: 10px;
+}
+#phone-pattern-preview .phone-pattern-bar {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) 48px;
+    align-items: center;
+    text-align: center;
+    gap: 6px;
+}
+#phone-pattern-preview.expanded {
+    grid-column: 1 / -1;
+}
+#phone-pattern-preview.expanded .phone-pattern-art {
+    height: max(154px, 100vh - 210px);
+}
+#phone-pattern-preview .phone-pattern-tools,
+#phone-pattern-preview .phone-pattern-actions:not([hidden]) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+#phone-pattern-preview .phone-pattern-tools button,
+#phone-pattern-preview .phone-pattern-actions button {
+    min-width: 0;
+    min-height: 46px;
+    padding-inline: 6px;
+}
+#phone-pattern-preview .phone-pattern-bar button {
+    min-width: 0;
+    min-height: 46px;
+    padding: 0;
+    font-size: 21px;
+}
+
+#host-settings .dialog-body {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    gap: 8px;
+}
+#host-settings input[type="search"] {
+    width: 100%;
+    min-height: 44px;
+    box-sizing: border-box;
+}
+#host-settings-list {
+    overflow-y: auto;
+    max-height: 48vh;
+}
+#host-settings-list .dialog-list-item[hidden] { display: none !important; }
+#host-settings #host-settings-list .dialog-list-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+}
+#host-settings .dialog-list-item-label { grid-column: 1 / -1; }
+#host-settings-list :is(button, select, input) { min-height: 44px; box-sizing: border-box; }
+#host-settings-list select { width: 100%; }
+#host-settings-list input[type="number"] { width: 74px; }
+#host-settings .dialog-footer { flex-wrap: wrap; gap: 8px; }
+
+[data-layout-page="settings"] .phone-settings-delay {
+    position: fixed;
+    z-index: 1000;
+    inset: 12px 12px auto;
+    padding: 16px;
+    background: var(--page);
+    color: inherit;
+    border: 1px solid currentColor;
+    border-radius: 12px;
+    box-shadow: 0 4px 18px #0003;
+}
+[data-layout-page="settings"] .phone-settings-delay button {
+    min-height: 44px;
+}
+
+#phone-draft-review {
+    grid-column: 1 / -1;
+    margin-block: 8px;
+    border-inline-start: 4px solid var(--accent, currentColor);
+    scroll-margin-top: 12px;
+}
+#phone-draft-review button {
+    display: block;
+    margin-top: 8px;
+    min-height: 44px;
+}
+
+.phone-theme-filter, #phone-theme-draft {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    margin-block: 12px;
+}
+.phone-theme-filter[hidden], #phone-theme-draft[hidden],
+.force-dark-profile-list > [hidden] { display: none !important; }
+.phone-theme-filter input, .phone-theme-filter button, #phone-theme-draft button {
+    min-height: 44px;
+    min-width: 0;
+}
+.phone-theme-filter input { box-sizing: border-box; width: 100%; }
+.phone-theme-filter span, #phone-theme-draft strong { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.phone-theme-filter span:empty { display: none; }
+#phone-theme-draft {
+    grid-template-columns: 1fr 1fr;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid var(--separator-soft);
+    border-inline-start: 4px solid var(--accent, currentColor);
+    scroll-margin-top: 8px;
+}
+
+#phone-policy-tools {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-block: 12px;
+}
+#phone-policy-tools label, #phone-policy-url { grid-column: 1 / -1; }
+#phone-policy-tools input, #phone-policy-tools button, #force-dark-site-evaluation-result button {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+}
+#force-dark-site-evaluation-result:not(:empty) {
+    display: grid;
+    gap: 8px;
+    overflow-wrap: anywhere;
+    border-inline-start: 3px solid var(--accent, currentColor);
+    padding-inline-start: 12px;
+}
+.force-dark-profile-row:focus { outline: 2px solid var(--accent, currentColor); }
+
+@media (max-width: 620px) {
+    /* The filter input is directly below the heading on a phone. */
+    #search-dialog #search-settings { display: none; }
+}
+
+#tab-blocking :is(#blocking-panel-filters, #blocking-panel-advanced, #content-blocker-exception-controls) .button-container {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr));
+    gap: 8px;
+}
+#tab-blocking .button-container [role="status"] {
+    grid-column: 1 / -1;
+}
+#tab-blocking .button-container [role="status"]:empty {
+    display: none;
+}
+#tab-blocking .button-container button {
+    min-height: 46px;
+    padding-inline: 6px;
+}

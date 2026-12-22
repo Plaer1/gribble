@@ -11,7 +11,7 @@
 
 namespace WebView {
 
-#if !defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)
+#if (!defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)) || defined(AK_OS_ANDROID)
 // FIXME: Keep the credentials with the platform of the other systems.
 OwnPtr<PlatformAuthenticatorBackend> PlatformAuthenticatorBackend::create()
 {

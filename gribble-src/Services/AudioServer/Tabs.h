@@ -32,6 +32,9 @@ public:
     static Tabs& the();
 
     Tabs();
+#ifdef AK_OS_ANDROID
+    static void open_android_output();
+#endif
 
     // Decides what every tab's devices are; headless instances discard their mix into a null stream and capture from a
     // null input device.

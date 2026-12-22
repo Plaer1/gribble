@@ -58,7 +58,7 @@ function sendRequest(name, payload, responseName) {
     return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
             document.removeEventListener("WebUIMessage", onMessage);
-            reject(new Error("The browser did not respond."));
+            reject(new Error(uiText("The browser did not respond.")));
         }, 15000);
         const onMessage = event => {
             if (event.detail.name !== responseName || event.detail.data?.requestId !== id)
@@ -67,7 +67,7 @@ function sendRequest(name, payload, responseName) {
             document.removeEventListener("WebUIMessage", onMessage);
             const result = event.detail.data;
             if (!result.success)
-                reject(new Error(result.message || "The operation failed."));
+                reject(new Error(result.message || uiText("The operation failed.")));
             else
                 resolve(result);
         };
@@ -89,7 +89,7 @@ async function refreshAfterStaleMutation(error, isCurrent = null) {
     await loadPage(selection);
     if (selection !== selectionGeneration || (isCurrent && !isCurrent()))
         return true;
-    setStatus("This action was not applied because the saved item changed. The list was refreshed; select the item again before retrying.", true);
+    setStatus(uiText("This action was not applied because the saved item changed. The list was refreshed; select the item again before retrying."), true);
     return true;
 }
 
@@ -102,14 +102,14 @@ async function refreshRuntimeStatus(userInitiated = false) {
     const refreshStatus = document.querySelector("#runtime-refresh-status");
     if (userInitiated) {
         refreshButton.disabled = true;
-        refreshStatus.textContent = "Refreshing runtime status…";
+        refreshStatus.textContent = uiText("Refreshing runtime status…");
         refreshStatus.dataset.error = "false";
     }
     try {
         const result = await sendRequest("getCustomizationRuntimeStatus", {}, "customizationRuntimeStatus");
         if (generation !== runtimeStatusGeneration || currentPageGeneration !== pageGeneration) {
             if (userInitiated)
-                refreshStatus.textContent = "A newer status request superseded this refresh. Try again.";
+                refreshStatus.textContent = uiText("A newer status request superseded this refresh. Try again.");
             return;
         }
         issueList.replaceChildren();
@@ -118,15 +118,15 @@ async function refreshRuntimeStatus(userInitiated = false) {
         }
         for (const diagnostic of result.executionDiagnostics || []) {
             const identity = diagnostic.displayName || diagnostic.installationId;
-            appendTextItem(issueList, `${identity} (${diagnostic.installationId}, revision ${diagnostic.revision}, ${diagnostic.stage}): reported ${diagnostic.code}`);
+            appendTextItem(issueList, uiText`${identity} (${diagnostic.installationId}, revision ${diagnostic.revision}, ${diagnostic.stage}): reported ${diagnostic.code}`);
         }
         panel.hidden = issueList.childElementCount === 0;
         document.querySelector("#runtime-issues-disclosure").hidden = issueList.childElementCount === 0;
         if (userInitiated)
-            refreshStatus.textContent = "Runtime status refreshed.";
+            refreshStatus.textContent = uiText("Runtime status refreshed.");
     } catch {
         if (generation === runtimeStatusGeneration && userInitiated) {
-            refreshStatus.textContent = "Runtime status could not be refreshed. Previous results may be out of date.";
+            refreshStatus.textContent = uiText("Runtime status could not be refreshed. Previous results may be out of date.");
             refreshStatus.dataset.error = "true";
         } else if (generation === runtimeStatusGeneration) {
             panel.hidden = true;
@@ -140,7 +140,7 @@ async function refreshRuntimeStatus(userInitiated = false) {
 
 function setKind(kind) {
     currentKind = kind;
-    document.querySelector("#kind-label").textContent = kind === "style" ? "User style" : "Userscript";
+    document.querySelector("#kind-label").textContent = kind === "style" ? uiText("User style") : uiText("Userscript");
 }
 
 function renderSiteDisabledHosts() {
@@ -153,7 +153,7 @@ function renderSiteDisabledHosts() {
         label.textContent = host;
         const remove = document.createElement("button");
         remove.type = "button";
-        remove.textContent = "Allow this hostname";
+        remove.textContent = uiText("Allow this hostname");
         remove.disabled = siteOverrideMutationPending;
         remove.addEventListener("click", () => {
             void changeSiteDisabledHost(`https://${host}/`, false, remove);
@@ -164,8 +164,8 @@ function renderSiteDisabledHosts() {
     const add = document.querySelector("#add-site-override");
     add.disabled = siteOverrideMutationPending || !selectedId;
     status.textContent = selectedSiteDisabledHosts.length === 0
-        ? "No host exclusions are saved for this item."
-        : `${selectedSiteDisabledHosts.length} exact hostname${selectedSiteDisabledHosts.length === 1 ? "" : "s"} excluded.`;
+        ? uiText("No host exclusions are saved for this item.")
+        : selectedSiteDisabledHosts.length === 1 ? uiText("1 exact hostname excluded.") : uiText`${selectedSiteDisabledHosts.length} exact hostnames excluded.`;
 }
 
 async function changeSiteDisabledHost(url, disabled, button) {
@@ -205,7 +205,7 @@ function hideReview() {
     document.querySelector("#update-active-source").textContent = "";
     document.querySelector("#update-candidate-source").textContent = "";
     const confirmButton = document.querySelector("#confirm-save");
-    confirmButton.textContent = "Save reviewed version";
+    confirmButton.textContent = uiText("Save reviewed version");
     confirmButton.disabled = false;
     document.querySelector("#grant-options").replaceChildren();
     document.querySelector("#overwrite-local-edits").checked = false;
@@ -221,7 +221,7 @@ function decimalGenerationIsAtLeast(candidate, current) {
 
 function beginCandidateRequest() {
     if (pendingCandidateRequests.size >= MAX_PENDING_CANDIDATE_REQUESTS)
-        throw new Error("Too many candidate requests are still resolving. Wait for them to finish before staging another source.");
+        throw new Error(uiText("Too many candidate requests are still resolving. Wait for them to finish before staging another source."));
     const token = ++nextCandidateRequestToken;
     let resolve;
     const completed = new Promise(done => { resolve = done; });
@@ -248,7 +248,7 @@ async function waitForCandidateRequests(exceptToken = null) {
         if (pending.length === 0)
             return;
         if (++passes > MAX_PENDING_CANDIDATE_REQUESTS)
-            throw new Error("Candidate requests did not settle; staging is paused until they finish.");
+            throw new Error(uiText("Candidate requests did not settle; staging is paused until they finish."));
         await Promise.all(pending);
     }
 }
@@ -289,7 +289,7 @@ function cancelReviewWithRetry(review) {
             return result;
         }).catch(error => {
             if (selection === selectionGeneration && source === sourceGeneration && intent === stageRequestGeneration)
-                setStatus(`A prior review could not be cleaned up and will be retried before staging: ${error.message}`, true);
+                setStatus(uiText`A prior review could not be cleaned up and will be retried before staging: ${error.message}`, true);
             throw error;
         }).finally(() => {
             inFlightReviewCancellations.delete(review.reviewKey);
@@ -322,9 +322,9 @@ async function discardCurrentReview(exceptCandidateRequestToken = null) {
     const remaining = retryableReviewCancellations.size;
     if (failed.some(Boolean) || remaining !== 0) {
         const detail = remaining > 0
-            ? `${remaining} review cleanup${remaining === 1 ? " remains" : "s remain"}`
-            : "a review cleanup failed";
-        throw new Error(`${detail}. Retry cleanup before staging another candidate.`);
+            ? (remaining === 1 ? uiText("1 review cleanup remains") : uiText`${remaining} review cleanups remain`)
+            : uiText("a review cleanup failed");
+        throw new Error(uiText`${detail}. Retry cleanup before staging another candidate.`);
     }
 }
 
@@ -339,12 +339,12 @@ function configureMatchPreview(kind) {
     document.querySelector("#match-preview-sections").replaceChildren();
     document.querySelector("#match-preview-sections").hidden = true;
     document.querySelector("#match-preview-section-navigation").hidden = true;
-    document.querySelector("#match-preview-heading").textContent = isStyle ? "UserCSS section preview" : "Userscript metadata match preview";
+    document.querySelector("#match-preview-heading").textContent = isStyle ? uiText("UserCSS section preview") : uiText("Userscript metadata match preview");
     document.querySelector("#match-preview-advisory").textContent = isStyle
-        ? "Advisory only: this checks saved @-moz-document section conditions for the URL you enter. It does not validate CSS resources or variables, predict stylesheet application, apply current site restrictions, or authenticate a destination."
-        : "This advisory checks the saved metadata for this revision only. It does not predict execution, grants, current site restrictions, or an authenticated destination.";
+        ? uiText("Advisory only: this checks saved @-moz-document section conditions for the URL you enter. It does not validate CSS resources or variables, predict stylesheet application, apply current site restrictions, or authenticate a destination.")
+        : uiText("This advisory checks the saved metadata for this revision only. It does not predict execution, grants, current site restrictions, or an authenticated destination.");
     document.querySelector("#match-preview-frame-controls").hidden = isStyle;
-    document.querySelector("#run-match-preview").textContent = isStyle ? "Check UserCSS sections" : "Check metadata match";
+    document.querySelector("#run-match-preview").textContent = isStyle ? uiText("Check UserCSS sections") : uiText("Check metadata match");
 }
 
 function appendTextItem(parent, text) {
@@ -355,7 +355,7 @@ function appendTextItem(parent, text) {
 
 function validateSourceSize(source) {
     if (new TextEncoder().encode(source).byteLength > MAX_SOURCE_BYTES)
-        throw new Error("Source exceeds the 2 MiB limit.");
+        throw new Error(uiText("Source exceeds the 2 MiB limit."));
 }
 
 function updateLibraryControls() {
@@ -369,9 +369,9 @@ function updateLibraryControls() {
     if (currentFilter === "all") notice.hidden = true;
     document.querySelector(".library-order-heading").style.visibility = canReorder ? "visible" : "hidden";
     if (sortOrder !== "execution") {
-        notice.textContent = "Select Execution order to move items.";
+        notice.textContent = uiText("Select Execution order to move items.");
     } else {
-        notice.textContent = "Clear search and status/site-scope filters to move items in execution order.";
+        notice.textContent = uiText("Clear search and status/site-scope filters to move items in execution order.");
     }
     return canReorder;
 }
@@ -393,7 +393,7 @@ function updateSourceLineNumbers() {
         if (character === "\n")
             totalLines++;
     }
-    document.querySelector("#source-line-count").textContent = totalLines + (totalLines === 1 ? " line" : " lines");
+    document.querySelector("#source-line-count").textContent = totalLines + (totalLines === 1 ? uiText(" line") : uiText(" lines"));
     const lineHeight = Number.parseFloat(getComputedStyle(editor).lineHeight) || 20;
     const firstVisible = Math.floor(editor.scrollTop / lineHeight) + 1;
     const visibleCount = Math.ceil(editor.clientHeight / lineHeight) + 2;
@@ -408,7 +408,7 @@ function updateSourceLineNumbers() {
 function updateDraftIndicator() {
     const dirty = editor.value !== editorBaselineSource;
     const indicator = document.querySelector("#draft-indicator");
-    indicator.textContent = dirty ? "Unsaved draft" : selectedId === null ? "New draft" : "Saved source";
+    indicator.textContent = dirty ? uiText("Unsaved draft") : selectedId === null ? uiText("New draft") : uiText("Saved source");
     indicator.dataset.dirty = dirty ? "true" : "false";
     updateSourceLineNumbers();
 }
@@ -452,7 +452,7 @@ function configureEditorTabs(kind, isSaved) {
 function confirmDiscardDraft() {
     if (editor.value === editorBaselineSource && !currentReview)
         return true;
-    return window.confirm("Discard the unsaved source draft or review and continue?");
+    return window.confirm(uiText("Discard the unsaved source draft or review and continue?"));
 }
 
 async function loadPage(statusSelectionGeneration = null) {
@@ -485,8 +485,8 @@ async function loadPage(statusSelectionGeneration = null) {
         if (!requestCurrent() || result.query !== requestedQuery || result.kind !== expectedKind)
             return;
         hasMore = result.hasMore;
-        if (status.textContent === "Loading saved customizations…")
-            setStatus("Library loaded.");
+        if (status.textContent === uiText("Loading saved customizations…"))
+            setStatus(uiText("Library loaded."));
         document.querySelector("#previous-page").disabled = pageOffset === 0;
         document.querySelector("#next-page").disabled = !hasMore;
         const rows = document.createDocumentFragment();
@@ -499,8 +499,8 @@ async function loadPage(statusSelectionGeneration = null) {
         const firstShown = result.items.length ? requestedOffset + 1 : 0;
         const lastShown = requestedOffset + result.items.length;
         document.querySelector("#library-summary").textContent = result.items.length
-            ? `Showing ${firstShown}–${lastShown}`
-            : hasAnyFilter ? "No saved items match the current search and filters." : "0 saved items.";
+            ? uiText`Showing ${firstShown}–${lastShown}`
+            : hasAnyFilter ? uiText("No saved items match the current search and filters.") : uiText("0 saved items.");
         const canReorder = updateLibraryControls();
         if (visibleItems.length === 0) {
             list.replaceChildren();
@@ -541,9 +541,9 @@ async function loadPage(statusSelectionGeneration = null) {
             itemHeading.append(kindLabel, itemTitle);
             const itemMeta = document.createElement("span");
             itemMeta.className = "item-meta";
-            itemMeta.textContent = `${item.kind === "style" ? "UserCSS" : "Userscript"} · ${item.version || "no version"}`;
+            itemMeta.textContent = `${item.kind === "style" ? uiText("UserCSS") : uiText("Userscript")} · ${item.version || uiText("no version")}`;
             select.append(itemHeading, itemMeta);
-            select.setAttribute("aria-label", `Edit ${item.name}, ${item.kind}${typeof siteFavicon === "string" ? `, site ${site}` : ""}`);
+            select.setAttribute("aria-label", uiText`Edit ${item.name}, ${item.kind}${typeof siteFavicon === "string" ? `, site ${site}` : ""}`);
             select.addEventListener("click", async () => {
                 if (!confirmDiscardDraft())
                     return;
@@ -551,13 +551,13 @@ async function loadPage(statusSelectionGeneration = null) {
             });
             const statusText = document.createElement("span");
             statusText.className = "execution-status";
-            statusText.textContent = item.executionStatus || (item.enabled ? "Enabled" : "Disabled");
+            statusText.textContent = item.executionStatus || (item.enabled ? uiText("Enabled") : uiText("Disabled"));
             const enabledLabel = document.createElement("label");
             enabledLabel.className = "list-enabled";
             const enabled = document.createElement("input");
             enabled.type = "checkbox";
             enabled.checked = item.enabled;
-            enabled.setAttribute("aria-label", `Enable ${item.name}`);
+            enabled.setAttribute("aria-label", uiText`Enable ${item.name}`);
             enabled.addEventListener("change", async () => {
                 const requestedEnabled = enabled.checked;
                 enabled.disabled = true;
@@ -578,7 +578,7 @@ async function loadPage(statusSelectionGeneration = null) {
                     }
                     setStatus(typeof mutation.message === "string" && mutation.message
                         ? mutation.message
-                        : requestedEnabled ? `Enablement saved: ${item.name} enabled.` : `Enablement saved: ${item.name} disabled; running instances were stopped.`);
+                        : requestedEnabled ? uiText`Enablement saved: ${item.name} enabled.` : uiText`Enablement saved: ${item.name} disabled; running instances were stopped.`);
                     void loadPage();
                 } catch (error) {
                     enabled.checked = !requestedEnabled;
@@ -589,7 +589,7 @@ async function loadPage(statusSelectionGeneration = null) {
                     enabled.disabled = false;
                 }
             });
-            enabledLabel.append(enabled, document.createTextNode("Enabled"));
+            enabledLabel.append(enabled, document.createTextNode(uiText("Enabled")));
             const orderControls = document.createElement("span");
             orderControls.className = "order-controls";
             const moveItem = async (direction, button) => {
@@ -643,21 +643,22 @@ async function loadPage(statusSelectionGeneration = null) {
                 }
             };
             if (requestedKind !== "all") {
-                for (const [direction, label] of [["up", "Move earlier"], ["down", "Move later"]]) {
+                for (const [direction, label] of [["up", uiText("Move earlier")], ["down", uiText("Move later")]]) {
                     const button = document.createElement("button");
                     button.type = "button";
                     button.className = "order-button";
                     button.textContent = direction === "up" ? "↑" : "↓";
                     button.setAttribute("aria-label", `${label}: ${item.name}`);
-                    button.title = `${label} within ${item.kind}s`;
+                    button.title = uiText`${label} within ${item.kind}s`;
                     button.addEventListener("click", () => moveItem(direction, button));
                     orderControls.append(button);
                 }
             }
             const scopeLabel = document.createElement("span");
             scopeLabel.className = "scope-status";
-            scopeLabel.textContent = typeof item.hasSiteOverrides !== "boolean" ? "Scope status unavailable"
-                : item.hasSiteOverrides ? "Has host exclusions" : "No host exclusions";
+            scopeLabel.dataset.siteScope = uiText("Site scope: ");
+            scopeLabel.textContent = typeof item.hasSiteOverrides !== "boolean" ? uiText("Scope status unavailable")
+                : item.hasSiteOverrides ? uiText("Has host exclusions") : uiText("No host exclusions");
             orderControls.hidden = !canReorder;
             row.append(select, statusText, scopeLabel, orderControls, enabledLabel);
             rows.append(row);
@@ -689,7 +690,7 @@ async function loadItem(item, expectedKind = null) {
         if (intent !== stageRequestGeneration || generation !== selectionGeneration)
             return;
         if (expectedKind && result.kind !== expectedKind)
-            throw new Error("The requested customization does not have the selected kind.");
+            throw new Error(uiText("The requested customization does not have the selected kind."));
         selectedId = result.id;
         selectedName = result.name;
         selectedRevision = result.revision;
@@ -705,7 +706,7 @@ async function loadItem(item, expectedKind = null) {
         document.querySelector("#recompile-less").hidden = result.kind !== "style" || !/@preprocessor\s+(?:less|stylus)\b/i.test(result.source);
         if (result.kind === "script" || result.kind === "style")
             configureMatchPreview(result.kind);
-        document.querySelector("#editor-context").textContent = `Editing ${result.name} at revision ${result.revision}. Changes are staged for review.`;
+        document.querySelector("#editor-context").textContent = uiText`Editing ${result.name} at revision ${result.revision}. Changes are staged for review.`;
         editor.value = result.source;
         editorBaselineSource = result.source;
         ++sourceGeneration;
@@ -724,7 +725,7 @@ async function loadItem(item, expectedKind = null) {
             loadVariables(result.id);
         else
             document.querySelector("#variables-panel").hidden = true;
-        setStatus(`Loaded ${result.name}. ${result.executionStatus || ""}`);
+        setStatus(uiText`Loaded ${result.name}. ${result.executionStatus || ""}`);
     } catch (error) {
         if (intent === stageRequestGeneration && generation === selectionGeneration)
             setStatus(error.message, true);
@@ -755,7 +756,7 @@ function beginNew(kind, existingIntent = null, exceptCandidateRequestToken = nul
     setKind(kind);
     showEditor();
     configureEditorTabs(kind, false);
-    document.querySelector("#editor-context").textContent = "New source is parsed for metadata only and will be saved only after review.";
+    document.querySelector("#editor-context").textContent = uiText("New source is parsed for metadata only and will be saved only after review.");
     editor.value = kind === "style"
         ? "/* ==UserStyle==\n@name        New user style\n@namespace   local\n@version     1.0.0\n==/UserStyle== */\n\n"
         : "// ==UserScript==\n// @name        New userscript\n// @namespace   local\n// @version     1.0.0\n// @grant       none\n// ==/UserScript==\n\n";
@@ -771,7 +772,7 @@ function beginNew(kind, existingIntent = null, exceptCandidateRequestToken = nul
     editor.focus();
     return cancellation.then(() => intent === stageRequestGeneration).catch(error => {
         if (intent === stageRequestGeneration)
-            setStatus(`Previous review cleanup failed and will be retried before another candidate is staged: ${error.message}`, true);
+            setStatus(uiText`Previous review cleanup failed and will be retried before another candidate is staged: ${error.message}`, true);
         throw error;
     });
 }
@@ -806,14 +807,14 @@ libraryTestForm.addEventListener("submit", async event => {
     const generation = libraryTestGeneration;
     const url = libraryTestURL.value.trim();
     if (new TextEncoder().encode(url).length > 8192) {
-        libraryTestStatus.textContent = "Enter a URL of at most 8192 bytes.";
+        libraryTestStatus.textContent = uiText("Enter a URL of at most 8192 bytes.");
         return;
     }
     const items = lastListItems;
     const rows = Array.from(list.children);
     const button = libraryTestForm.querySelector("button");
     button.disabled = true;
-    libraryTestStatus.textContent = "Checking listed items…";
+    libraryTestStatus.textContent = uiText("Checking listed items…");
     let matches = 0;
     let errors = 0;
     for (const [index, item] of items.entries()) {
@@ -824,27 +825,27 @@ libraryTestForm.addEventListener("submit", async event => {
             const result = await previewSavedMatch(item, url);
             if (generation !== libraryTestGeneration) return;
             if (result.id !== item.id || result.installationIncarnation !== item.installationIncarnation || result.activeRevision !== item.activeRevision)
-                throw new Error("Item changed. Refresh the library.");
+                throw new Error(uiText("Item changed. Refresh the library."));
             const matched = item.kind === "style" ? result.matchingRanges > 0 : result.matches;
-            badge.textContent = matched ? "URL rules match" : "No URL rule match";
+            badge.textContent = matched ? uiText("URL rules match") : uiText("No URL rule match");
             if (matched) {
                 matches++;
                 if (!item.enabled)
-                    badge.textContent += " · disabled";
+                    badge.textContent += uiText(" · disabled");
                 else if (item.hasSiteOverrides)
-                    badge.textContent += " · check host exclusions";
+                    badge.textContent += uiText(" · check host exclusions");
                 badge.classList.add("matches");
             }
         } catch (error) {
             if (generation !== libraryTestGeneration) return;
             errors++;
-            badge.textContent = "Check failed";
+            badge.textContent = uiText("Check failed");
             badge.title = error.message;
         }
         rows[index].querySelector(".item-select").append(badge);
     }
     button.disabled = items.length === 0;
-    libraryTestStatus.textContent = `${matches} of ${items.length} listed items match${errors ? ` · ${errors} failed to check` : ""}.`;
+    libraryTestStatus.textContent = uiText`${matches} of ${items.length} listed items match${errors ? uiText` · ${errors} failed to check` : ""}.`;
 });
 
 async function runMatchPreview() {
@@ -855,7 +856,7 @@ async function runMatchPreview() {
     const isStyle = kind === "style";
     const requestedSectionOffset = isStyle ? matchPreviewSectionOffset : 0;
     if (!selectedId || (kind !== "script" && !isStyle)) {
-        output.textContent = "Select a saved userscript or user style first.";
+        output.textContent = uiText("Select a saved userscript or user style first.");
         output.dataset.error = "true";
         return;
     }
@@ -863,7 +864,7 @@ async function runMatchPreview() {
     const selection = selectionGeneration;
     const id = selectedId;
     const revision = selectedRevision;
-    output.textContent = "Checking saved metadata…";
+    output.textContent = uiText("Checking saved metadata…");
     output.dataset.error = "false";
     const sectionDetails = document.querySelector("#match-preview-sections");
     const sectionNavigation = document.querySelector("#match-preview-section-navigation");
@@ -887,13 +888,13 @@ async function runMatchPreview() {
             const matching = Number(result.matchingRanges);
             const total = Number(result.totalRanges);
             if (!Number.isSafeInteger(matching) || !Number.isSafeInteger(total) || matching < 0 || matching > total) {
-                output.textContent = "UserCSS preview returned invalid range counts.";
+                output.textContent = uiText("UserCSS preview returned invalid range counts.");
                 output.dataset.error = "true";
                 return;
             }
             if (!Array.isArray(result.sections) || result.sections.length > 50
                 || typeof result.hasMoreSections !== "boolean") {
-                output.textContent = "UserCSS preview returned invalid section details.";
+                output.textContent = uiText("UserCSS preview returned invalid section details.");
                 output.dataset.error = "true";
                 return;
             }
@@ -905,12 +906,12 @@ async function runMatchPreview() {
                     || !Number.isSafeInteger(section.endLine) || section.endLine < section.startLine
                     || typeof section.matches !== "boolean"
                     || typeof section.scope !== "string" || section.scope.length > 1024) {
-                    output.textContent = "UserCSS preview returned invalid section details.";
+                    output.textContent = uiText("UserCSS preview returned invalid section details.");
                     output.dataset.error = "true";
                     return;
                 }
                 appendTextItem(sectionList,
-                    `Section ${section.index} · lines ${section.startLine}–${section.endLine} · ${section.scope} · ${section.matches ? "selected" : "not selected"}`);
+                    uiText`Section ${section.index} · lines ${section.startLine}–${section.endLine} · ${section.scope} · ${section.matches ? uiText("selected") : uiText("not selected")}`);
             }
             sectionList.hidden = result.sections.length === 0;
             const navigation = document.querySelector("#match-preview-section-navigation");
@@ -918,12 +919,12 @@ async function runMatchPreview() {
             document.querySelector("#match-preview-previous-section-page").disabled = requestedSectionOffset === 0;
             document.querySelector("#match-preview-next-section-page").disabled = !result.hasMoreSections;
             output.textContent = total === 0
-                ? "No CSS ranges were found in this saved style."
-                : `${matching} of ${total} CSS ranges are selected for this URL; global ranges are included.`;
+                ? uiText("No CSS ranges were found in this saved style.")
+                : uiText`${matching} of ${total} CSS ranges are selected for this URL; global ranges are included.`;
         } else {
             output.textContent = result.matches
-                ? "Saved metadata matches this URL and frame type."
-                : "Saved metadata does not match this URL and frame type.";
+                ? uiText("Saved metadata matches this URL and frame type.")
+                : uiText("Saved metadata does not match this URL and frame type.");
         }
     } catch (error) {
         if (generation !== matchPreviewGeneration || selection !== selectionGeneration || selectedId !== id || selectedRevision !== revision || currentKind !== kind)
@@ -931,7 +932,7 @@ async function runMatchPreview() {
         sectionDetails.replaceChildren();
         sectionDetails.hidden = true;
         sectionNavigation.hidden = true;
-        output.textContent = error.message || "Match preview failed.";
+        output.textContent = error.message || uiText("Match preview failed.");
         output.dataset.error = "true";
     }
 }
@@ -945,6 +946,7 @@ function resetStoredValues() {
     document.querySelector("#stored-value-keys").replaceChildren();
     document.querySelector("#stored-value-reveal").hidden = true;
     document.querySelector("#stored-value-content").textContent = "";
+    delete document.querySelector("#stored-value-label").dataset.key;
     document.querySelector("#stored-value-label").textContent = "";
     document.querySelector("#stored-value-delete-confirm").hidden = true;
     document.querySelector("#stored-value-delete-label").textContent = "";
@@ -977,13 +979,13 @@ async function loadStoredValueKeys() {
             label.textContent = key;
             const reveal = document.createElement("button");
             reveal.type = "button";
-            reveal.textContent = "Reveal value";
-            reveal.setAttribute("aria-label", `Reveal stored value for ${key}`);
+            reveal.textContent = uiText("Reveal value");
+            reveal.setAttribute("aria-label", uiText`Reveal stored value for ${key}`);
             reveal.addEventListener("click", () => revealStoredValue(id, key, selection));
             const remove = document.createElement("button");
             remove.type = "button";
-            remove.textContent = "Delete";
-            remove.setAttribute("aria-label", `Delete stored value for ${key}`);
+            remove.textContent = uiText("Delete");
+            remove.setAttribute("aria-label", uiText`Delete stored value for ${key}`);
             remove.addEventListener("click", () => requestStoredValueDeletion(id, key, storedValuesRevision, selection));
             row.append(label, " ", reveal, " ", remove);
             keyList.append(row);
@@ -1002,7 +1004,7 @@ function requestStoredValueDeletion(id, key, revision, selection) {
     if (!selectedId || id !== selectedId || selection !== selectionGeneration || revision !== storedValuesRevision)
         return;
     pendingStoredValueDelete = { id, key, revision, selection };
-    document.querySelector("#stored-value-delete-label").textContent = `Delete the stored value for key “${key}”?`;
+    document.querySelector("#stored-value-delete-label").textContent = uiText`Delete the stored value for key “${key}”?`;
     document.querySelector("#stored-value-delete-confirm").hidden = false;
     document.querySelector("#confirm-delete-stored-value").focus();
 }
@@ -1027,12 +1029,13 @@ async function confirmStoredValueDeletion() {
         pendingStoredValueDelete = null;
         document.querySelector("#stored-value-delete-confirm").hidden = true;
         document.querySelector("#stored-value-delete-label").textContent = "";
-        if (document.querySelector("#stored-value-label").textContent.startsWith(`Value for ${pending.key} `)) {
+        if (document.querySelector("#stored-value-label").dataset.key === pending.key) {
             document.querySelector("#stored-value-reveal").hidden = true;
             document.querySelector("#stored-value-content").textContent = "";
+            delete document.querySelector("#stored-value-label").dataset.key;
             document.querySelector("#stored-value-label").textContent = "";
         }
-        setStatus("Stored value deleted.");
+        setStatus(uiText("Stored value deleted."));
         const remaining = await loadStoredValueKeys();
         if (remaining === 0 && storedValuesOffset > 0) {
             storedValuesOffset = Math.max(0, storedValuesOffset - 10);
@@ -1055,7 +1058,8 @@ async function revealStoredValue(id, key, selection) {
         const result = await sendRequest("revealCustomizationValue", { id, key }, "customizationValueRevealed");
         if (generation !== storedValuesGeneration || selection !== selectionGeneration || id !== selectedId)
             return;
-        document.querySelector("#stored-value-label").textContent = `Value for ${result.key} (revision ${result.revision})`;
+        document.querySelector("#stored-value-label").dataset.key = result.key;
+        document.querySelector("#stored-value-label").textContent = uiText`Value for ${result.key} (revision ${result.revision})`;
         let displayValue = result.value;
         try {
             const decoded = JSON.parse(result.value);
@@ -1076,29 +1080,29 @@ async function revealStoredValue(id, key, selection) {
 
 function renderPreview(preview) {
     previewPanel.hidden = false;
-    document.querySelector("#preview-summary").textContent = `${preview.name || "Unnamed"} · ${preview.kind} · ${preview.version || "no version"}${preview.valid ? " · metadata valid" : " · metadata needs attention"}`;
+    document.querySelector("#preview-summary").textContent = `${preview.name || uiText("Unnamed")} · ${preview.kind} · ${preview.version || uiText("no version")}${preview.valid ? uiText(" · metadata valid") : uiText(" · metadata needs attention")}`;
     const details = document.querySelector("#preview-details");
     details.replaceChildren();
     for (const grant of preview.requestedGrants || [])
-        appendTextItem(details, `Requests metadata grant: ${grant}`);
+        appendTextItem(details, uiText`Requests metadata grant: ${grant}`);
     for (const dependency of preview.dependencies || [])
-        appendTextItem(details, `Dependency (@require): ${dependency}`);
+        appendTextItem(details, uiText`Dependency (@require): ${dependency}`);
     const resources = Array.isArray(preview.resources) ? preview.resources.slice(0, 100) : [];
     for (const resource of resources) {
         if (!resource || typeof resource.name !== "string" || typeof resource.url !== "string"
             || !Number.isSafeInteger(resource.line) || resource.line < 1)
             continue;
-        appendTextItem(details, `Resource (@resource) ${resource.name} · line ${resource.line}: ${resource.url}`);
+        appendTextItem(details, uiText`Resource (@resource) ${resource.name} · line ${resource.line}: ${resource.url}`);
     }
     const totalResources = Number(preview.resourceCount);
     if (Number.isSafeInteger(totalResources) && totalResources > resources.length)
-        appendTextItem(details, `Showing the first ${resources.length} of ${totalResources} @resource declarations.`);
+        appendTextItem(details, uiText`Showing the first ${resources.length} of ${totalResources} @resource declarations.`);
     for (const unknown of preview.unknownMetadata || [])
-        appendTextItem(details, `Unrecognized metadata retained: ${unknown}`);
+        appendTextItem(details, uiText`Unrecognized metadata retained: ${unknown}`);
     for (const variable of preview.variables || [])
-        appendTextItem(details, `Style variable: ${variable}`);
+        appendTextItem(details, uiText`Style variable: ${variable}`);
     for (const diagnostic of preview.diagnostics || [])
-        appendTextItem(details, `${diagnostic.severity} at line ${diagnostic.line}: ${diagnostic.message}`);
+        appendTextItem(details, uiText`${diagnostic.severity} at line ${diagnostic.line}: ${diagnostic.message}`);
     appendTextItem(details, preview.executionStatus);
 }
 
@@ -1114,7 +1118,7 @@ async function checkMetadata() {
         if (generation !== sourceGeneration || selection !== selectionGeneration || intent !== stageRequestGeneration || source !== editor.value)
             return;
         renderPreview(result);
-        setStatus(result.valid ? "Metadata checked. Source was not executed." : "Metadata check found issues; source was not executed.", !result.valid);
+        setStatus(result.valid ? uiText("Metadata checked. Source was not executed.") : uiText("Metadata check found issues; source was not executed."), !result.valid);
     } catch (error) {
         if (generation === sourceGeneration && selection === selectionGeneration && intent === stageRequestGeneration)
             setStatus(error.message, true);
@@ -1139,8 +1143,8 @@ function renderReview(review) {
         sourceReview.hidden = true;
         sourceReview.open = false;
     }
-    document.querySelector("#confirm-save").textContent = "Save reviewed version";
-    let summary = `Candidate revision ${review.candidateRevision} for ${review.name || review.id}.`;
+    document.querySelector("#confirm-save").textContent = uiText("Save reviewed version");
+    let summary = uiText`Candidate revision ${review.candidateRevision} for ${review.name || review.id}.`;
     if (review.note)
         summary += ` ${review.note}.`;
     if (review.dependencyError)
@@ -1149,9 +1153,9 @@ function renderReview(review) {
         const downloaded = Number.isSafeInteger(review.dependenciesFetched) ? review.dependenciesFetched : 0;
         const reused = Number.isSafeInteger(review.dependenciesReused) ? review.dependenciesReused : 0;
         if (downloaded > 0)
-            summary += ` Downloaded ${downloaded} ${downloaded === 1 ? "dependency" : "dependencies"}.`;
+            summary += uiText` Downloaded ${downloaded} ${downloaded === 1 ? uiText("dependency") : uiText("dependencies")}.`;
         if (reused > 0)
-            summary += ` Reused ${reused} cached ${reused === 1 ? "dependency" : "dependencies"} without refreshing them.`;
+            summary += uiText` Reused ${reused} cached ${reused === 1 ? uiText("dependency") : uiText("dependencies")} without refreshing them.`;
     }
     document.querySelector("#review-summary").textContent = summary;
     const options = document.querySelector("#grant-options");
@@ -1162,9 +1166,9 @@ function renderReview(review) {
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
         checkbox.value = grant;
-        checkbox.setAttribute("aria-label", `Acknowledge requested metadata grant ${grant}`);
+        checkbox.setAttribute("aria-label", uiText`Acknowledge requested metadata grant ${grant}`);
         const text = document.createElement("span");
-        text.textContent = `Acknowledge new metadata request: ${grant}`;
+        text.textContent = uiText`Acknowledge new metadata request: ${grant}`;
         label.append(checkbox, text);
         options.append(label);
     }
@@ -1214,7 +1218,7 @@ async function stageCurrentSource() {
             if (requestGeneration !== stageRequestGeneration || generation !== sourceGeneration || selection !== selectionGeneration)
                 return;
         }
-        setStatus("Candidate staged. Review metadata and requested grants before saving.");
+        setStatus(uiText("Candidate staged. Review metadata and requested grants before saving."));
     } catch (error) {
         if (requestGeneration === stageRequestGeneration && generation === sourceGeneration && selection === selectionGeneration) {
             if (await refreshAfterStaleMutation(error, () => requestGeneration === stageRequestGeneration
@@ -1238,8 +1242,8 @@ async function confirmSave() {
     const overwriteLocalEdits = document.querySelector("#overwrite-local-edits").checked;
     const confirmButton = document.querySelector("#confirm-save");
     confirmButton.disabled = true;
-    confirmButton.textContent = "Saving…";
-    setStatus("Saving reviewed version to storage…");
+    confirmButton.textContent = uiText("Saving…");
+    setStatus(uiText("Saving reviewed version to storage…"));
     let candidateRequest = null;
     try {
         candidateRequest = beginCandidateRequest();
@@ -1273,7 +1277,7 @@ async function confirmSave() {
                 matchingButton.click();
             setStatus(typeof mutation.message === "string" && mutation.message
                 ? mutation.message
-                : "Saved. Matching open UserCSS pages update automatically; new documents use the saved snapshot.");
+                : uiText("Saved. Matching open UserCSS pages update automatically; new documents use the saved snapshot."));
         }
     } catch (error) {
         if (currentReview === submittedReview)
@@ -1283,7 +1287,7 @@ async function confirmSave() {
         if (currentReview === submittedReview)
             confirmButton.disabled = !submittedReview.valid;
         if (currentReview === submittedReview)
-            confirmButton.textContent = "Save reviewed version";
+            confirmButton.textContent = uiText("Save reviewed version");
     }
 }
 
@@ -1291,7 +1295,7 @@ async function readSelectedFile(file, intent) {
     const startingSelectionGeneration = selectionGeneration;
     const startingSourceGeneration = sourceGeneration;
     if (file.size > MAX_IMPORT_FILE_BYTES)
-        throw new Error("Selected import file exceeds the 13 MiB limit.");
+        throw new Error(uiText("Selected import file exceeds the 13 MiB limit."));
     const lowerName = file.name.toLowerCase();
     if (lowerName.endsWith(".zip") || lowerName.endsWith(".json")) {
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -1313,23 +1317,23 @@ async function readSelectedFile(file, intent) {
         const record = JSON.parse(text);
         if (record && typeof record === "object" && Object.prototype.hasOwnProperty.call(record, "format")) {
             if (record.format !== "ladybird-customizations")
-                throw new Error("Unsupported customization backup format.");
+                throw new Error(uiText("Unsupported customization backup format."));
             if (record.version !== 1)
-                throw new Error(`Unsupported customization backup version: ${String(record.version)}.`);
+                throw new Error(uiText`Unsupported customization backup version: ${String(record.version)}.`);
             if (!Array.isArray(record.customizations))
-                throw new Error("Customization backup needs a customizations array.");
+                throw new Error(uiText("Customization backup needs a customizations array."));
             const unknownTopLevelFields = Object.keys(record).filter(key => !["format", "version", "customizations"].includes(key));
             await importBackup(record.customizations, unknownTopLevelFields, intent);
             return;
         }
         if (record && typeof record === "object" && Object.prototype.hasOwnProperty.call(record, "version"))
-            throw new Error(`Unsupported structured import version: ${String(record.version)}.`);
+            throw new Error(uiText`Unsupported structured import version: ${String(record.version)}.`);
         const imported = record.installation || record;
         if (typeof imported.source !== "string")
-            throw new Error("Structured import needs a source string.");
+            throw new Error(uiText("Structured import needs a source string."));
         validateSourceSize(imported.source);
         if (imported.kind !== "script" && imported.kind !== "style")
-            throw new Error("Structured import kind must be script or style.");
+            throw new Error(uiText("Structured import kind must be script or style."));
         const began = await beginNew(imported.kind, intent);
         if (!began || intent !== stageRequestGeneration)
             return;
@@ -1352,7 +1356,7 @@ async function readSelectedFile(file, intent) {
             renderReview(result);
             const unknownFields = listIgnoredBackupFields([], [imported]);
             if (unknownFields)
-                setStatus(`Review the imported source. ${unknownFields}`);
+                setStatus(uiText`Review the imported source. ${unknownFields}`);
         } finally {
             candidateRequest.release();
         }
@@ -1371,7 +1375,7 @@ async function readSelectedFile(file, intent) {
 }
 
 async function rollbackSelected() {
-    if (!selectedId || !window.confirm("Restore the previous saved source revision?"))
+    if (!selectedId || !window.confirm(uiText("Restore the previous saved source revision?")))
         return;
     const id = selectedId;
     const generation = selectionGeneration;
@@ -1388,7 +1392,7 @@ async function rollbackSelected() {
             row?.querySelector(".item-select")?.click();
             setStatus(typeof mutation.message === "string" && mutation.message
                 ? mutation.message
-                : "Previous source revision restored. Matching open UserCSS pages update automatically.");
+                : uiText("Previous source revision restored. Matching open UserCSS pages update automatically."));
         }
     } catch (error) {
         if (generation === selectionGeneration && selectedId === id) {
@@ -1419,7 +1423,7 @@ async function recompileSelectedStyle() {
         if (selection === selectionGeneration && selectedId === id && selectedRevision === revision)
             setStatus(typeof mutation.message === "string" && mutation.message
                 ? mutation.message
-                : "Compiled output was refreshed for this saved revision. Matching open pages update automatically.");
+                : uiText("Compiled output was refreshed for this saved revision. Matching open pages update automatically."));
     } catch (error) {
         if (selection === selectionGeneration && selectedId === id && selectedRevision === revision)
             setStatus(error.message, true);
@@ -1435,7 +1439,7 @@ async function removeSelected() {
     const id = selectedId;
     const name = selectedName;
     const generation = selectionGeneration;
-    const confirmation = window.prompt(`Type the saved item name exactly to remove it: ${name}`);
+    const confirmation = window.prompt(uiText`Type the saved item name exactly to remove it: ${name}`);
     if (confirmation === null)
         return;
     try {
@@ -1453,7 +1457,7 @@ async function removeSelected() {
         if (stillSelected)
             setStatus(typeof mutation.message === "string" && mutation.message
                 ? mutation.message
-                : "Customization removed. Matching open pages update automatically.");
+                : uiText("Customization removed. Matching open pages update automatically."));
     } catch (error) {
         if (generation === selectionGeneration && selectedId === id) {
             if (await refreshAfterStaleMutation(error))
@@ -1486,7 +1490,7 @@ async function saveEnablement() {
         if (generation === selectionGeneration && selectedId === id)
             setStatus(typeof mutation.message === "string" && mutation.message
                 ? mutation.message
-                : enabled ? "Enablement saved: enabled." : "Enablement saved: disabled; running instances were stopped.");
+                : enabled ? uiText("Enablement saved: enabled.") : uiText("Enablement saved: disabled; running instances were stopped."));
         await loadPage();
     } catch (error) {
         if (generation === selectionGeneration && selectedId === id) {
@@ -1513,7 +1517,7 @@ function exportSource() {
 function listIgnoredBackupFields(unknownTopLevelFields, records) {
     const labels = [];
     const append = (prefix, key) => {
-        const safeKey = /^[A-Za-z0-9_-]{1,64}$/.test(key) ? key : "[nonstandard field]";
+        const safeKey = /^[A-Za-z0-9_-]{1,64}$/.test(key) ? key : uiText("[nonstandard field]");
         if (labels.length < 12)
             labels.push(`${prefix}${safeKey}`);
     };
@@ -1530,23 +1534,23 @@ function listIgnoredBackupFields(unknownTopLevelFields, records) {
     });
     if (!unknownCount)
         return "";
-    const remainder = unknownCount > labels.length ? `; ${unknownCount - labels.length} more omitted` : "";
-    return `Unrecognized backup fields will be ignored: ${labels.join(", ")}${remainder}.`;
+    const remainder = unknownCount > labels.length ? uiText`; ${unknownCount - labels.length} more omitted` : "";
+    return uiText`Unrecognized backup fields will be ignored: ${labels.join(", ")}${remainder}.`;
 }
 
 async function importBackup(records, unknownTopLevelFields = [], intent, formatWarnings = [], formatName = "backup") {
     if (records.length > 50)
-        throw new Error("A backup import is limited to 50 customizations at a time.");
+        throw new Error(uiText("A backup import is limited to 50 customizations at a time."));
     if (records.some(record => !record || typeof record !== "object" || Array.isArray(record)))
-        throw new Error("Every backup customization must be a record object.");
+        throw new Error(uiText("Every backup customization must be a record object."));
     const explicitIds = new Set();
     for (const record of records) {
         if ((record.kind !== "script" && record.kind !== "style") || typeof record.source !== "string")
-            throw new Error("Backup records need a kind and source.");
+            throw new Error(uiText("Backup records need a kind and source."));
         validateSourceSize(record.source);
         if (typeof record.id === "string" && record.id.length > 0) {
             if (explicitIds.has(record.id))
-                throw new Error("Backup contains duplicate customization IDs; no items were staged.");
+                throw new Error(uiText("Backup contains duplicate customization IDs; no items were staged."));
             explicitIds.add(record.id);
         }
     }
@@ -1563,33 +1567,33 @@ async function importBackup(records, unknownTopLevelFields = [], intent, formatW
         if (!Object.prototype.hasOwnProperty.call(record, "values"))
             continue;
         if (record.kind !== "script" || !record.values || typeof record.values !== "object" || Array.isArray(record.values))
-            throw new Error("Stored values can only be restored from a userscript values object.");
+            throw new Error(uiText("Stored values can only be restored from a userscript values object."));
         const entries = Object.entries(record.values);
         if (entries.length > backupValueCountLimit)
-            throw new Error("Backup stored-value count exceeds the supported per-script limit.");
+            throw new Error(uiText("Backup stored-value count exceeds the supported per-script limit."));
         let valueBytes = 0;
         for (const [key, serialized] of entries) {
             const keyBytes = utf8.encode(key).byteLength;
             if (!key || keyBytes > backupValueKeyLimit || typeof serialized !== "string")
-                throw new Error("Backup contains an invalid or oversized stored value.");
+                throw new Error(uiText("Backup contains an invalid or oversized stored value."));
             const serializedBytes = utf8.encode(serialized).byteLength;
             if (serializedBytes > backupValueLimit)
-                throw new Error("Backup contains an invalid or oversized stored value.");
+                throw new Error(uiText("Backup contains an invalid or oversized stored value."));
             try {
                 JSON.parse(serialized);
             } catch {
-                throw new Error("Backup contains a stored value that is not valid serialized data.");
+                throw new Error(uiText("Backup contains a stored value that is not valid serialized data."));
             }
             valueBytes += keyBytes + serializedBytes;
             if (!Number.isSafeInteger(valueBytes) || valueBytes > backupValueTotalLimit)
-                throw new Error("Backup stored values exceed the per-script storage limit.");
+                throw new Error(uiText("Backup stored values exceed the per-script storage limit."));
         }
         totalBackupValueBytes += valueBytes;
         if (!Number.isSafeInteger(totalBackupValueBytes) || totalBackupValueBytes > backupValueTotalLimit)
-            throw new Error("Backup stored values exceed the supported total import limit.");
+            throw new Error(uiText("Backup stored values exceed the supported total import limit."));
         const nestedPayloadBytes = utf8.encode(JSON.stringify({ restoreValues: record.values })).byteLength;
         if (nestedPayloadBytes > promotionPayloadLimit)
-            throw new Error("A script's stored values would exceed the safe promotion message limit.");
+            throw new Error(uiText("A script's stored values would exceed the safe promotion message limit."));
         backupValuesByRecord.set(record, record.values);
     }
     const importUtf8 = new TextEncoder();
@@ -1597,17 +1601,17 @@ async function importBackup(records, unknownTopLevelFields = [], intent, formatW
         if (!Object.prototype.hasOwnProperty.call(record, "variables"))
             continue;
         if (record.kind !== "style" || typeof record.variables !== "string")
-            throw new Error("Style variable backups must be serialized objects attached to user styles.");
+            throw new Error(uiText("Style variable backups must be serialized objects attached to user styles."));
         if (importUtf8.encode(record.variables).byteLength > 128 * 1024)
-            throw new Error("Style variable backup exceeds the supported size limit.");
+            throw new Error(uiText("Style variable backup exceeds the supported size limit."));
         let values;
         try {
             values = JSON.parse(record.variables);
         } catch {
-            throw new Error("Style variable backup is not valid JSON.");
+            throw new Error(uiText("Style variable backup is not valid JSON."));
         }
         if (!values || typeof values !== "object" || Array.isArray(values))
-            throw new Error("Style variable backup must be a JSON object.");
+            throw new Error(uiText("Style variable backup must be a JSON object."));
         await sendRequest("validateCustomizationStyleVariableImport", { source: record.source, values }, "customizationStyleVariablesValidated");
         if (intent !== stageRequestGeneration)
             return;
@@ -1635,7 +1639,7 @@ async function importBackup(records, unknownTopLevelFields = [], intent, formatW
             if (intent !== stageRequestGeneration)
                 break;
             if (!review.valid)
-                throw new Error(`${review.name || record.name || "A record"} cannot be imported: ${review.dependencyError || "metadata needs attention"}`);
+                throw new Error(uiText`${review.name || record.name || uiText("A record")} cannot be imported: ${review.dependencyError || uiText("metadata needs attention")}`);
         }
     } catch (error) {
         await Promise.all(staged.map(({ review }) => cancelReviewWithRetry(review).catch(() => {})));
@@ -1647,23 +1651,23 @@ async function importBackup(records, unknownTopLevelFields = [], intent, formatW
         candidateRequest.release();
         return;
     }
-    const lines = staged.map(({ record, review }) => `• ${review.name} (${review.kind})${review.addedGrants.length ? ` — grants: ${review.addedGrants.join(", ")}` : ""}${review.overwritesLocalEdits ? " — replaces local edits" : ""}${record.importWarnings?.length ? ` — ${record.importWarnings.join(" ")}` : ""}`);
+    const lines = staged.map(({ record, review }) => `• ${review.name} (${review.kind})${review.addedGrants.length ? uiText` — grants: ${review.addedGrants.join(", ")}` : ""}${review.overwritesLocalEdits ? uiText(" — replaces local edits") : ""}${record.importWarnings?.length ? ` — ${record.importWarnings.join(" ")}` : ""}`);
     const valuesNotice = backupContainsStoredValues
-        ? "\n\nThis backup includes userscript stored values. You will be asked separately for each script whether to replace that script's complete current value set."
+        ? uiText("\n\nThis backup includes userscript stored values. You will be asked separately for each script whether to replace that script's complete current value set.")
         : "";
     const styleVariablesNotice = styleVariablesByRecord.size
-        ? "\n\nStyle variable data was validated before staging. Each style's source and variable overrides commit together; required preprocessor output is compiled before that commit."
+        ? uiText("\n\nStyle variable data was validated before staging. Each style's source and variable overrides commit together; required preprocessor output is compiled before that commit.")
         : "";
-    const duplicateMembersNotice = "\n\nRepeated raw member names in JSON objects are interpreted by JSON parsing with the last member value taking effect.";
+    const duplicateMembersNotice = uiText("\n\nRepeated raw member names in JSON objects are interpreted by JSON parsing with the last member value taking effect.");
     const partialPromotionNotice = staged.length > 1
-        ? "\n\nPromotions happen one at a time. If a later item fails, earlier items remain installed."
+        ? uiText("\n\nPromotions happen one at a time. If a later item fails, earlier items remain installed.")
         : "";
     const ignoredFieldsText = ignoredFieldsNotice ? `\n\n${ignoredFieldsNotice}` : "";
-    const formatWarningsText = formatWarnings.length ? `\n\n${formatName} import notes:\n${formatWarnings.map(warning => `• ${String(warning).slice(0, 500)}`).join("\n")}` : "";
-    if (!window.confirm(`Import ${staged.length} customizations?\n${lines.join("\n")}${valuesNotice}${styleVariablesNotice}${duplicateMembersNotice}${formatWarningsText}${ignoredFieldsText}${partialPromotionNotice}`)) {
+    const formatWarningsText = formatWarnings.length ? uiText`\n\n${formatName} import notes:\n${formatWarnings.map(warning => `• ${String(warning).slice(0, 500)}`).join("\n")}` : "";
+    if (!window.confirm(uiText`Import ${staged.length} customizations?\n${lines.join("\n")}${valuesNotice}${styleVariablesNotice}${duplicateMembersNotice}${formatWarningsText}${ignoredFieldsText}${partialPromotionNotice}`)) {
         await Promise.all(staged.map(({ review }) => cancelReviewWithRetry(review).catch(() => {})));
         if (intent === stageRequestGeneration)
-            setStatus("Backup import cancelled.");
+            setStatus(uiText("Backup import cancelled."));
         candidateRequest.release();
         return;
     }
@@ -1677,7 +1681,7 @@ async function importBackup(records, unknownTopLevelFields = [], intent, formatW
         try {
             const promotion = { reviewKey: review.reviewKey, acknowledgeAddedGrants: review.addedGrants, overwriteLocalEdits: review.overwritesLocalEdits };
             const storedValues = backupValuesByRecord.get(record);
-            if (storedValues && window.confirm(`Restore stored values for ${review.name || record.name || "this userscript"}? This atomically replaces every current stored value for this script. Choose Cancel to keep its current values.`))
+            if (storedValues && window.confirm(uiText`Restore stored values for ${review.name || record.name || uiText("this userscript")}? This atomically replaces every current stored value for this script. Choose Cancel to keep its current values.`))
                 promotion.restoreValues = storedValues;
             const styleVariableValues = styleVariablesByRecord.get(record);
             const restoreStyleVariables = styleVariableValues && record.kind === "style";
@@ -1698,7 +1702,10 @@ async function importBackup(records, unknownTopLevelFields = [], intent, formatW
         } catch (error) {
             await Promise.all(staged.slice(index).map(({ review: pendingReview }) => cancelReviewWithRetry(pendingReview).catch(() => {})));
             candidateRequest.release();
-            throw new Error(`Import stopped after ${promotedCount} confirmed promotion${promotedCount === 1 ? "" : "s"}. Earlier completed items remain installed; the current item may have been saved if its reply was interrupted. ${error.message}`);
+            const progress = promotedCount === 1
+                ? uiText("Import stopped after 1 confirmed promotion.")
+                : uiText`Import stopped after ${promotedCount} confirmed promotions.`;
+            throw new Error(uiText`${progress} Earlier completed items remain installed; the current item may have been saved if its reply was interrupted. ${error.message}`);
         }
     }
     candidateRequest.release();
@@ -1706,22 +1713,28 @@ async function importBackup(records, unknownTopLevelFields = [], intent, formatW
         return;
     pageOffset = 0;
     await loadPage();
-    setStatus(`Imported ${staged.length} customizations from ${formatName}.${backupContainsStoredValues ? ` Stored values were restored for ${restoredValuesCount} script${restoredValuesCount === 1 ? "" : "s"}; other scripts kept their existing values.` : ""}${styleVariablesByRecord.size ? ` Style variable overrides were saved with the source for ${restoredStyleVariablesCount} style${restoredStyleVariablesCount === 1 ? "" : "s"}.` : ""}`);
+    const valuesStatus = !backupContainsStoredValues ? ""
+        : restoredValuesCount === 1 ? uiText(" Stored values were restored for 1 script; other scripts kept their existing values.")
+        : uiText` Stored values were restored for ${restoredValuesCount} scripts; other scripts kept their existing values.`;
+    const stylesStatus = !styleVariablesByRecord.size ? ""
+        : restoredStyleVariablesCount === 1 ? uiText(" Style variable overrides were saved with the source for 1 style.")
+        : uiText` Style variable overrides were saved with the source for ${restoredStyleVariablesCount} styles.`;
+    setStatus(uiText`Imported ${staged.length} customizations from ${formatName}.${valuesStatus}${stylesStatus}`);
 }
 
 async function exportBackup() {
     try {
-        const includeValues = window.confirm("Include userscript stored values (GM_setValue data) in the backup?");
+        const includeValues = window.confirm(uiText("Include userscript stored values (GM_setValue data) in the backup?"));
         const result = await sendRequest("exportCustomizationBackup", { includeValues }, "customizationBackupExported");
         const blob = new Blob([JSON.stringify(result.backup)], { type: "application/json" });
         if (blob.size > MAX_IMPORT_FILE_BYTES)
-            throw new Error("The backup would exceed the 13 MiB import limit, so no file was downloaded.");
+            throw new Error(uiText("The backup would exceed the 13 MiB import limit, so no file was downloaded."));
         const link = document.createElement("a");
         link.href = URL.createObjectURL(blob);
         link.download = "ladybird-customizations.json";
         link.click();
         URL.revokeObjectURL(link.href);
-        setStatus(`Exported ${result.backup.customizations.length} customizations.`);
+        setStatus(uiText`Exported ${result.backup.customizations.length} customizations.`);
     } catch (error) {
         setStatus(error.message, true);
     }
@@ -1736,7 +1749,7 @@ async function installFromUrl(url) {
         await discardCurrentReview();
         if (requestGeneration !== stageRequestGeneration || selection !== selectionGeneration)
             return;
-        setStatus(`Downloading ${url} for review…`);
+        setStatus(uiText`Downloading ${url} for review…`);
         candidateRequest = beginCandidateRequest();
         const result = stagedReview = await sendRequest("installCustomizationFromUrl", { url }, "customizationStaged");
         if (requestGeneration !== stageRequestGeneration || selection !== selectionGeneration) {
@@ -1760,10 +1773,10 @@ async function installFromUrl(url) {
             editorBaselineSource = editor.value;
             updateDraftIndicator();
         }
-        document.querySelector("#editor-context").textContent = `Reviewing ${result.name} downloaded from ${url}. Nothing runs until you save.`;
+        document.querySelector("#editor-context").textContent = uiText`Reviewing ${result.name} downloaded from ${url}. Nothing runs until you save.`;
         renderReview(result);
         stagedReview = null;
-        setStatus(result.valid ? "Review the requested grants and dependencies, then save to install." : (result.dependencyError || "This customization cannot be installed."), !result.valid);
+        setStatus(result.valid ? uiText("Review the requested grants and dependencies, then save to install.") : (result.dependencyError || uiText("This customization cannot be installed.")), !result.valid);
     } catch (error) {
         if (stagedReview?.reviewKey) {
             await cancelReviewWithRetry(stagedReview).catch(() => {});
@@ -1789,7 +1802,7 @@ async function checkUpdate() {
         && selectedId === id;
     let candidateRequest = null;
     let stagedReview = null;
-    setStatus("Checking for updates…");
+    setStatus(uiText("Checking for updates…"));
     try {
         await discardCurrentReview();
         if (!isCurrentRequest())
@@ -1804,16 +1817,16 @@ async function checkUpdate() {
             return;
         }
         if (!result.hasUpdate) {
-            setStatus(`No update: installed ${result.installedVersion || "?"}, available ${result.remoteVersion}.`);
+            setStatus(uiText`No update: installed ${result.installedVersion || "?"}, available ${result.remoteVersion}.`);
             return;
         }
         renderReview(result.staged);
         stagedReview = null;
         if (!result.staged.valid || result.staged.dependencyError) {
-            setStatus(result.staged.dependencyError || "The updated script dependencies are not ready; the current version remains active.", true);
+            setStatus(result.staged.dependencyError || uiText("The updated script dependencies are not ready; the current version remains active."), true);
             return;
         }
-        setStatus(`Update ${result.installedVersion} → ${result.remoteVersion} staged. Review and save to apply; the current version keeps running until then.`);
+        setStatus(uiText`Update ${result.installedVersion} → ${result.remoteVersion} staged. Review and save to apply; the current version keeps running until then.`);
     } catch (error) {
         if (stagedReview?.reviewKey)
             await cancelReviewWithRetry(stagedReview).catch(() => {});
@@ -1854,8 +1867,8 @@ async function loadVariables(id) {
                 input.value = hasStaleChoice && defaultOption ? defaultOption.name : variable.value;
                 if (hasStaleChoice)
                     optionWarning = defaultOption
-                        ? "Saved choice is no longer available. Showing the current default; save variable values to replace it."
-                        : "Saved choice is no longer available, and this variable has no available default option.";
+                        ? uiText("Saved choice is no longer available. Showing the current default; save variable values to replace it.")
+                        : uiText("Saved choice is no longer available, and this variable has no available default option.");
             } else if (variable.type === "checkbox") {
                 input = document.createElement("input");
                 input.type = "checkbox";
@@ -1889,7 +1902,7 @@ async function loadVariables(id) {
             form.append(row);
         }
         for (const issue of result.styleIssues || [])
-            appendTextItem(form, `Not applied: ${issue}`);
+            appendTextItem(form, uiText`Not applied: ${issue}`);
         panel.hidden = result.variables.length === 0 && (result.styleIssues || []).length === 0;
     } catch (error) {
         panel.hidden = true;
@@ -1915,7 +1928,7 @@ async function saveVariables() {
         }, "customizationMutationResult");
         setStatus(typeof result.message === "string" && result.message
             ? result.message
-            : "Variable values saved. Approved metadata variables apply to matching open pages automatically. Unresolved or page-defined var() values and blocked resource values are not applied.");
+            : uiText("Variable values saved. Approved metadata variables apply to matching open pages automatically. Unresolved or page-defined var() values and blocked resource values are not applied."));
     } catch (error) {
         setStatus(error.message, true);
     }
@@ -1927,7 +1940,7 @@ async function loadMenuCommands() {
         const result = await sendRequest("listCustomizationMenuCommands", {}, "customizationMenuCommands");
         menuList.replaceChildren();
         if (result.commands.length === 0) {
-            appendTextItem(menuList, "No running script has registered a menu command.");
+            appendTextItem(menuList, uiText("No running script has registered a menu command."));
             return;
         }
         for (const command of result.commands) {
@@ -1941,7 +1954,7 @@ async function loadMenuCommands() {
             button.addEventListener("click", async () => {
                 try {
                     await sendRequest("invokeCustomizationMenuCommand", { token: command.token, commandId: command.commandId }, "customizationMutationResult");
-                    setStatus(`Ran “${command.name}” in ${command.pageTitle || command.pageUrl}.`);
+                    setStatus(uiText`Ran “${command.name}” in ${command.pageTitle || command.pageUrl}.`);
                 } catch (error) {
                     setStatus(error.message, true);
                     loadMenuCommands();
@@ -2017,9 +2030,9 @@ document.querySelector("#customization-search").addEventListener("input", event 
     searchQuery = value;
     updateLibraryControls();
     if (new TextEncoder().encode(value).byteLength > 128) {
-        setStatus("Search text is limited to 128 UTF-8 bytes.", true);
+        setStatus(uiText("Search text is limited to 128 UTF-8 bytes."), true);
         list.replaceChildren();
-        appendTextItem(list, "Shorten the search to continue.");
+        appendTextItem(list, uiText("Shorten the search to continue."));
         return;
     }
     searchTimer = setTimeout(() => {
@@ -2105,7 +2118,7 @@ function findInSource(direction) {
     const query = document.querySelector("#source-find-query").value;
     const output = document.querySelector("#source-find-status");
     if (!query) {
-        output.textContent = "Enter text to find.";
+        output.textContent = uiText("Enter text to find.");
         return;
     }
     const source = editor.value;
@@ -2115,12 +2128,12 @@ function findInSource(direction) {
     if (index < 0)
         index = direction > 0 ? source.indexOf(needle) : source.lastIndexOf(needle);
     if (index < 0) {
-        output.textContent = "No match in this source.";
+        output.textContent = uiText("No match in this source.");
         return;
     }
     editor.focus();
     editor.setSelectionRange(index, index + query.length);
-    output.textContent = "Match selected.";
+    output.textContent = uiText("Match selected.");
 }
 document.querySelector("#source-find-next").addEventListener("click", () => findInSource(1));
 document.querySelector("#source-find-previous").addEventListener("click", () => findInSource(-1));
@@ -2137,7 +2150,7 @@ editor.addEventListener("keydown", event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         if (currentReview) {
-            setStatus("Review is already open. Cancel it or save the reviewed version.");
+            setStatus(uiText("Review is already open. Cancel it or save the reviewed version."));
             return;
         }
         void stageCurrentSource();
@@ -2188,9 +2201,9 @@ editor.addEventListener("input", () => {
     if (currentReview) {
         discardCurrentReview().catch(error => {
             if (intent === stageRequestGeneration && selection === selectionGeneration && generation === sourceGeneration && source === editor.value)
-                setStatus(`Previous review cleanup failed and will be retried before another candidate is staged: ${error.message}`, true);
+                setStatus(uiText`Previous review cleanup failed and will be retried before another candidate is staged: ${error.message}`, true);
         });
-        setStatus("Draft changed. The previous review was discarded; review the new source before saving.");
+        setStatus(uiText("Draft changed. The previous review was discarded; review the new source before saving."));
     }
 });
 document.querySelector("#preview-source").addEventListener("click", checkMetadata);
@@ -2228,7 +2241,7 @@ document.querySelector("#cancel-review").addEventListener("click", async () => {
         await discardCurrentReview();
     } catch (error) {
         if (intent === stageRequestGeneration && selection === selectionGeneration && generation === sourceGeneration)
-            setStatus(`Review cleanup failed and can be retried: ${error.message}`, true);
+            setStatus(uiText`Review cleanup failed and can be retried: ${error.message}`, true);
     }
 });
 document.querySelector("#confirm-save").addEventListener("click", confirmSave);
@@ -2279,7 +2292,7 @@ document.addEventListener("WebUILoaded", async () => {
             if (["http:", "https:"].includes(siteURL.protocol) && !siteURL.username && !siteURL.password) {
                 libraryTestURL.value = siteURL.href;
                 document.querySelector("#match-preview-url").value = siteURL.href;
-                document.querySelector("#match-preview-result").textContent = "Site context loaded. Select an item to preview its metadata for this site.";
+                document.querySelector("#match-preview-result").textContent = uiText("Site context loaded. Select an item to preview its metadata for this site.");
                 document.querySelector("#match-preview-result").dataset.error = "false";
             }
         } catch {
@@ -2304,12 +2317,12 @@ document.addEventListener("WebUILoaded", async () => {
     const editId = parameters.get("edit");
     const newKind = parameters.get("new");
     if (editId && newKind) {
-        setStatus("Choose either an existing item or a new draft, not both.", true);
+        setStatus(uiText("Choose either an existing item or a new draft, not both."), true);
         return;
     }
     if (editId) {
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(editId)) {
-            setStatus("The requested customization ID is invalid.", true);
+            setStatus(uiText("The requested customization ID is invalid."), true);
             return;
         }
         const expectedKind = requestedKind === "script" || requestedKind === "style" ? requestedKind : null;
@@ -2322,7 +2335,7 @@ document.addEventListener("WebUILoaded", async () => {
     }
     if (newKind) {
         if (newKind !== "script" && newKind !== "style") {
-            setStatus("The requested customization kind is invalid.", true);
+            setStatus(uiText("The requested customization kind is invalid."), true);
             return;
         }
         if (confirmDiscardDraft())

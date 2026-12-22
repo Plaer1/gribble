@@ -295,7 +295,7 @@ public:
     ZoomPopover(QWidget* parent, QAction& zoom_level)
         : Popover(parent)
     {
-        setAccessibleName("Page zoom");
+        setAccessibleName(QObject::tr("Page zoom"));
         card().setObjectName("LadybirdZoomPopover");
         card().setFixedWidth(148);
 
@@ -318,7 +318,7 @@ public:
             });
             return button;
         };
-        controls->addWidget(make_button(ChromeIcon::ZoomOut, "Zoom out", [](ZoomPopover& popover) { if (popover.on_zoom_out) popover.on_zoom_out(); }));
+        controls->addWidget(make_button(ChromeIcon::ZoomOut, QObject::tr("Zoom out"), [](ZoomPopover& popover) { if (popover.on_zoom_out) popover.on_zoom_out(); }));
 
         auto* level = new QLabel(&card());
         level->setObjectName("LadybirdZoomLevel");
@@ -330,12 +330,12 @@ public:
         QObject::connect(&zoom_level, &QAction::changed, level, update_level);
         update_level();
 
-        controls->addWidget(make_button(ChromeIcon::NewTab, "Zoom in", [](ZoomPopover& popover) { if (popover.on_zoom_in) popover.on_zoom_in(); }));
+        controls->addWidget(make_button(ChromeIcon::NewTab, QObject::tr("Zoom in"), [](ZoomPopover& popover) { if (popover.on_zoom_in) popover.on_zoom_in(); }));
         layout->addLayout(controls);
 
         auto* footer = new QHBoxLayout;
         footer->addStretch(1);
-        auto* reset = new QPushButton("Reset", &card());
+        auto* reset = new QPushButton(QObject::tr("Reset"), &card());
         reset->setObjectName("LadybirdPopoverLink");
         reset->setCursor(Qt::PointingHandCursor);
         QObject::connect(reset, &QPushButton::clicked, this, [this] {
@@ -534,7 +534,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_location_edit->set_site_skin_active(view().site_skin_active(), view().site_skin_light());
     m_location_edit->set_adblock_active(view().content_blocking_snapshot().enabled());
     m_location_edit->on_local_scope_submitted_without_result = [this] {
-        m_window->statusBar()->showMessage(QStringLiteral("No matching local results"), 5000);
+        m_window->statusBar()->showMessage(QObject::tr("No matching local results"), 5000);
     };
     m_location_edit->hide();
     m_location_edit->installEventFilter(this);
@@ -555,8 +555,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_navigate_forward_action = &view().navigate_forward_action();
     m_reload_action = application.reload_action();
     m_reload_bypassing_cache_action = application.reload_bypassing_cache_action();
-    m_stop_action = new QAction("Stop", this);
-    m_stop_action->setToolTip("Stop loading this page");
+    m_stop_action = new QAction(QObject::tr("Stop"), this);
+    m_stop_action->setToolTip(QObject::tr("Stop loading this page"));
     QObject::connect(m_stop_action, &QAction::triggered, this, [this] {
         view().stop_loading();
     });
@@ -582,7 +582,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
     gesture_callbacks.can_handle = [weak_tab] {
         auto* tab = weak_tab.data();
-        return tab && tab->m_view && tab->m_window && tab->isVisible() && tab->m_window->isActiveWindow() && tab->m_window->current_tab() == tab && Application::the().active_tab() == tab;
+        return tab && tab->m_view && !tab->m_view->pointer_is_locked() && tab->m_window && tab->isVisible() && tab->m_window->isActiveWindow() && tab->m_window->current_tab() == tab && Application::the().active_tab() == tab;
     };
     gesture_callbacks.cancel_page_press = [weak_tab] {
         if (weak_tab && weak_tab->m_view)
@@ -618,7 +618,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_gesture_input_filter = new GestureInputFilter(*m_view, AK::move(gesture_configuration), AK::move(gesture_callbacks));
     m_view->on_can_open_radial_menu = [weak_tab] {
         auto* tab = weak_tab.data();
-        return tab && tab->m_view && tab->m_window && tab->isVisible() && tab->m_window->isActiveWindow()
+        return tab && tab->m_view && !tab->m_view->pointer_is_locked() && tab->m_window && tab->isVisible() && tab->m_window->isActiveWindow()
             && tab->m_window->current_tab() == tab && Application::the().active_tab() == tab;
     };
     m_view->on_radial_hold_claim = [weak_tab] {
@@ -915,8 +915,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     auto javascript_dialog_title = [this] {
         auto origin = view().url().origin();
         if (!origin.is_opaque())
-            return qformatted("{} says", qstring_from_ak_string(origin.host().serialize()));
-        return qformatted("{}:// says", qstring_from_ak_string(view().url().scheme()));
+            return ui_formatted("{} says", qstring_from_ak_string(origin.host().serialize()));
+        return ui_formatted("{}:// says", qstring_from_ak_string(view().url().scheme()));
     };
 
     auto offer_to_block_further_dialogs = [this] {
@@ -1066,22 +1066,22 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
         hide_hover_label();
 
-        auto initiator = initiator_origin.is_opaque() ? "This page"_string : initiator_origin.serialize();
-        auto application_name = handler_name.is_empty() ? "another application"sv : handler_name.bytes_as_string_view();
-        auto title = handler_name.is_empty() ? "Open external application?"_string : MUST(String::formatted("Open {}?", application_name));
-        auto message = MUST(String::formatted("{} wants to open a {} link with {}.", initiator, url.scheme(), application_name));
-        auto details = MUST(String::formatted("URL: '{}'", url));
-        auto open_button_text = handler_name.is_empty() ? "Open"_string : MUST(String::formatted("Open {}", application_name));
+        auto initiator = initiator_origin.is_opaque() ? tr("This page") : qstring_from_ak_string(initiator_origin.serialize());
+        auto application_name = handler_name.is_empty() ? tr("another application") : qstring_from_ak_string(handler_name);
+        auto title = handler_name.is_empty() ? tr("Open external application?") : ui_formatted("Open {}?", application_name);
+        auto message = ui_formatted("{} wants to open a {} link with {}.", initiator, url.scheme(), application_name);
+        auto details = ui_formatted("URL: '{}'", url);
+        auto open_button_text = handler_name.is_empty() ? tr("Open") : ui_formatted("Open {}", application_name);
 
         auto* dialog = new QMessageBox(&view());
         m_external_url_confirmation_dialog = dialog;
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setIcon(QMessageBox::Icon::Question);
-        dialog->setWindowTitle(qstring_from_ak_string(title));
+        dialog->setWindowTitle(title);
         dialog->setTextFormat(Qt::PlainText);
-        dialog->setText(qstring_from_ak_string(message));
-        dialog->setDetailedText(qstring_from_ak_string(details));
-        auto* open_button = dialog->addButton(qstring_from_ak_string(open_button_text), QMessageBox::ButtonRole::AcceptRole);
+        dialog->setText(message);
+        dialog->setDetailedText(details);
+        auto* open_button = dialog->addButton(open_button_text, QMessageBox::ButtonRole::AcceptRole);
         dialog->addButton(QMessageBox::StandardButton::Cancel);
         dialog->setDefaultButton(QMessageBox::StandardButton::Cancel);
 
@@ -1169,20 +1169,20 @@ void Tab::initialize(Optional<u64> hub_view_id)
             || previous_state.audio_policy_suppressed != view().audio_policy_suppressed())
             emit audio_state_changed(tab_index());
         if (!previous_state.candidate_wake_retry_ready && view().candidate_wake_retry_ready())
-            m_window->statusBar()->showMessage("The saved page could not be restored. Choose Retry Restore to try again.", 0);
+            m_window->statusBar()->showMessage(QObject::tr("The saved page could not be restored. Choose Retry Restore to try again."), 0);
         if (previous_state.hibernation_status != view().hibernation_status()
             || previous_state.hibernation_status_message != view().hibernation_status_message()) {
             switch (view().hibernation_status()) {
             case Hub::HibernationStatus::Idle:
                 break;
             case Hub::HibernationStatus::Preparing:
-                m_window->statusBar()->showMessage("Saving page state safely…", 5000);
+                m_window->statusBar()->showMessage(QObject::tr("Saving page state safely…"), 5000);
                 break;
             case Hub::HibernationStatus::Aborting:
-                m_window->statusBar()->showMessage("Resuming page after the safe save was cancelled…", 5000);
+                m_window->statusBar()->showMessage(QObject::tr("Resuming page after the safe save was cancelled…"), 5000);
                 break;
             case Hub::HibernationStatus::Waking:
-                m_window->statusBar()->showMessage("Restoring the saved page…", 5000);
+                m_window->statusBar()->showMessage(QObject::tr("Restoring the saved page…"), 5000);
                 break;
             case Hub::HibernationStatus::CommittedPendingRecovery:
             case Hub::HibernationStatus::RecoveryRequired:
@@ -1282,9 +1282,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
         //     them. The "z" format reads and writes one to three digits of the fraction.
         bool const picks_seconds = current_time.length() > 5;
         bool const picks_milliseconds = current_time.contains('.');
-        auto const time_format = picks_milliseconds ? QStringLiteral("HH:mm:ss.z")
-            : picks_seconds                         ? QStringLiteral("HH:mm:ss")
-                                                    : QStringLiteral("HH:mm");
+        auto const time_format = picks_milliseconds ? QObject::tr("HH:mm:ss.z")
+            : picks_seconds                         ? QObject::tr("HH:mm:ss")
+                                                    : QObject::tr("HH:mm");
         auto* dialog = new QDialog(&view());
         m_date_picker_dialog = dialog;
         dialog->setWindowTitle(BROWSER_NAME);
@@ -1321,7 +1321,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         QTimeEdit* time_edit = nullptr;
         if (picks_time) {
             time_edit = new QTimeEdit(dialog);
-            time_edit->setDisplayFormat(picks_milliseconds ? QStringLiteral("HH:mm:ss.zzz") : time_format);
+            time_edit->setDisplayFormat(picks_milliseconds ? QObject::tr("HH:mm:ss.zzz") : time_format);
             if (auto time = QTime::fromString(current_time, time_format); time.isValid())
                 time_edit->setTime(time);
             layout->addWidget(time_edit);
@@ -1375,15 +1375,15 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
                     switch (type) {
                     case Web::HTML::FileFilter::FileType::Audio:
-                        title = "Audio files";
+                        title = QObject::tr("Audio files");
                         filter = "audio/";
                         break;
                     case Web::HTML::FileFilter::FileType::Image:
-                        title = "Image files";
+                        title = QObject::tr("Image files");
                         filter = "image/";
                         break;
                     case Web::HTML::FileFilter::FileType::Video:
-                        title = "Video files";
+                        title = QObject::tr("Video files");
                         filter = "video/";
                         break;
                     }
@@ -1410,7 +1410,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         auto filters = accepted_file_filters.join(";;");
 
         auto allow_multiple = allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes;
-        auto* dialog = new QFileDialog(this, allow_multiple ? "Select files" : "Select file", QDir::homePath(), filters);
+        auto* dialog = new QFileDialog(this, allow_multiple ? QObject::tr("Select files") : QObject::tr("Select file"), QDir::homePath(), filters);
         m_file_picker_dialog = dialog;
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setFileMode(allow_multiple ? QFileDialog::ExistingFiles : QFileDialog::ExistingFile);
@@ -1476,6 +1476,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
 
     view().on_pointer_lock_notice = [this] {
+        if (view().pointer_is_locked() && m_gesture_input_filter)
+            m_gesture_input_filter->pointer_locked();
         m_window->did_change_pointer_lock(*this);
     };
 
@@ -1493,12 +1495,12 @@ void Tab::create_tab_context_menu()
     });
     set_shortcut_hint(*reload_tab_action, *Application::the().reload_action());
 
-    auto* duplicate_tab_action = new QAction("&Duplicate Tab", this);
+    auto* duplicate_tab_action = new QAction(QObject::tr("&Duplicate Tab"), this);
     QObject::connect(duplicate_tab_action, &QAction::triggered, this, [this]() {
         m_window->duplicate_tab(*this);
     });
 
-    m_pin_tab_action = new QAction("&Pin Tab", this);
+    m_pin_tab_action = new QAction(QObject::tr("&Pin Tab"), this);
     QObject::connect(m_pin_tab_action, &QAction::triggered, this, [this]() {
         if (m_is_pinned)
             m_window->unpin_tab(*this);
@@ -1511,28 +1513,28 @@ void Tab::create_tab_context_menu()
         (void)m_window->try_new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
     });
 
-    auto* mute_tab_action = new QAction("&Mute Tab", this);
+    auto* mute_tab_action = new QAction(QObject::tr("&Mute Tab"), this);
     QObject::connect(mute_tab_action, &QAction::triggered, this, [this]() {
         if (is_loaded())
             view().toggle_page_mute_state();
     });
 
-    auto* unload_tab_action = new QAction("&Unload Tab", this);
+    auto* unload_tab_action = new QAction(QObject::tr("&Unload Tab"), this);
     QObject::connect(unload_tab_action, &QAction::triggered, this, [this]() {
         m_window->unload_tab(*this);
     });
 
-    auto* move_to_new_window_action = new QAction("Move to New &Window", this);
+    auto* move_to_new_window_action = new QAction(QObject::tr("Move to New &Window"), this);
     QObject::connect(move_to_new_window_action, &QAction::triggered, this, [this]() {
         m_window->detach_tab_to_new_window(tab_index(), m_window->mapToGlobal(QPoint(m_window->width() / 4, m_window->height() / 4)));
     });
 
-    auto* copy_link_action = new QAction("Copy &Link", this);
+    auto* copy_link_action = new QAction(QObject::tr("Copy &Link"), this);
     QObject::connect(copy_link_action, &QAction::triggered, this, [this]() {
         QGuiApplication::clipboard()->setText(qstring_from_ak_string(url().serialize()));
     });
 
-    auto* close_tab_action = new QAction("&Close Tab", this);
+    auto* close_tab_action = new QAction(QObject::tr("&Close Tab"), this);
     // NB: The shortcuts belong to the application's actions. The menu only shows them.
     close_tab_action->setShortcut(QKeySequence(QKeySequence::Close));
     close_tab_action->setShortcutContext(Qt::WidgetShortcut);
@@ -1551,7 +1553,7 @@ void Tab::create_tab_context_menu()
         m_window->request_close_tabs(AK::move(targets), logical_tab_id());
     });
 
-    auto* close_other_tabs_action = new QAction("Cl&ose Other Tabs", this);
+    auto* close_other_tabs_action = new QAction(QObject::tr("Cl&ose Other Tabs"), this);
     QObject::connect(close_other_tabs_action, &QAction::triggered, this, [this]() {
         Vector<WebView::SessionTabId> targets;
         for (auto i = 0; i < m_window->tab_count(); ++i) {
@@ -1563,7 +1565,7 @@ void Tab::create_tab_context_menu()
         m_window->request_close_tabs(AK::move(targets), logical_tab_id());
     });
 
-    m_context_menu = new QMenu("Context menu", this);
+    m_context_menu = new QMenu(QObject::tr("Context menu"), this);
     m_context_menu->addAction(new_tab_action);
     m_context_menu->addSeparator();
     m_context_menu->addAction(reload_tab_action);
@@ -1575,7 +1577,7 @@ void Tab::create_tab_context_menu()
     m_context_menu->addAction(move_to_new_window_action);
     m_context_menu->addAction(copy_link_action);
     m_context_menu->addSeparator();
-    auto* close_menu = m_context_menu->addMenu("&Close");
+    auto* close_menu = m_context_menu->addMenu(QObject::tr("&Close"));
     close_menu->addAction(close_tab_action);
     close_menu->addAction(close_other_tabs_action);
     close_menu->addAction(close_following_tabs_action);
@@ -1584,13 +1586,13 @@ void Tab::create_tab_context_menu()
 
     QObject::connect(m_context_menu, &QMenu::aboutToShow, this, [this, new_tab_action, reload_tab_action, close_following_tabs_action, mute_tab_action, unload_tab_action, move_to_new_window_action]() {
         auto is_horizontal = m_window->tab_widget().tab_bar()->tab_layout() == TabLayout::Horizontal;
-        new_tab_action->setText(is_horizontal ? "New Tab to the &Right" : "New Tab &Below");
-        close_following_tabs_action->setText(is_horizontal ? "Close Tabs to the R&ight" : "Close Tabs B&elow");
+        new_tab_action->setText(is_horizontal ? QObject::tr("New Tab to the &Right") : QObject::tr("New Tab &Below"));
+        close_following_tabs_action->setText(is_horizontal ? QObject::tr("Close Tabs to the R&ight") : QObject::tr("Close Tabs B&elow"));
 
         // A tab that hasn't loaded has no page to reload or mute yet.
         reload_tab_action->setEnabled(is_loaded());
         mute_tab_action->setEnabled(is_loaded());
-        mute_tab_action->setText(is_loaded() && view().page_mute_state() == Web::HTML::MuteState::Muted ? "Un&mute Tab" : "&Mute Tab");
+        mute_tab_action->setText(is_loaded() && view().page_mute_state() == Web::HTML::MuteState::Muted ? QObject::tr("Un&mute Tab") : QObject::tr("&Mute Tab"));
         move_to_new_window_action->setEnabled(m_window->tab_count() > 1);
 
         // The process hosting the tab exits only once every tab it hosts is unloaded, so those tabs go together. A
@@ -1599,11 +1601,11 @@ void Tab::create_tab_context_menu()
         unload_tab_action->setEnabled(other_view_ids.has_value());
         auto other_tab_count = other_view_ids.has_value() ? other_view_ids->size() : 0;
         if (other_tab_count == 0)
-            unload_tab_action->setText("&Unload Tab");
+            unload_tab_action->setText(QObject::tr("&Unload Tab"));
         else if (other_tab_count == 1)
-            unload_tab_action->setText("&Unload This and 1 Other Tab from the Same Site");
+            unload_tab_action->setText(QObject::tr("&Unload This and 1 Other Tab from the Same Site"));
         else
-            unload_tab_action->setText(QString("&Unload This and %1 Other Tabs from the Same Site").arg(other_tab_count));
+            unload_tab_action->setText(QString(QObject::tr("&Unload This and %1 Other Tabs from the Same Site")).arg(other_tab_count));
     });
 }
 
@@ -1793,7 +1795,7 @@ void Tab::set_window(BrowserWindow& window)
 void Tab::set_pinned(bool pinned)
 {
     m_is_pinned = pinned;
-    m_pin_tab_action->setText(pinned ? "Un&pin Tab" : "&Pin Tab");
+    m_pin_tab_action->setText(pinned ? QObject::tr("Un&pin Tab") : QObject::tr("&Pin Tab"));
     if (is_loaded())
         view().set_pinned(pinned);
 }
@@ -1878,7 +1880,7 @@ QString Tab::title() const
     auto title = m_fixed_title.value_or(display_title);
     // A blank page is what a new tab shows, so it is called a new tab.
     if (!m_fixed_title.has_value() && is_loaded() && view().url() == URL::about_blank() && (title.isEmpty() || title == QStringLiteral("about:blank")))
-        title = "New Tab";
+        title = QObject::tr("New Tab");
     if (!is_loaded() || !Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle))
         return title;
 
@@ -2035,7 +2037,7 @@ void Tab::update_tab_icon()
 
 void Tab::open_file()
 {
-    auto filename = QFileDialog::getOpenFileUrl(this, "Open file", QDir::homePath(), "All Files (*.*)");
+    auto filename = QFileDialog::getOpenFileUrl(this, QObject::tr("Open file"), QDir::homePath(), QObject::tr("All Files (*.*)"));
     if (auto url = ak_url_from_qurl(filename); url.has_value())
         navigate(url.release_value());
 }
@@ -2341,7 +2343,7 @@ void Tab::update_chrome_style()
 void Tab::show_translation_menu()
 {
     if (!m_translation_menu) {
-        m_translation_menu = new QMenu("Translation", this);
+        m_translation_menu = new QMenu(QObject::tr("Translation"), this);
         view().populate_translation_menu(*m_translation_menu);
         m_location_edit->follow_translation_menu(*m_translation_menu);
     }
@@ -2399,7 +2401,7 @@ void Tab::show_content_blocking_popover()
         popover->on_open_filter_settings = [this] {
             if (!m_window)
                 return;
-            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+            Application::the().activate_or_open_tab_with_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value());
         };
         m_content_blocking_popover = popover;
     }
@@ -2424,7 +2426,7 @@ void Tab::show_force_dark_popover()
             auto target = ak_string_from_qstring(QStringLiteral("about:settings#force-dark-controls"));
             auto parsed = URL::Parser::basic_parse(target.bytes_as_string_view());
             if (parsed.has_value() && m_window)
-                (void)m_window->try_new_tab_from_url(parsed.release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+                Application::the().activate_or_open_tab_with_url(parsed.release_value());
         };
         popover->on_pick_background = [this] {
             view().setFocus(Qt::OtherFocusReason);
@@ -2499,14 +2501,14 @@ void Tab::close_popovers()
 static QString explanation_for_page_without_site(URL::URL const& url)
 {
     if (url.scheme() == "about"sv)
-        return QStringLiteral(BROWSER_NAME " pages have no site settings.");
+        return QObject::tr(BROWSER_NAME " pages have no site settings.");
     if (url.scheme() == "file"sv)
-        return QStringLiteral("Files on this computer have no site settings.");
+        return QObject::tr("Files on this computer have no site settings.");
     // NB: A page from a website can still have no origin of its own to keep settings for, for example when its
     //     Content-Security-Policy sandboxes it.
     if (url.scheme().is_one_of("http"sv, "https"sv))
-        return QStringLiteral("This page has no site settings.");
-    return QStringLiteral("Pages that are not from a website have no site settings.");
+        return QObject::tr("This page has no site settings.");
+    return QObject::tr("Pages that are not from a website have no site settings.");
 }
 
 
@@ -2519,14 +2521,14 @@ void Tab::show_site_settings_popover(QWidget* anchor)
     if (!m_site_settings_popover) {
         m_site_settings_popover = new SiteSettingsPopover(this, Application::settings());
         m_location_edit->follow_site_settings_popover(*m_site_settings_popover);
-        m_site_settings_popover->on_open_all_site_settings = [this] {
-            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#permissions"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        m_site_settings_popover->on_open_all_site_settings = [] {
+            Application::the().activate_or_open_tab_with_url(URL::Parser::basic_parse("about:settings#permissions"sv).release_value());
         };
         m_site_settings_popover->on_report_broken_site = [] {
             Application::the().report_website_issue_action()->trigger();
         };
-        m_site_settings_popover->on_open_filter_lists = [this] {
-            (void)m_window->try_new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        m_site_settings_popover->on_open_filter_lists = [] {
+            Application::the().activate_or_open_tab_with_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value());
         };
         m_site_settings_popover->on_open_site_customizations = [this] {
             show_site_customizations_popover(&site_settings_anchor());
@@ -2631,11 +2633,11 @@ void Tab::show_site_customizations_popover(QWidget* anchor, bool emphasize_style
             auto kind = is_style ? WebView::CustomizationSiteKind::UserStyles : WebView::CustomizationSiteKind::Userscripts;
             if (Application::settings().set_customization_site_enabled_for_site(view().is_private(), kind, view().url(), enabled).is_error()) {
                 if (m_window && m_window->statusBar())
-                    m_window->statusBar()->showMessage("Could not update the site customization setting", 5000);
+                    m_window->statusBar()->showMessage(QObject::tr("Could not update the site customization setting"), 5000);
                 return;
             }
             if (!enabled && !is_style && m_executed_script_count > 0)
-                m_site_customizations_popover->set_reload_required(true, QStringLiteral("Scripts have already changed this page. Reload to remove their changes."));
+                m_site_customizations_popover->set_reload_required(true, QObject::tr("Scripts have already changed this page. Reload to remove their changes."));
             if (m_site_customization_refresh_timer)
                 m_site_customization_refresh_timer->stop();
             m_site_customizations_popover->expect_page(0);
@@ -2720,9 +2722,9 @@ void Tab::show_private_session_popover()
         return;
 
     if (!m_private_session_popover) {
-        m_private_session_popover = new MessagePopover(this, PRIVATE_SESSION_POPOVER_WIDTH, "Start a fresh private session?",
-            "This closes all private windows and deletes history and other site data from the current private browsing session.",
-            MessagePopover::Action { "Cancel", {} }, { "Start fresh session", [] { Application::the().restart_private_browsing_session(); } });
+        m_private_session_popover = new MessagePopover(this, PRIVATE_SESSION_POPOVER_WIDTH, QObject::tr("Start a fresh private session?"),
+            QObject::tr("This closes all private windows and deletes history and other site data from the current private browsing session."),
+            MessagePopover::Action { QObject::tr("Cancel"), {} }, { QObject::tr("Start fresh session"), [] { Application::the().restart_private_browsing_session(); } });
     }
 
     m_private_session_popover->update_chrome_style(palette());

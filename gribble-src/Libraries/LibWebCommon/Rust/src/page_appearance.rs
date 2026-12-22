@@ -306,7 +306,7 @@ fn defaults() -> Value {
         "automation": {"enabled": false, "mode": "none", "behavior": "OnOff"},
         "time": {"activation": "18:00", "deactivation": "09:00"},
         "location": {"latitude": null, "longitude": null}, "changeBrowserTheme": false,
-        "updates": {"automatic": true, "intervalDays": 2},
+        "updates": {"automatic": true, "intervalDays": 0},
         "localFixes": {"darkSites": "", "detector": "", "dynamic": "", "inversion": "", "static": ""}
     })
 }
@@ -448,11 +448,11 @@ fn normalize_options(input: &Value) -> Result<(Value, Vec<Value>), String> {
     });
     let updates_input = nested_object(input, "updates", &defaults["updates"])?;
     let interval_days = match updates_input.get("intervalDays") {
-        None => 2,
+        None => 0,
         Some(value) => value.as_u64().ok_or("updates.intervalDays must be an integer")?,
     };
-    if !(1..=30).contains(&interval_days) {
-        return Err("updates.intervalDays must be 1 through 30".into());
+    if interval_days > 30 {
+        return Err("updates.intervalDays must be 0 through 30".into());
     }
     let updates = json!({"automatic": boolean(updates_input,"automatic",true)?, "intervalDays": interval_days});
     // Settings accepted by upstream extensions but without native meaning are
@@ -2361,27 +2361,23 @@ fn evaluate(request: &Value) -> Result<Value, String> {
         && matches!(url.as_str(), "about:blank" | "about:srcdoc")
         && (matches!(top_scheme, "http" | "https")
             || (top_scheme == "file" && options["enableForFilePages"].as_bool().unwrap_or(false)));
-    let mut theme = options["theme"].clone();
-    if let Some(preset) = options["presets"].as_array().into_iter().flatten().find(|preset| {
-        preset.get("urls").and_then(Value::as_array).is_some_and(|patterns| {
-            patterns
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|pattern| pattern_match(&site_url, pattern))
-        })
-    }) {
-        theme = preset["theme"].clone();
-    }
-    if let Some(custom) = options["customThemes"].as_array().into_iter().flatten().find(|custom| {
-        custom.get("url").and_then(Value::as_array).is_some_and(|patterns| {
-            patterns
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|pattern| pattern_match(&site_url, pattern))
-        })
-    }) {
-        theme = custom["theme"].clone();
-    }
+    // A site profile takes priority over a preset, with the first match in each list winning.
+    // Keep the indices so settings can explain the selection without repeating URL matching.
+    let selection = [("customThemes", "url"), ("presets", "urls")]
+        .into_iter()
+        .find_map(|(group, field)| {
+            options[group].as_array()?.iter().enumerate().find_map(|(index, row)| {
+                let pattern = row[field]
+                    .as_array()?
+                    .iter()
+                    .position(|value| value.as_str().is_some_and(|pattern| pattern_match(&site_url, pattern)))?;
+                Some((group, index, pattern))
+            })
+        });
+    let mut theme = match selection {
+        Some((group, index, _)) => options[group][index]["theme"].clone(),
+        None => options["theme"].clone(),
+    };
     apply_named_color_schemes(&data, &mut theme, &mut diagnostics);
     let enabled_by_default = options["enabledByDefault"].as_bool().unwrap_or(true);
     let explicit = match request.get("hostOverride") {
@@ -2635,9 +2631,19 @@ fn evaluate(request: &Value) -> Result<Value, String> {
     if !enabled {
         css.clear();
     }
-    Ok(
-        json!({"ok":true,"enabled":enabled,"reason":reason,"engine":theme["engine"],"theme":theme,"stylesheet":css,"svgFilters":svg_filters,"invert":invert,"noInvert":no_invert,"ignoreInlineStyle":ignore_inline,"ignoreImageAnalysis":ignore_images,"ignoreCSSURL":ignore_css_url,"detectorHints":detector_hints,"shouldDetectDarkTheme":needs_detector_hints,"diagnostics":diagnostics,"dataId":data.id,"isTopFrame":is_top_frame}),
-    )
+    let mut result = json!({"ok":true,"enabled":enabled,"reason":reason,"engine":theme["engine"],"theme":theme,"stylesheet":css,"svgFilters":svg_filters,"invert":invert,"noInvert":no_invert,"ignoreInlineStyle":ignore_inline,"ignoreImageAnalysis":ignore_images,"ignoreCSSURL":ignore_css_url,"detectorHints":detector_hints,"shouldDetectDarkTheme":needs_detector_hints,"diagnostics":diagnostics,"dataId":data.id,"isTopFrame":is_top_frame});
+    // Keep reading surfaces separate from downloaded fixes. The client knows
+    // whether it actually installed a backdrop (including a window-owned one).
+    if enabled && is_top_frame {
+        result["panelCSS"] = json!(include_str!("website_panels.css"));
+    }
+    if request.get("includeThemeSource").and_then(Value::as_bool) == Some(true) {
+        result["themeSource"] = match selection {
+            Some((group, index, pattern)) => json!({"group":group,"index":index,"pattern":pattern}),
+            None => json!({"group":"theme"}),
+        };
+    }
+    Ok(result)
 }
 
 fn collect_dynamic_selector_lists(
@@ -3041,6 +3047,7 @@ mod tests {
             json!({"location":false}),
             json!({"updates":7}),
             json!({"updates":{"intervalDays":"7"}}),
+            json!({"updates":{"intervalDays":31}}),
         ] {
             assert!(normalize_options(&invalid).is_err(), "must reject {invalid}");
         }
@@ -3057,6 +3064,33 @@ mod tests {
         assert_eq!(options["customThemes"][0]["url"], json!(["example.com"]));
         assert!(options["customThemes"][0].get("name").is_none());
         assert!(normalize_options(&json!({"customThemes":[{"url":[],"theme":{}}]})).is_err());
+    }
+
+    #[test]
+    fn theme_source_follows_the_top_url_and_matching_order() {
+        let data = compile_data(sample_files()).unwrap();
+        let mut request = json!({
+            "dataId":data.id,"url":"https://frame.test/","topURL":"https://www.example.com/docs/start",
+            "isTopFrame":false,"enabled":false,"systemDark":false,"localMinutes":600,"utcMillis":0,"timezoneOffsetMinutes":0,
+            "options":{
+                "presets":[{"id":"preset","name":"Docs","urls":["example.com/docs"],"theme":{"brightness":102}}],
+                "customThemes":[
+                    {"url":["other.test","example.com"],"theme":{"brightness":103}},
+                    {"url":["*"],"theme":{"brightness":104}}
+                ]
+            }
+        });
+        assert!(evaluate(&request).unwrap().get("themeSource").is_none());
+        request["includeThemeSource"] = json!(true);
+        let profile = evaluate(&request).unwrap();
+        assert_eq!(profile["themeSource"], json!({"group":"customThemes","index":0,"pattern":1}));
+        assert_eq!(profile["theme"]["brightness"].as_f64(), Some(103.0));
+        request["options"]["customThemes"] = json!([]);
+        let preset = evaluate(&request).unwrap();
+        assert_eq!(preset["themeSource"], json!({"group":"presets","index":0,"pattern":0}));
+        assert_eq!(preset["theme"]["brightness"].as_f64(), Some(102.0));
+        request["topURL"] = json!("https://other.test/");
+        assert_eq!(evaluate(&request).unwrap()["themeSource"], json!({"group":"theme"}));
     }
 
     #[test]

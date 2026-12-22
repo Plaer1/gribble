@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/Debug.h>
@@ -19,7 +20,15 @@ static void setup_vulkan_validation_layers_callback(VkInstanceCreateInfo& create
 static void enable_vulkan_validation_layers_callback(VkInstance const& instance, VkDebugUtilsMessengerCreateInfoEXT const& debug_messenger_create_info);
 #endif
 
-static ErrorOr<VkInstance> create_instance(uint32_t api_version)
+static Vector<char const*> extension_names(Vector<ByteString> const& extensions)
+{
+    Vector<char const*> names;
+    for (auto const& extension : extensions)
+        names.append(extension.characters());
+    return names;
+}
+
+static ErrorOr<VkInstance> create_instance(uint32_t api_version, Vector<ByteString>& extensions)
 {
     VkInstance instance;
 
@@ -39,6 +48,15 @@ static ErrorOr<VkInstance> create_instance(uint32_t api_version)
     VkDebugUtilsMessengerCreateInfoEXT debug_messenger_create_info {};
     setup_vulkan_validation_layers_callback(create_info, debug_messenger_create_info);
 #endif
+    // Keep extensions enabled by the validation-layer setup as well.
+    for (u32 index = 0; index < create_info.enabledExtensionCount; ++index) {
+        auto* extension = create_info.ppEnabledExtensionNames[index];
+        if (!extensions.contains_slow(extension))
+            extensions.append(extension);
+    }
+    auto names = extension_names(extensions);
+    create_info.enabledExtensionCount = names.size();
+    create_info.ppEnabledExtensionNames = names.data();
 
     auto result = vkCreateInstance(&create_info, nullptr, &instance);
     if (result != VK_SUCCESS) {
@@ -152,7 +170,7 @@ bool device_can_sample_through_ycbcr_conversion(VkPhysicalDevice physical_device
     return ycbcr_conversion_features.samplerYcbcrConversion == VK_TRUE;
 }
 
-static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device, uint32_t* graphics_queue_family, bool enable_sampling_through_ycbcr_conversion)
+static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device, uint32_t* graphics_queue_family, bool enable_sampling_through_ycbcr_conversion, Vector<ByteString> const& extensions)
 {
     VkDevice device;
 
@@ -198,7 +216,7 @@ static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device,
     create_device_info.pNext = &features;
     create_device_info.pQueueCreateInfos = &queue_create_info;
     create_device_info.queueCreateInfoCount = 1;
-    auto enabled_extensions = device_extensions_to_enable(physical_device);
+    auto enabled_extensions = extension_names(extensions);
     create_device_info.enabledExtensionCount = enabled_extensions.size();
     create_device_info.ppEnabledExtensionNames = enabled_extensions.data();
 
@@ -262,15 +280,65 @@ GpuDeviceIdentity gpu_device_identity_of(VkPhysicalDevice physical_device)
     return identity;
 }
 
-ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& preferred_device)
+static void append_supported_extensions(Vector<ByteString>& enabled, Vector<ByteString> const& requested, auto enumerate)
+{
+    if (requested.is_empty())
+        return;
+
+    u32 count = 0;
+    if (enumerate(&count, nullptr) != VK_SUCCESS)
+        return;
+    Vector<VkExtensionProperties> supported;
+    supported.resize(count);
+    if (enumerate(&count, supported.data()) != VK_SUCCESS)
+        return;
+
+    if (!all_of(requested, [&](auto const& extension) {
+            return any_of(supported.span().trim(count), [&](auto const& property) { return extension == property.extensionName; });
+        }))
+        return;
+
+    for (auto const& extension : requested) {
+        if (!enabled.contains_slow(extension))
+            enabled.append(extension);
+    }
+}
+
+ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& preferred_device, OptionalVulkanExtensions* extensions)
 {
     uint32_t const api_version = VK_API_VERSION_1_1; // v1.1 needed for vkGetPhysicalDeviceFormatProperties2
-    auto* instance = TRY(create_instance(api_version));
+    Vector<ByteString> instance_extensions;
+    if (extensions && extensions->instance_requirements) {
+        append_supported_extensions(instance_extensions, extensions->instance_requirements(), [](auto* count, VkExtensionProperties* properties) {
+            return vkEnumerateInstanceExtensionProperties(nullptr, count, properties);
+        });
+    }
+    auto instance_result = create_instance(api_version, instance_extensions);
+    if (instance_result.is_error() && extensions && !instance_extensions.is_empty()) {
+        instance_extensions.clear();
+        instance_result = create_instance(api_version, instance_extensions);
+    }
+    auto* instance = TRY(move(instance_result));
     auto* physical_device = TRY(pick_physical_device(instance, preferred_device));
 
     uint32_t graphics_queue_family = 0;
     auto can_sample_through_ycbcr_conversion = device_can_sample_through_ycbcr_conversion(physical_device);
-    auto* logical_device = TRY(create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion));
+    Vector<ByteString> device_extensions;
+    for (auto* extension : device_extensions_to_enable(physical_device))
+        device_extensions.append(extension);
+    auto essential_count = device_extensions.size();
+    if (extensions && extensions->device_requirements) {
+        append_supported_extensions(device_extensions, extensions->device_requirements(instance, physical_device), [&](auto* count, VkExtensionProperties* properties) {
+            return vkEnumerateDeviceExtensionProperties(physical_device, nullptr, count, properties);
+        });
+    }
+
+    auto device_result = create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion, device_extensions);
+    if (device_result.is_error() && device_extensions.size() != essential_count) {
+        device_extensions.shrink(essential_count);
+        device_result = create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion, device_extensions);
+    }
+    auto* logical_device = TRY(move(device_result));
     VkQueue graphics_queue;
     vkGetDeviceQueue(logical_device, graphics_queue_family, 0, &graphics_queue);
 
@@ -301,7 +369,8 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
         .logical_device = logical_device,
         .graphics_queue = graphics_queue,
         .graphics_queue_family = graphics_queue_family,
-        .enabled_device_extensions = device_extensions_to_enable(physical_device),
+        .enabled_instance_extensions = move(instance_extensions),
+        .enabled_device_extensions = move(device_extensions),
         .can_sample_through_ycbcr_conversion = can_sample_through_ycbcr_conversion,
 #ifdef USE_VULKAN_DMABUF_IMAGES
         .command_pool = command_pool,

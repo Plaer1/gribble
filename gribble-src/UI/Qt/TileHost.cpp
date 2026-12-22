@@ -141,7 +141,7 @@ bool TileHost::add_tab(Tab& tab, Qt::Orientation orientation, Tab* split_target)
     close->setObjectName("LadybirdUntileButton");
     close->setPalette(palette());
     close->setText(QStringLiteral("×"));
-    close->setToolTip(QStringLiteral("Remove this pane"));
+    close->setToolTip(QObject::tr("Remove this pane"));
     close->setAutoRaise(true);
     title_layout->addWidget(close);
     pane_layout->addWidget(title_bar);
@@ -409,76 +409,21 @@ bool TileHost::restore_layout(WebView::TabModelStackSnapshotTiling const& tiling
 {
     if (tiling.nodes.size() < 3 || tiling.nodes.size() > WebView::TabModelStackSnapshotTiling::maximum_nodes || tiling.root_node >= tiling.nodes.size())
         return false;
-    clear();
+    Vector<Tab*> tabs;
     HashMap<SessionTabId, size_t> pane_by_id;
     for (auto const& node : tiling.nodes) {
         if (!node.tab.has_value())
             continue;
         auto* tab = resolve_tab(node.tab.value());
-        if (!tab || !tab->session_tab_id().has_value() || pane_by_id.contains(node.tab.value())) {
-            clear();
+        if (!tab || tab->session_tab_id() != node.tab || pane_by_id.contains(*node.tab)
+            || !tab->is_loaded() || tab->view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed)
             return false;
-        }
-        if (!tab->is_loaded() || tab->view().tab_restore_disposition() == WebView::TabRestoreDisposition::FailedClosed) {
-            clear();
-            return false;
-        }
-        auto* pane_container = new QWidget;
-        pane_container->setObjectName("LadybirdTilePane");
-        pane_container->setMinimumSize(96, 72);
-        auto* pane_layout = new QVBoxLayout(pane_container);
-        pane_layout->setContentsMargins(0, 0, 0, 0);
-        pane_layout->setSpacing(0);
-        auto* title_bar = new QWidget(pane_container);
-        title_bar->setObjectName("LadybirdTileTitleBar");
-        title_bar->setVisible(m_title_bars_visible);
-        auto* title_layout = new QHBoxLayout(title_bar);
-        title_layout->setContentsMargins(8, 3, 4, 3);
-        title_layout->setSpacing(6);
-        auto* favicon = new QLabel(title_bar);
-        favicon->setObjectName("LadybirdTileFavicon");
-        favicon->setFixedSize(16, 16);
-        title_layout->addWidget(favicon);
-        auto* title = new QLabel(tab->title(), title_bar);
-        title->setObjectName("LadybirdTileTitle");
-        title->setTextInteractionFlags(Qt::NoTextInteraction);
-        title_layout->addWidget(title, 1);
-        auto* close = new QToolButton(title_bar);
-        close->setObjectName("LadybirdUntileButton");
-        close->setText(QStringLiteral("×"));
-        close->setToolTip(QStringLiteral("Remove this pane"));
-        close->setAutoRaise(true);
-        title_layout->addWidget(close);
-        pane_layout->addWidget(title_bar);
-        auto& view = tab->detach_view_for_tile(pane_container);
-        pane_layout->addWidget(&view, 1);
-        view.installEventFilter(this);
-        title_bar->installEventFilter(this);
-        pane_container->installEventFilter(this);
-        auto pane_index = m_panes.size();
-        m_panes.append({ .tab = tab, .view = &view, .container = pane_container, .title_bar = title_bar, .favicon = favicon, .title = title, .close_button = close });
-        m_panes.last().title_connection = connect(tab, &Tab::title_changed, this, [this, weak_tab = QPointer<Tab>(tab)](int, QString const&) {
-            if (weak_tab) {
-                if (auto index = index_of(*weak_tab); index.has_value())
-                    update_pane(m_panes[index.value()]);
-            }
-        });
-        m_panes.last().favicon_connection = connect(tab, &Tab::favicon_changed, this, [this, weak_tab = QPointer<Tab>(tab)](int, QIcon const&) {
-            if (weak_tab) {
-                if (auto index = index_of(*weak_tab); index.has_value())
-                    update_pane(m_panes[index.value()]);
-            }
-        });
-        connect(close, &QToolButton::clicked, this, [this, weak_tab = QPointer<Tab>(tab)] {
-            if (weak_tab && on_remove)
-                on_remove(*weak_tab);
-        });
-        pane_by_id.set(node.tab.value(), pane_index);
+        pane_by_id.set(*node.tab, tabs.size());
+        tabs.append(tab);
     }
-    if (m_panes.size() < 2 || m_panes.size() > MAX_PANES || !pane_by_id.contains(tiling.focused_tab)) {
-        clear();
+    auto focused_pane = pane_by_id.get(tiling.focused_tab);
+    if (tabs.size() < 2 || tabs.size() > MAX_PANES || !focused_pane.has_value())
         return false;
-    }
 
     Vector<LayoutNode> restored_nodes;
     HashMap<u32, bool> visited_nodes;
@@ -512,13 +457,64 @@ bool TileHost::restore_layout(WebView::TabModelStackSnapshotTiling const& tiling
         return new_index;
     };
     auto restored_root = restore_node(restore_node, tiling.root_node, 0);
-    if (!restored_root.has_value() || visited_nodes.size() != tiling.nodes.size() || restored_panes.size() != m_panes.size()) {
-        clear();
+    if (!restored_root.has_value() || visited_nodes.size() != tiling.nodes.size() || restored_panes.size() != tabs.size())
         return false;
+
+    clear();
+    for (auto* tab : tabs) {
+        auto* pane_container = new QWidget;
+        pane_container->setObjectName("LadybirdTilePane");
+        pane_container->setMinimumSize(96, 72);
+        auto* pane_layout = new QVBoxLayout(pane_container);
+        pane_layout->setContentsMargins(0, 0, 0, 0);
+        pane_layout->setSpacing(0);
+        auto* title_bar = new QWidget(pane_container);
+        title_bar->setObjectName("LadybirdTileTitleBar");
+        title_bar->setVisible(m_title_bars_visible);
+        auto* title_layout = new QHBoxLayout(title_bar);
+        title_layout->setContentsMargins(8, 3, 4, 3);
+        title_layout->setSpacing(6);
+        auto* favicon = new QLabel(title_bar);
+        favicon->setObjectName("LadybirdTileFavicon");
+        favicon->setFixedSize(16, 16);
+        title_layout->addWidget(favicon);
+        auto* title = new QLabel(tab->title(), title_bar);
+        title->setObjectName("LadybirdTileTitle");
+        title->setTextInteractionFlags(Qt::NoTextInteraction);
+        title_layout->addWidget(title, 1);
+        auto* close = new QToolButton(title_bar);
+        close->setObjectName("LadybirdUntileButton");
+        close->setText(QStringLiteral("×"));
+        close->setToolTip(QObject::tr("Remove this pane"));
+        close->setAutoRaise(true);
+        title_layout->addWidget(close);
+        pane_layout->addWidget(title_bar);
+        auto& view = tab->detach_view_for_tile(pane_container);
+        pane_layout->addWidget(&view, 1);
+        view.installEventFilter(this);
+        title_bar->installEventFilter(this);
+        pane_container->installEventFilter(this);
+        m_panes.append({ .tab = tab, .view = &view, .container = pane_container, .title_bar = title_bar, .favicon = favicon, .title = title, .close_button = close });
+        m_panes.last().title_connection = connect(tab, &Tab::title_changed, this, [this, weak_tab = QPointer<Tab>(tab)](int, QString const&) {
+            if (weak_tab) {
+                if (auto index = index_of(*weak_tab); index.has_value())
+                    update_pane(m_panes[index.value()]);
+            }
+        });
+        m_panes.last().favicon_connection = connect(tab, &Tab::favicon_changed, this, [this, weak_tab = QPointer<Tab>(tab)](int, QIcon const&) {
+            if (weak_tab) {
+                if (auto index = index_of(*weak_tab); index.has_value())
+                    update_pane(m_panes[index.value()]);
+            }
+        });
+        connect(close, &QToolButton::clicked, this, [this, weak_tab = QPointer<Tab>(tab)] {
+            if (weak_tab && on_remove)
+                on_remove(*weak_tab);
+        });
     }
     m_nodes = AK::move(restored_nodes);
     m_root_node = restored_root.value();
-    m_focused_tab = resolve_tab(tiling.focused_tab);
+    m_focused_tab = tabs[*focused_pane];
     rebuild_widgets();
     update_focus_decoration();
     show();

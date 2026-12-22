@@ -53,6 +53,11 @@ static constexpr auto SHOW_SIDEBAR_BUTTON_KEY = "showSidebarButton"sv;
 static constexpr auto SHOW_HOME_BUTTON_KEY = "showHomeButton"sv;
 static constexpr auto SHOW_MENU_BAR_KEY = "showMenuBar"sv;
 static constexpr auto ALWAYS_SHOW_SCROLLBARS_KEY = "alwaysShowScrollbars"sv;
+static constexpr auto VIDEO_UPSCALING_KEY = "videoUpscaling"sv;
+static constexpr auto CANVAS_UPSCALING_KEY = "canvasUpscaling"sv;
+
+static constexpr auto FSR_VIDEO_UPSCALING_KEY = "fsrVideoUpscaling"sv;
+static constexpr auto FSR_CANVAS_UPSCALING_KEY = "fsrCanvasUpscaling"sv;
 static constexpr auto SHOW_BOOKMARKS_BAR_KEY = "showBookmarksBar"sv;
 static constexpr auto BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY = "bookmarksBarOnlyOnNewTab"sv;
 static constexpr auto INTERFACE_THEME_KEY = "interfaceTheme"sv;
@@ -82,7 +87,7 @@ struct BackgroundControlDefinition {
     double maximum;
 };
 
-static constexpr Array<BackgroundControlDefinition, 124> BACKGROUND_CONTROL_DEFINITIONS {{
+static constexpr Array<BackgroundControlDefinition, 149> BACKGROUND_CONTROL_DEFINITIONS {{
     { "clanker-routefield"sv, "speedGain"sv, false, 0, 200 },
     { "clanker-routefield"sv, "gridDensity"sv, false, 50, 200 },
     { "clanker-routefield"sv, "activity"sv, false, 0, 200 },
@@ -199,6 +204,32 @@ static constexpr Array<BackgroundControlDefinition, 124> BACKGROUND_CONTROL_DEFI
     { "clanker-emoji-rain"sv, "splashRareUpward"sv, true, 0, 0 },
     { "clanker-emoji-rain"sv, "emojiKitchenLikelihood"sv, false, 0, 100 },
     { "clanker-emoji-rain"sv, "useOneEmojiPool"sv, true, 0, 0 },
+    { "clanker-starfield"sv, "flightTilt"sv, false, -90, 90 },
+    { "clanker-starfield"sv, "heading"sv, false, 0, 359 },
+    { "clanker-starfield"sv, "speed"sv, false, 0, 3 },
+    { "clanker-starfield"sv, "thickness"sv, false, 0.25, 3 },
+    { "clanker-starfield"sv, "trailLength"sv, false, 0.1, 5 },
+    { "clanker-starfield"sv, "twist"sv, false, -1, 1 },
+    { "clanker-starfield"sv, "noise"sv, false, 0, 1 },
+    { "clanker-starfield"sv, "orientation"sv, false, -180, 180 },
+    { "clanker-starfield"sv, "density"sv, false, 0.1, 6 },
+    { "clanker-starfield"sv, "folds"sv, false, 2, 12 },
+    { "clanker-starfield"sv, "radialSpread"sv, false, 0.25, 2 },
+    { "clanker-starfield"sv, "centerX"sv, false, 0.05, 0.95 },
+    { "clanker-starfield"sv, "centerY"sv, false, 0.05, 0.95 },
+    { "clanker-starfield"sv, "whiteTips"sv, true, 0, 0 },
+    { "clanker-starfield"sv, "advancedSettings"sv, true, 0, 0 },
+    { "clanker-starfield"sv, "animateTwist"sv, true, 0, 0 },
+    { "clanker-starfield"sv, "animateNoise"sv, true, 0, 0 },
+    { "clanker-starfield"sv, "animateSymmetry"sv, true, 0, 0 },
+    { "clanker-starfield"sv, "projection"sv, false, 0, 0 },
+    { "clanker-starfield"sv, "direction"sv, false, 0, 0 },
+    { "clanker-starfield"sv, "colorMode"sv, false, 0, 0 },
+    { "clanker-starfield"sv, "headStyle"sv, false, 0, 0 },
+    { "clanker-starfield"sv, "center"sv, false, 0, 0 },
+    { "clanker-starfield"sv, "tunnelBackground"sv, false, 0, 0 },
+    { "clanker-starfield"sv, "symmetry"sv, false, 0, 0 },
+
     { "clanker-blueprint"sv, "speedGain"sv, false, 0, 200 },
     { "synapse"sv, "speedGain"sv, false, 0, 200 },
     { "rain"sv, "speedGain"sv, false, 0, 200 },
@@ -215,6 +246,9 @@ static BackgroundControlDefinition const* background_control_definition(StringVi
         if (definition.pattern == pattern && definition.key == key)
             return &definition;
     }
+    // Signal Weave inherits the full Kene registry plus its own grid and traffic controls.
+    if (pattern == "clanker-signal-weave"sv)
+        return background_control_definition("clanker-kene-weave"sv, key);
     return nullptr;
 }
 
@@ -243,6 +277,20 @@ static JsonObject normalize_background_controls(JsonObject const& raw)
                 } else if (auto old_index = value.get_double_with_precision_loss(); old_index == 0.0 || old_index == 1.0) {
                     values.set(key, MUST(String::from_utf8(*old_index == 0 ? first : second)));
                 }
+                return;
+            }
+            if (pattern == "clanker-starfield"sv && key.is_one_of("projection"sv, "direction"sv, "colorMode"sv, "headStyle"sv, "center"sv, "tunnelBackground"sv, "symmetry"sv)) {
+                if (!value.is_string())
+                    return;
+                auto name = value.as_string().bytes_as_string_view();
+                if ((key == "projection"sv && name.is_one_of("parallel"sv, "perspective"sv))
+                || (key == "direction"sv && name.is_one_of("inward"sv, "outward"sv))
+                || (key == "colorMode"sv && name.is_one_of("theme"sv, "white"sv))
+                || (key == "headStyle"sv && name.is_one_of("point"sv, "emoji"sv, "ascii"sv))
+                || (key == "center"sv && name.is_one_of("stars"sv, "light"sv, "hole"sv))
+                || (key == "tunnelBackground"sv && name.is_one_of("none"sv, "rings"sv, "grid"sv))
+                || (key == "symmetry"sv && name.is_one_of("none"sv, "radial"sv, "kaleidoscope"sv)))
+                    values.set(key, value);
                 return;
             }
             if (definition->is_toggle) {
@@ -324,6 +372,7 @@ static constexpr auto TAB_SETTINGS_KEY = "tabs"sv;
 static constexpr auto TAB_BAR_POSITION_KEY = "tabBarPosition"sv;
 static constexpr auto TABS_ON_TOP_KEY = "tabsOnTop"sv;
 static constexpr auto SHOW_TAB_CLOSE_BUTTON_KEY = "showTabCloseButton"sv;
+static constexpr auto RESERVE_TAB_CLOSE_SPACE_KEY = "reserveTabCloseSpace"sv;
 static constexpr auto TAB_CLOSE_BUTTON_POLICY_KEY = "tabCloseButtonPolicy"sv;
 static constexpr auto TAB_CLOSE_BUTTON_SIDE_KEY = "tabCloseButtonSide"sv;
 static constexpr auto TAB_OVERFLOW_MODE_KEY = "tabOverflowMode"sv;
@@ -363,6 +412,7 @@ static constexpr auto GESTURE_SETTINGS_KEY = "gestures"sv;
 static constexpr auto MOUSE_SETTINGS_KEY = "mouse"sv;
 static constexpr auto VERTICAL_TABS_ENABLED_KEY = "verticalTabsEnabled"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
+static constexpr auto OPEN_SETTINGS_IN_NEW_WINDOW_KEY = "openSettingsInNewWindow"sv;
 static constexpr auto VERTICAL_TABS_EXPAND_ON_HOVER_KEY = "verticalTabsExpandOnHover"sv;
 static constexpr auto VERTICAL_TABS_POSITION_KEY = "verticalTabsPosition"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_WIDTH_KEY = "verticalTabsExpandedWidth"sv;
@@ -1187,13 +1237,13 @@ static bool is_known_customization_site_key(StringView key)
 
 static bool is_known_tab_settings_key(StringView key)
 {
-    return key.is_one_of(TAB_BAR_POSITION_KEY, TABS_ON_TOP_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
+    return key.is_one_of(TAB_BAR_POSITION_KEY, TABS_ON_TOP_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, RESERVE_TAB_CLOSE_SPACE_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
         TAB_CLOSE_BUTTON_SIDE_KEY, TAB_OVERFLOW_MODE_KEY, ACTIVE_TAB_MINIMUM_WIDTH_KEY, COMPACT_TAB_STYLE_KEY,
         STACKING_ENABLED_KEY, STACKING_DROP_DELAY_MS_KEY, OPEN_NEW_TABS_IN_CURRENT_STACK_KEY,
         ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, CLOSE_TAB_ACTIVATION_POLICY_KEY, FOCUS_PAGE_ON_NEW_TAB_KEY,
         NEW_TAB_POSITION_KEY, DUPLICATE_TAB_POSITION_KEY, OPEN_LINKS_IN_BACKGROUND_KEY, KEEP_WINDOW_OPEN_ON_LAST_TAB_KEY,
         CONFIRM_CLOSE_TABS_KEY, CONFIRM_CLOSE_TAB_THRESHOLD_KEY, LEAF_DOUBLE_CLICK_ACTION_KEY, INLINE_ADDRESS_EDITING_KEY,
-        VERTICAL_TABS_ENABLED_KEY, VERTICAL_TABS_EXPANDED_KEY, VERTICAL_TABS_EXPAND_ON_HOVER_KEY,
+        VERTICAL_TABS_ENABLED_KEY, VERTICAL_TABS_EXPANDED_KEY, VERTICAL_TABS_EXPAND_ON_HOVER_KEY, OPEN_SETTINGS_IN_NEW_WINDOW_KEY,
         VERTICAL_TABS_POSITION_KEY, VERTICAL_TABS_EXPANDED_WIDTH_KEY, EVERYTHING_IN_SIDEBAR_KEY,
         TAB_STACK_PRESENTATION_KEY, AUTOMATIC_HIBERNATION_ENABLED_KEY, AUTOMATIC_HIBERNATION_TIMEOUT_MINUTES_KEY,
         HIBERNATION_SITE_EXCLUSIONS_KEY, REMOVE_TAB_SPACING_MAXIMIZED_KEY, ALIGN_NEXT_CLOSE_BUTTON_KEY,
@@ -2237,6 +2287,9 @@ JsonValue Settings::serialize_json() const
     appearance.set(SHOW_HOME_BUTTON_KEY, m_appearance.show_home_button);
     appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
     appearance.set(ALWAYS_SHOW_SCROLLBARS_KEY, m_appearance.always_show_scrollbars);
+    appearance.set("videoFrameGeneration"sv, m_appearance.video_frame_generation);
+    appearance.set(VIDEO_UPSCALING_KEY, to_underlying(m_appearance.video_upscaling));
+    appearance.set(CANVAS_UPSCALING_KEY, to_underlying(m_appearance.canvas_upscaling));
     appearance.set(SHOW_BOOKMARKS_BAR_KEY, show_bookmarks_bar_to_string(m_appearance.show_bookmarks_bar));
     appearance.set(BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, m_appearance.bookmarks_bar_only_on_new_tab);
     appearance.set(INTERFACE_THEME_KEY, theme_preference_to_string(m_appearance.interface_theme));
@@ -2305,6 +2358,7 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(TAB_BAR_POSITION_KEY, tab_bar_position_to_string(m_tab_settings.tab_bar_position));
     tab_settings.set(TABS_ON_TOP_KEY, m_tab_settings.tabs_on_top);
     tab_settings.set(SHOW_TAB_CLOSE_BUTTON_KEY, m_tab_settings.show_tab_close_button);
+    tab_settings.set(RESERVE_TAB_CLOSE_SPACE_KEY, m_tab_settings.reserve_tab_close_space);
     tab_settings.set(TAB_CLOSE_BUTTON_POLICY_KEY, tab_close_button_policy_to_string(m_tab_settings.tab_close_button_policy));
     tab_settings.set(TAB_CLOSE_BUTTON_SIDE_KEY, tab_close_button_side_to_string(m_tab_settings.tab_close_button_side));
     tab_settings.set(TAB_OVERFLOW_MODE_KEY, tab_overflow_mode_to_string(m_tab_settings.tab_overflow_mode));
@@ -2352,6 +2406,7 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(SHOW_TITLE_BAR_ON_EACH_TILE_KEY, m_tab_settings.show_title_bar_on_each_tile);
     tab_settings.set(VERTICAL_TABS_ENABLED_KEY, m_tab_settings.vertical_tabs_enabled);
     tab_settings.set(VERTICAL_TABS_EXPANDED_KEY, m_tab_settings.vertical_tabs_expanded);
+    tab_settings.set(OPEN_SETTINGS_IN_NEW_WINDOW_KEY, m_tab_settings.open_settings_in_new_window);
     tab_settings.set(VERTICAL_TABS_EXPAND_ON_HOVER_KEY, m_tab_settings.vertical_tabs_expand_on_hover);
     tab_settings.set(VERTICAL_TABS_POSITION_KEY, vertical_tabs_position_to_string(m_tab_settings.vertical_tabs_position));
     if (m_tab_settings.vertical_tabs_expanded_width.has_value())
@@ -2799,6 +2854,18 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
         appearance.show_menu_bar = *show_menu_bar;
     if (auto always_show_scrollbars = settings.as_object().get_bool(ALWAYS_SHOW_SCROLLBARS_KEY); always_show_scrollbars.has_value())
         appearance.always_show_scrollbars = *always_show_scrollbars;
+    auto parse_upscaling = [&](StringView key, StringView legacy_key, bool is_video) {
+        auto const& object = settings.as_object();
+        if (!object.has(key))
+            return object.get_bool(legacy_key).value_or(false) ? UpscalingAlgorithm::Fsr1 : UpscalingAlgorithm::Off;
+        auto value = object.get_u32(key).value_or(0);
+        if (value > to_underlying(UpscalingAlgorithm::MetalFxSpatial) || (!is_video && value == to_underlying(UpscalingAlgorithm::RtxVideo)))
+            return UpscalingAlgorithm::Off;
+        return static_cast<UpscalingAlgorithm>(value);
+    };
+    appearance.video_frame_generation = settings.as_object().get_bool("videoFrameGeneration"sv).value_or(false);
+    appearance.video_upscaling = parse_upscaling(VIDEO_UPSCALING_KEY, FSR_VIDEO_UPSCALING_KEY, true);
+    appearance.canvas_upscaling = parse_upscaling(CANVAS_UPSCALING_KEY, FSR_CANVAS_UPSCALING_KEY, false);
 
     if (auto show_bookmarks_bar = settings.as_object().get_string(SHOW_BOOKMARKS_BAR_KEY); show_bookmarks_bar.has_value()) {
         if (auto parsed = bookmarks_bar_position_from_string(*show_bookmarks_bar); parsed.has_value())
@@ -2853,11 +2920,11 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
             parsed.base_color = base_color->to_ascii_lowercase();
         parsed.enabled = background->get_bool("enabled"sv).value_or(false);
         if (auto pattern = background->get_string("pattern"sv); pattern.has_value()) {
-            static constexpr Array<StringView, 18> supported_patterns {
+            static constexpr Array<StringView, 19> supported_patterns {
                 "none"sv, "dots"sv, "clanker-routefield"sv, "clanker-kene-weave"sv,
                 "clanker-signal-weave"sv, "clanker-lcars"sv, "clanker-gem-drift"sv,
                 "clanker-emoji-drift"sv, "clanker-matrix-rain"sv, "clanker-emoji-rain"sv,
-                "clanker-blueprint"sv, "synapse"sv, "rain"sv, "constellations"sv,
+                "clanker-starfield"sv, "clanker-blueprint"sv, "synapse"sv, "rain"sv, "constellations"sv,
                 "perlin-flow"sv, "petals"sv, "sparkles"sv, "embers"sv,
             };
             if (supported_patterns.contains_slow(*pattern))
@@ -3020,23 +3087,28 @@ void Settings::set_force_dark_for_host(String const& host, bool enabled, IsPriva
         observer.content_settings_changed();
 }
 
-void Settings::add_site_element_style(StringView host, u8 mode, String const& selector)
+void Settings::toggle_site_element_style(StringView host, u8 mode, String const& selector)
 {
-    if (host.is_empty() || selector.is_empty())
+    if (host.is_empty() || selector.is_empty() || (mode != 2 && mode != 3))
         return;
+    auto& rules = mode == 3 ? m_content_settings.element_invert_selectors_per_host : m_content_settings.element_background_selectors_per_host;
     auto host_key = MUST(String::from_utf8(host));
-    auto* map = mode == 3 ? &m_content_settings.element_invert_selectors_per_host : &m_content_settings.element_background_selectors_per_host;
-    auto existing = map->get(host_key);
-    if (existing.has_value()) {
-        if (existing->contains_slow(selector))
-            return;
-        existing->append(selector);
-        map->set(host_key, existing.release_value());
-    } else {
-        Vector<String> selectors;
+    auto& selectors = rules.ensure(host_key);
+    if (!selectors.remove_all_matching([&](auto const& saved) { return saved == selector; }))
         selectors.append(selector);
-        map->set(host_key, move(selectors));
-    }
+    if (selectors.is_empty())
+        rules.remove(host_key);
+    persist_settings();
+    for (auto& observer : m_observers)
+        observer.content_settings_changed();
+}
+
+void Settings::reset_site_element_styles(StringView host)
+{
+    auto removed_backgrounds = m_content_settings.element_background_selectors_per_host.remove(host);
+    auto removed_inversions = m_content_settings.element_invert_selectors_per_host.remove(host);
+    if (!removed_backgrounds && !removed_inversions)
+        return;
     persist_settings();
     for (auto& observer : m_observers)
         observer.content_settings_changed();
@@ -3097,7 +3169,7 @@ static constexpr auto site_element_background_css = "background: color-mix(in sr
 // negative a plain invert() gives: whites go dark, darks go light, and a yellow highlight
 // stays yellow instead of turning blue. The hue-rotate undoes the hue inversion that
 // invert() applies to chromatic colours.
-static constexpr auto site_element_invert_css = "filter: invert(1) hue-rotate(180deg) !important;"sv;
+static constexpr auto site_element_invert_css = "filter: var(--gribble-picker-filter, invert(1) hue-rotate(180deg)) !important;"sv;
 
 String Settings::site_element_styles_css(StringView host) const
 {
@@ -3211,6 +3283,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
         tab_settings.vertical_tabs_enabled = *vertical_tabs_enabled;
     if (auto vertical_tabs_expanded = settings.as_object().get_bool(VERTICAL_TABS_EXPANDED_KEY); vertical_tabs_expanded.has_value())
         tab_settings.vertical_tabs_expanded = *vertical_tabs_expanded;
+    if (auto separate_window = settings.as_object().get_bool(OPEN_SETTINGS_IN_NEW_WINDOW_KEY); separate_window.has_value())
+        tab_settings.open_settings_in_new_window = *separate_window;
     if (auto vertical_tabs_expand_on_hover = settings.as_object().get_bool(VERTICAL_TABS_EXPAND_ON_HOVER_KEY); vertical_tabs_expand_on_hover.has_value())
         tab_settings.vertical_tabs_expand_on_hover = *vertical_tabs_expand_on_hover;
     if (auto vertical_tabs_position = settings.as_object().get_string(VERTICAL_TABS_POSITION_KEY); vertical_tabs_position.has_value()) {
@@ -3264,6 +3338,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
     }
     if (auto enabled = settings.as_object().get_bool(SHOW_TAB_CLOSE_BUTTON_KEY); enabled.has_value())
         tab_settings.show_tab_close_button = *enabled;
+    if (auto enabled = settings.as_object().get_bool(RESERVE_TAB_CLOSE_SPACE_KEY); enabled.has_value())
+        tab_settings.reserve_tab_close_space = *enabled;
     if (auto policy = settings.as_object().get_string(TAB_CLOSE_BUTTON_POLICY_KEY); policy.has_value()) {
         if (auto parsed = tab_close_button_policy_from_string(*policy); parsed.has_value())
             tab_settings.tab_close_button_policy = *parsed;

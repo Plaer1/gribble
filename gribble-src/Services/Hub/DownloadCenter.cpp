@@ -2006,8 +2006,11 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 job.candidate.set("batch"sv, assigned_batch);
         }
         auto appended_count = candidates.size();
-        for (auto& job : candidates)
+        JsonArray accepted_ids;
+        for (auto& job : candidates) {
+            accepted_ids.must_append(job.id);
             m_jobs.append(move(job));
+        }
         rebuild_job_indexes();
         if (is_private == WebView::IsPrivate::No) {
             if (auto result = persist_normal_state(); result.is_error()) {
@@ -2024,6 +2027,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
         pump(is_private);
         auto result = make_snapshot(is_private);
         result.as_object().set("acceptedCount"sv, static_cast<u64>(appended_count));
+        result.as_object().set("acceptedIds"sv, move(accepted_ids));
         result.as_object().set("skippedCount"sv, static_cast<u64>(skipped_count));
         result.as_object().set("itemErrors"sv, move(item_errors));
         return result;

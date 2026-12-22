@@ -15,7 +15,9 @@ const limitTabWidth = document.querySelector("#limit-tab-width");
 const maximumTabWidth = document.querySelector("#maximum-tab-width");
 const maximumTabWidthRange = document.querySelector("#maximum-tab-width-range");
 const tabBehaviorControls = [
+    ["settings-new-window", "openSettingsInNewWindow", "checked"],
     ["show-tab-close-button", "showTabCloseButton", "checked"],
+    ["reserve-tab-close-space", "reserveTabCloseSpace", "checked"],
     ["tab-inline-address-editing", "inlineAddressEditing", "checked"],
     ["tab-close-button-policy", "tabCloseButtonPolicy", "value"],
     ["tab-close-button-side", "tabCloseButtonSide", "value"],
@@ -104,14 +106,14 @@ const loadSettings = settings => {
     const enabled = !!TAB_SETTINGS.automaticHibernationEnabled;
     const preset = ["480", "240", "60"].includes(timeout);
     let customOption = [...automaticHibernationPolicy.options].find(option => option.value === "custom");
-    if (customOption) customOption.textContent = `Custom (${timeout} minutes)`;
+    if (customOption) customOption.textContent = uiText`Custom (${timeout} minutes)`;
     if (enabled && !preset) {
         if (!customOption) {
             customOption = document.createElement("option");
             customOption.value = "custom";
             automaticHibernationPolicy.append(customOption);
         }
-        customOption.textContent = `Custom (${timeout} minutes)`;
+        customOption.textContent = uiText`Custom (${timeout} minutes)`;
         automaticHibernationPolicy.value = "custom";
     } else {
         automaticHibernationPolicy.value = enabled ? timeout : "never";
@@ -138,8 +140,8 @@ function updateUnreadIndicatorPreview() {
     selector.disabled = !showUnreadIndicators.checked;
     unreadIndicatorStylePreview.style.opacity = showUnreadIndicators.checked ? "1" : "0.45";
     unreadIndicatorStylePreview.dataset.style = style;
-    const label = style === "corner" ? "Corner marker" : style === "underline" ? "Underline" : "Dot";
-    unreadIndicatorStylePreview.setAttribute("aria-label", `${label} preview`);
+    const label = style === "corner" ? uiText("Corner marker") : style === "underline" ? uiText("Underline") : uiText("Dot");
+    unreadIndicatorStylePreview.setAttribute("aria-label", uiText`${label} preview`);
 }
 
 function saveTabSettings() {
@@ -176,32 +178,32 @@ for (const [id, key, property] of tabBehaviorControls) {
         } else {
             const value = Number(control.value);
             if (id === "active-tab-minimum-width" && (!Number.isInteger(value) || value < 60 || value > 480)) {
-                control.setCustomValidity("Enter a whole number from 60 to 480 pixels.");
+                control.setCustomValidity(uiText("Enter a whole number from 60 to 480 pixels."));
                 control.reportValidity();
                 return;
             }
             if (id === "maximum-tab-width" && (!Number.isInteger(value) || value < 72 || value > 1200)) {
-                control.setCustomValidity("Enter a whole number from 72 to 1200 pixels.");
+                control.setCustomValidity(uiText("Enter a whole number from 72 to 1200 pixels."));
                 control.reportValidity();
                 return;
             }
             if (id === "stacking-drop-delay" && (!Number.isInteger(value) || value < 100 || value > 2000)) {
-                control.setCustomValidity("Enter a whole number from 100 to 2000 milliseconds.");
+                control.setCustomValidity(uiText("Enter a whole number from 100 to 2000 milliseconds."));
                 control.reportValidity();
                 return;
             }
             if (id === "confirm-close-tab-threshold" && (!Number.isInteger(value) || value < 1 || value > 9999)) {
-                control.setCustomValidity("Enter a whole number from 1 to 9999.");
+                control.setCustomValidity(uiText("Enter a whole number from 1 to 9999."));
                 control.reportValidity();
                 return;
             }
             if (id === "inactive-tab-days" && (!Number.isInteger(value) || value < 1 || value > 3650)) {
-                control.setCustomValidity("Enter a whole number from 1 to 3650 days.");
+                control.setCustomValidity(uiText("Enter a whole number from 1 to 3650 days."));
                 control.reportValidity();
                 return;
             }
             if (id === "tab-thumbnail-height" && (!Number.isInteger(value) || value < 24 || value > 48)) {
-                control.setCustomValidity("Enter a whole number from 24 to 48 pixels.");
+                control.setCustomValidity(uiText("Enter a whole number from 24 to 48 pixels."));
                 control.reportValidity();
                 return;
             }
@@ -274,7 +276,7 @@ automaticHibernationPolicy.addEventListener("change", () => {
 automaticHibernationTimeout.addEventListener("change", () => {
     const value = Number(automaticHibernationTimeout.value);
     if (!Number.isInteger(value) || value < 1 || value > 10080) {
-        automaticHibernationTimeout.setCustomValidity("Enter a whole number from 1 to 10080 minutes.");
+        automaticHibernationTimeout.setCustomValidity(uiText("Enter a whole number from 1 to 10080 minutes."));
         automaticHibernationTimeout.reportValidity();
         return;
     }
@@ -283,7 +285,7 @@ automaticHibernationTimeout.addEventListener("change", () => {
     TAB_SETTINGS.automaticHibernationEnabled = true;
     TAB_SETTINGS.automaticHibernationTimeoutMinutes = value;
     const option = [...automaticHibernationPolicy.options].find(item => item.value === "custom");
-    if (option) option.textContent = `Custom (${value} minutes)`;
+    if (option) option.textContent = uiText`Custom (${value} minutes)`;
     automaticHibernationPolicy.value = "custom";
     saveTabSettings();
 });

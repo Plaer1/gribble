@@ -20,7 +20,7 @@ const MAX_CONFIG_LENGTH = 16384;
 const SUPPORTED_PATTERNS = Object.freeze([
     "none", "dots", "clanker-routefield", "clanker-kene-weave", "clanker-signal-weave",
     "clanker-lcars", "clanker-gem-drift", "clanker-emoji-drift", "clanker-matrix-rain",
-    "clanker-emoji-rain", "clanker-blueprint", "synapse", "rain", "constellations",
+    "clanker-emoji-rain", "clanker-starfield", "clanker-blueprint", "synapse", "rain", "constellations",
     "perlin-flow", "petals", "sparkles", "embers",
 ]);
 const DEFAULT_PREFERENCES = Object.freeze({ enabled: false, pattern: "clanker-signal-weave", color: "", intensity: 0.2, size: 1.8 });

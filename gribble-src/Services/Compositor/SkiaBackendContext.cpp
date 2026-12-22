@@ -93,8 +93,8 @@ void SkiaBackendContext::check_async_work_completion()
 // every device has.
 static u32 queue_family_receiving_shared_images(VulkanContext const& vulkan_context)
 {
-    auto has_foreign_queue_family = any_of(vulkan_context.enabled_device_extensions, [](char const* extension) {
-        return strcmp(extension, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0;
+    auto has_foreign_queue_family = any_of(vulkan_context.enabled_device_extensions, [](ByteString const& extension) {
+        return extension == VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
     });
     return !vulkan_context.is_preferred_device && has_foreign_queue_family ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
 }
@@ -397,7 +397,14 @@ RefPtr<SkiaBackendContext> SkiaBackendContext::create_vulkan_context(VulkanConte
     };
 
     auto extensions = make<skgpu::VulkanExtensions>();
-    extensions->init(backend_context.fGetProc, vulkan_context.instance, vulkan_context.physical_device, 0, nullptr, vulkan_context.enabled_device_extensions.size(), vulkan_context.enabled_device_extensions.data());
+    Vector<char const*> instance_extension_names;
+    for (auto const& extension : vulkan_context.enabled_instance_extensions)
+        instance_extension_names.append(extension.characters());
+    Vector<char const*> device_extension_names;
+    for (auto const& extension : vulkan_context.enabled_device_extensions)
+        device_extension_names.append(extension.characters());
+    extensions->init(backend_context.fGetProc, vulkan_context.instance, vulkan_context.physical_device,
+        instance_extension_names.size(), instance_extension_names.data(), device_extension_names.size(), device_extension_names.data());
     backend_context.fVkExtensions = extensions.ptr();
 
     // Skia samples through a YCbCr conversion only once it knows the device has that enabled.

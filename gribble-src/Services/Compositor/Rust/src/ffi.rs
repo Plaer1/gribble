@@ -119,6 +119,19 @@ pub extern "C" fn compositor_core_bound_presentation(
     true
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_root_presentation(
+    core: &CompositorCore,
+    context_id: u64,
+    presentation_id: &mut u64,
+) -> bool {
+    let Some(root_presentation) = core.root_presentation(CompositorContextId(context_id)) else {
+        return false;
+    };
+    *presentation_id = root_presentation.0;
+    true
+}
+
 /// What a presentation makes of the frames and the scrolling of the contexts it shows.
 #[repr(C)]
 pub struct FfiPresentationCapabilities {
@@ -157,6 +170,15 @@ pub extern "C" fn compositor_core_unregister_presentation(
     now_nanoseconds: i64,
 ) {
     core.unregister_presentation(PresentationId(presentation_id), time(now_nanoseconds));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_repaint_presentation(
+    core: &CompositorCore,
+    presentation_id: u64,
+    now_nanoseconds: i64,
+) {
+    core.repaint_presentation(PresentationId(presentation_id), time(now_nanoseconds));
 }
 
 #[unsafe(no_mangle)]

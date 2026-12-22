@@ -57,7 +57,7 @@ function setStatus(text, isError = false) {
         return;
     const option = document.createElement("option");
     option.value = hasId ? String(tabId) : "";
-    option.textContent = title || `Tab ${tabId}`;
+    option.textContent = title || uiText`Tab ${tabId}`;
     $("tab-picker").append(option);
     $("tab-picker").value = option.value;
 })();
@@ -136,20 +136,41 @@ function renderDomNode(node, depth) {
     row.append(toggle);
 
     if (node.type === "element") {
+        row.inlineStyle = node.attributes?.style ?? "";
         const open = document.createElement("span");
         open.className = "dom-tag";
         open.textContent = `<${node.name ?? "element"}`;
+        open.title = uiText("Add attribute");
+        open.addEventListener("dblclick", () => {
+            const slot = document.createElement("span");
+            open.after(slot);
+            editDomField(slot, "", input => {
+                const match = /^([^\s=]+)(?:\s*=\s*([\s\S]*))?$/.exec(input.trim());
+                if (!match || !validAttributeName(node, match[1]))
+                    return;
+                const raw = match[2] ?? "";
+                const value = raw.replace(/^(["'])([\s\S]*)\1$/, "$2");
+                send("editAttribute", { nodeId: node.id, name: match[1], value });
+            }, true);
+        });
         row.append(open);
 
         for (const [name, value] of attributePairs(node.attributes)) {
             const nameElement = document.createElement("span");
             nameElement.className = "dom-attr-name";
             nameElement.textContent = ` ${name}`;
-            nameElement.addEventListener("dblclick", () => editAttribute(node.id, name, value));
+            nameElement.addEventListener("dblclick", () => editDomField(nameElement, name, input => {
+                const next = input.trim();
+                if (!next)
+                    send("editAttribute", { nodeId: node.id, name, value, remove: true });
+                else if (next !== name && validAttributeName(node, next))
+                    send("editAttribute", { nodeId: node.id, previousName: name, name: next, value });
+            }));
             const valueElement = document.createElement("span");
             valueElement.className = "dom-attr-value";
             valueElement.textContent = `="${value}"`;
-            valueElement.addEventListener("dblclick", () => editAttribute(node.id, name, value));
+            valueElement.addEventListener("dblclick", () => editDomField(valueElement, value, next =>
+                send("editAttribute", { nodeId: node.id, name, value: next })));
             row.append(nameElement, valueElement);
         }
 
@@ -170,11 +191,15 @@ function renderDomNode(node, depth) {
         const text = document.createElement("span");
         text.className = "dom-text";
         text.textContent = JSON.stringify(node.text ?? "");
+        text.addEventListener("dblclick", () => editDomField(text, node.text ?? "", value =>
+            send("editText", { nodeId: node.id, value })));
         row.append(text);
     } else if (node.type === "comment") {
         const comment = document.createElement("span");
         comment.className = "dom-comment";
         comment.textContent = `<!--${node.data ?? ""}-->`;
+        comment.addEventListener("dblclick", () => editDomField(comment, node.data ?? "", value =>
+            send("editText", { nodeId: node.id, value })));
         row.append(comment);
     } else {
         const label = document.createElement("span");
@@ -225,11 +250,26 @@ function renderDomTree(tree) {
     const treeElement = $("dom-tree");
     treeElement.replaceChildren();
     if (!tree) {
-        treeElement.append(emptyNote("No DOM tree available."));
+        treeElement.append(emptyNote(uiText("No DOM tree available.")));
         return;
     }
     treeElement.append(renderDomNode(tree, 0));
     applyTreeFilter();
+
+    if (state.selectedNodeId !== null) {
+        const selected = findNodeRow(state.selectedNodeId);
+        if (selected) {
+            for (let group = selected.parentElement; group && group !== treeElement; group = group.parentElement) {
+                if (group.hidden)
+                    group.previousElementSibling.querySelector(".dom-toggle").click();
+            }
+            selectNode(state.selectedNodeId, selected);
+        } else {
+            state.selectedNodeId = null;
+            $("style-rules").replaceChildren();
+            $("computed-styles").replaceChildren();
+        }
+    }
 }
 
 function emptyNote(text) {
@@ -259,18 +299,67 @@ function selectNode(nodeId, row) {
         target.scrollIntoView({ block: "nearest" });
     }
 
-    $("style-rules").replaceChildren(emptyNote("Loading style rules\u2026"));
+    $("style-rules").replaceChildren(emptyNote(uiText("Loading style rules\u2026")));
     $("computed-styles").replaceChildren();
-    $("box-model").replaceChildren(emptyNote("Loading layout\u2026"));
+    $("box-model").replaceChildren(emptyNote(uiText("Loading layout\u2026")));
     $("box-properties").replaceChildren();
     send("inspectNode", { nodeId });
 }
 
-function editAttribute(nodeId, name, value) {
-    const next = window.prompt(`Attribute "${name}" =`, value);
-    if (next === null)
-        return;
-    send("editAttribute", { nodeId, name, value: next });
+function selectedElementStyle() {
+    return findNodeRow(state.selectedNodeId)?.inlineStyle ?? null;
+}
+
+function validAttributeName(node, name) {
+    try {
+        document.createAttribute(name);
+    } catch {
+        setStatus(uiText("Invalid attribute name"), true);
+        return false;
+    }
+    if (Object.keys(node.attributes ?? {}).some(existing => existing.toLowerCase() === name.toLowerCase())) {
+        setStatus(uiText("Attribute already exists"), true);
+        return false;
+    }
+    return true;
+}
+
+function editDomField(field, value, commit, adding = false) {
+    const editor = document.createElement("textarea");
+    editor.rows = Math.min(6, value.split("\n").length);
+    editor.cols = Math.max(16, Math.min(65, value.length + 2));
+    editor.style.cssText = "font: inherit; color: var(--tool-text); background: var(--tool-bg-raised); border: 1px solid var(--tool-accent)";
+    editor.spellcheck = false;
+    editor.value = value;
+    const initialValue = editor.value;
+    if (adding)
+        editor.placeholder = 'name="value"';
+    const tab = state.boundTab;
+    let finished = false;
+    function finish(save) {
+        if (finished)
+            return;
+        finished = true;
+        const changed = editor.value !== initialValue;
+        if (adding)
+            editor.remove();
+        else
+            editor.replaceWith(field);
+        if (save && changed && state.boundTab === tab)
+            commit(editor.value);
+    }
+    editor.addEventListener("click", event => event.stopPropagation());
+    editor.addEventListener("keydown", event => {
+        if (event.isComposing || (event.key !== "Escape" && (event.key !== "Enter" || event.shiftKey)))
+            return;
+        event.preventDefault();
+        event.stopPropagation();
+        finish(event.key === "Enter");
+    });
+    editor.addEventListener("blur", () => finish(true));
+    field.replaceWith(editor);
+    editor.focus();
+    editor.select();
 }
 
 // -- Inspector: styles / computed / layout -------------------------------------
@@ -288,14 +377,115 @@ function maybeColorSwatch(value) {
     return null;
 }
 
+// A matched rule can affect many nodes. Apply edits only to the selected
+// element, leaving the shared stylesheet and inherited declarations alone.
+function editDeclaration(line, declaration, inline) {
+    const nodeId = state.selectedNodeId;
+    const original = selectedElementStyle();
+    if (original === null || line.querySelector("textarea"))
+        return;
+
+    const name = declaration?.name;
+    const value = declaration?.value ?? "";
+    const editor = document.createElement("textarea");
+    editor.rows = 2;
+    editor.spellcheck = false;
+    editor.placeholder = "color: red";
+    editor.value = name ? `${name}: ${value}${declaration.priority ? " !important" : ""}` : "";
+    const label = document.createElement("div");
+    label.className = "rule-source";
+    label.textContent = inline ? uiText("Edit inline style · Clear to remove") : uiText("Override on this element");
+    editor.setAttribute("aria-label", label.textContent);
+    const previous = Array.from(line.childNodes);
+    const initial = editor.value;
+    const close = () => {
+        line.replaceChildren(...previous);
+        line.focus();
+    };
+
+    editor.addEventListener("keydown", event => {
+        if (event.isComposing || (event.key !== "Enter" && event.key !== "Escape"))
+            return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === "Escape" || editor.value === initial) {
+            close();
+            return;
+        }
+        if (state.selectedNodeId !== nodeId || original !== selectedElementStyle()) {
+            close();
+            setStatus(uiText("Selection changed. Refresh and try again."), true);
+            return;
+        }
+
+        const input = editor.value.trim().replace(/;$/, "").trim();
+        const style = document.createElement("div").style;
+        style.cssText = original;
+        if (inline)
+            style.removeProperty(name);
+        if (input) {
+            const colon = input.indexOf(":");
+            const key = input.slice(0, colon).trim();
+            const raw = input.slice(colon + 1).trim();
+            const priority = /!\s*important$/i.test(raw) ? "important" : "";
+            const next = raw.replace(/!\s*important$/i, "").trim();
+            // Use a separate block so an invalid value cannot silently keep
+            // a previous valid value for the same property.
+            const check = document.createElement("div").style;
+            if (colon > 0 && next)
+                check.setProperty(key, next, priority);
+            if (!check.length) {
+                label.textContent = uiText("Invalid declaration. Enter a property and value.");
+                label.classList.add("invalid");
+                return;
+            }
+            style.setProperty(key, next, priority);
+        } else if (!inline) {
+            close();
+            return;
+        }
+        close();
+        send("editAttribute", { nodeId, name: "style", value: style.cssText });
+    });
+    editor.addEventListener("blur", () => {
+        if (line.contains(editor))
+            line.replaceChildren(...previous);
+    });
+    line.replaceChildren(label, editor);
+    editor.focus();
+    if (name)
+        editor.setSelectionRange(name.length + 2, name.length + 2 + value.length);
+}
+
+function enableDeclarationEdit(line, declaration, inline) {
+    line.tabIndex = 0;
+    line.setAttribute("role", "button");
+    line.title = inline ? uiText("Edit inline style") : uiText("Override on this element");
+    line.addEventListener("click", () => editDeclaration(line, declaration, inline));
+    line.addEventListener("keydown", event => {
+        if (event.target === line && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            editDeclaration(line, declaration, inline);
+        }
+    });
+}
+
 function renderAppliedRules(rules) {
     const container = $("style-rules");
     container.replaceChildren();
     const list = Array.isArray(rules) ? rules : [];
     state.appliedRules = list;
+    const editable = selectedElementStyle() !== null;
+    if (editable) {
+        const add = document.createElement("div");
+        add.className = "rule-declaration add-style";
+        add.textContent = uiText("+ Add inline style");
+        enableDeclarationEdit(add, null, false);
+        container.append(add);
+    }
 
     if (list.length === 0) {
-        container.append(emptyNote("No applied style rules were reported for this node. Computed styles are in the Computed tab."));
+        container.append(emptyNote(uiText("No applied style rules were reported for this node. Computed styles are in the Computed tab.")));
         return;
     }
 
@@ -306,13 +496,14 @@ function renderAppliedRules(rules) {
         const block = document.createElement("div");
         block.className = "rule-block";
 
-        const selectors = Array.isArray(rule.selectors) ? rule.selectors.join(", ") : (rule.cssText || "\u2026");
+        const inline = rule.type === 100 && entry.inheritedNodeId == null;
+        const selectors = rule.type === 100 ? "element.style" : Array.isArray(rule.selectors) ? rule.selectors.join(", ") : (rule.cssText || "\u2026");
         block.append(Object.assign(document.createElement("div"), { className: "rule-selector", textContent: selectors }));
 
         if (entry && entry.inheritedNodeId !== undefined && entry.inheritedNodeId !== null) {
             block.append(Object.assign(document.createElement("div"), {
                 className: "rule-source",
-                textContent: `Inherited from node ${entry.inheritedNodeId}`,
+                textContent: uiText`Inherited from node ${entry.inheritedNodeId}`,
             }));
         }
 
@@ -320,7 +511,7 @@ function renderAppliedRules(rules) {
         if (ruleId && ruleId.url) {
             const source = document.createElement("div");
             source.className = "rule-source";
-            source.textContent = `${ruleId.url}${ruleId.ruleCount !== undefined ? ` \u00b7 ${ruleId.ruleCount} rules` : ""}`;
+            source.textContent = `${ruleId.url}${ruleId.ruleCount !== undefined ? uiText` \u00b7 ${ruleId.ruleCount} rules` : ""}`;
             block.append(source);
         }
 
@@ -333,13 +524,16 @@ function renderAppliedRules(rules) {
                 line.append(swatch);
 
             line.append(Object.assign(document.createElement("span"), { className: "decl-name", textContent: `${declaration.name}: ` }));
-            line.append(Object.assign(document.createElement("span"), { className: "decl-value", textContent: `${declaration.value ?? ""};` }));
+            line.append(Object.assign(document.createElement("span"), { className: "decl-value", textContent: declaration.value ?? "" }));
             if (declaration.priority) {
                 line.append(document.createTextNode(" "));
                 line.append(Object.assign(document.createElement("span"), { className: "decl-priority", textContent: `!${declaration.priority}` }));
             }
+            line.append(";");
             if (declaration.isValid === false)
-                line.append(Object.assign(document.createElement("span"), { className: "decl-priority", textContent: " (invalid)" }));
+                line.append(Object.assign(document.createElement("span"), { className: "decl-priority", textContent: uiText(" (invalid)") }));
+            if (editable)
+                enableDeclarationEdit(line, declaration, inline);
             block.append(line);
         }
 
@@ -390,7 +584,7 @@ function renderComputedFilter() {
         shown++;
     }
     if (shown === 0)
-        container.append(emptyNote("No styles to show."));
+        container.append(emptyNote(uiText("No styles to show.")));
 }
 
 function formatPixels(value) {
@@ -420,8 +614,8 @@ function renderBoxModel(layout) {
     container.replaceChildren();
 
     if (!layout || Object.keys(layout).length === 0) {
-        container.append(emptyNote("This node has no layout box."));
-        $("box-properties").replaceChildren(emptyNote("No box properties."));
+        container.append(emptyNote(uiText("This node has no layout box.")));
+        $("box-properties").replaceChildren(emptyNote(uiText("No box properties.")));
         return;
     }
 
@@ -496,20 +690,20 @@ function handleConsoleMessage(message) {
         const level = message.level || "log";
         appendConsoleRow(text, consoleRowClass(level), message.location);
     } else if (message.kind === "error") {
-        appendConsoleRow(`${message.name ?? "Error"}: ${message.message ?? ""}`, "error");
+        appendConsoleRow(`${message.name ?? uiText("Error")}: ${message.message ?? ""}`, "error");
     } else if (message.kind === "trace") {
         appendConsoleRow(`trace: ${message.label ?? ""}`, "trace");
     } else if (message.kind === "groupEnd") {
-        appendConsoleRow("\u2014 group end \u2014", "groupEnd");
+        appendConsoleRow(uiText("\u2014 group end \u2014"), "groupEnd");
     }
 }
 
 function handleEvalResult(data) {
     if (data.ok) {
         const text = formatValue(data.value);
-        appendConsoleRow(data.isThrow ? `Uncaught ${text}` : text, data.isThrow ? "eval-error" : "eval-result");
+        appendConsoleRow(data.isThrow ? uiText`Uncaught ${text}` : text, data.isThrow ? "eval-error" : "eval-result");
     } else {
-        appendConsoleRow(data.error ?? "Evaluation failed", "eval-error");
+        appendConsoleRow(data.error ?? uiText("Evaluation failed"), "eval-error");
     }
 }
 
@@ -690,7 +884,7 @@ function loadSourcesPanel() {
     if (SHOW_DEBUGGER_UI && !state.debuggerAttached) {
         send("attachDebugger");
         state.debuggerAttached = true;
-        $("debugger-state").textContent = "Debugger attached";
+        $("debugger-state").textContent = uiText("Debugger attached");
     }
 }
 
@@ -763,17 +957,17 @@ function renderSources() {
             continue;
         container.append(Object.assign(document.createElement("div"), {
             className: "source-row source-group",
-            textContent: `${bucket} (${rows.length})`,
+            textContent: `${uiText(bucket)} (${rows.length})`,
         }));
         for (const row of rows) {
             const element = document.createElement("div");
             element.className = "source-row" + (row.viewable ? "" : " resource-row");
             element.textContent = row.label;
             if (row.resource) {
-                element.title = `${row.resource.type || "other"} \u00b7 ${row.resource.size || 0} bytes`;
+                element.title = uiText`${row.resource.type || "other"} \u00b7 ${row.resource.size || 0} bytes`;
                 element.addEventListener("click", () => showResourceDetail(row.resource));
             } else {
-                element.title = row.source.url || "inline script";
+                element.title = row.source.url || uiText("inline script");
                 if (state.selectedSource && state.selectedSource.documentId === row.source.documentId
                     && state.selectedSource.scriptId === row.source.scriptId)
                     element.classList.add("selected");
@@ -784,8 +978,8 @@ function renderSources() {
     }
     if (container.childElementCount === 0)
         container.append(emptyNote(state.resources.length === 0 && state.sources.length === 0
-            ? "No scripts or resource timing entries reported yet."
-            : "Nothing matches the filter."));
+            ? uiText("No scripts or resource timing entries reported yet.")
+            : uiText("Nothing matches the filter.")));
 }
 
 function showResourceDetail(resource) {
@@ -795,9 +989,9 @@ function showResourceDetail(resource) {
     const body = $("editor-body");
     body.replaceChildren();
     const note = emptyNote(
-        `URL: ${resource.url}\nType: ${resource.type || "other"}\nTransfer size: ${resource.size || 0} bytes\n\n`
-        + "Source content for this resource kind is not exposed by the engine; the Resource Timing entry "
-        + "records the URL only. Scripts are viewable from their entries above.");
+        uiText`URL: ${resource.url}\nType: ${resource.type || "other"}\nTransfer size: ${resource.size || 0} bytes\n\n`
+        + uiText("Source content for this resource kind is not exposed by the engine; the Resource Timing entry ")
+        + uiText("records the URL only. Scripts are viewable from their entries above."));
     note.style.whiteSpace = "pre-wrap";
     body.append(note);
 }
@@ -806,7 +1000,7 @@ function selectSource(source) {
     state.selectedSource = source;
     renderSources();
     $("editor-title").textContent = sourceLabel(source);
-    $("editor-body").replaceChildren(emptyNote("Loading source\u2026"));
+    $("editor-body").replaceChildren(emptyNote(uiText("Loading source\u2026")));
     send("loadSource", { documentId: source.documentId, scriptId: source.scriptId });
 }
 
@@ -880,14 +1074,14 @@ function renderBreakpointList() {
     const container = $("breakpoint-list");
     container.replaceChildren();
     if (state.breakpoints.size === 0) {
-        container.append(emptyNote("Click a line gutter to set a breakpoint."));
+        container.append(emptyNote(uiText("Click a line gutter to set a breakpoint.")));
         return;
     }
     for (const [key, bp] of state.breakpoints) {
         const entry = document.createElement("div");
         entry.className = "debug-entry";
         entry.textContent = `${sourceLabel(bp)}:${bp.line}`;
-        entry.title = "Click to remove";
+        entry.title = uiText("Click to remove");
         entry.addEventListener("click", () => toggleBreakpoint(bp.documentId, bp.scriptId, bp.line));
         container.append(entry);
     }
@@ -897,13 +1091,13 @@ function renderCallStack() {
     const container = $("callstack-list");
     container.replaceChildren();
     if (!state.paused || state.paused.frames.length === 0) {
-        container.append(emptyNote("Not paused"));
+        container.append(emptyNote(uiText("Not paused")));
         return;
     }
     for (const frame of state.paused.frames) {
         const entry = document.createElement("div");
         entry.className = "debug-entry" + (frame.id === state.selectedFrameId ? " selected" : "");
-        entry.textContent = `${frame.displayName || '(anonymous)'}`;
+        entry.textContent = `${frame.displayName || uiText('(anonymous)')}`;
         const dim = document.createElement("div");
         dim.className = "entry-dim";
         dim.textContent = `${frame.displayUrl || ""}:${frame.line}:${frame.column}`;
@@ -945,15 +1139,15 @@ function renderEnvironments(data) {
         }
     }
     if (container.childElementCount === 0)
-        container.append(emptyNote("No scope bindings reported."));
+        container.append(emptyNote(uiText("No scope bindings reported.")));
 }
 
 function handleDebuggerPaused(pause) {
     state.paused = pause;
     state.selectedFrameId = pause.frames.length > 0 ? pause.frames[0].id : null;
-    $("debugger-state").textContent = `Paused: ${pause.reason}${pause.reasonMessage ? ` \u2014 ${pause.reasonMessage}` : ""}`;
+    $("debugger-state").textContent = uiText`Paused: ${pause.reason}${pause.reasonMessage ? ` \u2014 ${pause.reasonMessage}` : ""}`;
     renderCallStack();
-    $("scope-list").replaceChildren(emptyNote("Loading scope\u2026"));
+    $("scope-list").replaceChildren(emptyNote(uiText("Loading scope\u2026")));
     if (state.selectedFrameId !== null)
         send("retrieveEnvironments", { frameId: state.selectedFrameId });
     if (pause.frames.length > 0) {
@@ -967,9 +1161,9 @@ function handleDebuggerPaused(pause) {
 function handleDebuggerResumed() {
     state.paused = null;
     state.selectedFrameId = null;
-    $("debugger-state").textContent = state.debuggerAttached ? "Debugger attached \u2014 running" : "Debugger not attached";
+    $("debugger-state").textContent = state.debuggerAttached ? uiText("Debugger attached \u2014 running") : uiText("Debugger not attached");
     renderCallStack();
-    $("scope-list").replaceChildren(emptyNote("Not paused"));
+    $("scope-list").replaceChildren(emptyNote(uiText("Not paused")));
 }
 
 function renderWatchList() {
@@ -979,7 +1173,7 @@ function renderWatchList() {
         const entry = document.createElement("div");
         entry.className = "debug-entry";
         entry.textContent = `${expression.expr} = ${expression.result ?? "\u2026"}`;
-        entry.title = "Click to remove";
+        entry.title = uiText("Click to remove");
         entry.addEventListener("click", () => {
             state.watchExpressions = state.watchExpressions.filter(item => item !== expression);
             renderWatchList();
@@ -987,7 +1181,7 @@ function renderWatchList() {
         container.append(entry);
     }
     if (state.watchExpressions.length === 0)
-        container.append(emptyNote("No watch expressions."));
+        container.append(emptyNote(uiText("No watch expressions.")));
 }
 
 function evaluateWatch(expression) {
@@ -1003,23 +1197,23 @@ function evaluateWatch(expression) {
 
 function loadApplicationPanel() {
     if (!state.manifestLoaded) {
-        $("app-manifest").replaceChildren(emptyNote("Loading manifest\u2026"));
+        $("app-manifest").replaceChildren(emptyNote(uiText("Loading manifest\u2026")));
         send("loadManifest");
     }
     if (!state.cookiesLoaded) {
-        $("app-cookies").replaceChildren(emptyNote("Loading cookies\u2026"));
+        $("app-cookies").replaceChildren(emptyNote(uiText("Loading cookies\u2026")));
         send("loadCookies");
     }
     if (!state.storageLoaded.has("local")) {
-        $("app-local").replaceChildren(emptyNote("Loading local storage\u2026"));
+        $("app-local").replaceChildren(emptyNote(uiText("Loading local storage\u2026")));
         send("loadStorage", { endpoint: "local" });
     }
     if (!state.storageLoaded.has("session")) {
-        $("app-session").replaceChildren(emptyNote("Loading session storage\u2026"));
+        $("app-session").replaceChildren(emptyNote(uiText("Loading session storage\u2026")));
         send("loadStorage", { endpoint: "session" });
     }
     if (!state.indexedDbLoaded) {
-        $("app-indexeddb").replaceChildren(emptyNote("Loading IndexedDB\u2026"));
+        $("app-indexeddb").replaceChildren(emptyNote(uiText("Loading IndexedDB\u2026")));
         send("loadIndexedDB");
     }
 }
@@ -1047,14 +1241,14 @@ function renderManifest(manifestJson) {
     }
     if (!manifest || manifest.error) {
         container.append(emptyNote(manifest && manifest.error
-            ? `Manifest could not be loaded: ${manifest.error}`
-            : "No app manifest found on this page."));
+            ? uiText`Manifest could not be loaded: ${manifest.error}`
+            : uiText("No app manifest found on this page.")));
         return;
     }
 
     const identity = document.createElement("div");
     identity.className = "manifest-section";
-    identity.append(Object.assign(document.createElement("h2"), { textContent: "Identity" }));
+    identity.append(Object.assign(document.createElement("h2"), { textContent: uiText("Identity") }));
     for (const key of ["name", "short_name", "description", "id", "scope"]) {
         if (manifest[key] !== undefined)
             identity.append(kvRow(key, String(manifest[key])));
@@ -1063,7 +1257,7 @@ function renderManifest(manifestJson) {
 
     const presentation = document.createElement("div");
     presentation.className = "manifest-section";
-    presentation.append(Object.assign(document.createElement("h2"), { textContent: "Presentation" }));
+    presentation.append(Object.assign(document.createElement("h2"), { textContent: uiText("Presentation") }));
     for (const key of ["start_url", "display", "orientation", "dir", "lang"]) {
         if (manifest[key] !== undefined)
             presentation.append(kvRow(key, String(manifest[key])));
@@ -1083,7 +1277,7 @@ function renderManifest(manifestJson) {
     if (Array.isArray(manifest.icons) && manifest.icons.length > 0) {
         const icons = document.createElement("div");
         icons.className = "manifest-section";
-        icons.append(Object.assign(document.createElement("h2"), { textContent: "Icons" }));
+        icons.append(Object.assign(document.createElement("h2"), { textContent: uiText("Icons") }));
         for (const icon of manifest.icons) {
             const row = document.createElement("div");
             row.className = "kv-row";
@@ -1099,7 +1293,7 @@ function renderManifest(manifestJson) {
                 link.textContent = icon.src;
                 cell.append(link);
                 if (icon.purpose)
-                    cell.append(document.createTextNode(` \u00b7 purpose: ${icon.purpose}`));
+                    cell.append(document.createTextNode(uiText` \u00b7 purpose: ${icon.purpose}`));
             }
             row.append(cell);
             icons.append(row);
@@ -1134,11 +1328,11 @@ function renderCookies(data) {
     container.replaceChildren();
     const cookies = data.cookies ?? [];
     if (cookies.length === 0) {
-        container.append(emptyNote("No cookies for this tab."));
+        container.append(emptyNote(uiText("No cookies for this tab.")));
         return;
     }
     container.append(dataTable(
-        ["Name", "Value", "Domain", "Path", "Expires / Max-Age", "Size", "HttpOnly", "Secure", "SameSite"],
+        [uiText("Name"), uiText("Value"), uiText("Domain"), uiText("Path"), uiText("Expires / Max-Age"), uiText("Size"), "HttpOnly", uiText("Secure"), "SameSite"],
         cookies.map(cookie => [
             cookie.name, cookie.value, cookie.domain, cookie.path, cookie.expires,
             String(cookie.size), String(cookie.httpOnly), String(cookie.secure), cookie.sameSite,
@@ -1155,10 +1349,10 @@ function renderStorageItems(data) {
     }
     const items = data.items ?? [];
     if (items.length === 0) {
-        container.append(emptyNote(`No ${data.endpoint} storage items for this tab.`));
+        container.append(emptyNote(uiText`No ${data.endpoint} storage items for this tab.`));
         return;
     }
-    container.append(dataTable(["Name", "Value"], items.map(item => [item.name, item.value])));
+    container.append(dataTable([uiText("Name"), uiText("Value")], items.map(item => [item.name, item.value])));
 }
 
 function renderIndexedDb(data) {
@@ -1176,13 +1370,13 @@ function renderIndexedDb(data) {
             rows.push([host, String(database)]);
     }
     if (rows.length === 0) {
-        container.append(emptyNote("No IndexedDB databases for this tab."));
+        container.append(emptyNote(uiText("No IndexedDB databases for this tab.")));
         return;
     }
-    container.append(dataTable(["Host", "Database"], rows));
+    container.append(dataTable([uiText("Host"), uiText("Database")], rows));
     container.append(Object.assign(document.createElement("div"), {
         className: "empty-note",
-        textContent: "Object-store and record drill-down is not yet wired to the panel.",
+        textContent: uiText("Object-store and record drill-down is not yet wired to the panel."),
     }));
 }
 
@@ -1225,20 +1419,20 @@ function renderStyleSheets(data) {
         row.append(Object.assign(document.createElement("div"), { className: "sheet-name", textContent: label }));
         row.append(Object.assign(document.createElement("div"), {
             className: "sheet-count",
-            textContent: `${identifier.ruleCount} rules \u00b7 visibility toggle not yet supported`,
+            textContent: uiText`${identifier.ruleCount} rules \u00b7 visibility toggle not yet supported`,
         }));
         row.addEventListener("click", () => selectSheet(index, identifier));
         container.append(row);
     }
     if (container.childElementCount === 0)
-        container.append(emptyNote("No style sheets reported."));
+        container.append(emptyNote(uiText("No style sheets reported.")));
 }
 
 function selectSheet(index, identifier) {
     state.selectedSheet = { index, identifier };
     renderStyleSheets({ styleSheets: state.styleSheets });
     $("sheet-source-title").textContent = sheetLabel(identifier);
-    $("sheet-source-body").replaceChildren(emptyNote("Loading source\u2026"));
+    $("sheet-source-body").replaceChildren(emptyNote(uiText("Loading source\u2026")));
     $("at-rules-list").replaceChildren();
     send("loadStyleSheetSource", identifier);
 }
@@ -1289,7 +1483,7 @@ function renderSheetSource(data) {
         atRules.append(entry);
     }
     if (found === 0)
-        atRules.append(emptyNote("No at-rules in this sheet."));
+        atRules.append(emptyNote(uiText("No at-rules in this sheet.")));
 }
 
 // -- Message dispatch ------------------------------------------------------------
@@ -1303,7 +1497,7 @@ function handleMessage(name, data) {
         for (const tab of data.tabs ?? []) {
             const option = document.createElement("option");
             option.value = String(tab.id);
-            option.textContent = `${tab.title || "(untitled)"} \u2014 ${tab.url}`;
+            option.textContent = `${tab.title || uiText("(untitled)")} \u2014 ${tab.url}`;
             picker.append(option);
         }
         const boundId = data.boundTabId ?? previous;
@@ -1312,18 +1506,24 @@ function handleMessage(name, data) {
         break;
     }
     case "boundTab":
+        const targetChanged = state.boundTab?.id !== data.id;
         state.boundTab = data;
+        if (targetChanged) {
+            state.selectedNodeId = null;
+            for (const id of ["dom-tree", "style-rules", "computed-styles", "box-model", "box-properties"])
+                $(id).replaceChildren();
+        }
         // Keep the picker on the bound tab even if the list has not arrived yet.
         if (Array.from($("tab-picker").options).some(option => option.value === String(data.id)))
             $("tab-picker").value = String(data.id);
-        setStatus(`Inspecting ${data.title || data.url}`);
+        setStatus(uiText`Inspecting ${data.title || data.url}`);
         break;
     case "domTree":
         if (data.error) {
             setStatus(data.error, true);
         } else {
             renderDomTree(data.tree);
-            setStatus(`DOM tree loaded (${new Date().toLocaleTimeString()})`);
+            setStatus(uiText`DOM tree loaded (${new Date().toLocaleTimeString(uiText.locale)})`);
         }
         break;
     case "nodeProperties":
@@ -1353,10 +1553,10 @@ function handleMessage(name, data) {
             $("pick-node").classList.remove("active");
             if (data.nodeId !== undefined)
                 selectNode(data.nodeId);
-            setStatus(`Picked node ${data.nodeId}`);
+            setStatus(uiText`Picked node ${data.nodeId}`);
         } else if (data.type === "canceled") {
             $("pick-node").classList.remove("active");
-            setStatus("Element picking canceled");
+            setStatus(uiText("Element picking canceled"));
         }
         break;
     case "inspectElementNode":
@@ -1364,7 +1564,7 @@ function handleMessage(name, data) {
         if (state.boundTab && data.tabId !== state.boundTab.id)
             send("selectTab", { tabId: data.tabId });
         selectNode(data.nodeId);
-        setStatus(`Inspect element \u2014 node ${data.nodeId}`);
+        setStatus(uiText`Inspect element \u2014 node ${data.nodeId}`);
         for (const tab of document.querySelectorAll(".tool-tab")) {
             if (tab.dataset.panel === "inspector")
                 tab.click();
@@ -1372,7 +1572,7 @@ function handleMessage(name, data) {
         break;
     case "attributeEdited":
         if (!data.ok)
-            setStatus(data.error ?? "Could not edit attribute", true);
+            setStatus(data.error ?? uiText("Could not edit node"), true);
         break;
     case "status":
         if (data.error)
@@ -1428,7 +1628,7 @@ function handleMessage(name, data) {
         break;
     case "breakpointResult":
         if (!data.ok)
-            setStatus(data.error ?? "Could not set breakpoint", true);
+            setStatus(data.error ?? uiText("Could not set breakpoint"), true);
         renderBreakpointList();
         break;
     case "breakpointRemoved":
@@ -1437,7 +1637,7 @@ function handleMessage(name, data) {
     case "objectProperties": {
         const watch = state.watchExpressions.find(expression => expression.requestId === String(data.requestId));
         if (watch && data.ok) {
-            watch.result = `${data.properties.length} properties`;
+            watch.result = uiText`${data.properties.length} properties`;
             renderWatchList();
         }
         break;
@@ -1462,7 +1662,7 @@ $("refresh-dom").addEventListener("click", () => {
     state.sources = [];
     state.resources = [];
     state.styleSheets = [];
-    setStatus("Refreshing\u2026");
+    setStatus(uiText("Refreshing\u2026"));
 });
 
 $("pick-node").addEventListener("click", () => {
@@ -1470,11 +1670,11 @@ $("pick-node").addEventListener("click", () => {
     if (button.classList.contains("active")) {
         send("stopNodePicker");
         button.classList.remove("active");
-        setStatus("Element picking stopped");
+        setStatus(uiText("Element picking stopped"));
     } else {
         send("startNodePicker");
         button.classList.add("active");
-        setStatus("Pick an element in the inspected page\u2026");
+        setStatus(uiText("Pick an element in the inspected page\u2026"));
     }
 });
 
@@ -1638,7 +1838,7 @@ document.addEventListener("WebUILoaded", () => {
     send("initialize", {
         preferredTabId: Number.isFinite(preferredTabId) && preferredTabId > 0 ? preferredTabId : null,
     });
-    setStatus("Loading\u2026");
+    setStatus(uiText("Loading\u2026"));
 });
 
 document.addEventListener("WebUIMessage", event => {

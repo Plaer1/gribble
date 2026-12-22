@@ -336,3 +336,22 @@ Source: the pinned local reference pack `static/vendor/google-emoji/emoji-assets
 - `k_1faab_263a_fe0f.webp` — `6412836ba8a4cb433418bcc6fd7ae57cadb3f30c1470038a6e510a6ff99ee7ea`
 - `k_1fae6_26c5.webp` — `cf264d8b2ce8b73c8ef41a8777828883bc7861c2cfbd851191ccd0932d0b6ade`
 - `k_2b50_ae_fe0f.webp` — `4b508664f73b71d1909e2e234f49faf45926083fa9f2372bc44fca6c89436ae1`
+
+
+## Clanker Starfield and background defaults
+
+Starfield rendering in `graphics/starfield.js` and the control definitions in
+`../background-controls.js` are adapted from Open Clank revision `fdf655e40`,
+`clank-code/static/js/graphics/starfield.js` and
+`clank-code/static/js/graphics/backgrounds/clanker-starfield.js`. The port uses
+Gribble’s scene clock, pause handling and sprite lifecycle. These portions
+retain the Open Clank license in [LICENSE.open-clank](LICENSE.open-clank).
+The default overrides contain background control values from the supplied
+theme. Profile-specific metadata is excluded.
+
+The randomness refresh follows Open Clank's working tree at fdf655e40
+(including local edits under clank-code/static/js/graphics). Shared entropy,
+shuffled emoji pools, drift previews, rain glyph sampling, scanner contacts,
+weave paths and star placement are adapted for Gribble's offline assets.
+Gribble uses numeric slots in its local Kitchen pack and keeps the desktop
+window's own seed across tab switches.

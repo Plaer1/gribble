@@ -232,7 +232,8 @@ void DevToolsUI::register_interfaces()
     register_interface("selectTab"sv, [this](auto const& data) { select_tab(data); });
     register_interface("refreshDom"sv, [this](auto const&) { refresh_dom({}); });
     register_interface("inspectNode"sv, [this](auto const& data) { inspect_node(data); });
-    register_interface("editAttribute"sv, [this](auto const& data) { edit_attribute(data); });
+    register_interface("editAttribute"sv, [this](auto const& data) { edit_dom_node(data, NodeEdit::Attribute); });
+    register_interface("editText"sv, [this](auto const& data) { edit_dom_node(data, NodeEdit::Text); });
     register_interface("highlightNode"sv, [this](auto const& data) { highlight_node(data); });
     register_interface("clearHighlight"sv, [this](auto const&) { clear_highlight({}); });
     register_interface("evaluate"sv, [this](auto const& data) { evaluate(data); });
@@ -497,31 +498,43 @@ void DevToolsUI::inspect_node(JsonValue const& data)
     request_node_properties(*node_id);
 }
 
-void DevToolsUI::edit_attribute(JsonValue const& data)
+void DevToolsUI::edit_dom_node(JsonValue const& data, NodeEdit kind)
 {
     if (!m_bound_tab.has_value() || !data.is_object())
         return;
     auto node_id = data.as_object().get_u64("nodeId"sv);
-    auto name = data.as_object().get_string("name"sv);
     auto value = data.as_object().get_string("value"sv);
-    if (!node_id.has_value() || !name.has_value() || !value.has_value())
+    if (!node_id.has_value() || !value.has_value())
         return;
 
+    auto on_complete = [weak_this = make_weak_ptr<DevToolsUI>(), tab_id = m_bound_tab->id, node_id = *node_id](ErrorOr<Web::UniqueNodeID> result) {
+        auto* self = weak_this.ptr();
+        if (!self || !self->m_bound_tab.has_value() || self->m_bound_tab->id != tab_id)
+            return;
+        JsonObject message;
+        message.set("ok"sv, !result.is_error());
+        if (result.is_error())
+            message.set("error"sv, result.error().string_literal());
+        message.set("nodeId"sv, node_id);
+        self->async_send_message("attributeEdited"sv, move(message));
+        if (!result.is_error())
+            self->load_dom_tree();
+    };
+
+    Web::UniqueNodeID id { static_cast<i64>(*node_id) };
+    if (kind == NodeEdit::Text) {
+        delegate().set_dom_node_text(*m_bound_tab, id, *value, move(on_complete));
+        return;
+    }
+
+    auto name = data.as_object().get_string("name"sv);
+    if (!name.has_value() || name->is_empty())
+        return;
+    auto previous = data.as_object().get_string("previousName"sv);
     WebView::Attribute attribute { Utf16FlyString::from_utf8(*name), Utf16String::from_utf8(*value) };
-    delegate().replace_dom_node_attribute(*m_bound_tab, Web::UniqueNodeID { static_cast<i64>(*node_id) }, attribute.name,
-        ReadonlySpan<WebView::Attribute> { &attribute, 1 }, [weak_this = make_weak_ptr<DevToolsUI>(), node_id = *node_id](ErrorOr<Web::UniqueNodeID> result) {
-            auto* self = weak_this.ptr();
-            if (!self)
-                return;
-            JsonObject message;
-            message.set("ok"sv, !result.is_error());
-            if (result.is_error())
-                message.set("error"sv, result.error().string_literal());
-            message.set("nodeId"sv, node_id);
-            self->async_send_message("attributeEdited"sv, move(message));
-            if (!result.is_error())
-                self->load_dom_tree();
-        });
+    auto original_name = previous.has_value() ? Utf16FlyString::from_utf8(*previous) : attribute.name;
+    auto remove = data.as_object().get_bool("remove"sv).value_or(false);
+    delegate().replace_dom_node_attribute(*m_bound_tab, id, original_name, ReadonlySpan<WebView::Attribute> { &attribute, remove ? 0u : 1u }, move(on_complete));
 }
 
 void DevToolsUI::highlight_node(JsonValue const& data)

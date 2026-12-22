@@ -60,6 +60,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -70,9 +71,11 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
+#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -115,6 +118,7 @@
 #include <LibWeb/ServiceWorker/HandleFetch.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/UIEvents/InputTypes.h>
+#include <LibWeb/WebDriver/ElementReference.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
@@ -3498,6 +3502,225 @@ static void append_srcset_candidates(Web::DOM::Element& element, StringView srcs
         if (auto url = checked_url_value(url_view, 8192, skipped); url.has_value())
             append_source(move(*url));
     }
+}
+
+// Pairing sees only the local top document. The Hub checks the private
+// profile and canonical document before sending this request. Never descend
+// into frames or shadow trees, even ones in the same process.
+static bool pairing_document_matches(Web::Page& page, Web::DOM::Document& document, Web::HTML::CrossProcessId id, URL::URL const& url)
+{
+    return page.has_local_traversable() && page.local_traversable()->active_document().ptr() == &document
+        && document.optional_id() == id && document.is_fully_active() && document.browsing_context()
+        && document.browsing_context()->active_document() == &document && document.window()
+        && is_downloadable_http_url(url) && !url.includes_credentials() && document.url() == url
+        && document.origin().is_same_origin(url.origin());
+}
+
+static bool pairing_visible(Web::HTML::HTMLElement& element)
+{
+    if (!element.is_connected() || element.is_inert() || element.is_disabled_form_control()
+        || !element.check_visibility({ .check_opacity = true, .check_visibility_css = true, .content_visibility_auto = true }))
+        return false;
+    auto context = element.document().browsing_context();
+    if (!context || context->active_document() != &element.document())
+        return false;
+    auto tree = Web::WebDriver::pointer_interactable_tree(*context, element);
+    return Web::WebDriver::is_element_in_view(tree.span(), element) && !Web::WebDriver::is_element_obscured(tree.span(), element);
+}
+
+static StringView pairing_role(Web::HTML::HTMLElement& element)
+{
+    // Do not expose contenteditable, even through a descendant marked
+    // non-editable, or read initial textarea contents/default option labels.
+    size_t depth = 0;
+    for (Web::DOM::Node const* node = &element; node; node = node->parent()) {
+        if (++depth > 128)
+            return {};
+        auto const* ancestor = as_if<Web::DOM::Element>(*node);
+        if (ancestor && (ancestor->is_editable_or_editing_host() || ancestor->has_attribute(Web::HTML::AttributeNames::hidden)
+                            || ancestor->local_name().is_one_of("script"sv, "style"sv, "textarea"sv, "select"sv, "option"sv, "noscript"sv, "output"sv)))
+            return {};
+    }
+
+    if (auto* input = as_if<Web::HTML::HTMLInputElement>(element)) {
+        using Type = Web::HTML::HTMLInputElement::TypeAttributeState;
+        if ((input->type_state() == Type::Text || input->type_state() == Type::Search) && input->is_mutable()
+            && (!input->has_attribute(Web::HTML::AttributeNames::autocomplete) || bounded_attribute_utf8(*input, "autocomplete"sv, 16).equals_ignoring_ascii_case("off"sv)))
+            return "textbox"sv;
+        return {};
+    }
+
+    auto const& tag = element.local_name();
+    if (tag == "button"sv && (!element.form() || bounded_attribute_utf8(element, "type"sv, 16).equals_ignoring_ascii_case("button"sv)))
+        return "button"sv;
+    if (tag.is_one_of("h1"sv, "h2"sv, "h3"sv, "h4"sv, "h5"sv, "h6"sv))
+        return "heading"sv;
+    if (tag == "a"sv)
+        return "link"sv;
+    if (tag.is_one_of("p"sv, "span"sv, "div"sv, "li"sv, "label"sv, "td"sv, "th"sv, "strong"sv, "em"sv, "code"sv))
+        return "text"sv;
+    return {};
+}
+
+static JsonObject pairing_inspect(Web::DOM::Document& document, i64 deadline)
+{
+    JsonArray nodes;
+    StringBuilder text;
+    size_t visited = 0;
+    size_t hit_tests = 0;
+    size_t remaining = 46 * 1024;
+    document.for_each_in_inclusive_subtree([&](Web::DOM::Node& node) {
+        if (++visited > 12000 || nodes.size() >= 256 || hit_tests >= 512 || (visited % 64 == 0 && UnixDateTime::now().milliseconds_since_epoch() >= deadline))
+            return Web::TraversalDecision::Break;
+        auto* element = as_if<Web::HTML::HTMLElement>(node);
+        if (!element)
+            return Web::TraversalDecision::Continue;
+        auto role = pairing_role(*element);
+        if (role.is_empty())
+            return Web::TraversalDecision::Continue;
+
+        // Direct text only. Do not request computed accessible names, which
+        // can include hidden descendants, referenced text and input values.
+        String name;
+        if (role != "textbox"sv) {
+            for (auto* child = node.first_child(); child && ++visited <= 12000; child = child->next_sibling()) {
+                auto* content = as_if<Web::DOM::Text>(*child);
+                if (!content)
+                    continue;
+                name = sanitized_metadata(bounded_utf16_to_utf8(content->data().utf16_view(), 256), 256);
+                if (!name.bytes_as_string_view().trim_whitespace().is_empty())
+                    break;
+                name = {};
+            }
+        }
+        if (name.is_empty() && role != "button"sv && role != "textbox"sv)
+            return Web::TraversalDecision::Continue;
+        ++hit_tests;
+        if (!pairing_visible(*element))
+            return Web::TraversalDecision::Continue;
+        JsonObject entry;
+        entry.set("element"sv, String::number(static_cast<i64>(element->unique_id())));
+        entry.set("role"sv, role);
+        entry.set("name"sv, name);
+        auto cost = entry.serialized().byte_count() + JsonValue(name).serialized().byte_count() + 4;
+        if (cost > remaining)
+            return Web::TraversalDecision::Break;
+        remaining -= cost;
+        nodes.must_append(move(entry));
+        if (!name.is_empty()) {
+            if (!text.is_empty())
+                text.append('\n');
+            text.append(name);
+        }
+        return Web::TraversalDecision::Continue;
+    });
+    JsonObject result;
+    result.set("nodes"sv, move(nodes));
+    result.set("text"sv, MUST(text.to_string()));
+    return result;
+}
+
+void ConnectionFromClient::pairing_page(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, URL::URL url, i64 deadline, String method, String params_json)
+{
+    auto send = [&](JsonObject const& result) {
+        async_did_pairing_page(page_id, request_id, document_id, result.serialized());
+    };
+    auto fail = [&](StringView error) {
+        JsonObject result;
+        result.set("error"sv, error);
+        send(result);
+    };
+    auto expired = [&] { return UnixDateTime::now().milliseconds_since_epoch() >= deadline; };
+    if (expired())
+        return fail("expired"sv);
+    auto page_client = page(page_id);
+    if (!page_client.has_value() || !page_client->page().has_local_traversable())
+        return fail("stale_target"sv);
+    auto document = page_client->page().local_traversable()->active_document();
+    auto current = [&] {
+        auto client = page(page_id);
+        return document && client.has_value() && pairing_document_matches(client->page(), *document, document_id, url);
+    };
+    if (!current())
+        return fail("stale_target"sv);
+    if (params_json.byte_count() > 65536)
+        return fail("denied"sv);
+    auto parsed = JsonValue::from_string(params_json);
+    if (parsed.is_error() || !parsed.value().is_object())
+        return fail("denied"sv);
+    auto const& params = parsed.value().as_object();
+    if (method == "page.inspect"sv) {
+        if (params.has("cursor"sv))
+            return fail("stale_target"sv);
+        auto result = pairing_inspect(*document, deadline);
+        if (!current() || expired())
+            return fail("stale_target"sv);
+        return send(result);
+    }
+
+    auto can_act = [&] { return current() && document->visibility_state() == Web::HTML::VisibilityState::Visible && !expired(); };
+    if (!can_act())
+        return fail("denied"sv);
+    if (method == "page.scroll"sv) {
+        auto x = params.get_i64("x"sv);
+        auto y = params.get_i64("y"sv);
+        if (!x.has_value() || !y.has_value() || *x < -100000 || *x > 100000 || *y < -100000 || *y > 100000)
+            return fail("denied"sv);
+        document->window()->scroll_by(*x, *y, nullptr);
+    } else if (method == "page.click"sv || method == "page.type"sv) {
+        auto id = params.get_string("element"sv);
+        auto number = id.has_value() ? id->to_number<i64>() : Optional<i64> {};
+        if (!number.has_value() || *number <= 0)
+            return fail("stale_target"sv);
+        auto* node = Web::DOM::Node::from_unique_id(Web::UniqueNodeID(*number));
+        auto* element = as_if<Web::HTML::HTMLElement>(node);
+        if (!element || &element->document() != document.ptr() || !document->contains(*element) || !pairing_visible(*element))
+            return fail("stale_target"sv);
+        auto role = pairing_role(*element);
+        // Reuse the exact hit-tested point. The first pass only locates the
+        // target for the native cursor. Reject a moving target on commit.
+        auto center = Web::WebDriver::in_view_center_point(*element);
+        if (center.is_error() || !can_act())
+            return fail("stale_target"sv);
+        auto x = center.value().x().to_int();
+        auto y = center.value().y().to_int();
+        if (params.get_bool("locate"sv).value_or(false)) {
+            JsonObject point;
+            point.set("x"sv, x);
+            point.set("y"sv, y);
+            return send(point);
+        }
+        if (params.get_i64("targetX"sv) != x || params.get_i64("targetY"sv) != y)
+            return fail("stale_target"sv);
+        if (method == "page.click"sv) {
+            if (role != "button"sv)
+                return fail("denied"sv);
+            element->click();
+        } else {
+            auto text = params.get_string("text"sv);
+            if (role != "textbox"sv || !text.has_value() || text->code_points().length() > 32768)
+                return fail("denied"sv);
+            auto& input = as<Web::HTML::HTMLInputElement>(*element);
+            auto value = Utf16String::from_utf8(*text);
+            if (!can_act())
+                return fail("stale_target"sv);
+            if (input.set_value(value).is_error())
+                return fail("failed"sv);
+            if (!can_act() || !input.is_connected() || &input.document() != document.ptr())
+                return fail("stale_target"sv);
+            auto event = Web::DOM::Event::create(Web::HTML::relevant_settings_object(input), Web::HTML::EventNames::input, { .bubbles = true, .composed = true });
+            event->set_is_trusted(false);
+            input.dispatch_event(event);
+        }
+    } else {
+        return fail("unsupported"sv);
+    }
+    // A handler can navigate synchronously. An ambiguous effect must not
+    // be replayed against the replacement document.
+    JsonObject result;
+    if (current() && !expired())
+        result.set("ok"sv, true);
+    send(result);
 }
 
 void ConnectionFromClient::collect_download_candidates(Web::PageId page_id, u64 request_id, bool selection_only, bool text_links)

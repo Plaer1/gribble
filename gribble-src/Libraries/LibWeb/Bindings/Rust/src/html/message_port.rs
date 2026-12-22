@@ -871,14 +871,15 @@ impl TransportHandle {
     }
 
     pub(crate) fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let count = if cfg!(target_vendor = "apple") { 2 } else { 1 };
+        // iOS attachments are file descriptors (see libipc_rust::Attachment); only macOS uses Mach ports.
+        let count = if cfg!(all(target_vendor = "apple", not(target_os = "ios"))) { 2 } else { 1 };
         if decoder.remaining_attachments() < count {
             return Err(DecodeError::MissingAttachment);
         }
         let mut attachments = Vec::with_capacity(count);
         for index in 0..count {
             let attachment = decoder.take_attachment()?;
-            #[cfg(target_vendor = "apple")]
+            #[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
             let attachment = {
                 use libipc_rust::mach::{
                     MACH_MSG_TYPE_MOVE_RECEIVE, MACH_MSG_TYPE_MOVE_SEND, MACH_PORT_DEAD, MACH_PORT_NULL,
@@ -897,7 +898,7 @@ impl TransportHandle {
                 }
                 Attachment::from_mach_port(port, disposition)
             };
-            #[cfg(not(target_vendor = "apple"))]
+            #[cfg(not(all(target_vendor = "apple", not(target_os = "ios"))))]
             let _ = index;
             attachments.push(attachment);
         }

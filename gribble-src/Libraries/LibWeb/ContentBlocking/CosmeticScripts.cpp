@@ -752,7 +752,7 @@ return () => {
 })
 )~~~"sv;
 
-StringView const element_picker_source = R"~~~((function (commit, requestedMode, browserUiFontFamily, browserUiFontSize) {
+StringView const element_picker_source = R"~~~((function (commit, requestedMode, browserUiFontFamily, browserUiFontSize, externalHint) {
 "use strict";
 const mode = requestedMode === "zap" ? "zap" : requestedMode === "background" ? "background" : requestedMode === "invert" ? "invert" : "pick";
 const root = document.documentElement;
@@ -800,6 +800,13 @@ button.primary { background: #1a73e8; border-color: #1a73e8; color: white; }
   <div class="row"><span class="status" role="status" aria-live="polite"></span><button class="cancel" type="button">Cancel</button><button class="create primary" type="button">Save filter</button></div>
 </div>`;
 const hint = shadow.querySelector(".hint");
+if (externalHint) {
+    hint.hidden = true;
+    shadow.querySelector(".cancel").hidden = true;
+    shadow.querySelector(".scope").textContent = "Save adds this site rule to My filters.";
+    for (const button of shadow.querySelectorAll("button"))
+        button.style.minHeight = "48px";
+}
 const boxes = shadow.querySelector(".boxes");
 const panel = shadow.querySelector(".panel");
 const textarea = shadow.querySelector("textarea");
@@ -832,8 +839,8 @@ for (const element of [panel, hint]) {
 const previewToggle = shadow.querySelector(".preview");
 let previewEnabled = true;
 hint.textContent = mode === "zap" ? "Click an element to hide it until this page reloads. Press Escape to stop."
-    : mode === "background" ? "Click an element to give it a semi-opaque card background on this site. Press Escape to cancel."
-    : mode === "invert" ? "Click an element to make it dark mode on this site. Press Escape to cancel."
+    : mode === "background" ? "Click an element to add a translucent background. Pick it again to undo. Press Escape to cancel."
+    : mode === "invert" ? "Click an element to apply dark mode. Pick it again to undo. Press Escape to cancel."
     : "Hover to highlight an element, then click to review a site filter. Press Escape to cancel.";
 root.appendChild(host);
 
@@ -905,7 +912,7 @@ const select = element => {
     panel.hidden = false;
     status.textContent = "";
     updatePreview();
-    textarea.focus();
+    if (!externalHint) textarea.focus();
 };
 
 const close = () => {
@@ -1001,8 +1008,10 @@ function create() {
         status.textContent = "This rule could not be saved";
         return;
     }
-    for (const element of matches)
-        element.style.setProperty("display", "none", "important");
+    if (!externalHint) {
+        for (const element of matches)
+            element.style.setProperty("display", "none", "important");
+    }
     close();
 }
 shadow.querySelector(".create").addEventListener("click", create);

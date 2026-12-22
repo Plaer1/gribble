@@ -568,7 +568,7 @@ static ErrorOr<int> exercise_radial_modal_activation()
         QMenu native_menu;
         auto* action = native_menu.addAction("Open dialog");
         Web::Interaction::RadialMenuConfiguration settings;
-        settings.style = Web::Interaction::RadialMenuStyle::FullWeb;
+        settings.style = Web::Interaction::RadialMenuStyle::Web;
         settings.motion_enabled = false;
         settings.include_chrome_menus = !use_shortcut;
         Vector<RadialMenuWidget::Shortcut> shortcuts;

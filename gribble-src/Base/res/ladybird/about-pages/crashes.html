@@ -365,6 +365,8 @@
             </section>
         </template>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script type="module">
             const reportsElement = document.querySelector("#reports");
             const emptyElement = document.querySelector("#empty");
@@ -399,21 +401,21 @@
                 const age = now - then;
                 const daysAgo = Math.round((startOfDay(now) - startOfDay(then)) / day);
 
-                if (age < minute) return "Just now";
-                if (age < hour) return `${plural(Math.floor(age / minute), "minute")} ago`;
-                if (daysAgo === 0) return `${plural(Math.floor(age / hour), "hour")} ago`;
+                if (age < minute) return uiText("Just now");
+                if (age < hour) return uiText`${plural(Math.floor(age / minute), "minute")} ago`;
+                if (daysAgo === 0) return uiText`${plural(Math.floor(age / hour), "hour")} ago`;
                 if (daysAgo === 1) {
-                    const time = then.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-                    return `Yesterday, ${time}`;
+                    const time = then.toLocaleTimeString(uiText.locale, { hour: "2-digit", minute: "2-digit", hour12: false });
+                    return uiText`Yesterday, ${time}`;
                 }
-                return `${daysAgo} days ago`;
+                return uiText`${daysAgo} days ago`;
             }
 
             function describeGroup(group) {
                 const when = describeTime(group.lastCrashedAt);
                 if (group.names.length === 1) return when;
-                if (!when) return `${group.names.length} times`;
-                return `${group.names.length} times · last ${when.charAt(0).toLowerCase()}${when.slice(1)}`;
+                if (!when) return uiText`${group.names.length} times`;
+                return uiText`${group.names.length} times · last ${when.charAt(0).toLowerCase()}${when.slice(1)}`;
             }
 
             function tickedWebsites(card) {
@@ -430,7 +432,7 @@
                 input.value = website;
                 label.append(input);
 
-                if (isOnlyWebsite) label.append("Include website address");
+                if (isOnlyWebsite) label.append(uiText("Include website address"));
 
                 const address = document.createElement("span");
                 address.className = "report-website-address";
@@ -480,10 +482,10 @@
                     } catch { return null; }
                 }
                 const body = [
-                    "Crash details stay on this device. This draft does not attach or submit the local report.",
-                    description ? `What I was doing:\n${description}` : "",
-                    website ? `Website (included by choice):\n${website}` : "",
-                    "Attach the crash report only if you reviewed it and choose to share it.",
+                    uiText("Crash details stay on this device. This draft does not attach or submit the local report."),
+                    description ? uiText`What I was doing:\n${description}` : "",
+                    website ? uiText`Website (included by choice):\n${website}` : "",
+                    uiText("Attach the crash report only if you reviewed it and choose to share it."),
                 ].filter(Boolean).join("\n\n");
                 const url = new URL(`https://github.com/${issueRepository}/issues/new`);
                 url.searchParams.set("title", "Gribble crash report");
@@ -514,11 +516,11 @@
                     button.addEventListener("click", () => {
                         const url = issueDraftUrl(group(), card);
                         if (!url) {
-                            card.querySelector(".report-status").textContent = "Could not prepare a bounded draft. The report stays local.";
+                            card.querySelector(".report-status").textContent = uiText("Could not prepare a bounded draft. The report stays local.");
                             return;
                         }
                         window.open(url, "_blank", "noopener,noreferrer");
-                        card.querySelector(".report-status").textContent = "Opening a draft. Nothing was submitted; the report stays local.";
+                        card.querySelector(".report-status").textContent = uiText("Opening a draft. Nothing was submitted; the report stays local.");
                     });
                 });
                 showButton.addEventListener("click", () => {
@@ -526,7 +528,7 @@
                         ladybird.sendMessage("showReport", group().names[0]);
                     } else {
                         reportText.classList.add("hidden");
-                        showButton.textContent = "Show report";
+                        showButton.textContent = uiText("Show report");
                         updateCard(card, group());
                     }
                 });
@@ -541,7 +543,7 @@
                 // Only the latest report of a group is shown, so say what stands behind it.
                 const reportTextNote = card.querySelector(".report-text-note");
                 const reportIsHidden = card.querySelector(".report-text").classList.contains("hidden");
-                reportTextNote.textContent = `Showing the latest of ${group.names.length}. The others are the same crash.`;
+                reportTextNote.textContent = uiText`Showing the latest of ${group.names.length}. The others are the same crash.`;
                 reportTextNote.classList.toggle("hidden", reportIsHidden || group.names.length === 1);
 
                 card.querySelectorAll(".report-delete, .report-draft").forEach(button => { button.disabled = false; });
@@ -575,7 +577,7 @@
                 });
 
                 const reportCount = groups.reduce((count, group) => count + group.names.length, 0);
-                countElement.textContent = reportCount > 0 ? `${reportCount} saved locally` : "";
+                countElement.textContent = reportCount > 0 ? uiText`${reportCount} saved locally` : "";
                 actionsElement.classList.toggle("hidden", reportCount === 0);
                 emptyElement.classList.toggle("hidden", reportCount > 0);
                 deleteAllButton.disabled = reportCount === 0;
@@ -595,7 +597,7 @@
                     const group = groups.find(candidate => candidate.names.includes(event.detail.data.name));
                     const card = group && cards.get(group.id);
                     const status = card && card.querySelector(".report-status");
-                    if (status) status.textContent = event.detail.data.success ? "Report copied to the clipboard; it remains local." : "Could not read the local report.";
+                    if (status) status.textContent = event.detail.data.success ? uiText("Report copied to the clipboard; it remains local.") : uiText("Could not read the local report.");
                 } else if (event.detail.name === "showReport") {
                     const { name, text } = event.detail.data;
                     const group = groups.find(candidate => candidate.names[0] === name);
@@ -605,7 +607,7 @@
                     const reportText = card.querySelector(".report-text");
                     reportText.textContent = text;
                     reportText.classList.remove("hidden");
-                    card.querySelector(".report-show").textContent = "Hide report";
+                    card.querySelector(".report-show").textContent = uiText("Hide report");
                     updateCard(card, group);
                 }
             });

@@ -61,6 +61,54 @@ elseif(VCPKG_CROSSCOMPILING)
     list(APPEND CONFIGURE_OPTIONS "--with-cross-build=${_VCPKG_TOOL_PATH}")
 endif()
 
+# Android: autoconf must treat this as a cross build (otherwise it tries to run
+# target test programs and dies with "cannot run C compiled programs").
+# CC_FOR_BUILD must be the *host* compiler; vcpkg-make otherwise exports the
+# NDK clang for it (observed 2026-12-17).
+if(VCPKG_TARGET_IS_ANDROID)
+    if(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+        list(APPEND CONFIGURE_OPTIONS --host=aarch64-linux-android)
+    elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm")
+        list(APPEND CONFIGURE_OPTIONS --host=arm-linux-androideabi)
+    elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
+        list(APPEND CONFIGURE_OPTIONS --host=x86_64-linux-android)
+    else()
+        list(APPEND CONFIGURE_OPTIONS --host=i686-linux-android)
+    endif()
+    set(ENV{CC_FOR_BUILD} "cc")
+    set(ENV{CXX_FOR_BUILD} "c++")
+    set(ENV{CPP_FOR_BUILD} "cc -E")
+    # Host-runnable tests cannot execute on the target; answer the common probes.
+    list(APPEND CONFIGURE_OPTIONS
+        ac_cv_func_memset=yes
+        ac_cv_func_memcpy=yes
+    )
+endif()
+
+# iOS: autoconf must treat this as a cross build (like Android), and ICU's
+# platform detection cannot map *-apple-ios* to a config/mh-* makefile, so it
+# falls to mh-unknown ("ERROR - configure could not detect your platform").
+# iOS is Darwin-based; force mh-darwin (this overlay patches it) and give an
+# explicit --host. CC_FOR_BUILD must be the *host* compiler (vcpkg-make otherwise
+# exports the iOS clang for it).
+if(VCPKG_TARGET_IS_IOS)
+    if(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm64")
+        list(APPEND CONFIGURE_OPTIONS --host=aarch64-apple-ios icu_cv_host_frag=mh-darwin)
+    elseif(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
+        list(APPEND CONFIGURE_OPTIONS --host=x86_64-apple-ios icu_cv_host_frag=mh-darwin)
+    else()
+        list(APPEND CONFIGURE_OPTIONS --host=arm-apple-ios icu_cv_host_frag=mh-darwin)
+    endif()
+    set(ENV{CC_FOR_BUILD} "cc")
+    set(ENV{CXX_FOR_BUILD} "c++")
+    set(ENV{CPP_FOR_BUILD} "cc -E")
+    # Host-runnable tests cannot execute on the target; answer the common probes.
+    list(APPEND CONFIGURE_OPTIONS
+        ac_cv_func_memset=yes
+        ac_cv_func_memcpy=yes
+    )
+endif()
+
 vcpkg_make_configure(
     SOURCE_PATH "${SOURCE_PATH}/source"
     # AUTORECONF # needs Autoconf version 2.72

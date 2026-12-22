@@ -48,6 +48,8 @@
         <h1>List of About URLs</h1>
         <ul id="page-list"></ul>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script>
             const pageList = document.querySelector("#page-list");
 
@@ -66,7 +68,7 @@
 
                         const title = document.createElement("span");
                         title.className = "page-title";
-                        title.textContent = page.title;
+                        title.textContent = uiText(page.title);
 
                         const item = document.createElement("li");
                         item.append(link, title);

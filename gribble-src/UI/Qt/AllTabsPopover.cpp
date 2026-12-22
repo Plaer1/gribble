@@ -232,7 +232,7 @@ private:
 AllTabsPopover::AllTabsPopover(QWidget* parent)
     : Popover(parent)
 {
-    setAccessibleName("All tabs");
+    setAccessibleName(QObject::tr("All tabs"));
     card().setObjectName("LadybirdAllTabsPopover");
     card().setFixedWidth(POPOVER_WIDTH);
 
@@ -242,7 +242,7 @@ AllTabsPopover::AllTabsPopover(QWidget* parent)
 
     m_search_field = new QLineEdit(&card());
     m_search_field->setObjectName("LadybirdAllTabsSearch");
-    m_search_field->setAccessibleName("Search tabs");
+    m_search_field->setAccessibleName(QObject::tr("Search tabs"));
     m_search_field->addAction(create_chrome_icon(ChromeIcon::Search, Theme::panel().muted), QLineEdit::LeadingPosition);
     m_search_field->installEventFilter(this);
     QObject::connect(m_search_field, &QLineEdit::textChanged, this, [this] { update_search(); });
@@ -288,7 +288,7 @@ AllTabsPopover::AllTabsPopover(QWidget* parent)
     separator_row->addWidget(separator);
     section_layout->addLayout(separator_row);
     section_layout->addSpacing(6);
-    auto* heading = new QLabel("Recently closed", m_recently_closed_section);
+    auto* heading = new QLabel(QObject::tr("Recently closed"), m_recently_closed_section);
     heading->setObjectName("LadybirdAllTabsHeading");
     heading->setContentsMargins(10, 4, 10, 4);
     section_layout->addWidget(heading);
@@ -313,7 +313,7 @@ void AllTabsPopover::set_recently_closed(Vector<Entry> entries)
 
 void AllTabsPopover::set_tabs(Vector<Entry> entries)
 {
-    m_search_field->setPlaceholderText(QString("Search %1 tabs").arg(entries.size()));
+    m_search_field->setPlaceholderText(QString(QObject::tr("Search %1 tabs")).arg(entries.size()));
     // NB: The search and the tab picked with the keyboard stay as they were while the list is filled again for tabs that
     //     open, close or change behind it. If that tab is gone, the highlight starts over.
     auto keyboard_identity = isVisible() ? m_tab_list->keyboard_identity() : AllTabsList::KeyboardIdentity {};

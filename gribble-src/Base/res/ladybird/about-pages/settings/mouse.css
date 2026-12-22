@@ -96,12 +96,12 @@
 #mouse-radial-preview .radial-preview-hit-target { fill: transparent; stroke: transparent; cursor: grab; outline: none; }
 #mouse-radial-preview .radial-preview-hit-target:focus { stroke: var(--mouse-accent); stroke-width: 2; }
 #mouse-radial-preview .radial-preview-item:active { cursor: grabbing; }
-#mouse-radial-preview .radial-preview-node { fill: var(--mouse-panel); fill-opacity: var(--preview-opacity); stroke: var(--mouse-accent); stroke-width: 2; transition: transform 100ms ease; }
+#mouse-radial-preview .radial-preview-node { fill: var(--mouse-panel); fill-opacity: var(--preview-opacity); stroke: var(--mouse-line); stroke-width: 2; transition: transform 100ms ease; }
 #mouse-radial-preview .radial-preview-glyph { fill: var(--mouse-accent); font: 700 17px sans-serif; pointer-events: none; }
 #mouse-radial-preview .radial-preview-label { fill: var(--mouse-text); font: 600 12px sans-serif; paint-order: stroke; stroke: var(--mouse-panel); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
 #mouse-radial-preview .radial-preview-item.is-selected .radial-preview-node,
 #mouse-radial-preview .radial-preview-item.is-drop-target .radial-preview-node,
-#mouse-radial-preview .radial-preview-item.is-hovered .radial-preview-node { stroke-width: 4; filter: drop-shadow(0 0 4px var(--mouse-accent)); }
+#mouse-radial-preview .radial-preview-item.is-hovered .radial-preview-node { stroke-width: 2; stroke: var(--ring); fill: var(--ring); }
 #mouse-radial-preview .radial-preview-item.is-selected .radial-preview-node,
 #mouse-radial-preview .radial-preview-item.is-hovered .radial-preview-node { transform: scale(var(--hover-scale, 1)); transform-origin: center; }
 #mouse-radial-preview .radial-preview-item.is-unavailable { opacity: .62; }
@@ -197,6 +197,12 @@
 }
 #mouse-radial-preview .radial-preview-connection { stroke: var(--mouse-line); stroke-width: 1.5; opacity: .72; pointer-events: none; }
 #mouse-radial-preview .radial-preview-icon { pointer-events: none; }
+#mouse-radial-preview .radial-preview-arc { fill: none; stroke: var(--ring); stroke-width: 2; stroke-linecap: round; pointer-events: none; }
+@media (prefers-color-scheme: dark) {
+    #mouse-radial-preview .radial-preview-icon { filter: invert(1); }
+}
+#mouse-radial-preview .radial-preview-item:is(.is-selected, .is-drop-target, .is-hovered) .radial-preview-icon { filter: none; }
+#mouse-radial-preview .radial-preview-item:is(.is-selected, .is-drop-target, .is-hovered) .radial-preview-arc { stroke: #1c1e23; stroke-dasharray: none; }
 
 /* Compact floating playground: the scene remains interactive underneath the parked menu. */
 #tab-mouse .mouse-preview-pane { position: relative; }
@@ -451,3 +457,13 @@
 #mouse-radial-preview .radial-preview-wheel { fill: var(--mouse-panel); stroke: var(--mouse-line); }
 #mouse-radial-preview .radial-preview-ring { fill: none; stroke: var(--mouse-line); }
 #mouse-radial-preview.hover-ring-labels .radial-preview-item:not(:hover):not(:focus):not(.is-hovered):not(.is-focused) .radial-preview-label { visibility: hidden; }
+
+#radial-sample summary { cursor: pointer; color: var(--mouse-accent); font-weight: 600; padding: .5rem 0; }
+#radial-sample .radial-sample-stage {
+    height: clamp(20rem, 50vh, 34rem);
+    overflow: hidden;
+    background: var(--mouse-surface);
+    border: 1px solid var(--mouse-line);
+    border-radius: var(--browser-ui-card-radius, 12px);
+}
+#mouse-radial-preview .is-open-branch .radial-preview-node { stroke: var(--mouse-accent); stroke-width: 3; }

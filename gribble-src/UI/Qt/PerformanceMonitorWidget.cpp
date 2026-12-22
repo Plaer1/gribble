@@ -52,9 +52,9 @@ void PerformanceMonitorWidget::set_stats(WebView::TabPerformanceStats const& sta
     if (m_stats.other_tabs_sharing_processes == 0)
         setToolTip({});
     else if (m_stats.other_tabs_sharing_processes == 1)
-        setToolTip("* CPU and memory are for processes this tab shares with 1 other tab.");
+        setToolTip(QObject::tr("* CPU and memory are for processes this tab shares with 1 other tab."));
     else
-        setToolTip(QString("* CPU and memory are for processes this tab shares with %1 other tabs.").arg(m_stats.other_tabs_sharing_processes));
+        setToolTip(QString(QObject::tr("* CPU and memory are for processes this tab shares with %1 other tabs.")).arg(m_stats.other_tabs_sharing_processes));
     update();
 }
 

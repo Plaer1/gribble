@@ -775,6 +775,11 @@ def generate(args: argparse.Namespace) -> str:
     if layout2vector_license.is_file():
         output.append(section("layout2vector (IR and HTML writer model)", read_text(layout2vector_license)))
 
+    fsr_license = args.source_dir / "Services" / "Compositor" / "LICENSE.fsr"
+    output.append(section("AMD FidelityFX Super Resolution 1", read_text(fsr_license)))
+    nis_license = args.source_dir / "Services" / "Compositor" / "LICENSE.nis"
+    output.append(section("NVIDIA Image Scaling", read_text(nis_license)))
+
     for port in ports:
         output.append(section(f"{port.name} {port.version}", port.copyright))
 

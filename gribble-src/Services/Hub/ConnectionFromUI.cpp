@@ -1695,6 +1695,27 @@ void ConnectionFromUI::view_report_website_issue(u64 view_id)
     }
 }
 
+Messages::HubServer::ViewPairingNavigateResponse ConnectionFromUI::view_pairing_navigate(u64 view_id, u64 request_id, u64 document_namespace, u64 document_local, URL::URL url, i64 deadline)
+{
+    auto* view = find_view_accepting_input(view_id);
+    return view && deadline > UnixDateTime::now().milliseconds_since_epoch()
+        && view->start_pairing_navigation(request_id, { document_namespace, document_local }, move(url));
+}
+
+void ConnectionFromUI::view_pairing_page(u64 view_id, u64 request_id, u64 document_namespace, u64 document_local, URL::URL url, i64 deadline, String method, String params_json)
+{
+    auto* view = find_view_accepting_input(view_id);
+    Web::HTML::CrossProcessId id { document_namespace, document_local };
+    if (!view || !document_namespace || !document_local || id != view->pairing_document() || view->url() != url
+        || (method != "page.inspect"sv && !view->is_current_tab_of_window())
+        || !method.is_one_of("page.inspect"sv, "page.click"sv, "page.type"sv, "page.scroll"sv)
+        || params_json.bytes_as_string_view().length() > 65536) {
+        async_view_pairing_page_ready(view_id, request_id, R"({"error":"stale_target"})"_string);
+        return;
+    }
+    view->page().async_pairing_page(request_id, id, url, deadline, move(method), move(params_json));
+}
+
 void ConnectionFromUI::view_request_accessibility_tree(u64 view_id)
 {
     if (auto* view = find_view(view_id)) {

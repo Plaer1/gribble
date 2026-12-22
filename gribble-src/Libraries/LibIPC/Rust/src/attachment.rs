@@ -9,17 +9,17 @@
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 use crate::mach::{self, MachPort};
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 #[derive(Debug)]
 pub struct Attachment {
     port: MachPort,
     disposition: u32,
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 impl Attachment {
     /// An attachment moving a right in a message, with the disposition the right is moved with.
     pub fn from_mach_port(port: MachPort, disposition: u32) -> Self {
@@ -42,13 +42,13 @@ impl Attachment {
     }
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 #[derive(Debug)]
 pub struct Attachment {
     fd: OwnedFd,
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 impl Attachment {
     pub fn from_fd(fd: OwnedFd) -> std::io::Result<Self> {
         Ok(Self { fd })
@@ -63,7 +63,7 @@ impl Attachment {
     }
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 impl From<OwnedFd> for Attachment {
     fn from(fd: OwnedFd) -> Self {
         Self { fd }

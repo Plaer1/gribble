@@ -31,6 +31,9 @@ struct ContentBlockingLogInput {
 };
 
 struct ContentBlockingLogEntry {
+#if defined(AK_OS_ANDROID)
+    i64 received_at_ms { 0 };
+#endif
     u64 sequence { 0 };
     ContentBlockingLogAction action { ContentBlockingLogAction::Noop };
     ContentBlockingLogRequestType request_type { ContentBlockingLogRequestType::Other };
@@ -93,6 +96,9 @@ public:
     ErrorOr<ContentBlockingLogPage> page_after(Optional<u64> cursor, size_t limit = maximum_page_size) const;
     Optional<ContentBlockingLogEntry> entry_for_sequence(u64) const;
     void clear();
+#if defined(AK_OS_ANDROID)
+    void clear_since(i64);
+#endif
 
     ContentBlockingLogTotals const& totals() const { return m_totals; }
     size_t entry_count() const { return m_entries.size() - m_head_index; }

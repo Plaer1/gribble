@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "darkreader": "^4.9.135",
+    "esbuild": "^0.25.12"
+  }
+}

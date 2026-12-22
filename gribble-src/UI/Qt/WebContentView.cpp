@@ -1181,6 +1181,7 @@ void WebContentView::lock_pointer(QString host)
         return;
     }
 
+    cancel_radial_menu();
     m_pointer_lock_host = AK::move(host);
     ++m_pointer_lock_number;
     m_pointer_lock_global_position = QCursor::pos();
@@ -1189,6 +1190,11 @@ void WebContentView::lock_pointer(QString host)
     m_pointer_lock_recentered_position = {};
     m_cursor_before_pointer_lock = cursor();
     m_cursor_requested_while_pointer_locked = {};
+    // Disarm gestures before cursor changes or grabMouse can synchronously
+    // cancel the page press that requested lock.
+    if (on_pointer_lock_notice)
+        on_pointer_lock_notice();
+
     // NB: A tooltip that the last move before the lock asked for does not show up while the pointer is locked.
     m_tooltip_hover_timer.stop();
     hide_tooltip();
@@ -1226,8 +1232,6 @@ void WebContentView::lock_pointer(QString host)
 #endif
         did_capture_pointer();
     }
-    if (on_pointer_lock_notice)
-        on_pointer_lock_notice();
 }
 
 // NB: The cursor lands on a whole device pixel, which can be a fraction of a logical pixel away from where it was sent.
@@ -1427,7 +1431,7 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
     m_last_click_timestamp = event->timestamp();
     m_last_click_position = position;
 
-    if (!m_radial_menu_controller || !m_radial_menu_controller->handle_native_mouse_press(*event))
+    if (pointer_is_locked() || !m_radial_menu_controller || !m_radial_menu_controller->handle_native_mouse_press(*event))
         enqueue_native_event(Web::MouseEvent::Type::MouseDown, *event);
 }
 
@@ -3533,6 +3537,8 @@ void WebContentView::show_conventional_context_menu(QMenu& menu, Gfx::IntPoint w
 
 void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
+    if (pointer_is_locked())
+        return;
     auto& menu = create_context_menu(*this, request);
     if (!m_radial_menu_controller || !m_radial_menu_controller->take_context_menu(menu, request))
         show_conventional_context_menu(menu, request.widget_position);

@@ -58,7 +58,7 @@ static Optional<UnixDateTime> start_time_of_browser_with(StringView pid_path)
     auto pid_file_status = Core::File::stat(pid_path);
     if (pid_file_status.is_error())
         return {};
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_BSD_GENERIC)
     return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtimespec);
 #elif !defined(AK_OS_WINDOWS)
     return UnixDateTime::from_unix_timespec(pid_file_status.value().st_mtim);

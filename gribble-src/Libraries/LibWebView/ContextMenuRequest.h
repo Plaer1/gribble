@@ -47,6 +47,7 @@ struct ContextMenuRequest {
     bool image_can_be_copied { false };
     Optional<String> image_mime_type;
     Optional<Web::MediaContextMenu> media;
+    u32 upscaling_mask { 1 };
 };
 
 enum class ContextMenuMediaAction : u8 {

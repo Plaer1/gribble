@@ -160,11 +160,17 @@ impl MediaList {
     }
 
     pub(crate) fn evaluate(&self, environment: MediaEnvironment<'_>) -> bool {
-        let mut state = self.owner.borrow_mut();
-        for index in 0..state.data.queries.len() {
-            state.matches[index] = state.data.queries[index].matches_media(environment);
-        }
-        state.matches.is_empty() || state.matches.iter().any(|matches| *matches)
+        // Drop the mutable borrow before the result is read back: the caller
+        // (and any rule walk it drives) may call `matches()` on the same list,
+        // and RefCell panics rather than yielding when a second borrow is taken.
+        let result = {
+            let mut state = self.owner.borrow_mut();
+            for index in 0..state.data.queries.len() {
+                state.matches[index] = state.data.queries[index].matches_media(environment);
+            }
+            state.matches.is_empty() || state.matches.iter().any(|matches| *matches)
+        };
+        result
     }
 
     pub(crate) fn set_matches(&self, matches: &[bool]) {

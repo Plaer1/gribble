@@ -3375,6 +3375,15 @@ static Optional<String> sanitized_content_blocking_log_url(URL::URL const& url)
     if (!url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv) || url.serialized_host().is_empty())
         return {};
 
+#if defined(AK_OS_ANDROID)
+    // Do not put paths, queries, credentials or ports in Android's log batches.
+    if (url.serialized_host().bytes().size() > 255)
+        return {};
+    auto result = String::formatted("{}://{}", url.scheme(), url.serialized_host());
+    if (result.is_error())
+        return {};
+    return result.release_value();
+#else
     auto path = url.serialize_path();
     size_t size = url.scheme().bytes().size() + 3 + url.serialized_host().bytes().size() + path.bytes().size();
     if (url.port().has_value()) {
@@ -3400,6 +3409,7 @@ static Optional<String> sanitized_content_blocking_log_url(URL::URL const& url)
     if (result.is_error())
         return {};
     return result.release_value();
+#endif
 }
 
 void PageClient::set_content_blocking_log_capture(bool enabled, u64 epoch)
@@ -3648,6 +3658,10 @@ ErrorOr<void> PageClient::start_content_blocker_element_picker(u8 picker_mode)
 void PageClient::set_site_element_styles(String css)
 {
     page().set_user_style(Utf16String::from_utf8(css));
+#if defined(AK_OS_ANDROID)
+    // A stationary viewport may have no pending frame when a style is removed.
+    request_frame();
+#endif
 }
 
 void PageClient::acknowledge_content_blocking_log_batch(u64 epoch, u64 batch_id)
@@ -3675,6 +3689,9 @@ void PageClient::page_did_capture_content_blocking_decision(WebCommon::ContentBl
         return;
     }
 
+#if defined(AK_OS_ANDROID)
+    attribution = {};
+#endif
     auto sanitized_destination = sanitized_content_blocking_log_url(destination);
     auto sanitized_source = sanitized_content_blocking_log_url(source);
     if (!sanitized_destination.has_value()

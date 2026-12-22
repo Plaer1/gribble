@@ -25,6 +25,7 @@
 #include <AK/JsonArray.h>
 #include <AK/StringBuilder.h>
 #include <UI/Qt/StringUtils.h>
+#include <QActionGroup>
 #include <QApplication>
 #include <QMessageBox>
 #include <QStatusBar>
@@ -38,7 +39,7 @@ using WebView::ContextMenuRequest;
 
 static void show_search_error(StringView message)
 {
-    QMessageBox::warning(QApplication::activeWindow(), QStringLiteral("Image search"), qstring_from_ak_string(MUST(String::from_utf8(message))));
+    QMessageBox::warning(QApplication::activeWindow(), QObject::tr("Image search"), translated_ui_text(message));
 }
 
 // NB: A shown menu can outlive its view, so its actions find the view again when the user picks them.
@@ -199,7 +200,7 @@ static void add_selection_bulk_actions(QMenu& menu, RemoteView& view, bool has_s
     auto* window = browser_window_for_view(view);
 
     menu.addSeparator();
-    auto* selection_menu = menu.addMenu(QStringLiteral("Selection"));
+    auto* selection_menu = menu.addMenu(QObject::tr("Selection"));
 
     add_menu_action(*selection_menu, "Copy All Links"sv, ActionID::CopyAllLinksFromSelection, on_view(view_id, [](RemoteView& source_view) {
         collect_selection_candidates(source_view.view_id(), [](JsonArray candidates) {
@@ -250,7 +251,7 @@ static void add_selection_bulk_actions(QMenu& menu, RemoteView& view, bool has_s
 static void show_status_for_view(RemoteView& view, char const* message)
 {
     if (auto* window = browser_window_for_view(view))
-        window->statusBar()->showMessage(QString::fromUtf8(message), 8000);
+        window->statusBar()->showMessage(QObject::tr(message), 8000);
 }
 
 static void dispatch_selection_command(RemoteView& source_view, StringView command_id, char const* failure_message)
@@ -307,7 +308,7 @@ static void convert_box_selection_to_screenshot(RemoteView& view, QRect const& b
 static QMenu& create_box_selection_context_menu(WebContentView& view, QRect const& box_rect)
 {
     auto view_id = view.view_id();
-    auto* menu = new QMenu(QStringLiteral("Box Selection Context Menu"), &view);
+    auto* menu = new QMenu(QObject::tr("Box Selection Context Menu"), &view);
 
     add_menu_action(*menu, "Open All Links in Background Tabs"sv, ActionID::OpenAllLinksFromSelection, on_view(view_id, [](RemoteView& source_view) {
         dispatch_selection_command(source_view, "COMMAND_OPEN_ALL_LINKS_FROM_SELECTION"sv, "Could not open the selection's links.");
@@ -480,7 +481,7 @@ static void add_copy_link_to_highlight_action(QMenu& menu, RemoteView& view, Con
 static void add_inspect_element_action(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
 {
     menu.addSeparator();
-    auto* inspect = menu.addMenu(QStringLiteral("Inspect"));
+    auto* inspect = menu.addMenu(QObject::tr("Inspect"));
     auto* element = add_menu_action(*inspect, "Element"sv, ActionID::InspectElement, [view_id]() {
         HubConnection::the().async_view_inspect_context_menu_element(view_id);
     });
@@ -488,6 +489,45 @@ static void add_inspect_element_action(QMenu& menu, u64 view_id, ContextMenuRequ
     add_menu_action(*inspect, "Page"sv, ActionID::InspectPage, [view_id] {
         Application::the().open_devtools_inspector(view_id);
     });
+}
+
+// Radial menus consume these same actions. Preferences apply to the profile.
+static void add_media_enhancements(QMenu& parent, u32 mask, bool video)
+{
+    auto* menu = parent.addMenu(video ? QObject::tr("Video enhancements (all sites)") : QObject::tr("Canvas upscaling (all sites)"));
+    auto* group = new QActionGroup(menu);
+    using Mode = WebView::UpscalingAlgorithm;
+    auto const& current = Application::settings().appearance();
+    auto selected = video ? current.video_upscaling : current.canvas_upscaling;
+    auto add = [&](StringView title, Mode mode) {
+        bool supported = mask & (1u << to_underlying(mode));
+        auto* action = add_checkable_menu_action(*menu, title, [video, mode](bool checked) {
+            if (!checked)
+                return;
+            auto appearance = Application::settings().appearance();
+            (video ? appearance.video_upscaling : appearance.canvas_upscaling) = mode;
+            Application::settings().set_appearance(move(appearance));
+        }, group);
+        action->setEnabled(supported);
+        action->setChecked(mode == selected || (mode == Mode::Off && !(mask & (1u << to_underlying(selected)))));
+    };
+    add("Off"sv, Mode::Off);
+    add("FSR 1"sv, Mode::Fsr1);
+    add("FSR 1 with sharpening"sv, Mode::Fsr1Rcas);
+    add("NVIDIA Image Scaling"sv, Mode::NvidiaImageScaling);
+    if (mask & (1u << to_underlying(Mode::MetalFxSpatial)))
+        add("MetalFX Spatial"sv, Mode::MetalFxSpatial);
+    if (!video)
+        return;
+    if (mask & (1u << to_underlying(Mode::RtxVideo)))
+        add("RTX Video (Windows hardware decoding)"sv, Mode::RtxVideo);
+    menu->addSeparator();
+    auto* interpolation = add_checkable_menu_action(*menu, "Motion interpolation (2×)"sv, [](bool enabled) {
+        auto appearance = Application::settings().appearance();
+        appearance.video_frame_generation = enabled;
+        Application::settings().set_appearance(move(appearance));
+    });
+    interpolation->setChecked(current.video_frame_generation);
 }
 
 static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest const& request)
@@ -498,7 +538,7 @@ static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest 
     // The page's own items are left out where the menu is about the text.
     auto is_about_page = !request.is_editable && !request.selected_text.has_value();
 
-    auto* menu = new QMenu("Page Context Menu", &view);
+    auto* menu = new QMenu(QObject::tr("Page Context Menu"), &view);
     add_spelling_actions(*menu, view_id, request);
     menu->addSeparator();
     add_look_up_action(*menu, view_id, request);
@@ -533,6 +573,7 @@ static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest 
     report_website_issue_action.setEnabled(view.can_report_website_issue());
     menu->addSeparator();
     if (is_about_page) {
+        add_media_enhancements(*menu, request.upscaling_mask, false);
         add_menu_action(*menu, "Take Screenshot…"sv, ActionID::TakeScreenshot, on_view(view_id, [](RemoteView& view) {
             if (view.on_request_screenshot)
                 view.on_request_screenshot();
@@ -546,7 +587,7 @@ static QMenu& create_selected_text_link_context_menu(WebContentView& view, Conte
 {
     auto view_id = view.view_id();
 
-    auto* menu = new QMenu("Selected Text Link Context Menu", &view);
+    auto* menu = new QMenu(QObject::tr("Selected Text Link Context Menu"), &view);
     add_look_up_action(*menu, view_id, request);
     add_open_url_actions(*menu, view, url, {});
     menu->addSeparator();
@@ -563,7 +604,7 @@ static QMenu& create_selected_text_link_context_menu(WebContentView& view, Conte
 
 static QMenu& create_link_context_menu(WebContentView& view, ContextMenuRequest const& request)
 {
-    auto* menu = new QMenu("Link Context Menu", &view);
+    auto* menu = new QMenu(QObject::tr("Link Context Menu"), &view);
     add_link_actions(*menu, view, *request.link_navigation);
     add_copy_link_to_highlight_action(*menu, view, request);
     add_content_blocking_actions(*menu, view);
@@ -577,7 +618,7 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
     auto const& navigation = *request.navigation;
     auto url = navigation.url;
 
-    auto* menu = new QMenu("Image Context Menu", &view);
+    auto* menu = new QMenu(QObject::tr("Image Context Menu"), &view);
     auto* copy_image_action = create_action(*menu, "Copy Image"sv, [view_id]() {
         HubConnection::the().async_view_copy_context_menu_image(view_id);
     });
@@ -616,7 +657,7 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
         auto requires_image_data = engine.image_search.has_value()
             && (engine.image_search->action_url.contains("{{imageDataBase64}}"sv)
                 || any_of(engine.image_search->parameters, [](auto const& parameter) { return parameter.value_template.contains("{{imageDataBase64}}"sv); }));
-        auto label = MUST(String::formatted("Search {} for Image", engine.name));
+        auto label = ak_string_from_qstring(ui_formatted("Search {} for Image", engine.name));
         auto* image_search = add_menu_action(*menu, move(label), ActionID::SearchImage, on_view(view_id, [url, menu_id = request.image_menu_id, requires_image_data, engine = move(engine)](RemoteView& view) {
             auto search = [view_id = view.view_id(), url, engine, requires_image_data](Optional<ByteBuffer> png) {
                 auto* source = RemoteView::find(view_id);
@@ -655,7 +696,7 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
         };
     };
 
-    auto* menu = new QMenu("Media Context Menu", &view);
+    auto* menu = new QMenu(QObject::tr("Media Context Menu"), &view);
     if (media.is_playing)
         add_menu_action(*menu, "Pause"sv, ActionID::PauseMedia, send(ContextMenuMediaAction::TogglePlay));
     else
@@ -683,6 +724,8 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
         use_native_playback_speed_view(*menu, *speed_row, media.playback_rate.value(), set_playback_rate());
 #endif
     }
+    if (media.is_video)
+        add_media_enhancements(*menu, request.upscaling_mask, true);
     if (media.is_video && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowAdvancedDebugMenu)) {
         auto* statistics_action = add_checkable_menu_action(*menu, "Statistics"sv, [toggle_statistics = send(ContextMenuMediaAction::ToggleStatistics)](bool) { toggle_statistics(); });
         statistics_action->setChecked(media.is_showing_statistics);

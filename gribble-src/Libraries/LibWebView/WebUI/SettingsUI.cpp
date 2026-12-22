@@ -262,9 +262,11 @@ static StringView config_variable_type_to_string(JsonValue::Type type)
 
 static bool should_show_config_variable(ConfigVariableID id)
 {
-    // NB: The Debug menu has the toggle for this one.
+#if !defined(AK_OS_ANDROID)
+    // The Android Debug menu is optional. Also expose the switch in the full settings editor there.
     if (id == ConfigVariableID::ShowTabPerformanceMonitor)
         return false;
+#endif
     if (id == ConfigVariableID::ShowFeedbackButton)
         return !BROWSER_IS_FINAL_RELEASE;
     if (id == ConfigVariableID::UseClientSideWindowDecorations)
@@ -441,6 +443,35 @@ void SettingsUI::register_interfaces()
     register_interface("resetHostSetting"sv, [this](auto const& data) {
         reset_host_setting(data);
     });
+#if defined(AK_OS_ANDROID)
+    // The Android editor runs in a temporary Hub. Update one host in its draft
+    // without replacing other settings or importing a stale content snapshot.
+    register_interface("setAndroidSiteAppearance"sv, [](JsonValue const& data) {
+        if (!data.is_object())
+            return;
+        auto const& input = data.as_object();
+        auto origin = input.get_string("origin"sv);
+        if (!origin.has_value() || origin->bytes().size() > 512)
+            return;
+        auto url = URL::Parser::basic_parse(*origin);
+        if (!url.has_value() || url->scheme() != "https"sv || url->includes_credentials()
+            || url->query().has_value() || url->fragment().has_value() || url->serialize_path() != "/"sv)
+            return;
+        auto host = host_for_settings(*url);
+        if (host.is_empty() || host.bytes().size() > 255)
+            return;
+        auto& settings = Application::settings();
+        auto setting = input.get_string("setting"sv);
+        if (setting == "force-dark"sv) {
+            if (auto enabled = input.get_bool("enabled"sv); enabled.has_value())
+                settings.set_force_dark_for_host(host, *enabled);
+        } else if (setting == "zoom"sv) {
+            auto percent = input.get_integer<i32>("percent"sv);
+            if (percent.has_value() && *percent >= 50 && *percent <= 300)
+                settings.set_zoom_for_host(host, *percent / 100.0);
+        }
+    });
+#endif
     register_interface("setContentSettings"sv, [this](auto const& data) {
         set_content_settings(data);
     });
@@ -604,6 +635,7 @@ JsonObject SettingsUI::serialize_settings() const
     auto settings = move(settings_json.as_object());
 
     settings.set("defaultNewTabPageURL"sv, Settings::default_new_tab_page_url().serialize());
+    settings.set("upscalingMask"sv, Application::the().upscaling_mask());
     settings.set("saveFailed"sv, Application::settings().last_save_failed());
 
     switch (Application::the().default_browser().status()) {
@@ -1121,6 +1153,9 @@ void SettingsUI::evaluate_force_dark_site(JsonValue const& data)
         return;
     }
 
+#if defined(AK_OS_ANDROID)
+    request.value().set("includeThemeSource"sv, true);
+#endif
     auto evaluation = Web::Appearance::process(JsonValue { request.release_value() });
     if (evaluation.is_error() || !evaluation.value().is_object() || !evaluation.value().as_object().get_bool("ok"sv).value_or(false)) {
         response.set("enabled"sv, false);
@@ -1138,6 +1173,10 @@ void SettingsUI::evaluate_force_dark_site(JsonValue const& data)
         response.set("reason"sv, *reason);
     if (auto theme = result.get_object("theme"sv); theme.has_value())
         response.set("theme"sv, *theme);
+#if defined(AK_OS_ANDROID)
+    if (auto source = result.get_object("themeSource"sv); source.has_value())
+        response.set("themeSource"sv, *source);
+#endif
     if (auto diagnostics = result.get_array("diagnostics"sv); diagnostics.has_value())
         response.set("diagnostics"sv, *diagnostics);
     response.set("ok"sv, true);

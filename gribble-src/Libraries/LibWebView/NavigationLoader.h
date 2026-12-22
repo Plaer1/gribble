@@ -181,6 +181,7 @@ private:
     bool m_response_body_was_handed_off { false };
     Function<void(bool)> m_completion_steps;
     Function<void(bool)> m_steps_after_adopter_designation;
+    bool m_pairing_navigation { false };
     RefPtr<NavigationParamsCreation> m_navigation_params_creation;
     PopulationCompletionSteps m_population_completion_steps;
     WeakPtr<CanonicalNavigable> m_navigable;

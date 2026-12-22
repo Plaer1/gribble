@@ -318,6 +318,7 @@ private:
     virtual void did_inspect_current_grid(String grid_layout) override;
     virtual void did_inspect_current_flexbox(String flexbox_layout) override;
     virtual void did_inspect_indexed_database(u64 request_id, String result) override;
+    virtual void did_pairing_page(u64 request_id, Web::HTML::CrossProcessId, String response_json) override;
     virtual void did_inspect_accessibility_tree(String accessibility_tree) override;
     virtual void did_get_accessibility_tree(u64 sequence, EncodedAccessibilityTree tree) override;
     virtual void did_change_accessibility_tree(u64 base_sequence, u64 sequence, EncodedAccessibilityTreeDelta delta) override;

@@ -172,6 +172,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_inspect_current_grid(Web::PageId page_id, String grid_layout) =|
     did_inspect_current_flexbox(Web::PageId page_id, String flexbox_layout) =|
     did_inspect_indexed_database(Web::PageId page_id, u64 request_id, String result) =|
+    did_pairing_page(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, String response_json) =|
     did_inspect_accessibility_tree(Web::PageId page_id, String accessibility_tree) =|
     did_get_accessibility_tree(Web::PageId page_id, u64 sequence, WebView::EncodedAccessibilityTree tree) =|
     did_change_accessibility_tree(Web::PageId page_id, u64 base_sequence, u64 sequence, WebView::EncodedAccessibilityTreeDelta delta) =|

@@ -10,6 +10,7 @@
 #include <LibMedia/MonotonicMediaClock.h>
 #include <LibMedia/Producers/VideoProducer.h>
 #include <LibMedia/Sinks/DisplayingVideoSink.h>
+#include <LibMedia/Sinks/MotionInterpolation.h>
 #include <LibMediaCodecs/VideoFrame.h>
 #include <LibMediaCodecs/VideoFramePool.h>
 #include <LibTest/TestCase.h>
@@ -1123,4 +1124,101 @@ TEST_CASE(deferred_status_does_not_report_an_older_checkpoint)
     producer->wake();
     loop.pump(Core::EventLoop::WaitMode::PollForEvents);
     EXPECT_EQ(dispatched_checkpoints, Vector<Media::PipelineCheckpoint> { 2 });
+}
+
+static NonnullRefPtr<Media::VideoFrame> interpolation_frame(Media::VideoFramePool& pool, int timestamp, int duration, int offset)
+{
+    constexpr Gfx::IntSize size { 66, 50 }; // Partial edge blocks and aligned chroma planes.
+    auto layout = MUST(Media::frame_plane_layout(size, 8, Media::Subsampling::yuv420()));
+    auto slot = pool.try_acquire(layout.total_byte_count).release_value();
+    slot.bytes.fill(128);
+    auto frame = make_ref_counted<Media::VideoFrame>(milliseconds(timestamp), milliseconds(duration), size.to_type<u32>(), 8, Media::Subsampling::yuv420(), Media::ColorMetadata {}, move(slot.storage), Optional<Gfx::AlphaType> {});
+    auto pixels = frame->yuv_data()->y_data();
+    pixels.fill(16);
+    for (int y = 16; y < 32; y++) {
+        for (int x = 20 + offset; x < 28 + offset; x++)
+            pixels[y * size.width() + x] = 224;
+    }
+    return frame;
+}
+
+TEST_CASE(motion_interpolation_uses_real_neighbors_and_skips_cuts)
+{
+    auto pool = MUST(Media::VideoFramePool::create());
+    auto first = interpolation_frame(*pool, 0, 42, 0);
+    auto next = interpolation_frame(*pool, 42, 42, 4);
+    EXPECT(Media::MotionInterpolation::eligible(*first, *next, 48));
+    EXPECT(!Media::MotionInterpolation::eligible(*first, *next, 30));
+    EXPECT(!Media::MotionInterpolation::eligible(*next, *first, 60));
+    auto middle = Media::MotionInterpolation::midpoint(*pool, *first, *next);
+    EXPECT(middle);
+    if (!middle)
+        return;
+    EXPECT_EQ(middle->timestamp(), milliseconds(21));
+    auto pixels = middle->yuv_data()->y_data();
+    EXPECT_EQ(pixels[20 * 66 + 20], 16);
+    EXPECT_EQ(pixels[20 * 66 + 22], 224);
+    EXPECT_EQ(pixels[20 * 66 + 29], 224);
+    EXPECT_EQ(pixels[20 * 66 + 30], 16);
+    next->yuv_data()->y_data().fill(235);
+    EXPECT(!Media::MotionInterpolation::midpoint(*pool, *first, *next));
+}
+
+TEST_CASE(frame_generation_only_changes_display_and_resets_on_seek)
+{
+    never_destroyed_event_loop();
+    auto pool = MUST(Media::VideoFramePool::create());
+    AnchoredClock clock(milliseconds(0), Media::MediaTimeProgression::Advancing);
+    auto sink = MUST(Media::DisplayingVideoSink::try_create(clock.reader()));
+    auto producer = ScriptedVideoProducer::create();
+    MUST(sink->connect_input(producer));
+    sink->set_ticking(true);
+    producer->append_frame(interpolation_frame(*pool, 0, 33, 0));
+    producer->append_frame(interpolation_frame(*pool, 33, 33, 4));
+    EXPECT(sink->update(clock.anchor).new_frame_available);
+    EXPECT(!sink->update_interpolation(clock.anchor, 60));
+    auto original = sink->current_frame();
+    EXPECT_EQ(original, sink->display_frame());
+    auto counts = sink->take_frame_counts();
+    EXPECT_EQ(counts.presented, 1u);
+    auto half_tick = clock.anchor + milliseconds(17);
+    auto timeout = MonotonicTime::now() + milliseconds(1000);
+    while (!sink->update_interpolation(half_tick, 60) && MonotonicTime::now() < timeout) {
+        // Only the worker runs in real time. Hold the test clock at the midpoint.
+    }
+    EXPECT_EQ(sink->current_frame(), original);
+    EXPECT_NE(sink->display_frame(), original);
+    EXPECT(sink->take_frame_counts().is_zero());
+    sink->seek(milliseconds(800), Media::InvalidateHeldData::Yes);
+    EXPECT_EQ(sink->current_frame(), sink->display_frame());
+}
+
+TEST_CASE(frame_generation_disable_discards_only_that_sinks_job)
+{
+    never_destroyed_event_loop();
+    auto pool = MUST(Media::VideoFramePool::create());
+    AnchoredClock clock(milliseconds(0), Media::MediaTimeProgression::Advancing);
+    auto start = [&] {
+        auto sink = MUST(Media::DisplayingVideoSink::try_create(clock.reader()));
+        auto producer = ScriptedVideoProducer::create();
+        MUST(sink->connect_input(producer));
+        sink->set_ticking(true);
+        producer->append_frame(interpolation_frame(*pool, 0, 42, 0));
+        producer->append_frame(interpolation_frame(*pool, 42, 42, 4));
+        EXPECT(sink->update(clock.anchor).new_frame_available);
+        EXPECT(!sink->update_interpolation(clock.anchor, 60));
+        return sink;
+    };
+    auto a = start();
+    auto b = start();
+    EXPECT(!a->update_interpolation(clock.anchor, 0));
+    auto half_tick = clock.anchor + milliseconds(21);
+    auto timeout = MonotonicTime::now() + milliseconds(1000);
+    while (!b->update_interpolation(half_tick, 60) && MonotonicTime::now() < timeout) {
+    }
+    EXPECT_NE(b->display_frame(), b->current_frame());
+    EXPECT(!a->update_interpolation(half_tick, 60));
+    EXPECT_EQ(a->display_frame(), a->current_frame());
+    EXPECT(b->update_interpolation(half_tick, 0));
+    EXPECT_EQ(b->display_frame(), b->current_frame());
 }

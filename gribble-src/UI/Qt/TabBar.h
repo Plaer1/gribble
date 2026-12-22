@@ -351,7 +351,6 @@ class TabWidget final : public QWidget {
 
 public:
     struct TileDropTarget {
-        Tab* tab { nullptr };
         SessionTabId tab_id { 0 };
         Qt::Orientation orientation { Qt::Horizontal };
         QRect highlight_rect;
@@ -415,11 +414,11 @@ public:
 
     int count() const { return m_tab_bar->count(); }
 
-    bool can_add_tab_to_tile_group(Tab const&, Tab const* split_target = nullptr) const;
-    bool can_add_tab_to_tile_group(SessionTabId, Tab const* split_target = nullptr) const;
+    bool can_add_tab_to_tile_group(SessionTabId, Optional<SessionTabId> split_target = {}) const;
     Optional<TileDropTarget> tile_drop_target_at(QPoint global_position, Optional<SessionTabId> dragged_tab = {}) const;
     bool is_tiled(Tab const&) const;
     bool add_tab_to_tile_group(Tab&, Qt::Orientation = Qt::Horizontal, Tab* split_target = nullptr);
+    bool add_tab_to_tile_group(SessionTabId, Qt::Orientation, Optional<SessionTabId> split_target = {});
     bool untile_tab(Tab&);
     void clear_tile_layout();
     Optional<WebView::TabModelStackSnapshotTiling> tile_layout_snapshot() const;
@@ -594,6 +593,7 @@ private:
     bool handle_tile_drag_event(QObject*, QEvent*);
     bool is_tile_drop_target(QPoint global_position) const;
     Optional<SessionTabId> first_other_tile_tab(SessionTabId) const;
+    Optional<SessionTabId> tile_peer_for(SessionTabId, Optional<SessionTabId>) const;
     void update_tile_drop_hint(QRect target_rect, Qt::Orientation, bool visible);
 
     TabBar* m_tab_bar { nullptr };

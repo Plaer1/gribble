@@ -128,7 +128,7 @@ TEST_CASE(explicit_crash_recovery_reopens_original_grouped_window)
         MUST(model.create_stack_with_tabs({ .id = { 77 }, .window_id = window, .name = "Research"_string, .color = "#00bbff"_string, .collapsed = true }, { ids[1], ids[2] }));
         MUST(fixture.store().save_tab_model_stack_snapshot(window, encode_stack_snapshot(model, fixture.store(), window)));
         auto reopened = MUST(SessionStore::create(fixture.database(), policy));
-        auto recovered = MUST(reopened->reopen_recovery_window(window));
+        auto recovered = MUST(reopened->reopen_closed_window(window));
         ASSERT(recovered.has_value());
         EXPECT_EQ(recovered->window_id, window);
         auto encoded = MUST(reopened->load_tab_model_stack_snapshot(window));
@@ -146,7 +146,85 @@ TEST_CASE(explicit_crash_recovery_reopens_original_grouped_window)
         ASSERT(snapshot.stacks.first().children.size() == 2);
         EXPECT_EQ(snapshot.stacks.first().children[0], ModelItemId::tab(ids[1]));
         EXPECT_EQ(snapshot.stacks.first().children[1], ModelItemId::tab(ids[2]));
-        EXPECT(!MUST(reopened->reopen_recovery_window(window)).has_value());
+        EXPECT(!MUST(reopened->reopen_closed_window(window)).has_value());
+    }
+}
+
+TEST_CASE(undo_window_close_preserves_grouped_tabs_and_identities)
+{
+    TemporarySessionStore persisted;
+    auto transient = SessionStore::create();
+    for (auto* store : { &persisted.store(), transient.ptr() }) {
+        auto source = store->is_persistent() ? persisted.window_id() : MUST(store->window_opened());
+        auto other = MUST(store->window_opened());
+        auto url = parse_url("https://same.test/"sv);
+        auto other_tab = MUST(store->tab_opened({ .window_id = other, .initial_url = url, .insertion_index = {} }));
+        TabModel model;
+        Vector<SessionTabId> ids;
+        Vector<LogicalTabIdentity> identities;
+        for (int i = 0; i < 3; ++i) {
+            auto id = MUST(store->tab_opened({ .window_id = source, .initial_url = url, .insertion_index = {} }));
+            ids.append(id);
+            identities.append(MUST(store->logical_tab_identity(id)).release_value());
+            MUST(model.insert_tab({ .id = id, .window_id = source, .url = url, .pinned = i == 0 }));
+        }
+        MUST(store->tab_pinned_changed(ids[0], true));
+        MUST(model.create_stack_with_tabs({ .id = { 77 }, .window_id = source, .name = " "_string, .color = "#00bbff"_string, .collapsed = true }, { ids[1], ids[2] }));
+        MUST(model.create_stack({ .id = { 78 }, .window_id = source, .parent_stack = StackId { 77 }, .name = "Nested"_string, .collapsed = true }));
+        MUST(model.move_items({ ModelItemId::tab(ids[2]) }, source, StackId { 78 }, 0));
+        MUST(model.set_display_title_override(ids[2], " "_string));
+        MUST(model.restore_stack_last_active({ 78 }, ids[2]));
+        auto encoded_stack = encode_stack_snapshot(model, *store, source);
+        auto snapshot = MUST(TabModelStackSnapshot::decode(encoded_stack.bytes_as_string_view()));
+        snapshot.tiling = TabModelStackSnapshotTiling {
+            .focused_tab = ids[2],
+            .nodes = {
+                { .axis = TabModelStackSnapshotTileAxis::Horizontal, .ratio_basis_points = 3850, .first_child = 1, .second_child = 2 },
+                { .tab = ids[0] },
+                { .tab = ids[2] },
+            },
+        };
+        auto expected_snapshot = MUST(snapshot.encode());
+        MUST(store->save_tab_model_stack_snapshot(source, expected_snapshot));
+
+        MUST(store->window_closing({ .window_id = source, .active_tab_index = 2, .closed_at = UnixDateTime::now() }));
+        EXPECT(!MUST(store->load_tab_model_stack_snapshot(source)).has_value());
+        EXPECT(MUST(store->reserve_closed_unit(source)).has_value());
+        EXPECT(!MUST(store->reopen_closed_window(source)).has_value());
+        store->cancel_closed_unit_restore(source);
+
+        if (store->is_persistent()) {
+            MUST(persisted.database().execute_raw("CREATE TRIGGER FailReopen BEFORE UPDATE OF kind ON Sessions BEGIN SELECT RAISE(ABORT, 'reopen failure'); END;"sv));
+            EXPECT(store->reopen_closed_window(source).is_error());
+            EXPECT(store->has_closed_units());
+            MUST(persisted.database().execute_raw("DROP TRIGGER FailReopen;"sv));
+        }
+
+        auto reopened = MUST(store->reopen_closed_window(source));
+        VERIFY(reopened.has_value());
+        EXPECT_EQ(reopened->window_id, source);
+        EXPECT_EQ(reopened->active_tab_index, 2);
+        VERIFY(reopened->tabs.size() == ids.size());
+        EXPECT(reopened->tabs.first().pinned);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            EXPECT_EQ(reopened->tabs[i].tab_id, ids[i]);
+            EXPECT_EQ(MUST(store->logical_tab_identity(ids[i])).value(), identities[i]);
+        }
+        EXPECT_EQ(MUST(store->load_tab_model_stack_snapshot(source)).value(), expected_snapshot);
+        EXPECT(MUST(store->logical_tab_identity(other_tab)).has_value());
+        EXPECT(!MUST(store->reopen_closed_window(source)).has_value());
+
+        MUST(store->window_closing({ .window_id = source, .active_tab_index = 2, .closed_at = UnixDateTime::now() }));
+        Optional<NonnullOwnPtr<SessionStore>> restarted;
+        if (store->is_persistent()) {
+            store->mark_clean_exit();
+            restarted = MUST(SessionStore::create(persisted.database(), Ladybird::SessionLaunchPolicy::None));
+            store = restarted->ptr();
+        }
+        auto repeated = MUST(store->reopen_closed_window(source));
+        VERIFY(repeated.has_value());
+        EXPECT_EQ(repeated->active_tab_index, 2);
+        EXPECT_EQ(MUST(store->load_tab_model_stack_snapshot(source)).value(), expected_snapshot);
     }
 }
 

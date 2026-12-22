@@ -16,14 +16,14 @@ set(SOURCES
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libipc_rust FEATURES allocator cpp_transport FFI_HEADER RustFFI.h)
 list(APPEND SOURCES Transport.cpp)
 
-if (APPLE)
+if (APPLE AND NOT IOS)
     list(APPEND SOURCES AttachmentMachPort.cpp)
-    if (NOT IOS)
-        list(APPEND SOURCES
-            MachBootstrapListener.cpp
-            TransportBootstrapMach.cpp)
-    endif()
+    list(APPEND SOURCES
+        MachBootstrapListener.cpp
+        TransportBootstrapMach.cpp)
 elseif (UNIX)
+    # iOS takes this path too: unix domain sockets are the Porting.md default,
+    # and there is no Mach bootstrap listener on iOS. Attachments travel as fds.
     list(APPEND SOURCES Attachment.cpp)
 else()
     list(APPEND SOURCES

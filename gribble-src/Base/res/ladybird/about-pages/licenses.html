@@ -42,7 +42,10 @@
             (MIT, Copyright (c) 2026 node projects). See the layout2vector section in the license text
             and <code>Libraries/LibWebView/LICENSE.layout2vector</code>.
         </p>
-        <div id="licenses">Loading…</div>
+        <p>Spatial upscaling uses the EASU filter from <a href="https://github.com/GPUOpen-Effects/FidelityFX-FSR">AMD FidelityFX Super Resolution 1</a> under the MIT license below.</p>
+    <div id="licenses">Loading…</div>
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script type="module">
             const LICENSES_URL = "resource://ladybird/LICENSES.txt";
 
@@ -75,7 +78,7 @@
                     licenses.append(section);
                 });
             } catch {
-                licenses.textContent = "The licenses could not be loaded.";
+                licenses.textContent = uiText("The licenses could not be loaded.");
             }
         </script>
     </body>

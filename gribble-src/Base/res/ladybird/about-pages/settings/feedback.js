@@ -41,7 +41,7 @@ document.querySelector("#open-crash-reports").addEventListener("click", () => {
     ladybird.sendMessage("showCrashReports");
 });
 
-document.addEventListener("WebUILoaded", () => {
+document.addEventListener("SettingsReady", () => {
     ladybird.sendMessage("loadCrashReportsWaiting");
 });
 
@@ -50,10 +50,10 @@ document.addEventListener("WebUIMessage", event => {
     if (name === "loadSettings") {
         loadSettings(data);
     } else if (name === "crashReportsStatus") {
-        crashReportsStatus.textContent = data;
+        crashReportsStatus.textContent = uiText(data);
         crashReportsStatus.hidden = !data;
     } else if (name === "crashReportsWaiting") {
-        crashReportsWaiting.textContent = `${data} ${data === 1 ? "report" : "reports"} waiting`;
+        crashReportsWaiting.textContent = data === 1 ? uiText("1 report waiting") : uiText`${data} reports waiting`;
         crashReportsWaitingGroup.classList.toggle("hidden", data === 0);
     }
 });

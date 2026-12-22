@@ -126,8 +126,8 @@ LadybirdButton::LadybirdButton(WebView::IsPrivate is_private, QWidget* parent)
     , m_is_private(is_private)
 {
     setObjectName("LadybirdButton");
-    setAccessibleName(is_private == WebView::IsPrivate::Yes ? "Gribble menu, private window" : "Gribble menu");
-    setToolTip(is_private == WebView::IsPrivate::Yes ? "Gribble menu, private window" : "Gribble menu");
+    setAccessibleName(is_private == WebView::IsPrivate::Yes ? QObject::tr("Gribble menu, private window") : QObject::tr("Gribble menu"));
+    setToolTip(is_private == WebView::IsPrivate::Yes ? QObject::tr("Gribble menu, private window") : QObject::tr("Gribble menu"));
     setFocusPolicy(Qt::TabFocus);
     setPopupMode(QToolButton::InstantPopup);
     setFixedSize(sizeHint());
@@ -193,12 +193,14 @@ void LadybirdButton::paintEvent(QPaintEvent*)
     auto mark_color = is_private ? QColor(0xd8c8ff) : Theme::logomark().end;
 
     QRectF tile_rect { this->tile_rect() };
+    auto radius = Theme::chrome_corner_radius(TILE_RADIUS);
     painter.setPen(Qt::NoPen);
     painter.setBrush(fill_color);
-    painter.drawRoundedRect(tile_rect, TILE_RADIUS, TILE_RADIUS);
+    painter.drawRoundedRect(tile_rect, radius, radius);
     painter.setPen(QPen(hairline_color, 1));
     painter.setBrush(Qt::NoBrush);
-    painter.drawRoundedRect(tile_rect.adjusted(0.5, 0.5, -0.5, -0.5), TILE_RADIUS - 0.5, TILE_RADIUS - 0.5);
+    auto inner_radius = max(0.0, radius - 0.5);
+    painter.drawRoundedRect(tile_rect.adjusted(0.5, 0.5, -0.5, -0.5), inner_radius, inner_radius);
 
     auto mark_center = QPointF(tile_rect.left() + TILE_LEADING_PADDING + (mark_width(m_is_private) / 2), tile_rect.center().y());
     if (is_private) {
@@ -214,7 +216,7 @@ void LadybirdButton::paintEvent(QPaintEvent*)
     // Focus is ringed only when it came from the keyboard.
     if (hasFocus() && m_has_keyboard_focus) {
         painter.setOpacity(1);
-        ChromeStyle::paint_focus_ring(painter, tile_rect, TILE_RADIUS);
+        ChromeStyle::paint_focus_ring(painter, tile_rect, radius);
     }
 }
 

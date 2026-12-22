@@ -397,11 +397,15 @@ impl<'a> RuleRef<'a> {
                 {
                     return media.matches();
                 }
-                let results = list.media_results.borrow();
-                results.get(&self.identity()).map_or_else(
-                    || rule.media().unwrap().queries.is_empty(),
-                    |result| result.matches.is_empty() || result.matches.iter().any(|matches| *matches),
-                )
+                // Copy the verdict out and drop the borrow before returning: the
+                // caller may be inside a walk that re-enters this rule.
+                let cached = list.media_results.borrow().get(&self.identity()).map(|result| {
+                    result.matches.is_empty() || result.matches.iter().any(|matches| *matches)
+                });
+                match cached {
+                    Some(verdict) => verdict,
+                    None => rule.media().unwrap().queries.is_empty(),
+                }
             }
         }
     }
@@ -423,17 +427,25 @@ impl<'a> RuleRef<'a> {
                 _ => unreachable!(),
             },
             Self::Shared(rule, list) => {
-                let mut results = list.media_results.borrow_mut();
-                let result = results.entry(self.identity()).or_default();
-                result.matches.clear();
-                result.matches.extend(
-                    rule.media()
-                        .unwrap()
-                        .queries
-                        .iter()
-                        .map(|query| query.matches_media(environment)),
-                );
-                result.matches.is_empty() || result.matches.iter().any(|matches| *matches)
+                // Compute the verdict into a local, then publish it. The rule
+                // walk re-enters this method on the same rule; a RefCell borrow
+                // held across that recursion panics instead of yielding.
+                let matches: Vec<bool> = rule
+                    .media()
+                    .unwrap()
+                    .queries
+                    .iter()
+                    .map(|query| query.matches_media(environment))
+                    .collect();
+                let verdict = matches.is_empty() || matches.iter().any(|matches| *matches);
+                {
+                    // try_borrow_mut, not borrow_mut: a nested walk may already
+                    // hold this cache. A stale entry is harmless; a panic is not.
+                    if let Ok(mut results) = list.media_results.try_borrow_mut() {
+                        results.entry(self.identity()).or_default().matches = matches;
+                    }
+                }
+                verdict
             }
         }
     }

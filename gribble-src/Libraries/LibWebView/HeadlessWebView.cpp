@@ -239,12 +239,21 @@ HeadlessWebView& HeadlessWebView::adopt_child_web_view(NonnullOwnPtr<HeadlessWeb
     web_view->on_close = move(discard_child_web_view);
 
     m_child_web_views.append(move(web_view));
+#if defined(AK_OS_ANDROID)
+    if (on_child_adopted)
+        on_child_adopted(*child_web_view);
+#endif
     return *m_child_web_views.last();
 }
 
 // A headless browser has no tabs or windows, so what the browser UI would open in a new one gets a view of its own.
 ViewImplementation* HeadlessWebView::create_view_for_new_tab_or_window(IsPrivate is_private)
 {
+#if defined(AK_OS_ANDROID)
+    // Android keeps child windows inside the originating tab.
+    if (this->is_private() == IsPrivate::Yes)
+        is_private = IsPrivate::Yes;
+#endif
     auto view = HeadlessWebView::try_create(m_theme, m_viewport_size, is_private);
     if (view.is_error()) {
         dbgln("Failed to create a view for a new tab or window: {}", view.error());
@@ -255,6 +264,10 @@ ViewImplementation* HeadlessWebView::create_view_for_new_tab_or_window(IsPrivate
 
 void HeadlessWebView::discard_child_web_view(HeadlessWebView& child_web_view)
 {
+#if defined(AK_OS_ANDROID)
+    if (on_child_discarded)
+        on_child_discarded(child_web_view);
+#endif
     auto* child_web_view_pointer = &child_web_view;
     Core::deferred_invoke([weak_this = make_weak_ptr<HeadlessWebView>(), child_web_view_pointer] {
         if (!weak_this)

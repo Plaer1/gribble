@@ -995,6 +995,57 @@ void View::forward_callbacks_to_ui(bool is_tab)
     };
 }
 
+bool View::start_pairing_navigation(u64 request_id, Web::HTML::CrossProcessId source, URL::URL url)
+{
+    if (!request_id || !is_tab() || is_private() != WebView::IsPrivate::No || !has_traversable() || is_loading()
+        || !allows_session_storage_mutation() || m_requires_logical_tab_identity_binding || crash_overlay_active()
+        || !url.scheme().is_one_of("http"sv, "https"sv) || url.includes_credentials())
+        return false;
+    auto& top = traversable();
+    if (top.has_uncommitted_navigation() || top.ongoing_navigation_id().has_value())
+        return false;
+    // Only tabs.create can request a blank source. Do not navigate an
+    // existing internal page or substitute another tab for this view.
+    if (!source.namespace_id && !source.local_id) {
+        if (!top.active_document().is_initial_about_blank() || top.active_document_url() != URL::about_blank())
+            return false;
+    } else if (source != pairing_document()) {
+        return false;
+    }
+    // Same-document fragment changes do not have a tracked network commit.
+    if (url.fragment().has_value() && url.equals(top.active_document_url(), URL::ExcludeFragment::Yes))
+        return false;
+    auto navigation = top.prepare_navigation(move(url));
+    top.bind_pairing_navigation(navigation.navigation_id, request_id);
+    resume_navigation_after_admission(move(navigation), true);
+    push_state_to_ui();
+    return true;
+}
+
+Web::HTML::CrossProcessId View::pairing_document() const
+{
+    if (!is_tab() || is_private() != WebView::IsPrivate::No || !has_traversable() || is_loading() || crash_overlay_active())
+        return {};
+    auto const& top = traversable();
+    auto const& document = top.active_document();
+    auto const& address = top.active_document_url();
+    if (!document.host() || !document.host()->is_open() || document.host() != top.display_page()
+        || document.is_the_browsers_own() || document.extension_uuid().has_value()
+        || !address.scheme().is_one_of("http"sv, "https"sv) || address.includes_credentials()
+        || address != displayed_url() || !document.origin().is_same_origin(address.origin()))
+        return {};
+    return document.id();
+}
+
+void View::did_pairing_page(WebView::WebContentPage& source, u64 request_id, Web::HTML::CrossProcessId document_id, String response)
+{
+    if (auto* ui = ConnectionFromUI::the()) {
+        if (!document_id.namespace_id || !document_id.local_id || document_id != pairing_document() || traversable().active_document().host().ptr() != &source)
+            response = R"({"error":"stale_target"})"_string;
+        ui->async_view_pairing_page_ready(view_id(), request_id, move(response));
+    }
+}
+
 ViewState View::current_state() const
 {
     ViewState state;
@@ -1050,6 +1101,10 @@ ViewState View::current_state() const
     state.can_report_website_issue = can_report_website_issue();
     state.can_undo = can_undo();
     state.can_redo = can_redo();
+    auto document_id = pairing_document();
+    state.pairing_commit = has_traversable() ? traversable().pairing_commit() : 0;
+    state.pairing_document_namespace = document_id.namespace_id;
+    state.pairing_document_local = document_id.local_id;
     state.permission_origin = permission_origin();
     if (has_traversable()) {
         auto const& top = traversable();
@@ -1158,6 +1213,7 @@ void View::did_request_context_menu(WebView::ContextMenuRequest request)
 {
     if (auto* ui = ConnectionFromUI::the()) {
         push_state_to_ui();
+        request.upscaling_mask = WebView::Application::the().upscaling_mask();
         ui->async_view_request_context_menu(view_id(), move(request));
     }
 }

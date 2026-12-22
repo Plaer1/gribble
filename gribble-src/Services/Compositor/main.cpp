@@ -6,6 +6,8 @@
 
 #include <Compositor/BackingStoreFactory.h>
 #include <Compositor/ConnectionFromClient.h>
+#include <Compositor/DisplayListPlayerSkia.h>
+
 #include <Compositor/FontSkia.h>
 #include <Compositor/MainDispatchQueue.h>
 #include <Compositor/Sandbox.h>
@@ -169,6 +171,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     if (stats_log)
         stats_log->start_sampling([](JsonObject& values) {
+            Compositor::sample_upscaling_stats(values);
             if (auto context = Gfx::SkiaBackendContext::the_main_thread_context())
                 values.set("gpu.skia_resource_cache_bytes"sv, context->resource_cache_bytes());
         });

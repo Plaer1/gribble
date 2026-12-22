@@ -778,10 +778,10 @@ impl Resolver {
             this.notify(|resolver, now| resolver.on_system_resolved(request, result, now));
         };
 
-        // The Linux sandbox denies the service the files that the system resolver reads, like /etc/resolv.conf, so the
-        // UI process looks the name up there.
+        // The sandbox excludes the system resolver's configuration files on Linux and
+        // its local sockets on Android. The browser process can perform these lookups.
         let mut remote_resolution_id = None;
-        let task = if cfg!(target_os = "linux") {
+        let task = if cfg!(any(target_os = "linux", target_os = "android")) {
             let resolution = self
                 .server
                 .upgrade()

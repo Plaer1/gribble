@@ -253,6 +253,8 @@
             <button id="load-more" class="secondary-button">Load more</button>
         </div>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script type="module">
             const PAGE_SIZE = 50;
             const SEARCH_DEBOUNCE_DELAY = 200;
@@ -264,9 +266,9 @@
             const historyActions = document.querySelector("#history-actions");
             const loadMoreButton = document.querySelector("#load-more");
 
-            const timeFormatter = new Intl.DateTimeFormat([], { timeStyle: "short" });
-            const todayFormatter = new Intl.DateTimeFormat([], { weekday: "long", month: "long", day: "numeric" });
-            const dateFormatter = new Intl.DateTimeFormat([], {
+            const timeFormatter = new Intl.DateTimeFormat(uiText.locale, { timeStyle: "short" });
+            const todayFormatter = new Intl.DateTimeFormat(uiText.locale, { weekday: "long", month: "long", day: "numeric" });
+            const dateFormatter = new Intl.DateTimeFormat(uiText.locale, {
                 weekday: "long",
                 month: "long",
                 day: "numeric",
@@ -293,8 +295,8 @@
                 const entryDay = startOfDay(entryDate);
                 const dayDelta = Math.round((today.getTime() - entryDay.getTime()) / 86400000);
 
-                if (dayDelta === 0) return `Today · ${todayFormatter.format(entryDate)}`;
-                if (dayDelta === 1) return "Yesterday";
+                if (dayDelta === 0) return uiText`Today · ${todayFormatter.format(entryDate)}`;
+                if (dayDelta === 1) return uiText("Yesterday");
 
                 return dateFormatter.format(entryDate);
             }
@@ -341,7 +343,7 @@
 
             function removeEntry(entry) {
                 const name = entry.title || entry.url;
-                if (!window.confirm(`Remove ${name} from browsing history?`)) return;
+                if (!window.confirm(uiText`Remove ${name} from browsing history?`)) return;
 
                 ladybird.sendMessage("removeHistoryEntry", { url: entry.url });
                 refreshHistory();
@@ -350,7 +352,7 @@
             function forgetSite(entry) {
                 if (!entry.siteKey) return;
 
-                if (!window.confirm(`Forget all history from ${entry.siteKey}?`)) return;
+                if (!window.confirm(uiText`Forget all history from ${entry.siteKey}?`)) return;
 
                 ladybird.sendMessage("forgetHistorySite", { url: entry.url });
                 refreshHistory();
@@ -367,7 +369,7 @@
             function createEntryMenu(entry, title) {
                 const toggle = createElement("button", {
                     className: "menu-toggle",
-                    title: "History entry options",
+                    title: uiText("History entry options"),
                     innerHTML: `
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
                             <circle cx="3.5" cy="8" r="1.25" />
@@ -376,13 +378,13 @@
                         </svg>
                     `,
                 });
-                toggle.setAttribute("aria-label", `Actions for ${title}`);
+                toggle.setAttribute("aria-label", uiText`Actions for ${title}`);
                 toggle.setAttribute("aria-haspopup", "menu");
                 toggle.setAttribute("aria-expanded", "false");
 
                 const forgetButton = createElement("button", {
                     className: "menu-item",
-                    textContent: "Forget site",
+                    textContent: uiText("Forget site"),
                     onclick: event => {
                         event.preventDefault();
                         closeOpenMenu();
@@ -394,7 +396,7 @@
 
                 const removeButton = createElement("button", {
                     className: "menu-item",
-                    textContent: "Remove from history",
+                    textContent: uiText("Remove from history"),
                     onclick: event => {
                         event.preventDefault();
                         closeOpenMenu();
@@ -480,13 +482,13 @@
 
             function renderStatus() {
                 if (state.isLoading && state.entries.length === 0) {
-                    historyStatus.textContent = "Loading history…";
+                    historyStatus.textContent = uiText("Loading history…");
                     return;
                 }
 
                 if (state.query) {
                     if (state.isLoading) {
-                        historyStatus.textContent = `Searching for "${state.query}"…`;
+                        historyStatus.textContent = uiText`Searching for "${state.query}"…`;
                         return;
                     }
 
@@ -495,7 +497,7 @@
                 }
 
                 if (state.isLoading) {
-                    historyStatus.textContent = "Loading more history…";
+                    historyStatus.textContent = uiText("Loading more history…");
                     return;
                 }
 
@@ -510,15 +512,15 @@
                 if (!shouldShowEmpty) return;
 
                 historyEmpty.textContent = state.query
-                    ? "No history entries match this search."
-                    : "Pages you visit will show up here, grouped by day.";
+                    ? uiText("No history entries match this search.")
+                    : uiText("Pages you visit will show up here, grouped by day.");
             }
 
             function renderLoadMore() {
                 const shouldShowLoadMore = state.hasMore || state.isLoading;
                 historyActions.classList.toggle("hidden", !shouldShowLoadMore);
                 loadMoreButton.disabled = state.isLoading;
-                loadMoreButton.textContent = state.isLoading ? "Loading…" : "Load more";
+                loadMoreButton.textContent = state.isLoading ? uiText("Loading…") : uiText("Load more");
             }
 
             function render() {

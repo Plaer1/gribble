@@ -644,10 +644,32 @@ ErrorOr<void> utimensat(int fd, StringView path, struct timespec const times[2],
 
 ErrorOr<SocketHandle> socket(int domain, int type, int protocol)
 {
+#if (defined(AK_OS_MACOS) || defined(AK_OS_IOS)) && defined(SOCK_CLOEXEC)
+    // Darwin has no SOCK_CLOEXEC / SOCK_NONBLOCK socket type flags — xnu
+    // rejects the shims (SOCK_CLOEXEC=0x10000000 from ios.toolchain.cmake)
+    // with EPROTONOSUPPORT. Strip them and apply via fcntl, like create_pipe.
+    bool const cloexec = (type & SOCK_CLOEXEC) != 0;
+#ifdef SOCK_NONBLOCK
+    bool const nonblock = (type & SOCK_NONBLOCK) != 0;
+    type &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+#else
+    bool const nonblock = false;
+    type &= ~SOCK_CLOEXEC;
+#endif
+    auto fd = ::socket(domain, type, protocol);
+    if (fd < 0)
+        return Error::from_syscall("socket"sv, errno);
+    if (cloexec)
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (nonblock)
+        (void)::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    return SocketHandle::adopt(fd);
+#else
     auto fd = ::socket(domain, type, protocol);
     if (fd < 0)
         return Error::from_syscall("socket"sv, errno);
     return SocketHandle::adopt(fd);
+#endif
 }
 
 ErrorOr<void> set_socket_blocking(int socket, bool enabled)
@@ -786,8 +808,31 @@ ErrorOr<void> getpeername(int sockfd, struct sockaddr* address, socklen_t* addre
 ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol)
 {
     int sv[2] {};
+#if (defined(AK_OS_MACOS) || defined(AK_OS_IOS)) && defined(SOCK_CLOEXEC)
+    // Same Darwin constraint as socket(): SOCK_CLOEXEC / SOCK_NONBLOCK are not
+    // valid type flags here. iOS fails socketpair(AF_LOCAL, SOCK_STREAM |
+    // SOCK_CLOEXEC, 0) with EPROTONOSUPPORT and the in-process WebContent
+    // paired transport never comes up (07-l4-abi-link.md).
+    bool const cloexec = (type & SOCK_CLOEXEC) != 0;
+#ifdef SOCK_NONBLOCK
+    bool const nonblock = (type & SOCK_NONBLOCK) != 0;
+    type &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+#else
+    bool const nonblock = false;
+    type &= ~SOCK_CLOEXEC;
+#endif
     if (::socketpair(domain, type, protocol, sv) < 0)
         return Error::from_syscall("socketpair"sv, errno);
+    for (int fd : sv) {
+        if (cloexec)
+            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if (nonblock)
+            (void)::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+    }
+#else
+    if (::socketpair(domain, type, protocol, sv) < 0)
+        return Error::from_syscall("socketpair"sv, errno);
+#endif
     return Array<SocketHandle, 2> { SocketHandle::adopt(sv[0]), SocketHandle::adopt(sv[1]) };
 }
 

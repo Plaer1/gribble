@@ -63,6 +63,10 @@ if (NOT LADYBIRD_VERSION STREQUAL "")
     set(LADYBIRD_BUNDLE_IDENTIFIER "org.ladybird.Ladybird")
 endif()
 
+if (APPLE AND NOT IOS)
+    set(LADYBIRD_BUNDLE_IDENTIFIER "org.gribble.browser")
+endif()
+
 # The stage of development that releases are in, if any, such as Alpha or Beta.
 set(LADYBIRD_RELEASE_STAGE "Alpha")
 

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonObject.h>
 #include <AK/Math.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/StringHash.h>
@@ -39,8 +40,16 @@
 #include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/DisplayListPlayerSkia.h>
 #include <Compositor/DisplayListRasterCache.h>
+#include <Compositor/FsrEasuSkSL.h>
+#ifdef AK_OS_MACOS
+#    include <Compositor/MetalFx.h>
+#endif
 #include <Compositor/GainMapSkia.h>
+#include <Compositor/NisSkSL.h>
 #include <Compositor/SkiaBackendContext.h>
+#if defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)
+#    include <Compositor/RtxVideoUpscaler.h>
+#endif
 #include <Compositor/SkiaUtils.h>
 #include <LibCompositing/DisplayList/DisplayListCommand.h>
 #include <LibGfx/Bitmap.h>
@@ -53,8 +62,68 @@ namespace Compositor {
 
 using namespace Compositing;
 
+struct UpscalingCounters {
+    struct LastDraw {
+        UpscalingAlgorithm requested { UpscalingAlgorithm::Off };
+        UpscalingAlgorithm effective { UpscalingAlgorithm::Off };
+    };
+
+    Array<u64, 9> dispatches {};
+    u64 fallback { 0 };
+    u64 midpoints { 0 };
+    LastDraw video;
+    LastDraw canvas;
+};
+
+static UpscalingCounters s_upscaling_counters;
+
+static void record_upscaling(bool is_video, UpscalingAlgorithm requested, UpscalingAlgorithm effective)
+{
+    auto& last = is_video ? s_upscaling_counters.video : s_upscaling_counters.canvas;
+    last = { requested, effective };
+    if (requested == UpscalingAlgorithm::Off)
+        return;
+    if (effective == UpscalingAlgorithm::Off)
+        ++s_upscaling_counters.fallback;
+    else
+        ++s_upscaling_counters.dispatches[static_cast<size_t>(effective)];
+}
+
+void record_video_midpoint()
+{
+    ++s_upscaling_counters.midpoints;
+}
+
+void sample_upscaling_stats(JsonObject& values)
+{
+    auto describe = [&](StringView name, UpscalingCounters::LastDraw const& last) {
+        JsonObject draw;
+        draw.set("requested"sv, static_cast<u32>(last.requested));
+        draw.set("effective"sv, static_cast<u32>(last.effective));
+        values.set(name, move(draw));
+    };
+    describe("gpu.upscaling.video"sv, s_upscaling_counters.video);
+    describe("gpu.upscaling.canvas"sv, s_upscaling_counters.canvas);
+    values.set("video.interpolated_midpoints"sv, s_upscaling_counters.midpoints);
+    values.set("gpu.upscaling.easu_draws"sv, s_upscaling_counters.dispatches[1]);
+    values.set("gpu.upscaling.rcas_draws"sv, s_upscaling_counters.dispatches[2]);
+    values.set("gpu.upscaling.nis_draws"sv, s_upscaling_counters.dispatches[3]);
+    values.set("gpu.upscaling.rtx_video_draws"sv, s_upscaling_counters.dispatches[7]);
+    values.set("gpu.upscaling.metalfx_draws"sv, s_upscaling_counters.dispatches[8]);
+    values.set("gpu.upscaling.fallback_draws"sv, s_upscaling_counters.fallback);
+}
+
 struct DisplayListPlayerSkia::RasterState {
     AK_ALLOC_WITH_KMALLOC;
+
+#ifdef AK_OS_MACOS
+    MetalFxSpatial metal_fx;
+#endif
+    sk_sp<SkSurface> easu_scratch;
+    sk_sp<SkImage> easu_scratch_image;
+    u32 easu_scratch_source { 0 };
+    SkSize easu_scratch_source_size { 0, 0 };
+    SkRect easu_scratch_destination { SkRect::MakeEmpty() };
 
     int base_save_count { 0 };
     SkRect opaque_text_background { SkRect::MakeEmpty() };
@@ -147,7 +216,7 @@ struct DisplayListPlayerSkia::PainterCallbacks {
     }
 };
 
-RustFFI::FfiRasterPainter DisplayListPlayerSkia::begin_painting(Gfx::PaintingSurface& surface, DrawnFonts const& fonts, DrawnImageFrames const* image_frames, DisplayListRasterCache& raster_cache, OwnedCanvasSurfaces const* canvas_surfaces, CurrentVideoFrame current_video_frame, bool allows_lcd_text, float gain_map_headroom)
+RustFFI::FfiRasterPainter DisplayListPlayerSkia::begin_painting(Gfx::PaintingSurface& surface, DrawnFonts const& fonts, DrawnImageFrames const* image_frames, DisplayListRasterCache& raster_cache, OwnedCanvasSurfaces const* canvas_surfaces, CurrentVideoFrame current_video_frame, bool allows_lcd_text, float gain_map_headroom, UpscalingAlgorithm upscale_video, UpscalingAlgorithm upscale_canvas)
 {
     VERIFY(m_surfaces.is_empty());
     m_surfaces.append(surface);
@@ -158,6 +227,16 @@ RustFFI::FfiRasterPainter DisplayListPlayerSkia::begin_painting(Gfx::PaintingSur
     m_allows_lcd_text = allows_lcd_text;
     m_gain_map_headroom = gain_map_headroom;
     m_raster_state->base_save_count = surface.canvas().getSaveCount();
+    m_upscale_video = upscale_video;
+    m_upscale_canvas = upscale_canvas;
+#ifdef AK_OS_MACOS
+    if (upscale_video != UpscalingAlgorithm::MetalFxSpatial && upscale_canvas != UpscalingAlgorithm::MetalFxSpatial)
+        m_raster_state->metal_fx.reset();
+#endif
+    if (upscale_video != UpscalingAlgorithm::Fsr1EasuRcas && upscale_canvas != UpscalingAlgorithm::Fsr1EasuRcas) {
+        m_raster_state->easu_scratch_image.reset();
+        m_raster_state->easu_scratch.reset();
+    }
     m_current_video_frame = move(current_video_frame);
     return PainterCallbacks::for_player(*this);
 }
@@ -446,6 +525,161 @@ void DisplayListPlayerSkia::draw_surface(RustFFI::SurfaceDraw const& draw)
     Gfx::draw_tile_image_rect(surface().canvas(), *image, to_skia_rect(draw.source_rect), to_skia_rect(draw.target_rect), draw.filtered, paint);
 }
 
+static sk_sp<SkShader> make_easu_shader(SkImage const& image, SkRect source, SkRect destination)
+{
+    static NeverDestroyed<sk_sp<SkRuntimeEffect>> effect { SkRuntimeEffect::MakeForShader(SkString(fsr_easu_sksl)).effect };
+    if (!effect.get())
+        return nullptr;
+    auto child = image.makeShader(SkTileMode::kClamp, SkTileMode::kClamp, SkSamplingOptions(SkFilterMode::kNearest));
+    if (!child)
+        return nullptr;
+    SkRuntimeShaderBuilder builder(effect.get());
+    builder.child("source") = move(child);
+    builder.uniform("destination_origin") = SkV2 { destination.left(), destination.top() };
+    builder.uniform("destination_to_source") = SkV2 { source.width() / destination.width(), source.height() / destination.height() };
+    builder.uniform("source_size") = SkV2 { source.width(), source.height() };
+    return builder.makeShader();
+}
+
+static sk_sp<SkShader> make_nis_shader(SkImage const& image, SkRect source, SkRect destination)
+{
+    static NeverDestroyed<sk_sp<SkRuntimeEffect>> effect { SkRuntimeEffect::MakeForShader(SkString(nis_sksl)).effect };
+    if (!effect.get())
+        return nullptr;
+    auto nearest = image.makeShader(SkTileMode::kClamp, SkTileMode::kClamp, SkSamplingOptions(SkFilterMode::kNearest));
+    auto linear = image.makeShader(SkTileMode::kClamp, SkTileMode::kClamp, SkSamplingOptions(SkFilterMode::kLinear));
+    if (!nearest || !linear)
+        return nullptr;
+    SkRuntimeShaderBuilder builder(effect.get());
+    builder.child("source") = move(nearest);
+    builder.child("linear_source") = move(linear);
+    builder.uniform("destination_origin") = SkV2 { destination.left(), destination.top() };
+    builder.uniform("destination_to_source") = SkV2 { source.width() / destination.width(), source.height() / destination.height() };
+    builder.uniform("source_size") = SkV2 { source.width(), source.height() };
+    static NeverDestroyed<sk_sp<SkImage>> coefficient_table { []() -> sk_sp<SkImage> {
+        // Encode two signed fixed-point weights per texel. SkSL child
+        // samples have half precision, which can perturb the separable filter.
+        Array<Array<u8, 4>, 384> table {};
+        for (size_t i = 0; i < table.size(); ++i) {
+            auto to_unorm16 = [](float value) { return static_cast<u16>(roundf((value * 0.25f + 0.5f) * 65535.f)); };
+            auto scale = to_unorm16(nis_coef_scale[i]);
+            auto sharpen = to_unorm16(nis_coef_usm[i]);
+            table[i] = { static_cast<u8>(scale >> 8), static_cast<u8>(scale), static_cast<u8>(sharpen >> 8), static_cast<u8>(sharpen) };
+        }
+        auto info = SkImageInfo::Make(6, 64, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType);
+        return SkImages::RasterFromPixmapCopy(SkPixmap(info, table.data(), info.minRowBytes()));
+    }() };
+    if (!coefficient_table.get())
+        return nullptr;
+    auto coefficients = coefficient_table->get()->makeRawShader(SkTileMode::kClamp, SkTileMode::kClamp, SkSamplingOptions(SkFilterMode::kNearest));
+    if (!coefficients)
+        return nullptr;
+    builder.child("coefficient_table") = move(coefficients);
+    return builder.makeShader();
+}
+
+bool DisplayListPlayerSkia::draw_spatially_upscaled_image(SkImage const& image, SkRect source, SkRect destination, Gfx::ScalingMode scaling, SkPaint paint, UpscalingAlgorithm algorithm)
+{
+    if (algorithm != UpscalingAlgorithm::Fsr1Easu && algorithm != UpscalingAlgorithm::Fsr1EasuRcas && algorithm != UpscalingAlgorithm::Nis && algorithm != UpscalingAlgorithm::MetalFxSpatial)
+        return false;
+    auto& canvas = surface().canvas();
+    if (!canvas.recordingContext() || canvas.recordingContext()->abandoned() || scaling == Gfx::ScalingMode::NearestNeighbor || scaling == Gfx::ScalingMode::None
+        || source.isEmpty() || destination.isEmpty() || image.isProtected())
+        return false;
+
+    if (auto const* color_space = canvas.imageInfo().colorSpace(); color_space && !color_space->gammaCloseToSRGB())
+        return false;
+
+    switch (image.colorType()) {
+    case kRGBA_8888_SkColorType:
+    case kBGRA_8888_SkColorType:
+    case kRGB_888x_SkColorType:
+        break;
+    default:
+        return false;
+    }
+
+    // Check the device footprint. CSS and device scale can differ. Use normal
+    // sampling for mixed up/downscaling, rotation, and perspective.
+    auto matrix = canvas.getLocalToDeviceAs3x3();
+    if (matrix.getType() & ~(SkMatrix::kTranslate_Mask | SkMatrix::kScale_Mask))
+        return false;
+    auto physical = matrix.mapRect(destination);
+    if (!physical.isFinite() || physical.width() < source.width() || physical.height() < source.height()
+        || (physical.width() == source.width() && physical.height() == source.height()))
+        return false;
+    constexpr float max_upscaled_pixels = 3840 * 2160;
+    if (physical.width() * physical.height() > max_upscaled_pixels)
+        return false;
+
+    if (algorithm == UpscalingAlgorithm::MetalFxSpatial) {
+#ifdef AK_OS_MACOS
+        return m_skia_backend_context && m_raster_state->metal_fx.draw(*m_skia_backend_context, canvas, image, source, destination, physical.roundOut().size(), paint);
+#else
+        return false;
+#endif
+    }
+
+    sk_sp<SkShader> shader;
+    if (algorithm == UpscalingAlgorithm::Fsr1Easu) {
+        shader = make_easu_shader(image, source, destination);
+    } else if (algorithm == UpscalingAlgorithm::Nis) {
+        // NVScaler only supports an input/output scale from 0.5 to 1.0.
+        if (physical.width() > source.width() * 2 || physical.height() > source.height() * 2)
+            return false;
+        shader = make_nis_shader(image, source, destination);
+    } else {
+        // RCAS samples one physical output pixel per tap. Retain a single
+        // scratch surface per painter and release its image before reuse.
+        if (matrix.getScaleX() <= 0 || matrix.getScaleY() <= 0)
+            return false;
+        auto pixels = physical.roundOut();
+        if (static_cast<float>(pixels.width()) * pixels.height() > max_upscaled_pixels)
+            return false;
+        auto precise_destination = physical.makeOffset(-pixels.left(), -pixels.top());
+        auto scratch_info = canvas.imageInfo().makeWH(pixels.width(), pixels.height()).makeAlphaType(kPremul_SkAlphaType);
+        auto& state = *m_raster_state;
+        if (!state.easu_scratch || state.easu_scratch->imageInfo() != scratch_info
+            || state.easu_scratch->recordingContext() != canvas.recordingContext()) {
+            state.easu_scratch_image.reset();
+            state.easu_scratch = surface().sk_surface().makeSurface(scratch_info);
+        }
+        if (!state.easu_scratch)
+            return false;
+        auto source_size = SkSize::Make(source.width(), source.height());
+        if (!state.easu_scratch_image || state.easu_scratch_source != image.uniqueID()
+            || state.easu_scratch_source_size != source_size || state.easu_scratch_destination != precise_destination) {
+            state.easu_scratch_image.reset();
+            auto scratch_rect = SkRect::MakeIWH(pixels.width(), pixels.height());
+            auto easu = make_easu_shader(image, source, precise_destination);
+            if (!easu)
+                return false;
+            SkPaint first_pass;
+            first_pass.setBlendMode(SkBlendMode::kSrc);
+            first_pass.setShader(move(easu));
+            state.easu_scratch->getCanvas()->drawRect(scratch_rect, first_pass);
+            state.easu_scratch_image = state.easu_scratch->makeImageSnapshot();
+            state.easu_scratch_source = image.uniqueID();
+            state.easu_scratch_source_size = source_size;
+            state.easu_scratch_destination = precise_destination;
+        }
+        static NeverDestroyed<sk_sp<SkRuntimeEffect>> effect { SkRuntimeEffect::MakeForShader(SkString(fsr_rcas_sksl)).effect };
+        if (!effect.get() || !state.easu_scratch_image)
+            return false;
+        SkRuntimeShaderBuilder builder(effect.get());
+        builder.child("source") = state.easu_scratch_image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, SkSamplingOptions(SkFilterMode::kNearest));
+        builder.uniform("destination_origin") = SkV2 { destination.left(), destination.top() };
+        builder.uniform("destination_to_source") = SkV2 { matrix.getScaleX(), matrix.getScaleY() };
+        builder.uniform("source_offset") = SkV2 { precise_destination.left(), precise_destination.top() };
+        shader = builder.makeShader();
+    }
+    if (!shader)
+        return false;
+    paint.setShader(move(shader));
+    canvas.drawRect(destination, paint);
+    return true;
+}
+
 void DisplayListPlayerSkia::play_command(DrawCanvas const& command)
 {
     auto const* surfaces = canvas_surfaces();
@@ -476,6 +710,11 @@ void DisplayListPlayerSkia::play_command(DrawCanvas const& command)
     auto& canvas = surface().canvas();
     SkPaint paint;
     paint.setAntiAlias(true);
+    if (draw_spatially_upscaled_image(*image, src_rect, dst_rect, command.scaling_mode, paint, m_upscale_canvas)) {
+        record_upscaling(false, m_upscale_canvas, m_upscale_canvas);
+        return;
+    }
+    record_upscaling(false, m_upscale_canvas, UpscalingAlgorithm::Off);
     canvas.drawImageRect(image.get(), src_rect, dst_rect, to_skia_sampling_options(command.scaling_mode), &paint, SkCanvas::kStrict_SrcRectConstraint);
 }
 
@@ -497,6 +736,33 @@ void DisplayListPlayerSkia::play_command(DrawVideoFrame const& command)
     auto& canvas = surface().canvas();
     SkPaint paint;
     paint.setAntiAlias(true);
+    auto transfer = frame->cicp().transfer_characteristics();
+#if defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)
+    if (m_upscale_video == UpscalingAlgorithm::RtxVideo && m_skia_backend_context && canvas.recordingContext()
+        && command.scaling_mode == Gfx::ScalingMode::Bilinear && !image->isProtected()) {
+        auto matrix = canvas.getLocalToDeviceAs3x3();
+        auto physical = matrix.mapRect(dst_rect);
+        constexpr auto supported_transform = SkMatrix::kTranslate_Mask | SkMatrix::kScale_Mask;
+        if (!(matrix.getType() & ~supported_transform) && matrix.getScaleX() > 0 && matrix.getScaleY() > 0
+            && physical.width() > src_rect.width() && physical.height() > src_rect.height()
+            && physical.width() * physical.height() <= 3840 * 2160) {
+            auto size = physical.round();
+            auto result = try_upscale_rtx_video(*frame, *m_skia_backend_context, { size.width(), size.height() });
+            if (result) {
+                canvas.drawImageRect(result.get(), SkRect::MakeIWH(result->width(), result->height()), dst_rect,
+                    SkSamplingOptions(SkFilterMode::kLinear), &paint, SkCanvas::kStrict_SrcRectConstraint);
+                record_upscaling(true, m_upscale_video, UpscalingAlgorithm::RtxVideo);
+                return;
+            }
+        }
+    }
+#endif
+    if (m_upscale_video != UpscalingAlgorithm::Off && frame->bit_depth() == 8 && transfer != Media::TransferCharacteristics::SMPTE2084 && transfer != Media::TransferCharacteristics::HLG
+        && draw_spatially_upscaled_image(*image, src_rect, dst_rect, command.scaling_mode, paint, m_upscale_video)) {
+        record_upscaling(true, m_upscale_video, m_upscale_video);
+        return;
+    }
+    record_upscaling(true, m_upscale_video, UpscalingAlgorithm::Off);
     canvas.drawImageRect(image.get(), src_rect, dst_rect, to_skia_sampling_options(command.scaling_mode), &paint, SkCanvas::kStrict_SrcRectConstraint);
 }
 

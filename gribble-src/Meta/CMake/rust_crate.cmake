@@ -388,6 +388,11 @@ function(_rust_crate_common_setup)
     if (RUSTC_TARGET_LTO_FLAGS AND NOT ARG_TARGET_DIR)
         string(APPEND rustc_target_flags " ${RUSTC_TARGET_LTO_FLAGS}")
     endif()
+    if (APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS" AND CMAKE_OSX_DEPLOYMENT_TARGET)
+        # Target-only min version. Must not use MACOSX_DEPLOYMENT_TARGET: that also
+        # applies to host build scripts, and iOS 17.0 is not a valid macOS version.
+        string(APPEND rustc_target_flags " -Clink-arg=-mios-simulator-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
     list(APPEND cargo_env "CARGO_TARGET_${target_upper}_RUSTFLAGS=${rustc_target_flags}")
 
     # The optimized builds otherwise leave out every debug assertion, which then runs only in unit tests. A sanitizer
@@ -427,11 +432,21 @@ function(_rust_crate_common_setup)
         )
     endif()
 
-    if (APPLE AND CMAKE_OSX_SYSROOT)
-        list(APPEND cargo_env "SDKROOT=${CMAKE_OSX_SYSROOT}")
-    endif()
-    if (APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
-        list(APPEND cargo_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    if (APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        # Cross-compiling for iOS: cargo also builds host build scripts, which must
+        # link for macOS. Do not export the iOS SDK / deployment target as
+        # SDKROOT / MACOSX_DEPLOYMENT_TARGET. rustc picks the iOS SDK for
+        # --target aarch64-apple-ios*; the min version is in RUSTFLAGS above.
+        if (CMAKE_OSX_DEPLOYMENT_TARGET)
+            list(APPEND cargo_env "IPHONEOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
+    else()
+        if (APPLE AND CMAKE_OSX_SYSROOT)
+            list(APPEND cargo_env "SDKROOT=${CMAKE_OSX_SYSROOT}")
+        endif()
+        if (APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+            list(APPEND cargo_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
     endif()
 
     set(cargo_common_flags

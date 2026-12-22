@@ -98,6 +98,8 @@
             </section>
         </template>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script>
             const extensionsElement = document.querySelector("#extensions");
             const emptyElement = document.querySelector("#empty");
@@ -106,11 +108,11 @@
             // What the user changed that only takes effect once the browser starts again. A browser that owns the profile
             // applies changes at once, so this is for one that does not, or for a change that such a browser made.
             function describeState(extension) {
-                if (extension.removalPending) return "Removed when Ladybird restarts.";
-                if (extension.removed) return "Couldn’t be removed. Try again.";
-                if (!extension.enabled && extension.loaded) return "Disabled when Ladybird restarts.";
-                if (extension.loaded && extension.updatePending) return "Updates when Ladybird restarts.";
-                if (extension.enabled && !extension.loaded) return "Not running.";
+                if (extension.removalPending) return uiText("Removed when Ladybird restarts.");
+                if (extension.removed) return uiText("Couldn’t be removed. Try again.");
+                if (!extension.enabled && extension.loaded) return uiText("Disabled when Ladybird restarts.");
+                if (extension.loaded && extension.updatePending) return uiText("Updates when Ladybird restarts.");
+                if (extension.enabled && !extension.loaded) return uiText("Not running.");
                 return "";
             }
 
@@ -158,13 +160,13 @@
                 });
                 if (!extension.permissions) {
                     const error = document.createElement("p");
-                    error.textContent = "Permissions unavailable.";
+                    error.textContent = uiText("Permissions unavailable.");
                     container.append(error);
                     return;
                 }
                 if (extension.permissions.length === 0) {
                     const none = document.createElement("p");
-                    none.textContent = "No permissions needed.";
+                    none.textContent = uiText("No permissions needed.");
                     container.append(none);
                     return;
                 }
@@ -190,7 +192,7 @@
                     const row = template.content.cloneNode(true).querySelector(".extension");
                     row.dataset.id = extension.id;
                     row.querySelector(".extension-name").textContent = extension.name;
-                    row.querySelector(".extension-detail").textContent = `Version ${extension.version}`;
+                    row.querySelector(".extension-detail").textContent = uiText`Version ${extension.version}`;
                     row.querySelector(".extension-state").textContent = describeState(extension);
                     renderPermissions(row, extension);
 
@@ -209,7 +211,7 @@
                     // NB: A removal that is not pending is one that failed, which the user may try again.
                     remove.disabled = extension.removalPending;
                     remove.addEventListener("click", () => {
-                        const question = `Remove “${extension.name}” and its data?`;
+                        const question = uiText`Remove “${extension.name}” and its data?`;
                         if (confirm(question)) ladybird.sendMessage("remove", { id: extension.id });
                     });
 

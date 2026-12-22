@@ -97,49 +97,49 @@ function showStatus(message, isError = false)
 function validateConfig(config)
 {
     if (!config || typeof config !== "object" || Array.isArray(config))
-        return "Gesture settings must be a JSON object.";
+        return uiText("Gesture settings must be a JSON object.");
     if (config.version !== 1)
-        return "Unsupported gesture settings version.";
+        return uiText("Unsupported gesture settings version.");
     for (const key of ["enabled", "rightButtonEnabled", "altLeftEnabled", "rockerEnabled"]) {
         if (typeof config[key] !== "boolean")
-            return `The ${key} setting must be a boolean.`;
+            return uiText`The ${key} setting must be a boolean.`;
     }
     if (!Number.isFinite(config.threshold) || config.threshold < 1 || config.threshold > 256)
-        return "Movement threshold must be between 1 and 256 logical pixels.";
+        return uiText("Movement threshold must be between 1 and 256 logical pixels.");
     if (!Number.isInteger(config.timeoutMs) || config.timeoutMs < 1 || config.timeoutMs > 10000)
-        return "Gesture timeout must be between 1 and 10000 milliseconds.";
+        return uiText("Gesture timeout must be between 1 and 10000 milliseconds.");
     if (!Array.isArray(config.bindings) || config.bindings.length > MAX_BINDINGS)
-        return "Gesture settings must contain at most 256 bindings.";
+        return uiText("Gesture settings must contain at most 256 bindings.");
 
     const seen = new Set();
     for (let index = 0; index < config.bindings.length; ++index) {
         const binding = config.bindings[index];
         if (!binding || typeof binding !== "object")
-            return `Mapping ${index + 1} is malformed.`;
+            return uiText`Mapping ${index + 1} is malformed.`;
         if (!["stroke", "rocker", "wheel"].includes(binding.trigger))
-            return `Mapping ${index + 1} has an unknown trigger.`;
+            return uiText`Mapping ${index + 1} has an unknown trigger.`;
         if (typeof binding.sequence !== "string" || !binding.sequence || binding.sequence.length > MAX_SEQUENCE_LENGTH)
-            return `Mapping ${index + 1} has an invalid sequence.`;
+            return uiText`Mapping ${index + 1} has an invalid sequence.`;
         if (typeof binding.overLink !== "boolean")
-            return `Mapping ${index + 1} must specify whether it applies over links.`;
+            return uiText`Mapping ${index + 1} must specify whether it applies over links.`;
         if (typeof binding.command !== "string" || !/^[A-Z0-9_]{1,128}$/.test(binding.command))
-            return `Mapping ${index + 1} has an invalid command name.`;
+            return uiText`Mapping ${index + 1} has an invalid command name.`;
         if (binding.trigger === "stroke" && !/^[RDLU]+$/.test(binding.sequence))
-            return `Stroke mapping ${index + 1} must use only R, D, L, and U.`;
+            return uiText`Stroke mapping ${index + 1} must use only R, D, L, and U.`;
         if (binding.trigger === "rocker" && (!["RL", "LR"].includes(binding.sequence) || binding.overLink))
-            return `Rocker mapping ${index + 1} must use a button order and cannot be link-specific.`;
+            return uiText`Rocker mapping ${index + 1} must use a button order and cannot be link-specific.`;
         if (binding.trigger === "wheel" && !["wheel_up", "wheel_down", "wheel_left", "wheel_right"].includes(binding.sequence))
-            return `Wheel mapping ${index + 1} has an invalid direction.`;
+            return uiText`Wheel mapping ${index + 1} has an invalid direction.`;
 
         const key = `${binding.trigger}\u0000${binding.sequence}\u0000${binding.overLink}`;
         if (seen.has(key))
-            return `Mapping ${index + 1} conflicts with an earlier mapping.`;
+            return uiText`Mapping ${index + 1} conflicts with an earlier mapping.`;
         seen.add(key);
     }
     return null;
 }
 
-function markDirty(message = "Unsaved gesture changes.")
+function markDirty(message = uiText("Unsaved gesture changes."))
 {
     dirty = true;
     updateApplyButton();
@@ -153,7 +153,7 @@ function updateApplyButton()
 
 function commandLabel(command)
 {
-    return commandCatalogById.get(command)?.label ?? `Unavailable command (${command})`;
+    return commandCatalogById.get(command)?.label ?? uiText`Unavailable command (${command})`;
 }
 
 function commandContextSummary(contexts)
@@ -173,7 +173,7 @@ function renderCommandCatalog()
     if (!matches.length) {
         const empty = document.createElement("p");
         empty.className = "description";
-        empty.textContent = commandCatalogLoaded ? "No commands match this search." : "Waiting for the browser command catalog…";
+        empty.textContent = commandCatalogLoaded ? uiText("No commands match this search.") : uiText("Waiting for the browser command catalog…");
         commandList.appendChild(empty);
     }
     for (const command of matches) {
@@ -190,7 +190,7 @@ function renderCommandCatalog()
         category.textContent = command.category;
         const context = document.createElement("span");
         context.className = "gesture-command-context";
-        context.textContent = command.contexts.length ? `Needs: ${commandContextSummary(command.contexts)}` : "No additional page input";
+        context.textContent = command.contexts.length ? uiText`Needs: ${commandContextSummary(command.contexts)}` : uiText("No additional page input");
         option.append(label, category, context);
         option.addEventListener("click", () => {
             selectedCommandId = command.id;
@@ -198,23 +198,23 @@ function renderCommandCatalog()
                 addBindingForCommand(command.id);
                 return;
             }
-            const context = command.contexts.length ? ` Needs: ${commandContextSummary(command.contexts)}.` : "";
+            const context = command.contexts.length ? uiText` Needs: ${commandContextSummary(command.contexts)}.` : "";
             commandDetail.textContent = `${command.description}${context}`;
             renderCommandCatalog();
-            showStatus(`${command.label} selected.`);
+            showStatus(uiText`${command.label} selected.`);
         });
         commandList.appendChild(option);
     }
     addBindingButton.disabled = !commandCatalogLoaded || recordingIndex !== null;
     if (commandCatalogLoaded)
-        commandStatus.textContent = `${commandCatalog.length} available commands. Saved unknown commands remain visible and are not executable.`;
+        commandStatus.textContent = uiText`${commandCatalog.length} available commands. Saved unknown commands remain visible and are not executable.`;
 }
 
 function loadBrowserCommands(data)
 {
     if (!data || !Array.isArray(data.commands) || data.commands.length > 512) {
         commandCatalogLoaded = false;
-        commandStatus.textContent = "The browser command catalog could not be loaded.";
+        commandStatus.textContent = uiText("The browser command catalog could not be loaded.");
         renderCommandCatalog();
         return;
     }
@@ -230,7 +230,7 @@ function loadBrowserCommands(data)
             || seen.has(item.id))
             continue;
         seen.add(item.id);
-        next.push({ id: item.id, label: item.label, category: item.category, description: item.description, contexts: [...item.contexts] });
+        next.push({ id: item.id, label: uiText(item.label), category: uiText(item.category), description: uiText(item.description), contexts: [...item.contexts] });
     }
     commandCatalog = next;
     commandCatalogById = new Map(next.map(command => [command.id, command]));
@@ -255,7 +255,7 @@ function makeCommandOptions(select, selected)
     if (!commandCatalogById.has(selected)) {
         const option = document.createElement("option");
         option.value = selected;
-        option.textContent = `Unavailable; retained: ${selected}`;
+        option.textContent = uiText`Unavailable; retained: ${selected}`;
         option.disabled = true;
         select.appendChild(option);
     }
@@ -265,16 +265,16 @@ function makeCommandOptions(select, selected)
 function triggerLabel(binding)
 {
     if (binding.trigger === "rocker")
-        return binding.sequence === "RL" ? "Right then left" : "Left then right";
+        return binding.sequence === "RL" ? uiText("Right then left") : uiText("Left then right");
     if (binding.trigger === "wheel")
-        return binding.sequence.replace("wheel_", "Wheel ");
-    return [...binding.sequence].map(direction => ({ R: "Right", L: "Left", U: "Up", D: "Down" })[direction]).join(" then ");
+        return uiText(binding.sequence.replace("wheel_", "Wheel "));
+    return [...binding.sequence].map(direction => ({ R: uiText("Right"), L: uiText("Left"), U: uiText("Up"), D: uiText("Down") })[direction]).join(uiText(" then "));
 }
 
 function renderPath(target, binding)
 {
     target.replaceChildren();
-    const description = `${triggerLabel(binding)}${binding.overLink ? ", over links" : ""}`;
+    const description = `${triggerLabel(binding)}${binding.overLink ? uiText(", over links") : ""}`;
     target.setAttribute("aria-label", description);
     if (binding.trigger !== "stroke") {
         const item = document.createElement("li");
@@ -287,14 +287,14 @@ function renderPath(target, binding)
         const item = document.createElement("li");
         item.className = "gesture-preview-token";
         item.textContent = ({ R: "→", L: "←", U: "↑", D: "↓" })[direction];
-        item.setAttribute("aria-label", ({ R: "Right", L: "Left", U: "Up", D: "Down" })[direction]);
+        item.setAttribute("aria-label", ({ R: uiText("Right"), L: uiText("Left"), U: uiText("Up"), D: uiText("Down") })[direction]);
         target.appendChild(item);
     }
 }
 
 function bindingSummary(binding)
 {
-    return `${commandLabel(binding.command)} — ${triggerLabel(binding)}${binding.overLink ? " (over links)" : ""}`;
+    return `${commandLabel(binding.command)} — ${triggerLabel(binding)}${binding.overLink ? uiText(" (over links)") : ""}`;
 }
 
 function updateRockerBindings()
@@ -331,7 +331,7 @@ function renderBindings()
     if (draft.bindings.length === 0) {
         const empty = document.createElement("p");
         empty.className = "description";
-        empty.textContent = "No gesture mappings. Add one to begin.";
+        empty.textContent = uiText("No gesture mappings. Add one to begin.");
         bindingList.appendChild(empty);
         selectedIndex = -1;
         renderSelectedBinding();
@@ -341,13 +341,13 @@ function renderBindings()
     if (!draft.bindings.some(binding => binding.trigger !== "wheel")) {
         const empty = document.createElement("p");
         empty.className = "description";
-        empty.textContent = "No stroke or rocker mappings. Add one to begin.";
+        empty.textContent = uiText("No stroke or rocker mappings. Add one to begin.");
         bindingList.appendChild(empty);
     }
     if (!draft.bindings.some(binding => binding.trigger === "wheel")) {
         const empty = document.createElement("p");
         empty.className = "description";
-        empty.textContent = "No wheel mappings. Add one here to configure a wheel command.";
+        empty.textContent = uiText("No wheel mappings. Add one here to configure a wheel command.");
         wheelBindingList.appendChild(empty);
     }
     draft.bindings.forEach((binding, index) => {
@@ -361,19 +361,19 @@ function renderBindings()
         command.textContent = commandLabel(binding.command);
         const sequence = document.createElement("span");
         sequence.className = "gesture-map-sequence";
-        sequence.textContent = triggerLabel(binding) + (binding.overLink ? " · links" : "");
+        sequence.textContent = triggerLabel(binding) + (binding.overLink ? uiText(" · links") : "");
         button.append(command, sequence);
         button.addEventListener("click", () => {
             if (recordingIndex !== null) {
                 closeRecorder(true);
-                showStatus("Recording cancelled because a different mapping was selected.");
+                showStatus(uiText("Recording cancelled because a different mapping was selected."));
             }
             selectedIndex = index;
             selectedCommandId = binding.command;
             if (binding.trigger === "wheel")
                 advancedDetails.open = true;
             renderBindings();
-            showStatus("Mapping selected. Changes remain a draft until Apply.");
+            showStatus(uiText("Mapping selected. Changes remain a draft until Apply."));
         });
         (binding.trigger === "wheel" ? wheelBindingList : bindingList).appendChild(button);
     });
@@ -396,11 +396,11 @@ function renderSelectedBinding()
         bindingSequence.replaceChildren();
         previewPath.replaceChildren();
         previewPath.dataset.sequence = "";
-        previewDescription.textContent = "Choose a mapping to preview its path.";
-        recordPreview.textContent = "Select a stroke gesture to preview its path.";
-        recordHint.textContent = "Select a stroke mapping to preview or edit its path";
+        previewDescription.textContent = uiText("Choose a mapping to preview its path.");
+        recordPreview.textContent = uiText("Select a stroke gesture to preview its path.");
+        recordHint.textContent = uiText("Select a stroke mapping to preview or edit its path");
         updateLiveTrail();
-        commandDetail.textContent = selectedCommandId ? "Selected command will be used for the next mapping." : "Choose a command from the list.";
+        commandDetail.textContent = selectedCommandId ? uiText("Selected command will be used for the next mapping.") : uiText("Choose a command from the list.");
         recordOpen.disabled = true;
         recordCancel.disabled = true;
         addBindingButton.disabled = !commandCatalogLoaded || recordingIndex !== null;
@@ -411,8 +411,8 @@ function renderSelectedBinding()
     makeCommandOptions(bindingCommand, binding.command);
     const descriptor = commandCatalogById.get(binding.command);
     commandDetail.textContent = descriptor
-        ? `${descriptor.description}${descriptor.contexts.length ? ` Needs: ${commandContextSummary(descriptor.contexts)}.` : ""}`
-        : `This saved command is unavailable in this browser version and will be preserved but cannot be assigned or run.`;
+        ? `${descriptor.description}${descriptor.contexts.length ? uiText` Needs: ${commandContextSummary(descriptor.contexts)}.` : ""}`
+        : uiText`This saved command is unavailable in this browser version and will be preserved but cannot be assigned or run.`;
     document.querySelector("#gesture-mapping-remove").disabled = false;
     bindingTrigger.value = binding.trigger;
     bindingOverLink.checked = binding.overLink;
@@ -421,8 +421,8 @@ function renderSelectedBinding()
         bindingSequence.hidden = true;
     } else {
         bindingSequence.hidden = false;
-        const values = binding.trigger === "rocker" ? [["RL", "Right then left"], ["LR", "Left then right"]]
-            : [["wheel_up", "Wheel up"], ["wheel_down", "Wheel down"], ["wheel_left", "Wheel left"], ["wheel_right", "Wheel right"]];
+        const values = binding.trigger === "rocker" ? [["RL", uiText("Right then left")], ["LR", uiText("Left then right")]]
+            : [["wheel_up", uiText("Wheel up")], ["wheel_down", uiText("Wheel down")], ["wheel_left", uiText("Wheel left")], ["wheel_right", uiText("Wheel right")]];
         for (const [value, label] of values) {
             const option = document.createElement("option");
             option.value = value;
@@ -435,9 +435,9 @@ function renderSelectedBinding()
     previewPath.dataset.sequence = binding.sequence;
     previewDescription.textContent = bindingSummary(binding);
     recordPreview.textContent = binding.trigger === "stroke"
-        ? `Previewing ${directionName(binding.sequence)}.`
-        : "Only stroke gestures have a drawable path preview.";
-    recordHint.textContent = binding.trigger === "stroke" ? "Selected path · use Edit path to redraw" : triggerLabel(binding);
+        ? uiText`Previewing ${directionName(binding.sequence)}.`
+        : uiText("Only stroke gestures have a drawable path preview.");
+    recordHint.textContent = binding.trigger === "stroke" ? uiText("Selected path · use Edit path to redraw") : triggerLabel(binding);
     updateLiveTrail();
     recordOpen.disabled = binding.trigger !== "stroke";
     recordCancel.disabled = !recordArmed && !recordedSequence;
@@ -464,7 +464,7 @@ function loadGestureSettings(config)
 {
     const error = validateConfig(config);
     if (error) {
-        showStatus(`Stored gesture settings are invalid: ${error}`, true);
+        showStatus(uiText`Stored gesture settings are invalid: ${error}`, true);
         return;
     }
     const firstLoad = !hasLoadedSettings;
@@ -476,7 +476,7 @@ function loadGestureSettings(config)
             closeRecorder(true);
         draft = cloneConfig(config);
         renderConfig();
-        showStatus(firstLoad ? "Gesture settings loaded." : "Gesture settings updated.");
+        showStatus(firstLoad ? uiText("Gesture settings loaded.") : uiText("Gesture settings updated."));
     }
 }
 
@@ -485,14 +485,14 @@ function importConfig(text)
     if (cancelRecorderBeforeDraftMutation())
         return;
     if (new TextEncoder().encode(text).byteLength > MAX_CONFIG_BYTES) {
-        showStatus("Gesture settings JSON exceeds 64 KiB.", true);
+        showStatus(uiText("Gesture settings JSON exceeds 64 KiB."), true);
         return;
     }
     let config;
     try {
         config = JSON.parse(text);
     } catch {
-        showStatus("Could not parse gesture settings JSON.", true);
+        showStatus(uiText("Could not parse gesture settings JSON."), true);
         return;
     }
     const error = validateConfig(config);
@@ -504,7 +504,7 @@ function importConfig(text)
     selectedIndex = 0;
     dirty = true;
     renderConfig();
-    showStatus("Imported to the draft. Select Apply to save.");
+    showStatus(uiText("Imported to the draft. Select Apply to save."));
 }
 
 function updateBasicInputs()
@@ -552,8 +552,8 @@ function freeStrokeSequence()
 function directionName(sequence)
 {
     if (!sequence)
-        return "No path recorded yet";
-    return [...sequence].map(direction => ({ R: "Right", L: "Left", U: "Up", D: "Down" })[direction]).join(" then ");
+        return uiText("No path recorded yet");
+    return [...sequence].map(direction => ({ R: uiText("Right"), L: uiText("Left"), U: uiText("Up"), D: uiText("Down") })[direction]).join(uiText(" then "));
 }
 
 function recordPointFromClient(clientX, clientY)
@@ -609,25 +609,25 @@ function endRecording(event, apply = true)
     recordAnchor = null;
     recordArmed = false;
     recordPad.dataset.armed = "false";
-    recordOpen.textContent = "Edit path";
+    recordOpen.textContent = uiText("Edit path");
     recordOpen.disabled = false;
-    recordHint.textContent = recordedSequence ? "Path captured. Use it or cancel this draft." : "No direction reached the sensitivity threshold.";
+    recordHint.textContent = recordedSequence ? uiText("Path captured. Use it or cancel this draft.") : uiText("No direction reached the sensitivity threshold.");
     recordCancel.disabled = false;
     if (apply && recordedSequence) {
         recordPreview.textContent = `${recordedSequence} · ${directionName(recordedSequence)}`;
         recordSave.disabled = false;
-        showStatus("Path recorded in the draft. Select Use this path or cancel it.");
+        showStatus(uiText("Path recorded in the draft. Select Use this path or cancel it."));
     } else if (apply) {
-        recordPreview.textContent = "No path recorded yet";
+        recordPreview.textContent = uiText("No path recorded yet");
         recordSave.disabled = true;
-        showStatus("Move at least the sensitivity distance to record a direction.", true);
+        showStatus(uiText("Move at least the sensitivity distance to record a direction."), true);
     } else {
         recordedSequence = "";
         recordPathPoints = [];
         updateLiveTrail();
-        recordPreview.textContent = "Recording cancelled.";
+        recordPreview.textContent = uiText("Recording cancelled.");
         recordSave.disabled = true;
-        recordHint.textContent = "Path discarded. Start again or cancel the draft.";
+        recordHint.textContent = uiText("Path discarded. Start again or cancel the draft.");
     }
 }
 
@@ -649,12 +649,12 @@ function openRecorder(newMapping = null)
     recordPointerId = null;
     recordArmed = true;
     recordPad.dataset.armed = "true";
-    recordHint.textContent = "Drag with the left button. Escape or Cancel discards the draft.";
-    recordOpen.textContent = "Recording…";
+    recordHint.textContent = uiText("Drag with the left button. Escape or Cancel discards the draft.");
+    recordOpen.textContent = uiText("Recording…");
     recordOpen.disabled = true;
     recordCancel.disabled = false;
     recordSave.disabled = true;
-    recordPreview.textContent = "Waiting for a left-button drag…";
+    recordPreview.textContent = uiText("Waiting for a left-button drag…");
     renderCommandCatalog();
     recordPad.focus();
 }
@@ -672,7 +672,7 @@ function closeRecorder(cancelled = false)
     recordPathPoints = [];
     updateLiveTrail();
     recordPad.dataset.armed = "false";
-    recordOpen.textContent = "Edit path";
+    recordOpen.textContent = uiText("Edit path");
     recordSave.disabled = true;
     recordCancel.disabled = true;
     recordingIndex = null;
@@ -694,7 +694,7 @@ function cancelRecorderBeforeDraftMutation()
         return false;
     closeRecorder(true);
     renderConfig();
-    showStatus("Recording cancelled before the setting changed. Try the edit again.");
+    showStatus(uiText("Recording cancelled before the setting changed. Try the edit again."));
     return true;
 }
 
@@ -717,7 +717,6 @@ bindingCommand.addEventListener("change", () => {
     renderBindings();
 });
 
-document.addEventListener("WebUILoaded", () => ladybird.sendMessage("loadBrowserCommands", {}));
 
 thresholdSlider.addEventListener("input", () => updateThreshold(thresholdSlider.value));
 thresholdInput.addEventListener("change", () => updateThreshold(thresholdInput.value));
@@ -745,7 +744,7 @@ bindingTrigger.addEventListener("change", () => {
     const nextSequence = firstUnusedSequence(nextTrigger, nextOverLink, selectedIndex);
     if (!nextSequence) {
         bindingTrigger.value = binding.trigger;
-        showStatus("Every mapping for that gesture type is already in use. Remove or edit one first.", true);
+        showStatus(uiText("Every mapping for that gesture type is already in use. Remove or edit one first."), true);
         return;
     }
     binding.trigger = nextTrigger;
@@ -760,7 +759,7 @@ bindingSequence.addEventListener("change", () => {
     const binding = draft.bindings[selectedIndex];
     if (draft.bindings.some((other, index) => index !== selectedIndex && other.trigger === binding.trigger && other.sequence === bindingSequence.value && other.overLink === binding.overLink)) {
         bindingSequence.value = binding.sequence;
-        showStatus("That direction is already assigned to another mapping.", true);
+        showStatus(uiText("That direction is already assigned to another mapping."), true);
         return;
     }
     binding.sequence = bindingSequence.value;
@@ -773,7 +772,7 @@ bindingOverLink.addEventListener("change", () => {
     const binding = draft.bindings[selectedIndex];
     if (draft.bindings.some((other, index) => index !== selectedIndex && other.trigger === binding.trigger && other.sequence === binding.sequence && other.overLink === bindingOverLink.checked)) {
         bindingOverLink.checked = binding.overLink;
-        showStatus("That link-specific mapping conflicts with another mapping.", true);
+        showStatus(uiText("That link-specific mapping conflicts with another mapping."), true);
         return;
     }
     binding.overLink = bindingOverLink.checked;
@@ -788,17 +787,17 @@ function addBindingForCommand(commandId)
     if (cancelRecorderBeforeDraftMutation())
         return;
     if (!commandCatalogById.has(commandId)) {
-        showStatus("Choose an available browser command first.", true);
+        showStatus(uiText("Choose an available browser command first."), true);
         return;
     }
     if (draft.bindings.length >= MAX_BINDINGS) {
-        showStatus("The gesture mapping limit has been reached.", true);
+        showStatus(uiText("The gesture mapping limit has been reached."), true);
         commandPicker.close();
         return;
     }
     const sequence = freeStrokeSequence();
     if (!sequence) {
-        showStatus("No unused short stroke is available. Edit or remove a mapping first.", true);
+        showStatus(uiText("No unused short stroke is available. Edit or remove a mapping first."), true);
         commandPicker.close();
         return;
     }
@@ -817,7 +816,7 @@ addBindingButton.addEventListener("click", () => {
     if (recordingIndex !== null)
         return;
     if (!commandCatalogLoaded) {
-        showStatus("The browser command catalog is not available yet.", true);
+        showStatus(uiText("The browser command catalog is not available yet."), true);
         return;
     }
     commandSearch.value = "";
@@ -831,17 +830,17 @@ document.querySelector("#gesture-add-wheel-binding").addEventListener("click", (
     if (cancelRecorderBeforeDraftMutation())
         return;
     if (draft.bindings.length >= MAX_BINDINGS) {
-        showStatus("The gesture mapping limit has been reached.", true);
+        showStatus(uiText("The gesture mapping limit has been reached."), true);
         return;
     }
     const sequence = firstUnusedSequence("wheel", false, -1);
     if (!sequence) {
-        showStatus("All wheel directions already have mappings.", true);
+        showStatus(uiText("All wheel directions already have mappings."), true);
         return;
     }
     const command = commandCatalogById.has(selectedCommandId) ? selectedCommandId : commandCatalog[0]?.id;
     if (!command) {
-        showStatus("The browser command catalog is not available yet.", true);
+        showStatus(uiText("The browser command catalog is not available yet."), true);
         return;
     }
     draft.bindings.push({ trigger: "wheel", sequence, overLink: false, command });
@@ -849,7 +848,7 @@ document.querySelector("#gesture-add-wheel-binding").addEventListener("click", (
     dirty = true;
     advancedDetails.open = true;
     renderConfig();
-    showStatus("Wheel mapping added to the draft. Select a command and Apply to save.");
+    showStatus(uiText("Wheel mapping added to the draft. Select a command and Apply to save."));
 });
 
 document.querySelector("#gesture-mapping-remove").addEventListener("click", () => {
@@ -861,14 +860,14 @@ document.querySelector("#gesture-mapping-remove").addEventListener("click", () =
     selectedIndex = Math.max(0, selectedIndex - 1);
     dirty = true;
     renderConfig();
-    showStatus("Mapping removed from the draft. Select Apply to save.");
+    showStatus(uiText("Mapping removed from the draft. Select Apply to save."));
 });
 
 recordOpen.addEventListener("click", () => openRecorder());
 recordCancel.addEventListener("click", () => {
     closeRecorder(true);
     renderBindings();
-    showStatus("Recording cancelled. The selected mapping is unchanged.");
+    showStatus(uiText("Recording cancelled. The selected mapping is unchanged."));
 });
 recordPad.addEventListener("contextmenu", event => event.preventDefault());
 recordPad.addEventListener("pointerdown", event => {
@@ -880,7 +879,7 @@ recordPad.addEventListener("pointerdown", event => {
     recordPathPoints = [recordPointFromClient(event.clientX, event.clientY)];
     recordedSequence = "";
     recordSave.disabled = true;
-    recordPreview.textContent = "Recording…";
+    recordPreview.textContent = uiText("Recording…");
     recordPad.setPointerCapture(event.pointerId);
     updateLiveTrail();
 });
@@ -889,7 +888,7 @@ recordPad.addEventListener("pointermove", event => {
         return;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
         endRecording(event, false);
-        recordPreview.textContent = "Modified drags are not recorded. Start again with an unmodified left drag.";
+        recordPreview.textContent = uiText("Modified drags are not recorded. Start again with an unmodified left drag.");
         return;
     }
     const dx = event.clientX - recordAnchor.x;
@@ -904,7 +903,7 @@ recordPad.addEventListener("pointermove", event => {
     if (recordedSequence.length < MAX_SEQUENCE_LENGTH && !recordedSequence.endsWith(direction))
         recordedSequence += direction;
     recordAnchor = { x: event.clientX, y: event.clientY };
-    recordPreview.textContent = recordedSequence ? `${recordedSequence} · ${directionName(recordedSequence)}` : "Recording…";
+    recordPreview.textContent = recordedSequence ? `${recordedSequence} · ${directionName(recordedSequence)}` : uiText("Recording…");
 });
 recordPad.addEventListener("pointerup", event => endRecording(event));
 recordPad.addEventListener("pointercancel", event => endRecording(event, false));
@@ -917,7 +916,7 @@ recordPad.addEventListener("keydown", event => {
         event.preventDefault();
         closeRecorder(true);
         renderBindings();
-        showStatus("Recording cancelled. The selected mapping is unchanged.");
+        showStatus(uiText("Recording cancelled. The selected mapping is unchanged."));
     }
 });
 document.addEventListener("keydown", event => {
@@ -926,21 +925,21 @@ document.addEventListener("keydown", event => {
     event.preventDefault();
     closeRecorder(true);
     renderBindings();
-    showStatus("Recording cancelled. The selected mapping is unchanged.");
+    showStatus(uiText("Recording cancelled. The selected mapping is unchanged."));
 });
 recordSave.addEventListener("click", () => {
     const target = recordingIndex === null ? null : draft.bindings[recordingIndex];
     if (!target || target !== recordingTarget || recordingIndex !== selectedIndex || target.trigger !== "stroke" || !recordedSequence) {
         closeRecorder(true);
         renderBindings();
-        showStatus("The selected stroke changed while recording. The path was discarded.", true);
+        showStatus(uiText("The selected stroke changed while recording. The path was discarded."), true);
         return;
     }
     const next = cloneConfig(draft);
     next.bindings[recordingIndex].sequence = recordedSequence;
     const error = validateConfig(next);
     if (error) {
-        showStatus(`Recording conflicts with another mapping: ${error}`, true);
+        showStatus(uiText`Recording conflicts with another mapping: ${error}`, true);
         return;
     }
     draft = next;
@@ -948,7 +947,7 @@ recordSave.addEventListener("click", () => {
     closeRecorder(false);
     dirty = true;
     renderConfig();
-    showStatus("Recorded path added to the draft. Select Apply to save.");
+    showStatus(uiText("Recorded path added to the draft. Select Apply to save."));
 });
 
 document.querySelector("#gesture-restore-mappings").addEventListener("click", () => {
@@ -959,7 +958,7 @@ document.querySelector("#gesture-restore-mappings").addEventListener("click", ()
     selectedIndex = 0;
     dirty = true;
     renderConfig();
-    showStatus("Default mappings are in the draft. Other mouse settings were preserved; select Apply to save.");
+    showStatus(uiText("Default mappings are in the draft. Other mouse settings were preserved; select Apply to save."));
 });
 document.querySelector("#gesture-reset-all").addEventListener("click", () => {
     if (cancelRecorderBeforeDraftMutation())
@@ -975,7 +974,7 @@ document.querySelector("#gesture-reset-confirm").addEventListener("click", () =>
     dirty = true;
     renderConfig();
     resetDialog.close();
-    showStatus("All Mouse gesture defaults are in the draft. Select Apply to save.");
+    showStatus(uiText("All Mouse gesture defaults are in the draft. Select Apply to save."));
 });
 
 document.querySelector("#gesture-export").addEventListener("click", () => {
@@ -987,7 +986,7 @@ document.querySelector("#gesture-export").addEventListener("click", () => {
     jsonInput.value = JSON.stringify(draft, null, 2);
     jsonInput.focus();
     jsonInput.select();
-    showStatus("JSON copied into the Advanced field. Copy it to save a file.");
+    showStatus(uiText("JSON copied into the Advanced field. Copy it to save a file."));
 });
 document.querySelector("#gesture-import").addEventListener("click", () => importConfig(jsonInput.value));
 document.querySelector("#gesture-select-file").addEventListener("click", () => importFileInput.click());
@@ -997,7 +996,7 @@ importFileInput.addEventListener("change", async () => {
     if (!file)
         return;
     if (file.size > MAX_CONFIG_BYTES) {
-        showStatus("Gesture settings JSON exceeds 64 KiB.", true);
+        showStatus(uiText("Gesture settings JSON exceeds 64 KiB."), true);
         return;
     }
     importConfig(await file.text());
@@ -1015,7 +1014,7 @@ applyButton.addEventListener("click", () => {
     pendingRevision = ++revision;
     pendingConfig = cloneConfig(draft);
     updateApplyButton();
-    showStatus("Applying gesture settings…");
+    showStatus(uiText("Applying gesture settings…"));
     ladybird.sendMessage("setGestureSettings", { revision: pendingRevision, settings: pendingConfig });
 });
 
@@ -1038,12 +1037,12 @@ document.addEventListener("WebUIMessage", event => {
             savedConfig = pendingConfig;
             dirty = JSON.stringify(draft) !== JSON.stringify(savedConfig);
             showStatus(cancelledRecording
-                ? "Settings response received; the active recording was cancelled. Start it again if needed."
-                : dirty ? "Applied. Additional edits are still unsaved." : result.message || "Gesture settings applied.");
+                ? uiText("Settings response received; the active recording was cancelled. Start it again if needed.")
+                : dirty ? uiText("Applied. Additional edits are still unsaved.") : uiText(result.message) || uiText("Gesture settings applied."));
         } else {
             showStatus(cancelledRecording
-                ? `${result.message || "Could not apply gesture settings."} The active recording was cancelled.`
-                : result.message || "Could not apply gesture settings.", true);
+                ? uiText`${uiText(result.message) || uiText("Could not apply gesture settings.")} The active recording was cancelled.`
+                : uiText(result.message) || uiText("Could not apply gesture settings."), true);
         }
         pendingConfig = null;
         updateApplyButton();

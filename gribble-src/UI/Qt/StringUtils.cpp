@@ -9,6 +9,8 @@
 #include <LibURL/Parser.h>
 #include <UI/Qt/StringUtils.h>
 
+#include <QCoreApplication>
+
 AK::ByteString ak_byte_string_from_qstring(QString const& qstring)
 {
     auto utf8_data = qstring.toUtf8();
@@ -55,6 +57,23 @@ QString escape_ampersands(QString text)
 QString unescape_ampersands(QString text)
 {
     return text.replace(QStringLiteral("&&"), QStringLiteral("&"));
+}
+
+QString translated_ui_text(StringView source)
+{
+    auto bytes = qbytearray_from_ak_string(source);
+    return QCoreApplication::translate("Gribble", bytes.constData());
+}
+
+QString translated_ui_format(StringView format, AK::TypeErasedFormatParams& parameters)
+{
+    auto translated = translated_ui_text(format).toUtf8();
+    // The source was checked at compile time. Accept only the same number of
+    // plain {} fields from a catalog, never arbitrary runtime format syntax.
+    auto fields = translated.count("{}");
+    if (fields == translated.count('{') && fields == translated.count('}') && fields == qbytearray_from_ak_string(format).count("{}"))
+        return vqformatted({ translated.constData(), static_cast<size_t>(translated.size()) }, parameters);
+    return vqformatted(format, parameters);
 }
 
 QString vqformatted(StringView format, AK::TypeErasedFormatParams& parameters)

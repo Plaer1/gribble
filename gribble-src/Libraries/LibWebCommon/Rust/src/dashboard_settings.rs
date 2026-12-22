@@ -32,6 +32,7 @@ const EFFECT_PATTERNS: &[&str] = &[
     "clanker-matrix-rain",
     "clanker-emoji-rain",
     "clanker-sweep",
+    "clanker-starfield",
     "clanker-blueprint",
     "synapse",
     "rain",

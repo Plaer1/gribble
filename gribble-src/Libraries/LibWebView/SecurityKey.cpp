@@ -15,7 +15,7 @@
 
 namespace WebView {
 
-#if !defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)
+#if (!defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)) || defined(AK_OS_ANDROID)
 // FIXME: Reach the security keys through the platform of the other systems.
 Vector<NonnullOwnPtr<FidoHIDDevice>> FidoHIDDevice::open_new_devices(HashTable<u64> const&)
 {
@@ -195,7 +195,7 @@ void SecurityKeySession::cancel()
 
 bool SecurityKeySession::is_supported()
 {
-#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX)
+#if defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID))
     return true;
 #else
     return false;

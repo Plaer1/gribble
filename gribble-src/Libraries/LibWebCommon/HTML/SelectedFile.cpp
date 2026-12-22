@@ -30,7 +30,8 @@ Optional<i64> SelectedFile::last_modified_time_of_file(Core::Handle const& file)
     auto status = Core::File::fstat(file);
     if (status.is_error())
         return {};
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_BSD_GENERIC)
+    // Darwin (macOS and iOS) names the nanosecond field st_mtimespec; Linux names it st_mtim.
     return UnixDateTime::from_unix_timespec(status.value().st_mtimespec).milliseconds_since_epoch();
 #elif !defined(AK_OS_WINDOWS)
     return UnixDateTime::from_unix_timespec(status.value().st_mtim).milliseconds_since_epoch();

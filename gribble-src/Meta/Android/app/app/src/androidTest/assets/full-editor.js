@@ -1,0 +1,153 @@
+
+// Instrumentation only, appended to an extracted private copy of the shipped module.
+async function checkAndroidThemeEditor() {
+    const check = (condition, message) => { if (!condition) throw Error(message); };
+    const wait = async (test, reason) => {
+        for (let i = 0; i < 120; ++i) {
+            if (test()) return;
+            await new Promise(resolve => setTimeout(resolve, 60));
+        }
+        throw Error(reason);
+    };
+    const field = property => themeControls.querySelector('[data-force-dark-path="theme.' + property + '"]');
+    const select = property => field(property).querySelector("select");
+    const text = property => field(property).querySelector('input[type="text"]');
+    const change = (node, value) => {
+        node.value = value;
+        node.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    const saved = async action => {
+        const before = lastOptionsRequest;
+        action();
+        check(before !== lastOptionsRequest, "missing request");
+        await wait(() => !pendingOptionRequests.size, "Hub reply");
+    };
+    const move = (list, n, dir) => list.children[n].querySelectorAll(".android-theme-priority button")[dir];
+    const action = name => Array.from(profilesList.firstElementChild.querySelectorAll("button"))
+        .find(button => button.textContent === name);
+    await wait(() => OPTIONS.presets?.length === 2 && select("scrollbarColor"), "initial settings");
+    const pin = document.getElementById("always-show-scrollbars");
+    check(!pin.checked, "initial scrollbars");
+    pin.click();
+    check(pin.checked, "pin scrollbars");
+    const filter = (kind, query) => {
+        const input = document.getElementById("phone-filter-" + kind);
+        input.value = query;
+        input.dispatchEvent(new Event("input", {bubbles:true}));
+    };
+    filter("profiles","Forest EXAMPLE");
+    check(!profilesList.children[0].hidden && profilesList.children[1].hidden, "profile by linked preset");
+    check(move(profilesList, 0, 1).disabled, "filtered move");
+    filter("profiles","unmatched");
+    check(Array.from(profilesList.children).every(row => row.hidden), "no matches");
+    filter("profiles","");
+    check(!move(profilesList, 0, 1).disabled, "clear priority");
+    const focusPage = document.getElementById("focus-page-on-new-tab");
+    check(!focusPage.closest(".card-group").hidden && !focusPage.checked, "focus preference");
+    focusPage.click();
+    const presentation = document.getElementById("tab-stack-presentation");
+    check(!presentation.closest(".card-group").hidden && presentation.value === "two-level", "stack presentation");
+    change(presentation, "compact");
+    const grouping = document.getElementById("stacking-enabled");
+    const naming = document.getElementById("auto-open-stack-editor");
+    const delay = document.getElementById("stacking-drop-delay");
+    for (const input of [grouping,naming,delay]) check(!input.closest(".card-group").hidden, input.id);
+    check(grouping.checked && !naming.checked && delay.value === "450", "grouping defaults");
+    change(delay,"650");
+    naming.click();
+    grouping.click();
+    const tiling=document.getElementById("tiling-enabled");
+    check(!tiling.closest(".card-group").hidden && !tiling.checked,"drag tiling");
+    tiling.click();
+    const titleToggle=document.getElementById("show-title-bar-on-each-tile");
+    check(titleToggle.checked,"tile title default");
+    titleToggle.click();
+    for (const id of ["show-tab-memory-usage","switch-tabs-by-scrolling","show-tab-preview-popup"]) {
+        const input=document.getElementById(id);
+        check(!input.closest(".card-group").hidden, id);
+        input.click();
+    }
+    check(select("scrollbarColor").value === "" && select("selectionColor").value === "auto", "initial modes");
+    check(text("scrollbarColor").parentElement.hidden, "implicit swatch");
+    await saved(() => change(select("scrollbarColor"), "auto"));
+    await saved(() => change(select("selectionColor"), ""));
+    check(OPTIONS.theme.scrollbarColor === "auto" && OPTIONS.theme.selectionColor === "", "normalized modes");
+    const previous = lastOptionsRequest;
+    const palette = text("darkSchemeTextColor");
+    change(palette, "auto");
+    check(lastOptionsRequest === previous && palette.value === OPTIONS.theme.darkSchemeTextColor, "palette validation");
+    change(presetsList.firstElementChild.querySelector("input"), "Unfinished");
+    move(profilesList, 1, 0).click();
+    check(lastOptionsRequest === previous && presetsList.firstElementChild.querySelector("input").value === "Unfinished", "lost details");
+    await saved(() => change(select("scrollbarColor"), ""));
+    check(presetsList.firstElementChild.querySelector("input").value === "Unfinished", "lost details during repaint");
+    filter("presets", "Lake docs");
+    check(presetsList.children[0].hidden && !presetsList.children[1].hidden, "preset filter");
+    const review = () => document.getElementById("phone-draft-review");
+    check(await checkAndroidDraft() === "review" && review().textContent.includes("Save details"), "dirty preset");
+    check(!presetsList.firstElementChild.hidden, "hidden draft recovery");
+    check(presetsList.children.length === 2, "review displaced preset rows");
+    review().querySelector("button").click();
+    check(presetsList.firstElementChild.querySelector("input").value === OPTIONS.presets[0].name, "discard details");
+    await saved(() => change(select("scrollbarColor"), "auto"));
+    const creating = document.querySelector("#force-dark-preset-name");
+    creating.value = "Trial";
+    check(await checkAndroidDraft() === "review" && creating.value === "Trial", "preset creation");
+    creating.value = "";
+    creating.dispatchEvent(new Event("input", { bubbles:true }));
+    check(!review(), "stale preset notice");
+    const adding = document.querySelector("#force-dark-profile-url");
+    adding.value = "pending.invalid";
+    check(await checkAndroidDraft() === "review" && adding.value === "pending.invalid", "profile creation");
+    review().querySelector("button").click();
+    check(await checkAndroidDraft() === "ready", "clean settings");
+    check(move(presetsList, 0, 0).disabled && move(profilesList, 1, 1).disabled, "priority bounds");
+    await saved(() => move(presetsList, 1, 0).click());
+    await saved(() => move(profilesList, 0, 1).click());
+    check(OPTIONS.presets[0].name === "Lake" && OPTIONS.customThemes[0].url[0] === "example.com/docs", "order");
+    action("Edit theme").click();
+    check(move(profilesList, 0, 1).disabled && move(presetsList, 0, 1).disabled, "draft priority");
+    change(select("scrollbarColor"), "custom");
+    change(text("scrollbarColor"), "f00");
+    check(await checkAndroidDraft() === "review" && review().textContent.includes("Save theme"), "theme review");
+    const bar = document.getElementById("phone-theme-draft");
+    await wait(() => !bar.hidden && bar.textContent.includes("example.com/docs"), "draft identity");
+    bar.querySelector("button").click();
+    await wait(() => bar.hidden, "cancel from fields");
+    check(await checkAndroidDraft() === "ready", "cancelled theme");
+    check(OPTIONS.customThemes[0].theme.scrollbarColor === "" && !move(presetsList, 0, 1).disabled, "cancel draft");
+    action("Edit theme").click();
+    change(select("selectionColor"), "custom");
+    change(text("selectionColor"), "#aBc");
+    check(activeProfileTheme.selectionColor === "#aabbcc" && OPTIONS.theme.selectionColor === "", "draft isolation");
+    await wait(() => !bar.hidden, "draft actions");
+    bar.querySelector("button:last-child").click();
+    check(pendingOptionRequests.size && await checkAndroidDraft() === "ready", "pending theme validation");
+    check(OPTIONS.customThemes[0].theme.selectionColor === "#aabbcc", "saved profile");
+    await wait(() => bar.hidden, "saved draft actions");
+    const presetEdit = Array.from(presetsList.firstElementChild.querySelectorAll("button")).find(b => b.textContent==="Edit theme");
+    presetEdit.click();
+    await wait(() => !bar.hidden && bar.textContent.includes("Lake"), "preset identity");
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    check(bar.scrollWidth <= bar.clientWidth + 1,"draft overflow");
+    const bounds = bar.getBoundingClientRect();
+    check(bounds.top >= -1 && bounds.bottom < innerHeight, "draft controls offscreen");
+    alert("GRIBBLE-CHECK draft");
+    await new Promise(resolve => setTimeout(resolve,1500));
+    bar.querySelector("button").click();
+    await wait(() => bar.hidden, "cancel preset");
+    await saved(() => change(select("engine"), "svgFilter"));
+    check(select("selectionColor").disabled, "engine gating");
+    await saved(() => change(select("engine"), "dynamicTheme"));
+    check(!select("selectionColor").disabled, "restored dynamic controls");
+    customStylesheet.value = '@import "https://example.invalid/no.css";';
+    change(customStylesheet, customStylesheet.value);
+    check(await checkAndroidDraft() === "review" && review().textContent.includes("stylesheet"), "invalid CSS");
+    review().querySelector("button").click();
+    check(await checkAndroidDraft() === "ready", "corrected stylesheet");
+    profilesList.firstElementChild.scrollIntoView({block:"start"});
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    check(profilesList.scrollWidth <= profilesList.clientWidth + 1, "profile overflow");
+}
+checkAndroidThemeEditor().then(() => { alert("GRIBBLE-CHECK pass"); },
+    error => { alert("GRIBBLE-CHECK " + error.message); });

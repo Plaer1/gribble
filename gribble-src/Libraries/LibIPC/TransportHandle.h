@@ -16,7 +16,7 @@
 #include <LibIPC/File.h>
 #include <LibIPC/Forward.h>
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
 #    include <LibCore/MachPort.h>
 #endif
 
@@ -34,7 +34,7 @@ public:
     TransportHandle(TransportHandle&&) = default;
     TransportHandle& operator=(TransportHandle&&) = default;
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
     TransportHandle(Core::MachPort receive_right, Core::MachPort send_right);
 #else
     explicit TransportHandle(File);
@@ -50,7 +50,7 @@ public:
     static ErrorOr<TransportHandlePair> create_pair();
 
 private:
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
     mutable Core::MachPort m_receive_right;
     mutable Core::MachPort m_send_right;
 #else

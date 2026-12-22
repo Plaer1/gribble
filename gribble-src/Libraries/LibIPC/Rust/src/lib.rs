@@ -33,17 +33,17 @@ pub mod cpp_mach_bootstrap;
 pub mod cpp_transport;
 #[cfg(windows)]
 mod handle_broker;
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 mod poller;
 mod receive_queue;
 #[cfg(unix)]
 mod shared_memory;
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 mod socket;
 pub mod transport;
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 mod transport_mach_port;
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 mod transport_socket;
 #[cfg(windows)]
 pub mod transport_windows;
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn refusing_too_many_attachments_keeps_the_connection_open() {
         // NB: On sockets, every attachment holds a descriptor until the message is sent.
-        #[cfg(all(unix, not(target_vendor = "apple")))]
+        #[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
         socket::raise_descriptor_limit();
         let (a, handle) = Transport::create_paired().unwrap();
         let b = Transport::from_handle(handle).unwrap();

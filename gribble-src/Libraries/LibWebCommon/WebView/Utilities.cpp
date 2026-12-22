@@ -7,6 +7,7 @@
 
 #include <AK/LexicalPath.h>
 #include <AK/Platform.h>
+#include <LibCore/Environment.h>
 #include <LibCore/Process.h>
 #include <LibCore/Resource.h>
 #include <LibCore/ResourceImplementationFile.h>
@@ -76,6 +77,13 @@ void platform_init(Optional<ByteString> ladybird_binary_path)
 
     s_ladybird_resource_root = [] {
         auto app_dir = MUST(application_directory());
+#if defined(AK_OS_ANDROID)
+        if (app_dir.starts_with("/data/app/"sv)) {
+            auto home = Core::Environment::get("HOME"sv);
+            if (home.has_value() && home->starts_with('/'))
+                return LexicalPath::join(*home, "share/Lagom"sv).string();
+        }
+#endif
 #ifdef AK_OS_MACOS
         return LexicalPath(app_dir).parent().append("Resources"sv).string();
 #else
@@ -98,6 +106,12 @@ ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name
 
     auto application_path = TRY(application_directory());
     Vector<ByteString> paths;
+#if defined(AK_OS_ANDROID)
+    if (application_path.starts_with("/data/app/"sv)) {
+        TRY(paths.try_append(ByteString::formatted("{}/lib{}.so", application_path, process_name)));
+        return paths;
+    }
+#endif
 
 #if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
     auto prefix = find_prefix(LexicalPath(application_path));

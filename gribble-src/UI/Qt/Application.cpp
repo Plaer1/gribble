@@ -135,6 +135,8 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequence>
 #include <QLocale>
 #include <QLoggingCategory>
@@ -152,6 +154,7 @@
 #include <QStatusBar>
 #include <QStringDecoder>
 #include <QTimer>
+#include <QTranslator>
 
 #if defined(AK_OS_MACOS)
 #    include <QUtiMimeConverter>
@@ -454,12 +457,12 @@ public:
         // NB: AppKit lists the application's windows in the dock menu by itself.
         m_dock_menu = new QMenu(m_menu_bar);
 
-        auto* new_window_action = m_dock_menu->addAction("New Window");
+        auto* new_window_action = m_dock_menu->addAction(QObject::tr("New Window"));
         QObject::connect(new_window_action, &QAction::triggered, m_dock_menu, [] {
             Application::the().open_new_window(WebView::IsPrivate::No);
         });
 
-        auto* new_private_window_action = m_dock_menu->addAction("New Private Window");
+        auto* new_private_window_action = m_dock_menu->addAction(QObject::tr("New Private Window"));
         QObject::connect(new_private_window_action, &QAction::triggered, m_dock_menu, [] {
             Application::the().open_new_window(WebView::IsPrivate::Yes);
         });
@@ -509,6 +512,42 @@ public:
 };
 #endif
 
+// Native chrome and built-in pages use the same English source keys. Only
+// strings supplied by UI code go through this translator, never widget contents.
+class ChromeTranslator final : public QTranslator {
+public:
+    explicit ChromeTranslator(QObject* parent, QJsonObject strings)
+        : QTranslator(parent)
+        , m_strings(move(strings))
+    {
+    }
+
+    bool isEmpty() const override { return m_strings.isEmpty(); }
+
+    QString translate(char const*, char const* source, char const*, int) const override
+    {
+        auto translated = m_strings.value(QString::fromUtf8(source)).toString();
+        return translated.isEmpty() ? QString {} : translated;
+    }
+
+private:
+    QJsonObject m_strings;
+};
+
+static void install_chrome_translator()
+{
+    auto language = qgetenv("GRIBBLE_UI_LOCALE");
+    if (language != "zh-CN" && language != "hi")
+        return;
+    auto resource = Core::Resource::load_from_uri(language == "hi" ? "resource://ladybird/locales/hi.json"sv : "resource://ladybird/locales/zh-CN.json"sv);
+    if (resource.is_error())
+        return;
+    auto data = resource.value()->data();
+    auto catalog = QJsonDocument::fromJson(QByteArray::fromRawData(reinterpret_cast<char const*>(data.data()), static_cast<qsizetype>(data.size()))).object();
+    if (!catalog.isEmpty())
+        QCoreApplication::installTranslator(new ChromeTranslator(qApp, move(catalog)));
+}
+
 Application* Application::s_the = nullptr;
 
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
@@ -521,6 +560,10 @@ static void refresh_default_browser_when_activated(Qt::ApplicationState state)
 
 ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments)
 {
+    // The Hub and renderer inherit this before either service is launched.
+    auto language = QLocale::system().language();
+    qputenv("GRIBBLE_UI_LOCALE", language == QLocale::Chinese ? "zh-CN" : language == QLocale::Hindi ? "hi" : "en");
+
     auto application = adopt_own(*new Application);
     application->m_command_line = MUST(String::join(' ', arguments.strings));
     if (auto executable = Core::System::current_executable_path(); !executable.is_error()) {
@@ -1179,6 +1222,8 @@ void Application::create_platform_actions()
 
 void Application::initialize_platform_actions(PageOptions const& options)
 {
+    if (m_application)
+        install_chrome_translator();
     if (auto* hub = HubConnection::the_if_connected())
         hub->set_settings_from_hub(m_settings->serialize_json());
     m_settings->on_persist = [](JsonValue const& settings) {
@@ -1201,19 +1246,19 @@ void Application::initialize_platform_actions(PageOptions const& options)
     m_bookmarks = make<Bookmarks>(*m_bookmark_store);
 
     m_web_ui_pages = make<WebUIPages>();
-    m_web_ui_pages->register_page("bookmarks"_string, "Bookmarks"_string, [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("bookmarks"_string, ak_string_from_qstring(QObject::tr("Bookmarks")), [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<BookmarksPage>(web_ui_id);
     });
-    m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("history"_string, ak_string_from_qstring(QObject::tr("History")), [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<HistoryPage>(web_ui_id, is_private);
     });
-    m_web_ui_pages->register_page("downloads"_string, "Downloads"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("downloads"_string, ak_string_from_qstring(QObject::tr("Downloads")), [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
         return make<DownloadsPage>(web_ui_id, is_private, owner_view_id);
     });
-    m_web_ui_pages->register_page("version"_string, "Version"_string, [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("version"_string, ak_string_from_qstring(QObject::tr("Version")), [](u64 web_ui_id, WebView::IsPrivate, Optional<u64>) -> NonnullOwnPtr<WebUIPage> {
         return make<VersionPage>(web_ui_id);
     });
-    m_web_ui_pages->register_page("newtab"_string, "New Tab"_string, [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
+    m_web_ui_pages->register_page("newtab"_string, ak_string_from_qstring(QObject::tr("New Tab")), [](u64 web_ui_id, WebView::IsPrivate is_private, Optional<u64> owner_view_id) -> NonnullOwnPtr<WebUIPage> {
         return make<NewTabPage>(web_ui_id, is_private, owner_view_id);
     });
 
@@ -1548,7 +1593,7 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
         if (!m_session_store_fallback_warning_shown
             && window.is_private() == WebView::IsPrivate::No
             && !window.session().is_persistent()) {
-            window.statusBar()->showMessage("Session saving is unavailable for this run. Tabs may not be restored next time.");
+            window.statusBar()->showMessage(QObject::tr("Session saving is unavailable for this run. Tabs may not be restored next time."));
             m_session_store_fallback_warning_shown = true;
         }
         if (m_openssl_mismatch_awaiting_window.has_value())
@@ -1827,11 +1872,11 @@ void Application::offer_to_restore_unexpectedly_closed_tabs()
         if (window && new_tab_page && window->tab_count() > 1)
             window->close_tab_without_keeping_it(window->tab_index(new_tab_page));
     };
-    auto question = tab_count == 1 ? QStringLiteral("Restore the tab you had open?") : qformatted("Restore the {} tabs you had open?", tab_count);
+    auto question = tab_count == 1 ? QObject::tr("Restore the tab you had open?") : ui_formatted("Restore the {} tabs you had open?", tab_count);
     Vector<PageCard::Button> buttons;
-    buttons.append({ "Not now", PageCard::ButtonRole::Secondary, {} });
-    buttons.append({ "Restore tabs", PageCard::ButtonRole::Primary, AK::move(restore_tabs) });
-    window.show_page_card(BrowserWindow::PageCardSlot::RestoreSession, "Gribble quit unexpectedly", question, AK::move(buttons));
+    buttons.append({ QObject::tr("Not now"), PageCard::ButtonRole::Secondary, {} });
+    buttons.append({ QObject::tr("Restore tabs"), PageCard::ButtonRole::Primary, AK::move(restore_tabs) });
+    window.show_page_card(BrowserWindow::PageCardSlot::RestoreSession, QObject::tr("Gribble quit unexpectedly"), question, AK::move(buttons));
 }
 
 void Application::open_startup_tabs(BrowserWindow& window, Vector<URL::URL> const& urls)
@@ -2049,7 +2094,7 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
     // Preserve a unit in the close stack if restoring it would activate a tab
     // that is already in a per-tab handoff.
     if (target_window && target_window->current_tab() && target_window->hibernation_tab_is_blocked(target_window->current_tab()->logical_tab_id())) {
-        target_window->statusBar()->showMessage("Recently closed tabs are paused while this tab is being safely released", 5000);
+        target_window->statusBar()->showMessage(QObject::tr("Recently closed tabs are paused while this tab is being safely released"), 5000);
         return;
     }
 
@@ -2061,13 +2106,13 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
             return;
         unit_id = most_recent[0].id;
     }
-    auto recovery = session.reopen_recovery_window(*unit_id);
-    if (recovery.is_error()) {
-        dbgln("Unable to reopen saved recovery window: {}", recovery.error());
+    auto reopened_window = session.reopen_closed_window(*unit_id);
+    if (reopened_window.is_error()) {
+        dbgln("Unable to reopen saved window: {}", reopened_window.error());
         return;
     }
-    if (recovery.value().has_value()) {
-        auto const& saved = *recovery.value();
+    if (reopened_window.value().has_value()) {
+        auto const& saved = *reopened_window.value();
         auto* restored = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, is_private, {}, saved.window_id);
         restored->restore_tabs(saved.tabs, saved.active_tab_index);
         present_window(*restored, saved.geometry.has_value() ? window_configuration_for(*saved.geometry) : configuration_for_new_window(), ShowWindow::Yes);
@@ -2087,7 +2132,7 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
 
     auto* window = target_window;
     bool restoring_to_source_window = false;
-    if (!unit.was_window && unit.source_window_id.has_value()) {
+    if (unit.source_window_id.has_value()) {
         for (auto* widget : QApplication::topLevelWidgets()) {
             auto* candidate = as_if<BrowserWindow>(widget);
             if (!candidate || candidate->is_private() != is_private || candidate->session_window_id() != unit.source_window_id)
@@ -2100,11 +2145,11 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
     // A source window can independently acquire a per-tab handoff while the
     // closed unit is being resolved. Avoid activating into that tab.
     if (window && window->current_tab() && window->hibernation_tab_is_blocked(window->current_tab()->logical_tab_id())) {
-        window->statusBar()->showMessage("Recently closed tabs are being restored in a new window", 5000);
+        window->statusBar()->showMessage(QObject::tr("Recently closed tabs are being restored in a new window"), 5000);
         window = nullptr;
         restoring_to_source_window = false;
     }
-    if ((unit.was_window && reopen_closed_window == ReopenClosedWindow::InNewWindow) || !window) {
+    if (!window) {
         auto configuration = unit.geometry.has_value() ? window_configuration_for(*unit.geometry) : configuration_for_new_window();
         window = &new_window({}, configuration, BrowserWindow::IsPopupWindow::No, is_private);
     }
@@ -2232,7 +2277,7 @@ void Application::update_feedback_buttons()
 void Application::open_file()
 {
     if (!m_active_window) {
-        auto filename = QFileDialog::getOpenFileUrl(nullptr, "Open file", QDir::homePath(), "All Files (*.*)");
+        auto filename = QFileDialog::getOpenFileUrl(nullptr, QObject::tr("Open file"), QDir::homePath(), QObject::tr("All Files (*.*)"));
         if (auto url = ak_url_from_qurl(filename); url.has_value())
             new_window({ url.release_value() });
         return;
@@ -2366,9 +2411,9 @@ bool Application::confirm_stop_active_downloads(QWidget* parent)
         QPointer<QMessageBox> dialog = new QMessageBox(parent ? parent : active_window_if_any());
         dialog->setWindowTitle(BROWSER_NAME);
         dialog->setIcon(QMessageBox::Warning);
-        dialog->setText("Downloads are still in progress.");
-        dialog->setInformativeText("Quitting will cancel downloads that cannot be resumed.");
-        auto* quit_button = dialog->addButton("Quit and Cancel Downloads", QMessageBox::DestructiveRole);
+        dialog->setText(QObject::tr("Downloads are still in progress."));
+        dialog->setInformativeText(QObject::tr("Quitting will cancel downloads that cannot be resumed."));
+        auto* quit_button = dialog->addButton(QObject::tr("Quit and Cancel Downloads"), QMessageBox::DestructiveRole);
         dialog->addButton(QMessageBox::Cancel);
         dialog->setDefaultButton(QMessageBox::Cancel);
         dialog->exec();
@@ -2569,6 +2614,10 @@ Tab* Application::activate_tab_with_url(URL::URL const& url, URL::ExcludeFragmen
         if (window->is_private() != is_private)
             continue;
 
+        if (url.equals(URL::about_settings(), URL::ExcludeFragment::Yes)) {
+            if (settings().tab_settings().open_settings_in_new_window ? window->tab_count() != 1 : window != m_active_window)
+                continue;
+        }
         auto* tab = window->activate_tab_with_url(url, exclude_fragment);
         if (!tab)
             continue;
@@ -2585,10 +2634,24 @@ Tab* Application::activate_tab_with_url(URL::URL const& url, URL::ExcludeFragmen
 void Application::activate_or_open_tab_with_url(URL::URL const& url)
 {
     if (auto* tab = activate_tab_with_url(url, URL::ExcludeFragment::Yes)) {
+        // Settings receives live updates. Reopening it should preserve the current
+        // panel and any navigation already started by waking the tab.
+        if (url.equals(URL::about_settings()) && !tab->view().crash_overlay_active()
+            && (tab->is_loading() || tab->url().equals(url, URL::ExcludeFragment::Yes))) {
+            tab->view().setFocus();
+            return;
+        }
         tab->view().load(url);
         return;
     }
 
+    if (m_active_window && url.equals(URL::about_settings(), URL::ExcludeFragment::Yes)) {
+        if (settings().tab_settings().open_settings_in_new_window)
+            open_url_in_new_window(url, m_active_window->is_private());
+        else
+            (void)m_active_window->try_new_tab_from_url(url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        return;
+    }
     if (auto* tab = active_tab(); tab && settings().is_builtin_new_tab_page(tab->url())) {
         tab->navigate(url);
         tab->view().setFocus();
@@ -2733,7 +2796,7 @@ void Application::ask_user_for_download_path(u64 request_id, ByteString const& f
         ? qstring_from_ak_string(suggested_path.dirname())
         : QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
 
-    auto* dialog = new QFileDialog(nullptr, "Select save location", directory);
+    auto* dialog = new QFileDialog(nullptr, QObject::tr("Select save location"), directory);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile(qstring_from_ak_string(suggested_path.basename()));
@@ -2768,7 +2831,7 @@ void Application::display_download_confirmation_dialog(StringView download_name,
     auto* dialog = create_message_box(QMessageBox::Information, message, active_window_if_any());
 
     auto* open_folder_button = dialog->addButton(QMessageBox::Open);
-    open_folder_button->setText("Open folder");
+    open_folder_button->setText(QObject::tr("Open folder"));
     QObject::connect(open_folder_button, &QAbstractButton::clicked, [path_url = QUrl::fromLocalFile(qstring_from_ak_string(LexicalPath { path }.dirname()))] {
         QDesktopServices::openUrl(path_url);
     });
@@ -2800,10 +2863,10 @@ void Application::show_openssl_mismatch_card(BrowserWindow& window)
     auto mismatch = m_openssl_mismatch_awaiting_window.release_value();
 
     Vector<PageCard::Button> buttons;
-    buttons.append({ "Dismiss", PageCard::ButtonRole::Primary, {} });
-    auto text = qformatted(BROWSER_NAME " was built against OpenSSL {}, but your system's curl uses OpenSSL {}. Secure connections work without some of " BROWSER_NAME "'s own checks until " BROWSER_NAME " is rebuilt.",
+    buttons.append({ QObject::tr("Dismiss"), PageCard::ButtonRole::Primary, {} });
+    auto text = ui_formatted(BROWSER_NAME " was built against OpenSSL {}, but your system's curl uses OpenSSL {}. Secure connections work without some of " BROWSER_NAME "'s own checks until " BROWSER_NAME " is rebuilt.",
         mismatch.linked_openssl_version, mismatch.curl_openssl_version);
-    window.show_page_card(BrowserWindow::PageCardSlot::RebuildNeeded, "This build of " BROWSER_NAME " is out of date", text, move(buttons));
+    window.show_page_card(BrowserWindow::PageCardSlot::RebuildNeeded, QObject::tr("This build of " BROWSER_NAME " is out of date"), text, move(buttons));
 }
 
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
@@ -2824,13 +2887,13 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
         // An update that was offered earlier may have been withdrawn since.
         if (m_update_offer.has_value() && m_update_offer->kind == UpdateOffer::Kind::UpdateAvailable)
             set_update_offer({});
-        window_for_result().toolbar().show_update_check_result_popover(BROWSER_NAME " is up to date", qformatted("You're on {}, the newest version.", current_version), {});
+        window_for_result().toolbar().show_update_check_result_popover(QObject::tr(BROWSER_NAME " is up to date"), ui_formatted("You're on {}, the newest version.", current_version), {});
         return;
     case WebView::UpdateCheckResult::Kind::DevelopmentBuild:
-        window_for_result().toolbar().show_update_check_result_popover("This is a development build", "Development builds of " BROWSER_NAME " do not check for updates.", {});
+        window_for_result().toolbar().show_update_check_result_popover(QObject::tr("This is a development build"), QObject::tr("Development builds of " BROWSER_NAME " do not check for updates."), {});
         return;
     case WebView::UpdateCheckResult::Kind::Failed:
-        window_for_result().toolbar().show_update_check_result_popover(BROWSER_NAME " could not check for updates", "Check your internet connection, and try again.", MessagePopover::Action { "Try again", [] { HubConnection::the().async_check_for_updates(WebView::UpdateCheckTrigger::UserInitiated); } });
+        window_for_result().toolbar().show_update_check_result_popover(QObject::tr(BROWSER_NAME " could not check for updates"), QObject::tr("Check your internet connection, and try again."), MessagePopover::Action { QObject::tr("Try again"), [] { HubConnection::the().async_check_for_updates(WebView::UpdateCheckTrigger::UserInitiated); } });
         return;
     case WebView::UpdateCheckResult::Kind::UpdateAvailable:
         break;
@@ -2932,8 +2995,8 @@ void Application::show_update_popover(BrowserWindow& window)
         // A temporary profile is gone once Ladybird quits, and its windows and tabs with it. A session that could not be
         // saved, as when its database would not open, is gone as well.
         auto reopens = !m_profile_is_temporary && m_session_store && m_session_store->is_persistent();
-        auto text = reopens ? "Restart " BROWSER_NAME " to use the new version. Your windows and tabs will reopen, except private ones."_string : "Restart " BROWSER_NAME " to use the new version."_string;
-        toolbar.show_update_popover(BROWSER_NAME " was updated", qstring_from_ak_string(text), {}, MessagePopover::Action { "Not now", {} }, { "Restart", [] { Application::the().restart(); } });
+        auto text = reopens ? QObject::tr("Restart " BROWSER_NAME " to use the new version. Your windows and tabs will reopen, except private ones.") : QObject::tr("Restart " BROWSER_NAME " to use the new version.");
+        toolbar.show_update_popover(QObject::tr(BROWSER_NAME " was updated"), text, {}, MessagePopover::Action { QObject::tr("Not now"), {} }, { QObject::tr("Restart"), [] { Application::the().restart(); } });
         return;
     }
 
@@ -2949,23 +3012,23 @@ void Application::show_update_popover(BrowserWindow& window)
 
     // The release page on GitHub holds the downloads of a release, and the release notes of one that names none of its own.
     auto release_page = URL::Parser::basic_parse(WebView::release_page_url(offer.version));
-    Optional<MessagePopover::Action> release_notes = MessagePopover::Action { "Release notes", open_url(offer.release_notes.has_value() ? offer.release_notes : release_page) };
+    Optional<MessagePopover::Action> release_notes = MessagePopover::Action { QObject::tr("Release notes"), open_url(offer.release_notes.has_value() ? offer.release_notes : release_page) };
     // A version skipped for the debug action would also be skipped when it is offered for real.
-    MessagePopover::Action skip { "Skip version", [version = offer.version, is_debug = offer.is_debug] {
+    MessagePopover::Action skip { QObject::tr("Skip version"), [version = offer.version, is_debug = offer.is_debug] {
                                      if (!is_debug)
                                          HubConnection::the().async_skip_update_version(version);
                                      Application::the().set_update_offer({});
                                  } };
 
-    auto text = qformatted("You're on {}.", current_version);
-    MessagePopover::Action primary { "Download", open_url(move(release_page)) };
+    auto text = ui_formatted("You're on {}.", current_version);
+    MessagePopover::Action primary { QObject::tr("Download"), open_url(move(release_page)) };
     if (WebView::install_method_traits(offer.install_method).repository.has_value()) {
-        text = qformatted("You're on {}. Your system's software updater installs it.", current_version);
+        text = ui_formatted("You're on {}. Your system's software updater installs it.", current_version);
         primary = release_notes.release_value();
     }
 #    if defined(LADYBIRD_HAS_SPARKLE)
     if (offer.install_method == WebView::InstallMethod::MacOSApp) {
-        primary = { "Install update", [is_debug = offer.is_debug] {
+        primary = { QObject::tr("Install update"), [is_debug = offer.is_debug] {
                        Application::the().set_update_offer({});
                        auto* software_updater = Application::the().software_updater();
                        if (!software_updater)
@@ -2977,7 +3040,7 @@ void Application::show_update_popover(BrowserWindow& window)
                    } };
     }
 #    endif
-    toolbar.show_update_popover(qformatted(BROWSER_NAME " {} is available", offer.version), text, move(release_notes), move(skip), move(primary));
+    toolbar.show_update_popover(ui_formatted(BROWSER_NAME " {} is available", offer.version), text, move(release_notes), move(skip), move(primary));
 #endif
 }
 

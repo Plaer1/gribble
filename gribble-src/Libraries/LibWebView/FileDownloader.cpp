@@ -1003,12 +1003,13 @@ void FileDownloader::maybe_redistribute_segments(u64 download_id)
     if (!active->range_support.supports_ranges)
         return;
 
-    size_t live_requests = 0;
+    // A delayed retry still owns its connection slot when it wakes up.
+    size_t occupied_slots = 0;
     for (auto const& segment : active->segments) {
-        if (segment.request && !segment.is_complete())
-            ++live_requests;
+        if (!segment.is_complete() && (segment.request || segment.retry_timer))
+            ++occupied_slots;
     }
-    if (live_requests >= maximum_allowed_download_connections())
+    if (occupied_slots >= maximum_allowed_download_connections())
         return;
 
     Optional<size_t> donor_index;
@@ -1019,8 +1020,8 @@ void FileDownloader::maybe_redistribute_segments(u64 download_id)
         if (segment.is_complete() || segment.end_offset == NumericLimits<u64>::max())
             continue;
 
-        // Do not shrink a segment while its current Content-Range is still unvalidated.
-        if (segment.request && !segment.response_validated)
+        // Split work that is already streaming. Pending retries must finish their backoff first.
+        if (!segment.request || !segment.response_validated)
             continue;
 
         if (segment.remaining_size() > donor_remaining) {

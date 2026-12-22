@@ -303,6 +303,10 @@ ErrorOr<void> DocumentCosmeticRuntime::start_element_picker(DOM::Document& docum
     arguments.must_append(mode_string.to_utf8());
     arguments.must_append(browser_ui_font_family.has_value() ? JsonValue(*browser_ui_font_family) : JsonValue {});
     arguments.must_append(browser_ui_font_size.has_value() ? JsonValue(*browser_ui_font_size) : JsonValue {});
+#if defined(AK_OS_ANDROID)
+    // The viewport has a touch instruction and a Stop button outside the page.
+    arguments.must_append(true);
+#endif
     auto source = TRY(String::formatted("(commit) => ({})(commit, ...{})", element_picker_source, arguments.serialized()));
     auto script_source = Utf16String::from_utf8(source);
     auto script = TRY(runtime.m_picker_world->create_script(script_source.utf16_view()));

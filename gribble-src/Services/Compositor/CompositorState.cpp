@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Checked.h>
 #include <AK/Math.h>
 #include <AK/Random.h>
@@ -410,12 +411,12 @@ CompositorState::VideoSinkState* CompositorState::video_sink_state(ConnectionFro
     return &sink_state.value();
 }
 
-RefPtr<Media::VideoFrame> CompositorState::current_video_frame(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
+RefPtr<Media::VideoFrame> CompositorState::current_video_frame(ConnectionFromWebContent& client, Media::VideoSinkHandle handle, bool interpolate)
 {
     auto* sink_state = video_sink_state(client, handle);
     if (!sink_state || !sink_state->sink)
         return nullptr;
-    return sink_state->sink->current_frame();
+    return interpolate ? sink_state->sink->display_frame() : sink_state->sink->current_frame();
 }
 
 void CompositorState::add_video_sink(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
@@ -702,13 +703,29 @@ void CompositorState::present_contexts_drawing_video_sink(ConnectionFromWebConte
     }
 }
 
-bool CompositorState::video_sink_is_painted_by_any_context(ConnectionFromWebContent* client, Media::VideoSinkHandle handle) const
+ConnectionFromPresentation const* CompositorState::root_presentation(Web::CompositorContextId context_id) const
 {
-    for (auto const& [_, context] : m_presented_contexts) {
-        if (context->web_content_client.web_content_client_id() == client->web_content_client_id() && context->raster_targets.draws_video_sink(handle))
+    u64 id = 0;
+    if (!RustFFI::compositor_core_root_presentation(m_core, context_id.value(), &id))
+        return nullptr;
+    return presentation_if_present(PresentationId { id });
+}
+
+bool CompositorState::video_sink_is_painted_by_any_context(ConnectionFromWebContent* client, Media::VideoSinkHandle handle, bool* interpolate) const
+{
+    bool painted = false;
+    for (auto const& [context_id, context] : m_presented_contexts) {
+        if (context->web_content_client.web_content_client_id() != client->web_content_client_id() || !context->raster_targets.draws_video_sink(handle))
+            continue;
+        if (!interpolate)
             return true;
+        painted = true;
+        if (auto* presentation = root_presentation(context_id); presentation && presentation->video_frame_generation()) {
+            *interpolate = true;
+            return true;
+        }
     }
-    return false;
+    return painted;
 }
 
 int CompositorState::unpainted_video_update_interval_ms() const
@@ -746,12 +763,26 @@ CompositorState::VideoSinkUpdateResult CompositorState::update_all_video_sinks()
 {
     auto now = MonotonicTime::now();
     auto result = VideoSinkUpdateResult::NoUnpaintedSinkRequiresUpdates;
+    bool check_interpolation = m_contexts_with_new_video_frames && any_of(m_presentations_by_id, [](auto const& entry) {
+        return entry.value->video_frame_generation();
+    });
     for (auto& client_entry : m_video_sink_states) {
         for (auto& sink_entry : client_entry.value) {
             auto& sink_state = sink_entry.value;
-            auto is_painted = video_sink_is_painted_by_any_context(client_entry.key, sink_entry.key);
+            bool interpolate = false;
+            auto is_painted = video_sink_is_painted_by_any_context(client_entry.key, sink_entry.key, check_interpolation ? &interpolate : nullptr);
             sink_state.requires_updates = video_sink_updates_are_needed(sink_state)
                 && sink_state.sink->update(now).may_require_updates;
+            // The unpainted timer can tick this same sink between display ticks.
+            // Never generate or discard a visible midpoint on that timer.
+            if (sink_state.sink && (m_contexts_with_new_video_frames || !is_painted)) {
+                auto refresh = interpolate && sink_state.requires_updates ? m_maximum_display_refresh_rate : 0.0;
+                if (sink_state.sink->update_interpolation(now, refresh) && is_painted) {
+                    if (interpolate && sink_state.sink->display_frame() != sink_state.sink->current_frame())
+                        record_video_midpoint();
+                    present_contexts_drawing_video_sink(*client_entry.key, sink_entry.key);
+                }
+            }
             Media::DisplayingVideoSinkFrameCounts frame_counts;
             if (sink_state.sink)
                 frame_counts = sink_state.sink->take_frame_counts();
@@ -1120,6 +1151,26 @@ void CompositorState::finish_screenshot_preparation(u64 preparation_id)
         requester->async_remote_descendants_prepared_for_screenshot(finished->request_id);
 }
 
+void CompositorState::repaint_presentation(PresentationId presentation_id)
+{
+    // A paused/hidden sink may have no next display tick to retire its
+    // midpoint. Release it now unless another presentation still needs it.
+    if (auto* presentation = presentation_if_present(presentation_id); presentation && !presentation->video_frame_generation()) {
+        auto now = MonotonicTime::now();
+        for (auto& client : m_video_sink_states) {
+            for (auto& [handle, state] : client.value) {
+                if (!state.sink)
+                    continue;
+                bool interpolate = false;
+                video_sink_is_painted_by_any_context(client.key, handle, &interpolate);
+                if (!interpolate)
+                    state.sink->update_interpolation(now, 0);
+            }
+        }
+    }
+    RustFFI::compositor_core_repaint_presentation(m_core, presentation_id.value(), now_nanoseconds());
+}
+
 Optional<Gfx::ShareableBitmap> CompositorState::take_frame_snapshot(Web::CompositorContextId context_id)
 {
     if (!presented_context_if_present(context_id))
@@ -1168,8 +1219,11 @@ Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::Comp
         m_display_list_players.append(make<DisplayListPlayerSkia>(m_skia_backend_context));
     auto& player = *m_display_list_players[m_painting_depth++];
     switch (resources) {
-    case RustFFI::PaintingResources::Page:
-        return player.begin_painting(surface, raster_targets.fonts(), &raster_targets.image_frames(), raster_targets.raster_cache(), &raster_targets.canvas_surfaces(), [this, &client = context.web_content_client](Media::VideoSinkHandle handle) { return current_video_frame(client, handle); }, allows_lcd_text, gain_map_headroom);
+    case RustFFI::PaintingResources::Page: {
+        auto const* presentation = root_presentation(context_id);
+        bool interpolate = presentation && presentation->video_frame_generation();
+        return player.begin_painting(surface, raster_targets.fonts(), &raster_targets.image_frames(), raster_targets.raster_cache(), &raster_targets.canvas_surfaces(), [this, interpolate, &client = context.web_content_client](Media::VideoSinkHandle handle) { return current_video_frame(client, handle, interpolate); }, allows_lcd_text, gain_map_headroom, presentation ? presentation->upscale_video() : UpscalingAlgorithm::Off, presentation ? presentation->upscale_canvas() : UpscalingAlgorithm::Off);
+    }
     case RustFFI::PaintingResources::Overlays:
         return player.begin_painting(surface, raster_targets.overlay_fonts(), nullptr, raster_targets.overlay_raster_cache(), nullptr, nullptr);
     }
@@ -1469,9 +1523,11 @@ void CompositorState::report_live_content(Web::CompositorContextId context_id, R
     }
     Vector<RustFFI::FfiVideoSinkContent> video_sinks;
     video_sinks.ensure_capacity(video_sink_handles.size());
+    auto* presentation = video_sink_handles.is_empty() ? nullptr : root_presentation(context_id);
+    bool interpolate = presentation && presentation->video_frame_generation();
     for (auto id : video_sink_handles) {
         Media::VideoSinkHandle handle { id };
-        auto frame = current_video_frame(context.web_content_client, handle);
+        auto frame = current_video_frame(context.web_content_client, handle, interpolate);
         RustFFI::FfiCppObject frame_object {};
         void* frame_surface = nullptr;
         RustFFI::FfiVideoColorMetadata frame_color {};

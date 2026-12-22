@@ -51,8 +51,8 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     m_secondary_new_tab_button->setObjectName(QStringLiteral("LadybirdStackNewTabButton"));
     m_secondary_new_tab_button->setText(QStringLiteral("+"));
     m_secondary_new_tab_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    m_secondary_new_tab_button->setAccessibleName(QStringLiteral("New tab in this stack"));
-    m_secondary_new_tab_button->setToolTip(QStringLiteral("New tab in this stack"));
+    m_secondary_new_tab_button->setAccessibleName(QObject::tr("New tab in this stack"));
+    m_secondary_new_tab_button->setToolTip(QObject::tr("New tab in this stack"));
     m_secondary_new_tab_button->setAutoRaise(true);
     m_secondary_new_tab_button->setFocusPolicy(Qt::StrongFocus);
     m_secondary_new_tab_button->setFixedSize(child_row_action_maximum_size, child_row_action_maximum_size);
@@ -82,7 +82,7 @@ TabStackStrip::TabStackStrip(WebView::TabModel const& model, WebView::SessionWin
     m_breadcrumb_layout->setContentsMargins(0, 0, 0, 0);
     m_breadcrumb_layout->setSpacing(2);
     m_up_button = new QToolButton(this);
-    m_up_button->setText("Up");
+    m_up_button->setText(QObject::tr("Up"));
     m_up_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
     m_breadcrumb_layout->addWidget(m_up_button);
     m_layout->addWidget(m_primary_strip);
@@ -358,8 +358,8 @@ void TabStackStrip::ensure_intermediate_strip_count(size_t count)
         new_tab_button->setObjectName(QStringLiteral("LadybirdStackNewTabButton"));
         new_tab_button->setText(QStringLiteral("+"));
         new_tab_button->setToolButtonStyle(Qt::ToolButtonTextOnly);
-        new_tab_button->setAccessibleName(QStringLiteral("New tab in this stack"));
-        new_tab_button->setToolTip(QStringLiteral("New tab in this stack"));
+        new_tab_button->setAccessibleName(QObject::tr("New tab in this stack"));
+        new_tab_button->setToolTip(QObject::tr("New tab in this stack"));
         new_tab_button->setAutoRaise(true);
         new_tab_button->setFocusPolicy(Qt::StrongFocus);
         new_tab_button->setFixedSize(child_row_action_maximum_size, child_row_action_maximum_size);
@@ -662,16 +662,16 @@ void TabStackStrip::update_drag_feedback(QPoint global_position, Optional<QRect>
         if (target.kind == WebView::ModelItemId::Kind::Stack) {
             if (auto* stack = m_model.stack({ target.value }); stack && !stack->name.is_empty()) {
                 auto bytes = stack->name.bytes_as_string_view();
-                hint = QStringLiteral("Add to %1").arg(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
+                hint = QObject::tr("Add to %1").arg(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
             } else {
-                hint = QStringLiteral("Add to stack");
+                hint = QObject::tr("Add to stack");
             }
         } else if (auto* tab = m_model.tab(target.value); tab && (!tab->display_title_override.has_value() ? !tab->title.is_empty() : !tab->display_title_override->is_empty())) {
             auto const& display_title = tab->display_title_override.has_value() ? tab->display_title_override.value() : tab->title;
             auto bytes = display_title.bytes_as_string_view();
-            hint = QStringLiteral("Stack with %1").arg(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
+            hint = QObject::tr("Stack with %1").arg(QString::fromUtf8(bytes.characters_without_null_termination(), static_cast<qsizetype>(bytes.length())));
         } else {
-            hint = QStringLiteral("Stack with tab");
+            hint = QObject::tr("Stack with tab");
         }
     } else if (progress > 0.0) {
         feedback = TabStripView::DragFeedback::GroupPending;
@@ -962,7 +962,7 @@ void TabStackStrip::handle_drag_event(TabStripView::DragEvent const& event)
         m_drag_ghost_hot_spot = {};
         auto preview = source_view->drag_preview(event.source, m_drag_ghost_hot_spot);
         m_drag_ghost->setPixmap(preview);
-        m_drag_ghost->setAccessibleName(QStringLiteral("Moving tab"));
+        m_drag_ghost->setAccessibleName(QObject::tr("Moving tab"));
         m_drag_ghost->adjustSize();
         m_drag_ghost->move(event.global_position - m_drag_ghost_hot_spot);
         m_drag_ghost->show();
@@ -1547,7 +1547,10 @@ void TabStackStrip::update_projections_and_selection()
     // Nested stacks are first-class in every presentation: headers and children stay in the strip.
     // TwoLevel keeps the primary row to its own level only, so a stack's members come through the
     // second row rather than also being expanded inline beside their header.
-    m_primary_strip->set_horizontal_nesting(horizontal && m_stack_presentation != StackPresentation::TwoLevel);
+    Optional<Vector<WebView::StackId>> inline_expanded_stacks;
+    if (horizontal && m_stack_presentation == StackPresentation::Accordion)
+        inline_expanded_stacks = m_current_tab_parent_stack.has_value() ? path_to_stack(*m_current_tab_parent_stack) : Vector<WebView::StackId> {};
+    m_primary_strip->set_horizontal_nesting(horizontal && m_stack_presentation != StackPresentation::TwoLevel, AK::move(inline_expanded_stacks));
     m_primary_strip->set_stack_headers_show_active_tab(horizontal && m_stack_presentation == StackPresentation::Compact);
     if (horizontal && m_stack_presentation != StackPresentation::TwoLevel) {
         // Accordion selects the tab itself where it is shown inline; compact selects the root stack holding it.

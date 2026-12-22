@@ -51,6 +51,7 @@ public:
     void cancel();
     void reconfigure(GestureRecognizer::Configuration);
     void radial_menu_claimed();
+    void pointer_locked();
 
 private:
     virtual bool eventFilter(QObject*, QEvent*) override;

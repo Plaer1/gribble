@@ -41,7 +41,7 @@ static ErrorOr<void> decode_unprocessed(Decoder& decoder, ByteBuffer& bytes, Vec
     return {};
 }
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+#if defined(AK_OS_MACOS)
 
 TransportHandle::TransportHandle(Core::MachPort receive_right, Core::MachPort send_right)
     : m_receive_right(move(receive_right))

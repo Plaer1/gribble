@@ -91,7 +91,7 @@ else ()
 endif()
 
 # FIXME: Implement ProcessStatistics for *BSD
-if (LINUX)
+if (LINUX OR ANDROID)
     list(APPEND SOURCES Platform/ProcessStatisticsLinux.cpp)
 elseif (APPLE AND NOT IOS)
     list(APPEND SOURCES Platform/ProcessStatisticsMach.cpp)
@@ -121,7 +121,12 @@ if (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "GNU")
 endif()
 
 if (APPLE)
-    list(APPEND SOURCES IOSurface.cpp)
+    # IOSurface.cpp is macOS-only (it static_asserts AK_OS_MACOS and uses the
+    # macOS IOSurface API surface). iOS has an IOSurface framework but not this
+    # file's headers/APIs, so leave it out of the iOS build.
+    if (NOT IOS)
+        list(APPEND SOURCES IOSurface.cpp)
+    endif()
     list(APPEND SOURCES Platform/ScopedAutoreleasePoolMacOS.mm)
 endif()
 
@@ -178,7 +183,7 @@ if (ANDROID)
     target_link_libraries(LibCore PRIVATE log)
 endif()
 
-if ((APPLE AND NOT IOS) OR LINUX)
+if ((APPLE AND NOT IOS) OR LINUX OR ANDROID)
     target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerPOSIX.cpp)
 elseif (WIN32)
     target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerWindows.cpp CrashReportDataWindows.cpp)

@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 
 /// Creates a file that only its descriptors keep alive, to share memory through.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn create_anonymous_file() -> io::Result<OwnedFd> {
     // NB: memfd_create() reads a NUL-terminated name and returns a new descriptor.
     let fd = unsafe { libc::memfd_create(c"".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
@@ -146,7 +146,7 @@ impl Drop for MappedPayload {
 }
 
 /// Creates a file that only its descriptors keep alive, to share memory through.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn create_anonymous_file() -> io::Result<OwnedFd> {
     use std::hash::{BuildHasher, RandomState};
     use std::os::fd::AsRawFd;

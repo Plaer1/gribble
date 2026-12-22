@@ -25,6 +25,10 @@ public:
     ClassNames(ClassNames&&);
     ClassNames& operator=(ClassNames&&);
 
+#if defined(__ANDROID__) && __clang_major__ < 19
+    // NDK Clang 18 requires this for ElementData::NoClasses's constexpr destructor.
+    constexpr
+#endif
     ~ClassNames()
     {
         // NB: Classes that never held one hold no storage, and neither do those of an element whose core libweb_rust

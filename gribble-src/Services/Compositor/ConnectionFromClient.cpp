@@ -79,8 +79,9 @@ Messages::CompositorControlServer::CreatePresentationConnectionResponse Connecti
     connection->set_on_death([this, presentation_id] {
         m_presentation_connections.remove(presentation_id);
     });
+    auto mask = connection->upscaling_mask();
     m_presentation_connections.set(presentation_id, move(connection));
-    return { move(paired_transport.remote_handle), presentation_id };
+    return { move(paired_transport.remote_handle), presentation_id, mask };
 }
 
 ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromClient::handle_raw(IPC::RawMessage& message)

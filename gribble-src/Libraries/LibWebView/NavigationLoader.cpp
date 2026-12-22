@@ -265,6 +265,7 @@ void NavigationLoader::did_create_navigation_params(NavigationPopulationResult r
     NonnullRefPtr creation = m_navigation_params_creation.release_nonnull();
     auto& navigable = *m_navigable;
 
+    m_pairing_navigation = creation->is_pairing_navigation();
     m_request.history_entry = creation->take_history_entry();
     did_finish_navigation_params_creation(move(result), WebDriverBiDi::navigable_id(navigable));
 
@@ -337,7 +338,7 @@ void NavigationLoader::process_navigation_response()
 
     // Offer installation only after the top-level response passed navigation policy. The
     // review page fetches the source itself and asks before changing any installation.
-    if (navigable.is_top_level_traversable() && m_request.navigation_id.has_value()) {
+    if (!m_pairing_navigation && navigable.is_top_level_traversable() && m_request.navigation_id.has_value()) {
         if (auto review_url = Customization::install_page_for_navigation(m_request.history_entry.url); review_url.has_value()) {
             Core::deferred_invoke([weak_this = make_weak_ptr(), url = review_url.release_value()] {
                 auto loader = weak_this.strong_ref();
@@ -524,7 +525,8 @@ void NavigationLoader::did_decide_response_handling(Web::HTML::NavigationRespons
             // 5.5.5.1. Handle as a download navigationParams's response with navigable and navigationId.
             // NB: Loading a document of an unknown type also hands its response off as a download.
             auto& population_page = *m_population_page;
-            if (population_page.is_open())
+            // A paired navigation must not bypass downloads.start consent.
+            if (!m_pairing_navigation && population_page.is_open())
                 population_page.handle_navigation_response_as_a_download(*this);
             release_response_body();
             m_result->navigation_params.get<NavigationParams>().response_body = Empty {};

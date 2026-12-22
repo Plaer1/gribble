@@ -93,6 +93,7 @@ enum class StallBehavior {
     StallFirstRangeRequest,
     TrickleFirstRangeRequest,
     DropFirstFullResponse,
+    DropFirstRangeResponse,
 };
 
 class TestHttpServer {
@@ -318,6 +319,11 @@ private:
         if (is_partial)
             response.appendff("Content-Range: bytes {}-{}/{}\r\n", start, end, response_body.size());
         response.append("Connection: close\r\n\r\n"sv);
+
+        if (is_partial && m_stall_behavior == StallBehavior::DropFirstRangeResponse && m_stall_pending.exchange(false)) {
+            (void)write_all(client, response.string_view().bytes());
+            return true;
+        }
 
         // Keep this socket on another thread so the accept loop can serve replacement requests.
         bool should_stall_response = is_partial && (m_stall_behavior == StallBehavior::StallFirstRangeRequest || m_stall_behavior == StallBehavior::TrickleFirstRangeRequest);
@@ -1979,6 +1985,27 @@ TEST_CASE(file_downloader)
         outln("redistributed: {} requests, {} of them ranged", server.request_count(), server.range_requests().size());
         VERIFY(server.request_count() >= 3);
         VERIFY(server.range_requests().size() >= 2);
+    }
+
+    {
+        WebView::Application::settings().set_config_variable(WebView::ConfigVariableID::MaximumConnectionsPerDownload, 3);
+        auto reset_setting = ScopeGuard([] {
+            WebView::Application::settings().set_config_variable(WebView::ConfigVariableID::MaximumConnectionsPerDownload, 4);
+        });
+
+        auto retry_body = make_body(24 * MiB);
+        TestHttpServer server { retry_body, RangeSupport::Yes, RangeRequestBehavior::Serve, Validator::Yes, StallBehavior::DropFirstRangeResponse };
+        auto context = test_download_context();
+        context.maximum_retries = 1;
+        context.retry_delay_ms = 2000;
+        auto path = run_download(server, test_directory, "delayed-retry.bin"sv, {}, move(context));
+        expect_file_matches(path, retry_body.bytes());
+
+        // The first ranged request closes without a body. While it backs off,
+        // completed workers can help other active ranges but must leave it intact.
+        auto ranges = server.range_requests();
+        VERIFY(ranges.size() >= 3);
+        VERIFY(any_of(ranges.span().slice(1), [&](auto const& range) { return range == ranges.first(); }));
     }
 
     {

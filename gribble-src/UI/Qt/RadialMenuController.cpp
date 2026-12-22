@@ -333,7 +333,7 @@ private:
     {
         if (!m_press_active || !m_view || !can_dispatch())
             return;
-        m_native_menu = new QMenu(QStringLiteral("Shortcuts"), m_view);
+        m_native_menu = new QMenu(QObject::tr("Shortcuts"), m_view);
         m_request = {};
         m_request.kind = WebView::ContextMenuKind::Page;
         m_shortcuts_only = true;

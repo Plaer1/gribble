@@ -977,6 +977,14 @@ void HubConnection::view_native_node_picker_result(u64 view_id, u64 generation, 
         view->on_native_node_picker_result(generation, node_id, bounds);
 }
 
+void HubConnection::view_pairing_page_ready(u64 view_id, u64 request_id, String response_json)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->pairing_request == request_id && view->on_pairing_page_ready) {
+        auto callback = move(view->on_pairing_page_ready);
+        callback(move(response_json));
+    }
+}
+
 void HubConnection::view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_dom_node_screenshot_ready)

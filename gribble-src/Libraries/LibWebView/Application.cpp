@@ -92,6 +92,9 @@
 #include <LibWebView/FontServiceHost.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HeadlessWebView.h>
+#if defined(AK_OS_ANDROID)
+#    include <Meta/Android/AndroidViewport.h>
+#endif
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/Identity/Service.h>
@@ -402,6 +405,8 @@ void Application::set_cpu_profiler_process(Core::Process process, OwnPtr<Core::F
 
 ErrorOr<NonnullRefPtr<Requests::RequestClient>> Application::request_server_client(IsPrivate is_private)
 {
+    if (!the().has_request_server_manager())
+        return Error::from_string_literal("RequestServer is not available");
     auto instance = TRY(request_server_manager().browser_instance(session_for_new_view(is_private)));
     return instance->ui_client();
 }
@@ -840,6 +845,15 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     // Test results must not depend on the languages of the machine running the tests.
     auto platform_languages = m_web_content_options.is_test_mode == IsTestMode::Yes ? Vector<String> {} : platform_preferred_languages();
 
+#if defined(AK_OS_ANDROID)
+    // Android runs the Hub without the desktop UIInfo handshake. Initialize
+    // automation before the first view or scheduled appearance decision.
+    m_system_prefers_dark = Core::Environment::get("GRIBBLE_ANDROID_NIGHT"sv) == "1"sv;
+    if (auto zone = Core::Environment::get("TZ"sv); zone.has_value()) {
+        if (Core::TimeZone::set_current_time_zone(*zone).is_error())
+            warnln("Could not use the Android time zone");
+    }
+#endif
     m_settings = make<Settings>(Settings::create(LexicalPath::join(profile().paths().config, "Settings.json"sv).string(), move(platform_languages)));
     // A browser that crashed left a report that was recovered before the settings were read.
     if (m_settings->crash_report_sending() == CrashReportSending::NeverSend)
@@ -944,14 +958,6 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     // RequestServer and the normal session are ready now. Defer the opt-in one-shot refresh until
     // the event loop can service the browser-owned request.
     Core::deferred_invoke([this] { start_automatic_identity_remote_refresh(); });
-
-    if (m_browser_options.enable_content_blocker == EnableContentBlocker::Yes) {
-        m_content_blocker_list_update_timer = Core::Timer::create_repeating(AK::Duration::from_seconds(24 * 60 * 60), [this] {
-            start_content_blocker_list_update(ContentBlockerListUpdateTrigger::Automatic);
-        });
-        m_content_blocker_list_update_timer->start();
-        start_content_blocker_list_update(ContentBlockerListUpdateTrigger::Automatic);
-    }
 
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     // Every profile of this installation shares when it last checked for updates. A temporary profile only checks when
@@ -1319,6 +1325,22 @@ static ByteString force_dark_data_last_checked_path(Profile const& profile)
     return LexicalPath::join(directory.string(), "force-dark-last-check.json"sv).string();
 }
 
+static ErrorOr<void> replace_downloaded_data(ByteString const& path, ReadonlyBytes contents)
+{
+    auto temporary_path = ByteString::formatted("{}.tmp.{:016x}", path, get_random<u64>());
+    auto file = TRY(Core::File::open(temporary_path, Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew));
+    ArmedScopeGuard remove_temporary = [&] {
+        file->close();
+        (void)FileSystem::remove(temporary_path, FileSystem::RecursionMode::Disallowed);
+    };
+    TRY(file->write_until_depleted(contents));
+    file->close();
+    // Keep the previous validated file until a same-directory replacement succeeds.
+    TRY(FileSystem::replace_file_without_copy(path, temporary_path));
+    remove_temporary.disarm();
+    return {};
+}
+
 ErrorOr<void> Application::persist_force_dark_data_last_checked(UnixDateTime checked_at)
 {
     auto path = force_dark_data_last_checked_path(profile());
@@ -1331,7 +1353,7 @@ ErrorOr<void> Application::persist_force_dark_data_last_checked(UnixDateTime che
     auto serialized = JsonValue { move(record) }.serialized();
 
 #if defined(AK_OS_WINDOWS)
-    return Error::from_string_literal("Atomic force-dark check metadata replacement is unavailable on this platform");
+    return replace_downloaded_data(path, serialized.bytes());
 #else
     StringBuilder template_builder;
     template_builder.append(path);
@@ -1455,7 +1477,7 @@ ErrorOr<void> Application::persist_force_dark_data(JsonObject const& files, Stri
         return Error::from_string_literal("Force-dark cache exceeds 8 MiB");
 
 #if defined(AK_OS_WINDOWS)
-    return Error::from_string_literal("Atomic force-dark cache replacement is unavailable on this platform");
+    return replace_downloaded_data(path, serialized.bytes());
 #else
     StringBuilder template_builder;
     template_builder.append(path);
@@ -1656,6 +1678,12 @@ void Application::update_force_dark_data(Badge<SettingsUI>, Optional<String> req
 
 void Application::maybe_start_automatic_force_dark_data_update()
 {
+    // Force-dark data updates are fetched through RequestServer. A port that
+    // hosts no helper processes (iOS in-process WebContent, 06-l3c) has no
+    // RequestServer manager, and request_server_client() VERIFY-fails without
+    // one. Same guard as launch_request_server / site bindings below.
+    if (!spawns_helper_processes() || !m_request_server_manager)
+        return;
     if (!m_settings)
         return;
     if (!m_settings->background_networking_enabled()) {
@@ -1673,10 +1701,15 @@ void Application::maybe_start_automatic_force_dark_data_update()
     }
     if (m_force_dark_data_update)
         return;
-    auto interval_days = updates->get_u32("intervalDays"sv).value_or(7);
+    // Zero selects hourly revision checks. Failed attempts use a shorter
+    // cooldown so starting offline doesn't cost a full update interval.
+    auto days = updates->get_u32("intervalDays"sv).value_or(0);
+    auto interval_minutes = days ? days * 24 * 60 : 60;
+    if (m_force_dark_data_status.get_string("state"sv).value_or(String {}) == "error"sv)
+        interval_minutes = 15;
     if (m_force_dark_data_last_checked_at.has_value()) {
         auto elapsed = UnixDateTime::now().milliseconds_since_epoch() - m_force_dark_data_last_checked_at->milliseconds_since_epoch();
-        if (elapsed < static_cast<i64>(interval_days) * 24 * 60 * 60 * 1000)
+        if (elapsed >= 0 && elapsed < static_cast<i64>(interval_minutes) * 60 * 1000)
             return;
     }
     start_force_dark_data_update({}, {}, true);
@@ -1777,6 +1810,10 @@ void Application::start_force_dark_data_update_attempt(u64 generation)
                     finish_force_dark_data_update(generation, "GitHub returned an invalid commit reference"_string);
                     return;
                 }
+                if (*commit == m_force_dark_data_commit) {
+                    finish_force_dark_data_update(generation);
+                    return;
+                }
                 state.commit = *commit;
                 m_force_dark_data_status.set("state"sv, "downloading"sv);
                 notify_force_dark_data_status();
@@ -1806,14 +1843,7 @@ void Application::start_force_dark_data_update_attempt(u64 generation)
             }
             m_force_dark_data_status.set("state"sv, "validating"sv);
             notify_force_dark_data_status();
-            JsonObject request;
-            request.set("operation"sv, "loadData"sv);
-            request.set("files"sv, state.files);
-            auto validated = Web::Appearance::process(JsonValue { move(request) });
-            if (validated.is_error() || !validated.value().is_object() || !validated.value().as_object().get_bool("ok"sv).value_or(false)) {
-                finish_force_dark_data_update(generation, "The downloaded compatibility set failed validation"_string);
-                return;
-            }
+            // prepare_force_dark_data validates all six files as a single corpus.
             auto now = UnixDateTime::now();
             auto prepared = prepare_force_dark_data(state.files, "remote"_string, state.commit, now);
             if (prepared.is_error()) {
@@ -1824,11 +1854,7 @@ void Application::start_force_dark_data_update_attempt(u64 generation)
                 finish_force_dark_data_update(generation, "The validated compatibility set could not be saved"_string);
                 return;
             }
-            m_force_dark_data_last_checked_at = now;
-            if (auto result = persist_force_dark_data_last_checked(now); result.is_error())
-                warnln("Unable to persist force-dark update check time: {}", result.error());
             publish_force_dark_data(prepared.release_value());
-            m_force_dark_data_status.set("lastCheckedAt"sv, now.milliseconds_since_epoch());
             ViewImplementation::for_each_view([](ViewImplementation& view) {view.force_dark_compatibility_data_changed();return IterationDecision::Continue; });
             finish_force_dark_data_update(generation, {});
         });
@@ -1863,14 +1889,14 @@ void Application::finish_force_dark_data_update(u64 generation, Optional<String>
     auto checked = UnixDateTime::now();
     m_force_dark_data_last_checked_at = checked;
     m_force_dark_data_status.set("lastCheckedAt"sv, checked.milliseconds_since_epoch());
-    if (auto result = persist_force_dark_data_last_checked(checked); result.is_error())
-        warnln("Unable to persist force-dark update check time: {}", result.error());
     if (error.has_value()) {
+        // Keep the short retry cooldown in memory only. Never rewrite a good
+        // cache or persist an offline attempt as a successful refresh.
         m_force_dark_data_status.set("state"sv, "error"sv);
         m_force_dark_data_status.set("error"sv, error.release_value());
-        if (!m_force_dark_data_commit.is_empty() && m_force_dark_data_updated_at.has_value())
-            (void)persist_force_dark_data(m_force_dark_data_files, m_force_dark_data_commit, *m_force_dark_data_updated_at, checked);
     } else {
+        if (auto result = persist_force_dark_data_last_checked(checked); result.is_error())
+            warnln("Unable to persist force-dark update check time: {}", result.error());
         m_force_dark_data_status.set("state"sv, "ready"sv);
         m_force_dark_data_status.set("error"sv, JsonValue {});
     }
@@ -2690,7 +2716,7 @@ HashTable<String> Application::sites_without_content_blocking() const
 
 void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrigger trigger, Optional<StringView> requested_identifier)
 {
-    if (trigger == ContentBlockerListUpdateTrigger::Automatic && !m_settings->automatic_filter_list_updates_allowed())
+    if (trigger == ContentBlockerListUpdateTrigger::Automatic && (!m_settings->automatic_filter_list_updates_allowed() || !any_of(m_web_content_clients, [](auto const& client) { return client->is_open(); })))
         return;
     if (content_blocker_list_update_in_progress() && !requested_identifier.has_value())
         return;
@@ -2702,9 +2728,12 @@ void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrig
             continue;
         if (any_of(m_pending_content_blocker_list_updates, [&](auto const& update) { return update.identifier == list.identifier; }))
             continue;
-        auto updated_at = content_blocker_list_last_updated_at(list.identifier);
-        if (trigger == ContentBlockerListUpdateTrigger::Automatic && updated_at.has_value() && UnixDateTime::now() - *updated_at < AK::Duration::from_seconds(24 * 60 * 60))
-            continue;
+        if (trigger == ContentBlockerListUpdateTrigger::Automatic) {
+            auto now = UnixDateTime::now();
+            auto updated_at = content_blocker_list_last_updated_at(list.identifier);
+            if (updated_at.has_value() && *updated_at <= now && now - *updated_at < AK::Duration::from_seconds(24 * 60 * 60))
+                continue;
+        }
 
         Vector<URL::URL> candidate_urls;
         auto add_candidate = [&](URL::URL const& url) {
@@ -3048,18 +3077,7 @@ void Application::finish_current_content_blocker_list_update(u64 generation)
 ErrorOr<void> Application::save_content_blocker_list(ByteString const& path, ReadonlyBytes contents)
 {
     TRY(Core::Directory::create(m_content_blocker_lists_directory, Core::Directory::CreateDirectories::Yes));
-    auto temporary_path = ByteString::formatted("{}.tmp.{:016x}", path, get_random<u64>());
-    auto file = TRY(Core::File::open(temporary_path, Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew));
-    ArmedScopeGuard remove_temporary = [&] {
-        file->close();
-        (void)FileSystem::remove(temporary_path, FileSystem::RecursionMode::Disallowed);
-    };
-    TRY(file->write_until_depleted(contents));
-    file->close();
-    // Keep the previous validated list until a same-directory replacement succeeds.
-    TRY(FileSystem::replace_file_without_copy(path, temporary_path));
-    remove_temporary.disarm();
-    return {};
+    return replace_downloaded_data(path, contents);
 }
 
 void Application::import_local_content_blocker_list(String name, String contents, Function<void(Optional<String>, Optional<String>)> completion)
@@ -3120,6 +3138,11 @@ static void send_browser_ui_presentation(WebContentClient& client, BrowserUIPres
     client.async_set_browser_ui_presentation(presentation.font_family, presentation.font_size, to_underlying(presentation.density), presentation.compact_tab_titles, to_underlying(presentation.theme), presentation.browser_background_json, presentation.chrome_roundness, presentation.low_motion);
 }
 
+ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client_for_new_page(BrowsingSession& session, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id)
+{
+    return WebView::launch_web_content_process(session, initial_page_id, root_navigable_id);
+}
+
 ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(BrowsingSession& session, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt, Optional<Web::HTML::CrossProcessId> initial_document_state_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry, Web::HTML::VisibilityState system_visibility_state)
 {
     auto cross_process_id_allocator = allocate_cross_process_id_allocator();
@@ -3129,7 +3152,7 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
     auto initial_document_id = cross_process_id_allocator.allocate();
     auto initial_environment_id = Web::HTML::EnvironmentId::generate();
 
-    auto client = TRY(WebView::launch_web_content_process(session, initial_page_id, root_navigable_id));
+    auto client = TRY(create_web_content_client_for_new_page(session, initial_page_id, root_navigable_id));
     // A process launched while there is no Compositor is connected to it along with every other process once it is up.
     // That goes for a Compositor that died too, whether we know of its death yet or learn of it from this connection.
     if (m_compositor_client && m_compositor_client->is_open()) {
@@ -3154,7 +3177,10 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
     if (!navigable_to_adopt.has_value())
         client->set_initial_top_level_history_entry({}, move(initial_history_entry), initial_document_id, move(initial_environment_id));
 
-    TRY(client->request_server_site_bindings().connect(session));
+    // A port that cannot spawn RequestServer (in-process iOS) has no manager; network fetches are
+    // a named gap until an in-process RequestServer exists. file: / about: / data: still load.
+    if (m_request_server_manager)
+        TRY(client->request_server_site_bindings().connect(session));
     client->async_set_site_compatibility_data(m_site_compatibility_data);
     // A process learns a site's permissions only when it shows that site and asks; at launch, just the defaults.
     client->async_set_permission_snapshot(client->session().permission_manager->snapshot_for({}));
@@ -3168,6 +3194,17 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
         client->async_set_urls_that_extensions_observe(Vector<String> { observed_urls });
 
     m_web_content_clients.set(client);
+
+    // Candidate validation needs a live WebContent process. Arm once at the first
+    // client, after services are ready. Hourly checks retry failures and pick up
+    // lists that were just shy of their daily deadline when the browser opened.
+    if (m_browser_options.enable_content_blocker == EnableContentBlocker::Yes && !m_content_blocker_list_update_timer) {
+        m_content_blocker_list_update_timer = Core::Timer::create_repeating(AK::Duration::from_seconds(60 * 60), [this] {
+            start_content_blocker_list_update(ContentBlockerListUpdateTrigger::Automatic);
+        });
+        m_content_blocker_list_update_timer->start();
+        Core::deferred_invoke([this] { start_content_blocker_list_update(ContentBlockerListUpdateTrigger::Automatic); });
+    }
     return client;
 }
 
@@ -3879,6 +3916,12 @@ ErrorOr<Application::ChildFrameWebContentProcess> Application::launch_child_fram
 
 void Application::launch_spare_web_content_process()
 {
+    // A port that hosts WebContent in-process (iOS, 06-l3c) spawns no helper
+    // processes, so a "spare" one is not a spare process — creating one here
+    // runs the in-process client bootstrap off the UI thread and trips
+    // Connection::drain_messages_from_peer's owner-thread VERIFY.
+    if (!spawns_helper_processes())
+        return;
     // Spare WebContent processes inherit the active WebDriver endpoint, but they are not part of the
     // session and can race browser shutdown while bootstrapping.
     if (browser_options().webdriver_browser_endpoint.has_value())
@@ -4301,7 +4344,10 @@ ErrorOr<void> Application::launch_services()
     }
 
     m_image_decoder_manager = make<ImageDecoderManager>();
-    TRY(launch_request_server());
+    // RequestServer still requires spawning a helper executable on desktop; in-process ports skip it.
+    // The Compositor runs in-process when spawns_helper_processes() is false (via create_compositor_client).
+    if (spawns_helper_processes())
+        TRY(launch_request_server());
     if (prepare_platform_features() == CompositorLaunch::Now) {
         TRY(launch_compositor_process());
     } else {
@@ -4372,7 +4418,8 @@ static ErrorOr<void> write_cached_system_facts(ByteString const& path, SystemFac
 Application::CompositorLaunch Application::prepare_platform_features()
 {
     // Test results must not depend on the machine's GPU, and test mode paints on the CPU regardless of what it has.
-    if (m_web_content_options.is_test_mode == IsTestMode::Yes) {
+    // In-process ports cannot spawn ladybird-system-probe; evaluate with default facts and launch immediately.
+    if (m_web_content_options.is_test_mode == IsTestMode::Yes || !spawns_helper_processes()) {
         reevaluate_platform_features();
         return CompositorLaunch::Now;
     }
@@ -4513,6 +4560,11 @@ PlatformFeatures::ProcessFeatures Application::platform_features_for(FeatureProc
     return m_platform_feature_decisions->features_for(process);
 }
 
+ErrorOr<NonnullRefPtr<CompositorClient>> Application::create_compositor_client(ByteString const& platform_features)
+{
+    return WebView::launch_compositor_process(platform_features);
+}
+
 ErrorOr<void> Application::launch_compositor_process()
 {
     VERIFY(!m_compositor_client);
@@ -4521,7 +4573,7 @@ ErrorOr<void> Application::launch_compositor_process()
     auto gpu_painting_enabled = features.is_enabled(PlatformFeatures::Feature::GpuPainting);
     if (exchange(m_compositor_gpu_painting_enabled, gpu_painting_enabled) != gpu_painting_enabled)
         on_compositor_gpu_painting_changed();
-    m_compositor_client = TRY(WebView::launch_compositor_process(m_compositor_launched_features));
+    m_compositor_client = TRY(create_compositor_client(m_compositor_launched_features));
     // A launch that fails partway ends the Compositor it started, so that another can be launched in its place.
     ArmedScopeGuard end_compositor_on_failure = [this] {
         m_compositor_client->on_death = nullptr;
@@ -4555,7 +4607,9 @@ ErrorOr<void> Application::launch_compositor_process()
     auto presentation = presentation_or_error.release_value();
     auto transport = TRY(presentation.take_handle().create_transport());
     m_compositor_presentation_client = adopt_ref(*new CompositorPresentationClient(move(transport)));
+    m_upscaling_mask = presentation.upscaling_mask();
     m_compositor_presentation_id = presentation.presentation_id();
+    send_fsr_preferences_to_compositor();
     m_compositor_presentation_client->async_set_scrollbar_track_press_jumps(platform_scrollbar_track_press_jumps());
     platform_scrollbar_visibility_changed();
     send_motion_preference_to_compositor();
@@ -4634,6 +4688,7 @@ void Application::handle_compositor_process_death()
         // The client can go before it hears that the connection closed, and the snapshots it waits for never come.
         m_compositor_presentation_client->fail_pending_frame_snapshots();
     }
+    m_upscaling_mask = 1;
     m_compositor_presentation_client = nullptr;
 
     // Nothing will forward or hand back the input events the dead compositor still held.
@@ -4951,7 +5006,14 @@ ErrorOr<int> Application::execute()
             view = TRY(TerminalWebView::create(move(theme), m_browser_options.device_pixel_ratio));
         else
 #endif
-            view = TRY(HeadlessWebView::try_create(move(theme), { m_browser_options.window_width, m_browser_options.window_height }));
+        {
+            auto privacy = IsPrivate::No;
+#if defined(AK_OS_ANDROID)
+            if (*m_browser_options.headless_mode == HeadlessMode::Manual && m_browser_options.new_window == NewWindow::Private)
+                privacy = IsPrivate::Yes;
+#endif
+            view = TRY(HeadlessWebView::try_create(move(theme), { m_browser_options.window_width, m_browser_options.window_height }, privacy));
+        }
 
         if (!m_browser_options.webdriver_browser_endpoint.has_value()) {
             if (m_browser_options.urls.size() != 1)
@@ -4968,6 +5030,11 @@ ErrorOr<int> Application::execute()
                 load_page_for_info_and_exit(*m_event_loop, *view, m_browser_options.urls.first(), WebView::PageInfoType::Text);
                 break;
             case HeadlessMode::Manual:
+#if defined(AK_OS_ANDROID)
+                if (Core::Environment::get("GRIBBLE_ANDROID_VIEWPORT"sv).has_value())
+                    return run_android_viewport(move(view), m_browser_options.urls.first());
+#endif
+                [[fallthrough]];
             case HeadlessMode::Terminal:
                 load_page_and_exit_on_close(*m_event_loop, *view, m_browser_options.urls.first());
                 break;
@@ -5314,6 +5381,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
 
         // Candidate storage is durable, so clear it before changing any live or other selected data.
         CanonicalTraversable::clear_session_storage_items_accessed_since(options.since);
+        ViewImplementation::clear_discarded_session_storage_accessed_since(options.since);
     }
 
     if (options.delete_cached_files == ClearBrowsingDataOptions::Delete::Yes) {
@@ -5668,6 +5736,10 @@ static Web::CSS::PreferredColorScheme preferred_color_scheme_for(ThemePreference
 
 Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
 {
+#if defined(AK_OS_ANDROID)
+    if (m_settings->appearance().interface_theme == ThemePreference::System)
+        return m_system_prefers_dark ? Web::CSS::PreferredColorScheme::Dark : Web::CSS::PreferredColorScheme::Light;
+#endif
     return preferred_color_scheme_for(m_settings->appearance().interface_theme);
 }
 
@@ -5687,6 +5759,13 @@ void Application::set_system_prefers_dark(bool prefers_dark)
     if (m_system_prefers_dark == prefers_dark)
         return;
     m_system_prefers_dark = prefers_dark;
+#if defined(AK_OS_ANDROID)
+    update_website_color_scheme();
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.update_interface_color_scheme();
+        return IterationDecision::Continue;
+    });
+#endif
     run_force_dark_maintenance(true);
 }
 
@@ -5759,7 +5838,11 @@ void Application::update_website_color_scheme()
     auto const& appearance = m_settings->appearance();
     auto color_scheme = preferred_color_scheme_for(appearance.website_color_scheme);
     if (color_scheme == Web::CSS::PreferredColorScheme::Auto)
+#if defined(AK_OS_ANDROID)
+        color_scheme = m_system_prefers_dark ? Web::CSS::PreferredColorScheme::Dark : Web::CSS::PreferredColorScheme::Light;
+#else
         color_scheme = preferred_color_scheme_for(appearance.interface_theme);
+#endif
     if (color_scheme == m_color_scheme)
         return;
     m_color_scheme = color_scheme;
@@ -5804,8 +5887,17 @@ BrowserUIPresentation Application::browser_ui_presentation() const
     };
 }
 
+void Application::send_fsr_preferences_to_compositor()
+{
+    if (!m_compositor_presentation_client)
+        return;
+    auto const& appearance = m_settings->appearance();
+    m_compositor_presentation_client->async_set_upscaling_algorithms(to_underlying(appearance.video_upscaling), to_underlying(appearance.canvas_upscaling), appearance.video_frame_generation);
+}
+
 void Application::appearance_changed(Badge<ApplicationSettingsObserver>)
 {
+    send_fsr_preferences_to_compositor();
     update_website_color_scheme();
     platform_scrollbar_visibility_changed();
     auto presentation = browser_ui_presentation();

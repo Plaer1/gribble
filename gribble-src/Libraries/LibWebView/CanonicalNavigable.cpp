@@ -1972,6 +1972,9 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     if (!commits_ongoing_navigation)
         return;
 
+    m_pairing_commit = navigation_id.has_value() && m_pairing_navigation_id.has_value() && *navigation_id == *m_pairing_navigation_id
+        ? m_pairing_request : 0;
+
     // The activated document's load becomes the navigable's tracked load. A same-document activation leaves the active
     // document's load in place.
     if (document != previous_document) {

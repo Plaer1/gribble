@@ -12,6 +12,7 @@
 #include <AK/StdLibExtras.h>
 #include <LibWebCommon/Downloads/DownloadPlanner.h>
 #include <LibURL/Parser.h>
+#include <UI/Qt/DownloadDrag.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/DownloadCenterWindow.h>
@@ -111,12 +112,12 @@ static QString format_duration(u64 seconds)
     auto minutes = seconds / 60;
     auto remaining_seconds = seconds % 60;
     if (days)
-        return QStringLiteral("%1d %2h").arg(days).arg(hours);
+        return QObject::tr("%1d %2h").arg(days).arg(hours);
     if (hours)
-        return QStringLiteral("%1h %2m").arg(hours).arg(minutes);
+        return QObject::tr("%1h %2m").arg(hours).arg(minutes);
     if (minutes)
-        return QStringLiteral("%1m %2s").arg(minutes).arg(remaining_seconds);
-    return QStringLiteral("%1s").arg(remaining_seconds);
+        return QObject::tr("%1m %2s").arg(minutes).arg(remaining_seconds);
+    return QObject::tr("%1s").arg(remaining_seconds);
 }
 
 static QString format_size(u64 size)
@@ -462,6 +463,14 @@ public:
         return parent.isValid() ? 0 : ColumnCount;
     }
 
+    Qt::ItemFlags flags(QModelIndex const& index) const override
+    {
+        auto flags = QAbstractTableModel::flags(index);
+        if (index.isValid() && index.data(StateRole) == QStringLiteral("complete"))
+            flags |= Qt::ItemIsDragEnabled;
+        return flags;
+    }
+
     QVariant data(QModelIndex const& index, int role) const override
     {
         if (!index.isValid() || index.row() < 0 || static_cast<size_t>(index.row()) >= m_rows.size())
@@ -530,7 +539,7 @@ public:
                 if (total.has_value() && *total > 0) {
                     if (role == Qt::EditRole)
                         return static_cast<double>(downloaded) / static_cast<double>(*total);
-                    return QStringLiteral("%1 of %2").arg(format_size(downloaded), format_size(*total));
+                    return QObject::tr("%1 of %2").arg(format_size(downloaded), format_size(*total));
                 }
                 if (role == Qt::EditRole)
                     return QVariant::fromValue<qulonglong>(downloaded);
@@ -761,6 +770,23 @@ private:
     bool m_show_tooltips { true };
 };
 
+class DownloadFileTable final : public QTableView {
+public:
+    using QTableView::QTableView;
+
+private:
+    void startDrag(Qt::DropActions) override
+    {
+        QStringList paths;
+        for (auto const& index : selectionModel()->selectedRows()) {
+            if (index.data(DownloadCenterTableModel::StateRole) == QStringLiteral("complete"))
+                paths.append(index.data(DownloadCenterTableModel::DestinationRole).toString());
+        }
+        paths.removeDuplicates();
+        drag_download_files(paths);
+    }
+};
+
 class DownloadCenterFilterModel final : public QSortFilterProxyModel {
 public:
     explicit DownloadCenterFilterModel(QObject* parent)
@@ -939,7 +965,8 @@ DownloadCenterWindow::DownloadCenterWindow(QWidget* parent, u64 view_id, WebView
     m_model = new DownloadCenterTableModel(this);
     m_filter_model = new DownloadCenterFilterModel(this);
     m_filter_model->setSourceModel(m_model);
-    m_table = new QTableView(this);
+    m_table = new DownloadFileTable(this);
+    m_table->setDragDropMode(QAbstractItemView::DragOnly);
     m_table->setObjectName(QStringLiteral("DownloadCenterTable"));
     m_table->setModel(m_filter_model);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);

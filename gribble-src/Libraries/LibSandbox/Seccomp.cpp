@@ -742,6 +742,9 @@ static char const* syscall_name(long syscall_number)
 #ifdef __NR_fchmodat2
         CASE_SYSCALL_NAME(fchmodat2);
 #endif
+#ifdef __NR_fchown
+        CASE_SYSCALL_NAME(fchown);
+#endif
 #ifdef __NR_fchownat
         CASE_SYSCALL_NAME(fchownat);
 #endif
@@ -2545,6 +2548,11 @@ void SeccompPolicy::append_allow_route_netlink_sockets()
 
 void SeccompPolicy::allow_network()
 {
+#if defined(AK_OS_ANDROID) && defined(__NR_fchown)
+    // Android networking attempts an ownership change during initialization. Refuse it nonfatally.
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fchown, 0, 1));
+    append(SECCOMP_ERRNO(EPERM));
+#endif
     append_allow_route_netlink_sockets();
 
 #ifdef __NR_socket

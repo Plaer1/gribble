@@ -101,7 +101,8 @@ static ErrorOr<Utf16String> load_renderer_source()
         { "newtab/graphics/lcars-status-sweep.js"sv, "createLcarsStatusSweep"sv, "./graphics/lcars-status-sweep.js"sv },
         { "newtab/graphics/drift-sprites.js"sv, "nativeDriftSprite, nativeEmojiSprite, rasterGem"sv, "./graphics/drift-sprites.js"sv },
         { "newtab/graphics/matrix-glyphs.js"sv, "createMatrixGlyphCache"sv, "./graphics/matrix-glyphs.js"sv },
-        { "newtab/graphics/theme-defaults.js"sv, "themeAppearanceDefaults, themeControlDefaults"sv, "./graphics/theme-defaults.js"sv },
+        { "newtab/graphics/starfield.js"sv, "createStarfieldRenderer"sv, "./graphics/starfield.js"sv },
+        { "newtab/graphics/theme-defaults.js"sv, "themeAppearanceDefaults"sv, "./graphics/theme-defaults.js"sv },
         { "newtab/effects.js"sv, "OPEN_CLANK_EFFECT_PATTERNS, createDashboardEffect"sv, {} },
         { "website-background.js"sv, "createWebsiteBackground"sv, {} },
     };
@@ -115,6 +116,9 @@ static ErrorOr<Utf16String> load_renderer_source()
         for (auto line : StringView { resource->data() }.split_view('\n', SplitBehavior::KeepEmpty)) {
             line = line.trim("\r"sv, TrimMode::Right);
             if (line.starts_with("import "sv)) {
+                // Starfield imports just one of the already bound sibling sprite helpers.
+                if (module.file == "newtab/graphics/starfield.js"sv && line == "import { nativeEmojiSprite } from './drift-sprites.js';"sv)
+                    continue;
                 if (!available_imports.contains_slow(line))
                     return Error::from_string_literal("Unexpected import in the bundled background renderer");
                 continue;

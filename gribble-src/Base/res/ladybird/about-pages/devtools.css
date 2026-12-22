@@ -349,7 +349,7 @@ body {
 
 .style-rules {
     flex: 1;
-    overflow-y: auto;
+    overflow: auto;
     padding: 2px 6px 10px;
 }
 
@@ -360,19 +360,57 @@ body {
 
 .rule-selector {
     color: var(--tool-attr-name);
-    word-break: break-all;
+    white-space: nowrap;
 }
 
 .rule-source {
     color: var(--tool-accent);
     font-size: 10px;
     margin: 2px 0;
-    word-break: break-all;
+    white-space: nowrap;
 }
 
 .rule-declaration {
     padding-left: 2px;
-    word-break: break-all;
+    white-space: nowrap;
+}
+
+.rule-declaration[role="button"] {
+    cursor: text;
+}
+
+.rule-declaration[role="button"]:hover,
+.rule-declaration:focus-within {
+    background-color: var(--tool-bg-raised);
+}
+
+.rule-declaration.add-style {
+    color: var(--tool-accent);
+    padding-block: 3px;
+    cursor: pointer;
+}
+
+.rule-declaration:focus-within,
+.rule-declaration .rule-source {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.rule-declaration .invalid {
+    color: var(--tool-error);
+}
+
+.rule-declaration textarea {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    color: var(--tool-text);
+    background: var(--tool-bg);
+    border: 1px solid var(--tool-accent);
+    font: inherit;
+    resize: vertical;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 
 .rule-declaration .decl-name {
@@ -401,7 +439,7 @@ body {
 
 .computed-styles {
     flex: 1;
-    overflow-y: auto;
+    overflow: auto;
     padding: 2px 6px 10px;
     font-size: 11px;
 }
@@ -420,12 +458,13 @@ body {
 .style-name {
     flex: none;
     min-width: 132px;
+    white-space: nowrap;
     color: var(--tool-attr-name);
 }
 
 .style-value {
     color: var(--tool-text);
-    word-break: break-all;
+    white-space: nowrap;
 }
 
 /* Box model diagram (vura85-style) --------------------------------------- */

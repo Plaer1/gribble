@@ -126,6 +126,13 @@ TEST_CASE(new_tab_background_controls_round_trip_per_pattern_and_preserve_off_st
     auto appearance = settings.appearance();
     WebView::NewTabBackground background;
     background.pattern = "clanker-matrix-rain"_string;
+    JsonObject signal_controls;
+    signal_controls.set("snakePaintTrail"sv, true);
+    signal_controls.set("snakeSpeed"sv, 232.5);
+    signal_controls.set("snakeCount"sv, 900);
+    signal_controls.set("signalActivity"sv, 75);
+    signal_controls.set("pulseWeave"sv, 42);
+    background.controls.set("clanker-signal-weave"sv, JsonValue { move(signal_controls) });
     JsonObject matrix_controls;
     matrix_controls.set("advancedSettings"sv, true);
     matrix_controls.set("splashColorVariance"sv, 0.32);
@@ -148,6 +155,13 @@ TEST_CASE(new_tab_background_controls_round_trip_per_pattern_and_preserve_off_st
     auto reloaded = WebView::Settings::create(settings_path());
     VERIFY(reloaded.appearance().new_tab_background.has_value());
     auto const& controls = reloaded.appearance().new_tab_background->controls;
+    auto signal = controls.get_object("clanker-signal-weave"sv);
+    VERIFY(signal.has_value());
+    EXPECT_EQ(signal->get_bool("snakePaintTrail"sv).value_or(false), true);
+    EXPECT_EQ(signal->get_double_with_precision_loss("snakeSpeed"sv).value_or(0), 232.5);
+    EXPECT_EQ(signal->get_double_with_precision_loss("snakeCount"sv).value_or(0), 128.0);
+    EXPECT_EQ(signal->get_double_with_precision_loss("signalActivity"sv).value_or(0), 75.0);
+    EXPECT(!signal->has("pulseWeave"sv));
     auto matrix = controls.get_object("clanker-matrix-rain"sv);
     VERIFY(matrix.has_value());
     EXPECT_EQ(matrix->get_bool("advancedSettings"sv).value_or(false), true);
@@ -1258,14 +1272,17 @@ TEST_CASE(horizontal_tab_layout_settings_are_bounded_and_persisted)
     input.set("horizontalTabAlignment"sv, "right"sv);
     auto parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
     EXPECT(!parsed.limit_tab_width);
+    EXPECT(!parsed.reserve_tab_close_space);
     EXPECT(!parsed.hide_pinned_tab_titles);
     EXPECT_EQ(parsed.maximum_tab_width, 240);
     EXPECT_EQ(parsed.horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
 
     input.set("limitTabWidth"sv, true);
+    input.set("reserveTabCloseSpace"sv, true);
     input.set("hidePinnedTabTitles"sv, true);
     parsed = WebView::Settings::parse_tab_settings(JsonValue { input });
     EXPECT(parsed.limit_tab_width);
+    EXPECT(parsed.reserve_tab_close_space);
 
     remove_settings_file();
     {
@@ -1274,6 +1291,7 @@ TEST_CASE(horizontal_tab_layout_settings_are_bounded_and_persisted)
     }
     auto reloaded = WebView::Settings::create(settings_path());
     EXPECT(reloaded.tab_settings().limit_tab_width);
+    EXPECT(reloaded.tab_settings().reserve_tab_close_space);
     EXPECT(reloaded.tab_settings().hide_pinned_tab_titles);
     EXPECT_EQ(reloaded.tab_settings().maximum_tab_width, 240);
     EXPECT_EQ(reloaded.tab_settings().horizontal_tab_alignment, WebView::HorizontalTabAlignment::Right);
@@ -1329,4 +1347,47 @@ TEST_CASE(tab_thumbnail_height_is_bounded_and_persisted)
         EXPECT(settings.tab_settings().show_tab_thumbnails);
         EXPECT_EQ(settings.tab_settings().tab_thumbnail_height, 46);
     }
+}
+
+TEST_CASE(element_picker_repeats_undo_only_the_matching_style_and_site_reset_persists)
+{
+    remove_settings_file();
+    auto host = "pick.example"_string;
+    auto other = "other.example"_string;
+    auto card = "#card"_string;
+    auto sidebar = "#sidebar"_string;
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        settings.set_force_dark_for_host(host, true);
+        settings.toggle_site_element_style(other, 3, card);
+        settings.toggle_site_element_style(host, 2, card);
+        settings.toggle_site_element_style(host, 3, card);
+        settings.toggle_site_element_style(host, 3, sidebar);
+        EXPECT(settings.site_element_styles_css(host).contains(":is(#card)"sv));
+    }
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        settings.toggle_site_element_style(host, 3, card);
+        auto css = settings.site_element_styles_css(host);
+        EXPECT(!css.contains(":is(#card)"sv));
+        EXPECT(css.contains("#card { background:"sv));
+        EXPECT(css.contains(":is(#sidebar)"sv));
+        settings.toggle_site_element_style(host, 2, card);
+        EXPECT(!settings.content_settings().element_background_selectors_per_host.contains(host));
+        settings.toggle_site_element_style(host, 3, sidebar);
+        EXPECT(settings.site_element_styles_css(host).is_empty());
+    }
+    {
+        auto settings = WebView::Settings::create(settings_path());
+        EXPECT(settings.site_element_styles_css(host).is_empty());
+        settings.toggle_site_element_style(host, 2, sidebar);
+        settings.toggle_site_element_style(host, 3, card);
+        settings.reset_site_element_styles(host);
+        EXPECT(settings.site_element_styles_css(host).is_empty());
+    }
+    auto reloaded = WebView::Settings::create(settings_path());
+    EXPECT(reloaded.site_element_styles_css(host).is_empty());
+    EXPECT(reloaded.site_element_styles_css(other).contains(":is(#card)"sv));
+    EXPECT(reloaded.content_settings().force_dark_per_host.contains(host));
+    remove_settings_file();
 }

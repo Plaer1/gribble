@@ -75,11 +75,11 @@ static QString autoplay_policy_name(Web::HTML::AutoplayPolicy policy)
 {
     switch (policy) {
     case Web::HTML::AutoplayPolicy::AllowAudioAndVideo:
-        return QStringLiteral("Allow");
+        return QObject::tr("Allow");
     case Web::HTML::AutoplayPolicy::BlockAudio:
-        return QStringLiteral("Block audio");
+        return QObject::tr("Block audio");
     case Web::HTML::AutoplayPolicy::BlockAudioAndVideo:
-        return QStringLiteral("Block");
+        return QObject::tr("Block");
     }
     VERIFY_NOT_REACHED();
 }
@@ -88,13 +88,13 @@ static QString permission_label(Web::Permissions::PermissionName name)
 {
     switch (name) {
     case Web::Permissions::PermissionName::Camera:
-        return QStringLiteral("Camera");
+        return QObject::tr("Camera");
     case Web::Permissions::PermissionName::Geolocation:
-        return QStringLiteral("Location");
+        return QObject::tr("Location");
     case Web::Permissions::PermissionName::Microphone:
-        return QStringLiteral("Microphone");
+        return QObject::tr("Microphone");
     case Web::Permissions::PermissionName::Notifications:
-        return QStringLiteral("Notifications");
+        return QObject::tr("Notifications");
     }
     VERIFY_NOT_REACHED();
 }
@@ -118,14 +118,14 @@ static ChromeIcon permission_icon(Web::Permissions::PermissionName name)
 static QString permission_decision_name(Optional<WebView::PermissionDecision> decision)
 {
     if (!decision.has_value())
-        return QStringLiteral("Ask");
+        return QObject::tr("Ask");
     switch (*decision) {
     case WebView::PermissionDecision::Allow:
-        return QStringLiteral("Allow");
+        return QObject::tr("Allow");
     case WebView::PermissionDecision::AllowOnce:
-        return QStringLiteral("Allow this time");
+        return QObject::tr("Allow this time");
     case WebView::PermissionDecision::Block:
-        return QStringLiteral("Block");
+        return QObject::tr("Block");
     }
     VERIFY_NOT_REACHED();
 }
@@ -147,7 +147,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     , WebView::SettingsObserver(settings)
     , m_settings(settings)
 {
-    setAccessibleName("Site settings");
+    setAccessibleName(QObject::tr("Site settings"));
     card().setObjectName("LadybirdSiteSettingsPopover");
     card().setFixedWidth(POPOVER_WIDTH);
 
@@ -204,7 +204,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     autoplay_row->setSpacing(10);
     m_autoplay_icon = create_icon(*m_site_page);
     autoplay_row->addWidget(m_autoplay_icon);
-    auto* autoplay_label = new QLabel("Autoplay", m_site_page);
+    auto* autoplay_label = new QLabel(QObject::tr("Autoplay"), m_site_page);
     autoplay_label->setMinimumWidth(0);
     autoplay_row->addWidget(autoplay_label, 1);
     m_autoplay_button = new QPushButton(m_site_page);
@@ -226,7 +226,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
             });
         }
 
-        auto* use_default = menu->addAction(qformatted("Default ({})", autoplay_policy_name(autoplay.policy)));
+        auto* use_default = menu->addAction(ui_formatted("Default ({})", autoplay_policy_name(autoplay.policy)));
         use_default->setCheckable(true);
         use_default->setChecked(!site_policy.has_value());
         QObject::connect(use_default, &QAction::triggered, this, [this] {
@@ -244,7 +244,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     links->setContentsMargins(4, 0, 4, 0);
     links->setSpacing(2);
     // What can be set for the site is reset to the defaults.
-    m_reset_permissions_link = create_link(*m_site_page, "Reset permissions");
+    m_reset_permissions_link = create_link(*m_site_page, QObject::tr("Reset permissions"));
     m_reset_permissions_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_reset_permissions_link, &QPushButton::clicked, this, [this] {
         if (!m_site_specific_settings_available)
@@ -259,7 +259,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
             on_reset_permissions();
     });
     links->addWidget(m_reset_permissions_link);
-    auto* site_settings_link = create_link(*m_site_page, "All site settings");
+    auto* site_settings_link = create_link(*m_site_page, QObject::tr("All site settings"));
     site_settings_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(site_settings_link, &QPushButton::clicked, this, [this] {
         close();
@@ -306,7 +306,7 @@ SiteSettingsPopover::SiteSettingsPopover(QWidget* parent, WebView::Settings& set
     auto* no_site_links = new QHBoxLayout;
     no_site_links->setContentsMargins(4, 0, 4, 0);
     no_site_links->addStretch(1);
-    auto* no_site_settings_link = create_link(*m_no_site_page, "All site settings");
+    auto* no_site_settings_link = create_link(*m_no_site_page, QObject::tr("All site settings"));
     QObject::connect(no_site_settings_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_open_all_site_settings)
@@ -334,7 +334,7 @@ void SiteSettingsPopover::set_site(Site site)
     m_host_label->setToolTip(host_text);
     m_host_label->setText(m_host_label->fontMetrics().elidedText(host_text, Qt::ElideLeft, NO_SITE_TITLE_WIDTH));
     // A secure connection is the norm, so only an insecure one is mentioned.
-    m_security_label->setText("Connection is not secure");
+    m_security_label->setText(QObject::tr("Connection is not secure"));
     // NB: Loopback hosts are potentially trustworthy even over plain HTTP, as in the location bar.
     m_security_label->setVisible(site.origin.scheme() != "https"sv && !site.origin.host().is_loopback_or_localhost());
 
@@ -406,12 +406,12 @@ void SiteSettingsPopover::set_permissions(Vector<WebView::SitePermissionRow> con
                         on_permission_change(name, choice);
                 });
             };
-            add_choice("Allow", WebView::PermissionDecision::Allow);
+            add_choice(QObject::tr("Allow"), WebView::PermissionDecision::Allow);
             // A one-time grant can be kept while it lasts, but not given from here.
             if (one_time_grant_is_live)
-                add_choice("Allow this time", WebView::PermissionDecision::AllowOnce);
-            add_choice("Ask", {});
-            add_choice("Block", WebView::PermissionDecision::Block);
+                add_choice(QObject::tr("Allow this time"), WebView::PermissionDecision::AllowOnce);
+            add_choice(QObject::tr("Ask"), {});
+            add_choice(QObject::tr("Block"), WebView::PermissionDecision::Block);
             show_value_menu(*menu, *button);
         });
         row_layout->addWidget(button);
@@ -476,7 +476,7 @@ void SiteSettingsPopover::update_autoplay()
 {
     auto const& autoplay = m_settings.autoplay_settings();
     auto name = autoplay_policy_name(autoplay.site_filters.get(m_origin).value_or(autoplay.policy));
-    m_autoplay_button->setText(m_site_specific_settings_available ? name : QStringLiteral("Unavailable"));
+    m_autoplay_button->setText(m_site_specific_settings_available ? name : QObject::tr("Unavailable"));
     m_autoplay_button->setEnabled(m_site_specific_settings_available);
     m_autoplay_button->setIcon(create_chrome_icon(ChromeIcon::ChevronDown, Theme::panel(*this).muted));
     update_reset_link();

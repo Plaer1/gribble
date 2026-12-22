@@ -1135,7 +1135,7 @@ void ProcessManagerWindow::end_selection()
         auto pid = static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong());
         auto child_id = item->data(PID, ChildIDRole).toULongLong();
         if (!m_source.end_process(child_id))
-            QMessageBox::warning(this, tr("Unable to end process"), qformatted("Could not end process {}", pid));
+            QMessageBox::warning(this, tr("Unable to end process"), ui_formatted("Could not end process {}", pid));
     }
     m_processes->clearSelection();
     refresh();

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonObject.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/Resource.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
@@ -12,7 +13,65 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
 
+#include <stdlib.h>
+
 namespace Web {
+
+StringView ui_locale()
+{
+    auto* language = getenv("GRIBBLE_UI_LOCALE");
+    if (language && (StringView { language, strlen(language) }) == "zh-CN"sv)
+        return "zh-CN"sv;
+    if (language && (StringView { language, strlen(language) }) == "hi"sv)
+        return "hi"sv;
+    return "en"sv;
+}
+
+static ByteString catalog_json()
+{
+    auto language = ui_locale();
+    if (language == "en"sv)
+        return {};
+    auto resource = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/locales/{}.json", language));
+    if (resource.is_error())
+        return {};
+    return StringView(resource.value()->data());
+}
+
+ByteString localized_ui_string(StringView key)
+{
+#if defined(AK_OS_MACOS) && defined(__clang__)
+#    pragma clang diagnostic push
+#    pragma clang diagnostic warning "-Wexit-time-destructors"
+#endif
+    static auto const messages = [] {
+        auto json = catalog_json();
+        if (!json.is_empty()) {
+            auto parsed = JsonValue::from_string(json);
+            if (!parsed.is_error() && parsed.value().is_object())
+                return move(parsed.value().as_object());
+        }
+        return JsonObject {};
+    }();
+    if (auto value = messages.get_string(key); value.has_value() && !value->is_empty())
+        return value->to_byte_string();
+    return key;
+}
+
+// Raw-text script elements terminate at a literal closing tag even for JSON.
+static ByteString const& ui_messages()
+{
+    static auto const script = []() -> ByteString {
+        auto json = catalog_json();
+        if (json.is_empty())
+            return {};
+        return ByteString::formatted(R"(<script type="application/json" id="gribble-ui-messages" lang="{}">{}</script>)", ui_locale(), json.replace("<"sv, "\\u003c"sv));
+    }();
+#if defined(AK_OS_MACOS) && defined(__clang__)
+#    pragma clang diagnostic pop
+#endif
+    return script;
+}
 
 static ErrorOr<ByteBuffer, ByteString> copy_bytes(ReadonlyBytes bytes)
 {
@@ -46,6 +105,11 @@ ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url, Optional
                     css.appendff("--browser-ui-font-size: {}px;", *settings_font_size);
                 initial_font_html = StringView(bytes).replace("/* GRIBBLE_INITIAL_FONT */"sv, css.string_view(), ReplaceMode::FirstOnly);
                 bytes = initial_font_html.bytes();
+            }
+            ByteString localized_html;
+            if (!ui_messages().is_empty()) {
+                localized_html = StringView(bytes).replace("<!-- GRIBBLE_UI_MESSAGES -->"sv, ui_messages(), ReplaceMode::FirstOnly);
+                bytes = localized_html.bytes();
             }
             auto data = TRY(copy_bytes(bytes));
             return LocalResource {

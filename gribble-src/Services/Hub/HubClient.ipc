@@ -310,6 +310,7 @@ struct WebView::ContextMenuRequest {
     bool image_can_be_copied;
     Optional<String> image_mime_type;
     Optional<Web::MediaContextMenu> media;
+    u32 upscaling_mask;
 }
 
 [ExistingCpp]
@@ -374,6 +375,9 @@ struct Hub::ViewState {
     bool uses_location_indicator_visible;
     bool uses_microphone_indicator_visible;
     bool uses_camera_indicator_visible;
+    u64 pairing_commit;
+    u64 pairing_document_namespace;
+    u64 pairing_document_local;
     bool site_skin_active;
     bool site_skin_light;
     bool uses_window_backdrop;
@@ -469,6 +473,7 @@ endpoint HubClient
     web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_closed(u64 web_ui_id) =|
     view_native_node_picker_result(u64 view_id, u64 generation, Optional<u64> node_id, Optional<Gfx::IntRect> bounds) =|
+    view_pairing_page_ready(u64 view_id, u64 request_id, String response_json) =|
     view_dom_node_screenshot_ready(u64 view_id, u64 generation, ByteString path, String error) =|
     view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) =|
     view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) =|

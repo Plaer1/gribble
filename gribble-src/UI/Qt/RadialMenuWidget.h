@@ -61,6 +61,7 @@ protected:
 private:
     enum class ItemKind : u8 {
         Category,
+        MainMenu,
         NativeAction,
         NativeSubmenu,
         ShortcutCommand,
@@ -109,6 +110,13 @@ private:
     void append_native_menu_items(Vector<Item>&, QMenu&);
     void append_shortcut_item(Vector<Item>&, Shortcut const&);
     void rebuild_geometry();
+    void append_browser_controls();
+    void group_web_controls();
+    int web_parent_index(int) const;
+    void layout_web(QRectF const& safe);
+
+    void layout_outer_ring(QRectF const& safe);
+    void paint_outer_ring(QPainter&, QPointF center);
     void refresh_action_connections();
     void set_hovered_item(int);
     int hit_test(QPointF) const;
@@ -153,6 +161,7 @@ private:
     QPointer<QMenu> m_current_native_menu;
     Web::Interaction::RadialMenuConfiguration m_options;
     Vector<Shortcut> m_shortcuts;
+    Vector<Shortcut> m_web_folders;
     WebView::ContextMenuRequest m_request;
     bool m_custom_actions_allowed { false };
     Vector<Shortcut> const* m_current_shortcuts { nullptr };
@@ -163,6 +172,20 @@ private:
     QString m_current_branch_title;
     Vector<QMetaObject::Connection> m_action_connections;
     RadialLayoutGeometry m_geometry;
+    struct WebLayer {
+        RadialLayoutGeometry geometry;
+        Vector<Item> items;
+        int branch;
+        int children;
+    };
+    Vector<WebLayer> m_web_layers;
+    RadialLayoutGeometry m_root_wheel;
+    Vector<Item> m_root_items;
+    QVector<QPainterPath> m_sectors;
+    qreal m_inner_radius { 0 };
+    int m_web_children { 0 };
+    qreal m_web_reach { 0 };
+    int m_root_branch { -1 };
     QVector<QPainterPath> m_connection_paths;
     QVector<TintedIcon> m_tinted_icons;
     mutable QVector<NodeTargets> m_targets;

@@ -13,11 +13,11 @@ const profilesList = document.querySelector("#force-dark-profiles-list");
 const profilePreset = document.querySelector("#force-dark-profile-preset");
 const siteContext = new URLSearchParams(location.search).get("site") || "";
 const LOCAL_FIX_LABELS = [
-    ["darkSites", "Dark site rules"],
-    ["detector", "Dark theme detector rules"],
-    ["dynamic", "Dynamic theme rules"],
-    ["inversion", "Inversion rules"],
-    ["static", "Static theme rules"],
+    ["darkSites", uiText("Dark site rules")],
+    ["detector", uiText("Dark theme detector rules")],
+    ["dynamic", uiText("Dynamic theme rules")],
+    ["inversion", uiText("Inversion rules")],
+    ["static", uiText("Static theme rules")],
 ];
 
 let CONTENT = {};
@@ -79,13 +79,13 @@ function syncThemeSelectControl(path, value) {
 }
 
 function report(message, isError = false) {
-    statusNode.textContent = message || "";
+    statusNode.textContent = uiText(message || "");
     statusNode.classList.toggle("error", isError);
 }
 
 function saveOptions(message = "", groups = null, metadata = {}) {
     lastOptionsRequest = nextRequestId("options");
-    report(message || "Saving website appearance settings…");
+    report(message || uiText("Saving website appearance settings…"));
     const patch = {};
     const groupNames = typeof groups === "string" ? [groups] : (groups || Object.keys(OPTIONS));
     for (const key of groupNames)
@@ -109,7 +109,7 @@ function saveLocalFixes() {
     const requestSequence = ++optionRequestSequence;
     latestOptionRequestSequence = requestSequence;
     pendingOptionRequests.set(lastLocalFixRequest, requestSequence);
-    report("Saving local compatibility rules…");
+    report(uiText("Saving local compatibility rules…"));
     ladybird.sendMessage("setForceDarkLocalFixes", { requestId: lastLocalFixRequest, fixes });
 }
 
@@ -146,7 +146,7 @@ function createField(definition, schemes = {}) {
                 syncThemeSelectControl(`theme.${schemePath}`, "Default");
             }
             if (activeThemeDraft()) {
-                report("Unsaved theme draft. Choose Save theme on its row to store it.");
+                report(uiText("Unsaved theme draft. Choose Save theme on its row to store it."));
                 return;
             }
             saveOptions("", "theme");
@@ -170,7 +170,7 @@ function createField(definition, schemes = {}) {
             syncThemeColorControl(textPath, colors.textColor);
         }
         if (activeThemeDraft()) {
-            report("Unsaved theme draft. Choose Save theme on its row to store it.");
+            report(uiText("Unsaved theme draft. Choose Save theme on its row to store it."));
             return;
         }
         saveOptions("", "theme");
@@ -199,7 +199,7 @@ function createField(definition, schemes = {}) {
                 option.textContent = choice.label;
             } else {
                 option.value = String(choice);
-                option.textContent = choice;
+                option.textContent = uiText(choice);
             }
             input.append(option);
         }
@@ -225,7 +225,7 @@ function createField(definition, schemes = {}) {
         number.min = String(min);
         number.max = String(max);
         number.step = String(step);
-        number.setAttribute("aria-label", `${label} value`);
+        number.setAttribute("aria-label", uiText`${label} value`);
         const current = Number(fieldValue() ?? definition.defaultValue ?? min);
         range.value = String(current);
         number.value = String(current);
@@ -250,7 +250,7 @@ function createField(definition, schemes = {}) {
         const text = document.createElement("input");
         text.type = "text";
         text.maxLength = 7;
-        text.setAttribute("aria-label", `${label} hex value`);
+        text.setAttribute("aria-label", uiText`${label} hex value`);
         const value = fieldValue() || definition.defaultValue || "#000000";
         colorInput.value = validColor(value) ? value : definition.defaultValue || "#000000";
         text.value = value;
@@ -277,7 +277,7 @@ function createField(definition, schemes = {}) {
         input.maxLength = 1024 * 2048;
         input.rows = 3;
         input.value = textFromList(fieldValue());
-        input.placeholder = "One URL pattern per line";
+        input.placeholder = uiText("One URL pattern per line");
         input.addEventListener("change", () => commit(listFromText(input.value)));
     } else if (type === "textarea") {
         input = document.createElement("textarea");
@@ -333,32 +333,32 @@ function createField(definition, schemes = {}) {
 }
 
 const themeFields = [
-    { path: "theme.engine", label: "Engine", type: "select", options: [{ value: "dynamicTheme", label: "Dynamic — adapts to page colors" }, { value: "staticTheme", label: "Static — applies site compatibility rules" }, { value: "cssFilter", label: "CSS filters — fast overall transform" }, { value: "svgFilter", label: "SVG filter — vector-based transformation" }], description: "All four engines use native rendering; none starts an addon or page script." },
-    { path: "theme.mode", label: "Mode", type: "select", numeric: true, options: [{ value: 0, label: "Light" }, { value: 1, label: "Dark" }], description: "The requested color scheme for transformed pages." },
-    { path: "theme.brightness", label: "Brightness", type: "range", min: 0, max: 200, step: 1, defaultValue: 100 },
-    { path: "theme.contrast", label: "Contrast", type: "range", min: 0, max: 200, step: 1, defaultValue: 100 },
-    { path: "theme.grayscale", label: "Grayscale", type: "range", min: 0, max: 100, step: 1, defaultValue: 0 },
-    { path: "theme.sepia", label: "Sepia", type: "range", min: 0, max: 100, step: 1, defaultValue: 0 },
-    { path: "theme.useFont", label: "Use custom page font", type: "boolean", description: "Code and icon fonts keep their authored family." },
-    { path: "theme.fontFamily", label: "Page font family", type: "text", maxLength: 128, defaultValue: "Comic Clank", placeholder: "Comic Clank" },
-    { path: "theme.textStroke", label: "Text stroke", type: "range", min: 0, max: 2, step: 0.1, defaultValue: 0 },
-    { path: "theme.darkSchemeBackgroundColor", label: "Dark page background", type: "color", defaultValue: "#191a1e", dynamicOnly: true },
-    { path: "theme.darkSchemeTextColor", label: "Dark page text", type: "color", defaultValue: "#fff4d6", dynamicOnly: true },
-    { path: "theme.lightSchemeBackgroundColor", label: "Light page background", type: "color", defaultValue: "#f3eedb", dynamicOnly: true },
-    { path: "theme.lightSchemeTextColor", label: "Light page text", type: "color", defaultValue: "#17202a", dynamicOnly: true },
-    { path: "theme.scrollbarColor", label: "Scrollbar color", type: "color", defaultValue: "#808080", dynamicOnly: true, description: "Available with Dynamic native painting." },
-    { path: "theme.selectionColor", label: "Selection color", type: "color", defaultValue: "#808080", dynamicOnly: true, description: "Available with Dynamic native painting." },
-    { path: "theme.styleSystemControls", label: "Style form controls", type: "boolean", dynamicOnly: true },
-    { path: "theme.darkColorScheme", label: "Dark color-scheme palette", type: "scheme", dynamicOnly: true },
-    { path: "theme.lightColorScheme", label: "Light color-scheme palette", type: "scheme", dynamicOnly: true },
+    { path: "theme.engine", label: uiText("Engine"), type: "select", options: [{ value: "dynamicTheme", label: uiText("Dynamic — adapts to page colors") }, { value: "staticTheme", label: uiText("Static — applies site compatibility rules") }, { value: "cssFilter", label: uiText("CSS filters — fast overall transform") }, { value: "svgFilter", label: uiText("SVG filter — vector-based transformation") }], description: uiText("All four engines use native rendering; none starts an addon or page script.") },
+    { path: "theme.mode", label: uiText("Mode"), type: "select", numeric: true, options: [{ value: 0, label: uiText("Light") }, { value: 1, label: uiText("Dark") }], description: uiText("The requested color scheme for transformed pages.") },
+    { path: "theme.brightness", label: uiText("Brightness"), type: "range", min: 0, max: 200, step: 1, defaultValue: 100 },
+    { path: "theme.contrast", label: uiText("Contrast"), type: "range", min: 0, max: 200, step: 1, defaultValue: 100 },
+    { path: "theme.grayscale", label: uiText("Grayscale"), type: "range", min: 0, max: 100, step: 1, defaultValue: 0 },
+    { path: "theme.sepia", label: uiText("Sepia"), type: "range", min: 0, max: 100, step: 1, defaultValue: 0 },
+    { path: "theme.useFont", label: uiText("Use custom page font"), type: "boolean", description: uiText("Code and icon fonts keep their authored family.") },
+    { path: "theme.fontFamily", label: uiText("Page font family"), type: "text", maxLength: 128, defaultValue: "Comic Clank", placeholder: "Comic Clank" },
+    { path: "theme.textStroke", label: uiText("Text stroke"), type: "range", min: 0, max: 2, step: 0.1, defaultValue: 0 },
+    { path: "theme.darkSchemeBackgroundColor", label: uiText("Dark page background"), type: "color", defaultValue: "#191a1e", dynamicOnly: true },
+    { path: "theme.darkSchemeTextColor", label: uiText("Dark page text"), type: "color", defaultValue: "#fff4d6", dynamicOnly: true },
+    { path: "theme.lightSchemeBackgroundColor", label: uiText("Light page background"), type: "color", defaultValue: "#f3eedb", dynamicOnly: true },
+    { path: "theme.lightSchemeTextColor", label: uiText("Light page text"), type: "color", defaultValue: "#17202a", dynamicOnly: true },
+    { path: "theme.scrollbarColor", label: uiText("Scrollbar color"), type: "color", defaultValue: "#808080", dynamicOnly: true, description: uiText("Available with Dynamic native painting.") },
+    { path: "theme.selectionColor", label: uiText("Selection color"), type: "color", defaultValue: "#808080", dynamicOnly: true, description: uiText("Available with Dynamic native painting.") },
+    { path: "theme.styleSystemControls", label: uiText("Style form controls"), type: "boolean", dynamicOnly: true },
+    { path: "theme.darkColorScheme", label: uiText("Dark color-scheme palette"), type: "scheme", dynamicOnly: true },
+    { path: "theme.lightColorScheme", label: uiText("Light color-scheme palette"), type: "scheme", dynamicOnly: true },
 ];
 function renderThemeFields(schemes) {
     renderFields(themeControls, themeFields, schemes);
     renderFields(themeBackgroundControl, [{
         path: "theme.useBrowserBackground",
-        label: "Use theme background on darkened websites",
+        label: uiText("Use theme background on darkened websites"),
         type: "boolean",
-        description: "Replace the solid page color with your browser pattern. Choose and enable a pattern in Browser-page backgrounds.",
+        description: uiText("Replace the solid page color with your browser pattern. Choose and enable a pattern in Browser-page backgrounds."),
     }], schemes);
 }
 
@@ -373,7 +373,7 @@ function updateDynamicOnlyControls(container = themeControls) {
         if (!available && !note) {
             note = document.createElement("p");
             note.className = "description force-dark-capability-note";
-            note.textContent = "This native paint option is used by the Dynamic engine.";
+            note.textContent = uiText("This native paint option is used by the Dynamic engine.");
             row.append(note);
         } else if (available && note) {
             note.remove();
@@ -382,24 +382,24 @@ function updateDynamicOnlyControls(container = themeControls) {
 }
 
 const siteFields = [
-    { path: "enabledByDefault", label: "Enable by default", type: "boolean" },
-    { path: "detectDarkTheme", label: "Keep websites’ own dark themes", type: "boolean", description: "Skip known dark sites and pages detected as dark. Turn off to apply your appearance to those pages too." },
-    { path: "enableForPDF", label: "Enable in the PDF viewer", type: "boolean" },
-    { path: "enableForFilePages", label: "Enable for local file pages", type: "boolean" },
-    { path: "enabledFor", label: "Enabled site patterns", type: "patterns", description: "Patterns are evaluated by native URL matching, one per line." },
-    { path: "disabledFor", label: "Disabled site patterns", type: "patterns" },
+    { path: "enabledByDefault", label: uiText("Enable by default"), type: "boolean" },
+    { path: "detectDarkTheme", label: uiText("Keep websites’ own dark themes"), type: "boolean", description: uiText("Skip known dark sites and pages detected as dark. Turn off to apply your appearance to those pages too.") },
+    { path: "enableForPDF", label: uiText("Enable in the PDF viewer"), type: "boolean" },
+    { path: "enableForFilePages", label: uiText("Enable for local file pages"), type: "boolean" },
+    { path: "enabledFor", label: uiText("Enabled site patterns"), type: "patterns", description: uiText("Patterns are evaluated by native URL matching, one per line.") },
+    { path: "disabledFor", label: uiText("Disabled site patterns"), type: "patterns" },
 ];
 const automationFields = [
-    { path: "automation.enabled", label: "Enable scheduled appearance", type: "boolean" },
-    { path: "automation.mode", label: "Schedule source", type: "select", options: ["none", "system", "time", "location"] },
-    { path: "automation.behavior", label: "Schedule behavior", type: "select", options: ["OnOff", "Scheme"] },
-    { path: "time.activation", label: "Activate at", type: "text", maxLength: 5, placeholder: "18:00" },
-    { path: "time.deactivation", label: "Deactivate at", type: "text", maxLength: 5, placeholder: "09:00" },
-    { path: "location.latitude", label: "Latitude", type: "number", min: -90, max: 90, step: 0.000001, nullable: true },
-    { path: "location.longitude", label: "Longitude", type: "number", min: -180, max: 180, step: 0.000001, nullable: true },
-    { path: "changeBrowserTheme", label: "Link browser theme to schedule", type: "boolean", description: "Changes the browser theme only when requested by this schedule." },
-    { path: "updates.automatic", label: "Check compatibility data automatically", type: "boolean", description: "On by default. Pulls Dark Reader site fixes on the interval below so broken sites improve without reinstalling." },
-    { path: "updates.intervalDays", label: "Update interval (days)", type: "number", min: 1, max: 30, step: 1, help: "Default 2. Uses background networking." },
+    { path: "automation.enabled", label: uiText("Enable scheduled appearance"), type: "boolean" },
+    { path: "automation.mode", label: uiText("Schedule source"), type: "select", options: ["none", "system", "time", "location"] },
+    { path: "automation.behavior", label: uiText("Schedule behavior"), type: "select", options: ["OnOff", "Scheme"] },
+    { path: "time.activation", label: uiText("Activate at"), type: "text", maxLength: 5, placeholder: "18:00" },
+    { path: "time.deactivation", label: uiText("Deactivate at"), type: "text", maxLength: 5, placeholder: "09:00" },
+    { path: "location.latitude", label: uiText("Latitude"), type: "number", min: -90, max: 90, step: 0.000001, nullable: true },
+    { path: "location.longitude", label: uiText("Longitude"), type: "number", min: -180, max: 180, step: 0.000001, nullable: true },
+    { path: "changeBrowserTheme", label: uiText("Link browser theme to schedule"), type: "boolean", description: uiText("Changes the browser theme only when requested by this schedule.") },
+    { path: "updates.automatic", label: uiText("Check compatibility data automatically"), type: "boolean", description: uiText("On by default. Pulls Dark Reader site fixes on the interval below so broken sites improve without reinstalling.") },
+    { path: "updates.intervalDays", label: uiText("Update interval (days)"), type: "number", min: 0, max: 30, step: 1, help: uiText("Use 0 for hourly checks (default) or 1–30 for days. Requires background networking.") },
 ];
 
 function renderFields(container, definitions, schemes) {
@@ -416,13 +416,13 @@ function makeLocalFixEditors() {
         textarea.rows = 5;
         textarea.maxLength = 524288;
         textarea.value = OPTIONS.localFixes?.[key] || "";
-        textarea.setAttribute("aria-label", `${label} local data`);
+        textarea.setAttribute("aria-label", uiText`${label} local data`);
         textarea.addEventListener("change", () => {
             const fixes = { ...(OPTIONS.localFixes || {}) };
             fixes[key] = textarea.value;
             const totalBytes = new TextEncoder().encode(Object.values(fixes).join("\n")).length;
             if (totalBytes > 2 * 1024 * 1024) {
-                report("Local compatibility rules exceed the combined 2 MiB limit.", true);
+                report(uiText("Local compatibility rules exceed the combined 2 MiB limit."), true);
                 textarea.value = OPTIONS.localFixes?.[key] || "";
                 return;
             }
@@ -437,56 +437,56 @@ function makeLocalFixEditors() {
 function renderPresets() {
     const presets = Array.isArray(OPTIONS.presets) ? OPTIONS.presets : [];
     presetsList.replaceChildren();
-    profilePreset.replaceChildren(new Option("Current theme", ""));
+    profilePreset.replaceChildren(new Option(uiText("Current theme"), ""));
     for (let index = 0; index < presets.length; ++index) {
         const preset = presets[index];
-        profilePreset.append(new Option(preset.name || "Unnamed preset", preset.id));
+        profilePreset.append(new Option(preset.name || uiText("Unnamed preset"), preset.id));
         const row = document.createElement("div");
         row.className = "force-dark-preset-row";
         const name = document.createElement("input");
         name.type = "text";
         name.maxLength = 128;
         name.value = preset.name || "";
-        name.setAttribute("aria-label", "Preset name");
+        name.setAttribute("aria-label", uiText("Preset name"));
         const patterns = document.createElement("textarea");
         patterns.rows = 2;
         patterns.maxLength = 128 * 2048;
         patterns.value = textFromList(preset.urls);
-        patterns.placeholder = "One URL pattern per line";
-        patterns.setAttribute("aria-label", "Preset URL patterns");
+        patterns.placeholder = uiText("One URL pattern per line");
+        patterns.setAttribute("aria-label", uiText("Preset URL patterns"));
         const actions = document.createElement("div");
         actions.className = "force-dark-preset-actions";
         const saveDetails = document.createElement("button");
         saveDetails.type = "button";
         saveDetails.className = "secondary-button";
-        saveDetails.textContent = "Save details";
+        saveDetails.textContent = uiText("Save details");
         saveDetails.disabled = hasActiveThemeDraft();
         saveDetails.addEventListener("click", () => {
             const updatedName = name.value.trim();
-            if (!updatedName) { report("Enter a name for this preset.", true); name.focus(); return; }
+            if (!updatedName) { report(uiText("Enter a name for this preset."), true); name.focus(); return; }
             const urls = listFromText(patterns.value);
             if (urls.length > 128 || urls.some(url => new TextEncoder().encode(url).length > 2048)) {
-                report("A preset can contain up to 128 URL patterns, each no longer than 2048 bytes.", true);
+                report(uiText("A preset can contain up to 128 URL patterns, each no longer than 2048 bytes."), true);
                 return;
             }
             preset.name = updatedName;
             preset.urls = urls;
             OPTIONS.presets = presets;
-            saveOptions("Saved preset details.", "presets");
+            saveOptions(uiText("Saved preset details."), "presets");
             renderPresets();
             renderProfiles();
         });
         const editTheme = document.createElement("button");
         editTheme.type = "button";
         editTheme.className = "secondary-button";
-        editTheme.textContent = activePresetIndex === index ? "Save theme" : "Edit theme";
+        editTheme.textContent = activePresetIndex === index ? uiText("Save theme") : uiText("Edit theme");
         editTheme.disabled = (hasActiveThemeDraft() && activePresetIndex !== index) || isThemeDraftSavePending("preset", index);
         editTheme.addEventListener("click", () => {
             if (activePresetIndex === index) {
                 const savedTheme = clone(activePresetTheme);
                 preset.theme = savedTheme;
                 OPTIONS.presets = presets;
-                saveOptions("Saving preset theme…", "presets", { draftSave: { kind: "preset", index, theme: savedTheme } });
+                saveOptions(uiText("Saving preset theme…"), "presets", { draftSave: { kind: "preset", index, theme: savedTheme } });
                 renderPresets();
             } else {
                 activePresetIndex = index;
@@ -496,35 +496,35 @@ function renderPresets() {
                 customStylesheet.value = activePresetTheme.stylesheet || "";
                 renderPresets();
                 renderProfiles();
-                report("Editing this preset’s theme only. Save or cancel the draft in its row.");
+                report(uiText("Editing this preset’s theme only. Save or cancel the draft in its row."));
             }
         });
         const cancel = document.createElement("button");
         cancel.type = "button";
         cancel.className = "secondary-button";
-        cancel.textContent = "Cancel";
+        cancel.textContent = uiText("Cancel");
         cancel.hidden = activePresetIndex !== index;
         cancel.disabled = isThemeDraftSavePending("preset", index);
         cancel.addEventListener("click", () => {
             activePresetTheme = null;
             activePresetIndex = -1;
             renderAll();
-            report("Preset theme edit cancelled.");
+            report(uiText("Preset theme edit cancelled."));
         });
         const apply = document.createElement("button");
         apply.type = "button";
         apply.className = "secondary-button";
-        apply.textContent = "Apply theme";
+        apply.textContent = uiText("Apply theme");
         apply.disabled = hasActiveThemeDraft();
         apply.addEventListener("click", () => {
             OPTIONS.theme = clone(preset.theme);
-            saveOptions(`Applied preset “${preset.name}”.`, "theme");
+            saveOptions(uiText`Applied preset “${preset.name}”.`, "theme");
             renderAll();
         });
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "secondary-button";
-        remove.textContent = "Remove";
+        remove.textContent = uiText("Remove");
         remove.disabled = hasActiveThemeDraft();
         remove.addEventListener("click", () => {
             OPTIONS.presets = presets.filter(item => item.id !== preset.id);
@@ -556,23 +556,23 @@ function renderProfiles() {
         pattern.rows = 2;
         pattern.maxLength = 2048;
         pattern.value = textFromList(profile.url);
-        pattern.placeholder = "One URL pattern per line";
-        pattern.setAttribute("aria-label", "Site profile URL pattern");
+        pattern.placeholder = uiText("One URL pattern per line");
+        pattern.setAttribute("aria-label", uiText("Site profile URL pattern"));
         const preset = document.createElement("select");
-        preset.append(new Option("Custom theme", ""));
+        preset.append(new Option(uiText("Custom theme"), ""));
         for (const item of OPTIONS.presets || []) preset.append(new Option(item.name, item.id));
         preset.value = profile.presetId || "";
         const edit = document.createElement("button");
         edit.type = "button";
         edit.className = "secondary-button";
-        edit.textContent = activeProfileIndex === index ? "Save theme" : "Edit theme";
+        edit.textContent = activeProfileIndex === index ? uiText("Save theme") : uiText("Edit theme");
         edit.disabled = (activeProfileIndex >= 0 && activeProfileIndex !== index) || activePresetIndex >= 0 || isThemeDraftSavePending("profile", index);
         edit.addEventListener("click", () => {
             if (activeProfileIndex === index) {
                 const savedTheme = clone(activeProfileTheme);
                 profile.theme = savedTheme;
                 OPTIONS.customThemes = profiles;
-                saveOptions("Saving site-profile theme…", "customThemes", { draftSave: { kind: "profile", index, theme: savedTheme } });
+                saveOptions(uiText("Saving site-profile theme…"), "customThemes", { draftSave: { kind: "profile", index, theme: savedTheme } });
                 renderProfiles();
             } else {
                 activeProfileIndex = index;
@@ -581,25 +581,25 @@ function renderProfiles() {
                 updateDynamicOnlyControls(themeControls);
                 customStylesheet.value = activeProfileTheme.stylesheet || "";
                 renderProfiles();
-                report("Editing this profile only. Save or cancel the draft in its row.");
+                report(uiText("Editing this profile only. Save or cancel the draft in its row."));
             }
         });
         const cancel = document.createElement("button");
         cancel.type = "button";
         cancel.className = "secondary-button";
-        cancel.textContent = "Cancel";
+        cancel.textContent = uiText("Cancel");
         cancel.hidden = activeProfileIndex !== index;
         cancel.disabled = isThemeDraftSavePending("profile", index);
         cancel.addEventListener("click", () => {
             activeProfileTheme = null;
             activeProfileIndex = -1;
             renderAll();
-            report("Site-profile theme edit cancelled.");
+            report(uiText("Site-profile theme edit cancelled."));
         });
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "secondary-button";
-        remove.textContent = "Remove";
+        remove.textContent = uiText("Remove");
         remove.addEventListener("click", () => {
             OPTIONS.customThemes = profiles.filter((_, candidate) => candidate !== index);
             activeProfileIndex = -1;
@@ -649,18 +649,18 @@ function renderAll() {
 function renderSummaryState() {
     const active = masterEnabled.checked;
     const source = DATA_STATUS.source ? ` · ${DATA_STATUS.source}` : "";
-    summaryState.textContent = `${active ? "On" : "Off"}${source}`;
-    summaryState.setAttribute("aria-label", `${active ? "Force dark mode enabled" : "Force dark mode disabled"}${source}`);
+    summaryState.textContent = `${active ? uiText("On") : uiText("Off")}${source}`;
+    summaryState.setAttribute("aria-label", `${active ? uiText("Force dark mode enabled") : uiText("Force dark mode disabled")}${source}`);
 }
 
 function formatDataStatus(status) {
     const state = status.state || "bundled";
     const source = status.source || "bundled";
-    const updated = status.updatedAt ? new Date(status.updatedAt).toLocaleString() : "not yet updated";
-    const checked = status.lastCheckedAt ? new Date(status.lastCheckedAt).toLocaleString() : "not checked";
+    const updated = status.updatedAt ? new Date(status.updatedAt).toLocaleString(uiText.locale) : uiText("not yet updated");
+    const checked = status.lastCheckedAt ? new Date(status.lastCheckedAt).toLocaleString(uiText.locale) : uiText("not checked");
     const accepted = Object.entries(status.counts || {}).map(([file, count]) => `${file}: ${count}`).join(" · ");
-    let label = `Compatibility data: ${state} (${source}); revision ${status.dataRevision ?? 0}; updated ${updated}; last checked ${checked}.`;
-    if (accepted) label += ` Accepted: ${accepted}.`;
+    let label = uiText`Compatibility data: ${state} (${source}); revision ${status.dataRevision ?? 0}; updated ${updated}; last checked ${checked}.`;
+    if (accepted) label += uiText` Accepted: ${accepted}.`;
     if (status.error) label += ` ${status.error}`;
     return label;
 }
@@ -681,30 +681,30 @@ function updateDataStatus(status) {
 
 function requestDataUpdate() {
     const requestId = nextRequestId("data");
-    report("Checking for a compatibility data update…");
+    report(uiText("Checking for a compatibility data update…"));
     ladybird.sendMessage("updateForceDarkData", { requestId });
 }
 
 document.querySelector("#force-dark-reset-options").addEventListener("click", () => {
-    if (!confirm("Reset Force Dark appearance options to their defaults? Your global and per-site legacy enable choices are kept.")) return;
+    if (!confirm(uiText("Reset Force Dark appearance options to their defaults? Your global and per-site legacy enable choices are kept."))) return;
     lastResetOptionsRequest = nextRequestId("reset-options");
     const requestSequence = ++optionRequestSequence;
     latestOptionRequestSequence = requestSequence;
     pendingOptionRequests.set(lastResetOptionsRequest, requestSequence);
-    report("Resetting website appearance options…");
+    report(uiText("Resetting website appearance options…"));
     ladybird.sendMessage("resetForceDarkOptions", { requestId: lastResetOptionsRequest });
 });
 
 customStylesheet.addEventListener("change", () => {
     const value = customStylesheet.value;
     if (new TextEncoder().encode(value).length > 128 * 1024) {
-        report("The custom stylesheet exceeds the 128 KiB limit.", true);
+        report(uiText("The custom stylesheet exceeds the 128 KiB limit."), true);
         customStylesheet.value = activeThemeDraft()?.stylesheet ?? OPTIONS.theme?.stylesheet ?? "";
         return;
     }
     if (activeThemeDraft()) {
         activeThemeDraft().stylesheet = value;
-        report("Unsaved theme stylesheet draft. Choose Save theme on its row to store it.");
+        report(uiText("Unsaved theme stylesheet draft. Choose Save theme on its row to store it."));
         return;
     }
     OPTIONS.theme.stylesheet = value;
@@ -713,24 +713,24 @@ customStylesheet.addEventListener("change", () => {
 
 document.querySelector("#force-dark-update-data").addEventListener("click", requestDataUpdate);
 document.querySelector("#force-dark-reset-data").addEventListener("click", () => {
-    if (!confirm("Restore the bundled compatibility data? This replaces the local compatibility lists and rules.")) return;
+    if (!confirm(uiText("Restore the bundled compatibility data? This replaces the local compatibility lists and rules."))) return;
     const requestId = nextRequestId("reset-data");
-    report("Restoring bundled compatibility data…");
+    report(uiText("Restoring bundled compatibility data…"));
     ladybird.sendMessage("resetForceDarkData", { requestId });
 });
 
 document.querySelector("#force-dark-save-preset").addEventListener("click", () => {
-    if (hasActiveThemeDraft()) { report("Save or cancel the open theme draft before creating a preset.", true); return; }
+    if (hasActiveThemeDraft()) { report(uiText("Save or cancel the open theme draft before creating a preset."), true); return; }
     const nameInput = document.querySelector("#force-dark-preset-name");
     const urlsInput = document.querySelector("#force-dark-preset-urls");
     const name = nameInput.value.trim();
-    if (!name) { report("Enter a name for this preset.", true); nameInput.focus(); return; }
+    if (!name) { report(uiText("Enter a name for this preset."), true); nameInput.focus(); return; }
     const presets = Array.isArray(OPTIONS.presets) ? [...OPTIONS.presets] : [];
-    if (presets.length >= 128) { report("The preset limit is 128.", true); return; }
+    if (presets.length >= 128) { report(uiText("The preset limit is 128."), true); return; }
     const id = globalThis.crypto?.randomUUID?.() || `preset-${Date.now()}-${++requestSequence}`;
     presets.push({ id, name, urls: listFromText(urlsInput.value), theme: clone(OPTIONS.theme) });
     OPTIONS.presets = presets;
-    saveOptions("Preset saved.", "presets");
+    saveOptions(uiText("Preset saved."), "presets");
     nameInput.value = "";
     urlsInput.value = "";
     renderPresets();
@@ -738,17 +738,17 @@ document.querySelector("#force-dark-save-preset").addEventListener("click", () =
 });
 
 document.querySelector("#force-dark-add-profile").addEventListener("click", () => {
-    if (hasActiveThemeDraft()) { report("Save or cancel the open theme draft before adding a profile.", true); return; }
+    if (hasActiveThemeDraft()) { report(uiText("Save or cancel the open theme draft before adding a profile."), true); return; }
     const input = document.querySelector("#force-dark-profile-url");
     const url = input.value.trim();
-    if (!url) { report("Enter a URL pattern for this site profile.", true); input.focus(); return; }
+    if (!url) { report(uiText("Enter a URL pattern for this site profile."), true); input.focus(); return; }
     const profiles = Array.isArray(OPTIONS.customThemes) ? [...OPTIONS.customThemes] : [];
-    if (profiles.length >= 128) { report("The site profile limit is 128.", true); return; }
+    if (profiles.length >= 128) { report(uiText("The site profile limit is 128."), true); return; }
     const presetId = profilePreset.value;
     const preset = (OPTIONS.presets || []).find(item => item.id === presetId);
     profiles.push({ url: [url], theme: clone(preset?.theme || OPTIONS.theme), ...(preset ? { presetId } : {}) });
     OPTIONS.customThemes = profiles;
-    saveOptions("Site profile added.", "customThemes");
+    saveOptions(uiText("Site profile added."), "customThemes");
     input.value = "";
     renderProfiles();
 });
@@ -770,8 +770,8 @@ function renderSiteContext() {
     const normalized = siteContext.replace(/\/$/, "");
     const inEnabled = (OPTIONS.enabledFor || []).includes(normalized);
     const inDisabled = (OPTIONS.disabledFor || []).includes(normalized);
-    document.querySelector("#force-dark-site-enabled").textContent = inEnabled ? "Remove from enabled sites" : "Add to enabled sites";
-    document.querySelector("#force-dark-site-disabled").textContent = inDisabled ? "Remove from disabled sites" : "Add to disabled sites";
+    document.querySelector("#force-dark-site-enabled").textContent = inEnabled ? uiText("Remove from enabled sites") : uiText("Add to enabled sites");
+    document.querySelector("#force-dark-site-disabled").textContent = inDisabled ? uiText("Remove from disabled sites") : uiText("Add to disabled sites");
     document.querySelector("#force-dark-profile-url").value ||= normalized;
     document.querySelector("#force-dark-site-enabled").onclick = () => updateSiteList("enabledFor", "disabledFor");
     document.querySelector("#force-dark-site-disabled").onclick = () => updateSiteList("disabledFor", "enabledFor");
@@ -783,16 +783,19 @@ function updateSiteList(target, opposite) {
     OPTIONS[target] = alreadyPresent ? (OPTIONS[target] || []).filter(value => value !== normalized) : [...new Set([...(OPTIONS[target] || []), normalized])];
     if (!alreadyPresent)
         OPTIONS[opposite] = (OPTIONS[opposite] || []).filter(value => value !== normalized);
-    saveOptions(`${alreadyPresent ? "Removed" : "Added"} ${normalized} ${alreadyPresent ? "from" : "to"} ${target === "enabledFor" ? "enabled" : "disabled"} sites.`, [target, opposite]);
+    const message = target === "enabledFor"
+        ? (alreadyPresent ? uiText`Removed ${normalized} from enabled sites.` : uiText`Added ${normalized} to enabled sites.`)
+        : (alreadyPresent ? uiText`Removed ${normalized} from disabled sites.` : uiText`Added ${normalized} to disabled sites.`);
+    saveOptions(message, [target, opposite]);
     renderSiteContext();
 }
 
 function renderSitePolicy(result) {
     const node = document.querySelector("#force-dark-site-evaluation-result");
     const theme = result.theme || {};
-    const state = result.enabled ? "requests a dark appearance" : "does not request a dark appearance";
-    const reason = result.reason ? ` Reason: ${result.reason}.` : "";
-    node.textContent = `Configured policy ${state}.${reason} Engine: ${theme.engine || OPTIONS.theme?.engine || "unknown"}; mode: ${theme.mode === 0 ? "light" : "dark"}.`;
+    const state = result.enabled ? uiText("requests a dark appearance") : uiText("does not request a dark appearance");
+    const reason = result.reason ? uiText` Reason: ${result.reason}.` : "";
+    node.textContent = uiText`Configured policy ${state}.${reason} Engine: ${theme.engine || OPTIONS.theme?.engine || "unknown"}; mode: ${theme.mode === 0 ? uiText("light") : uiText("dark")}.`;
 }
 
 function evaluateCurrentSite() {
@@ -826,10 +829,10 @@ document.querySelector("#force-dark-import-file").addEventListener("change", asy
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    if (file.size > 8 * 1024 * 1024) { report("Settings file exceeds the 8 MiB import limit.", true); return; }
+    if (file.size > 8 * 1024 * 1024) { report(uiText("Settings file exceeds the 8 MiB import limit."), true); return; }
     const text = await file.text();
     lastImportRequest = nextRequestId("import");
-    report("Validating imported settings…");
+    report(uiText("Validating imported settings…"));
     ladybird.sendMessage("importForceDarkSettings", { requestId: lastImportRequest, text });
 });
 document.querySelector("#force-dark-export").addEventListener("click", () => {
@@ -909,10 +912,10 @@ document.addEventListener("WebUIMessage", event => {
                 if (stylesheetDraft !== undefined && !hasActiveThemeDraft())
                     customStylesheet.value = stylesheetDraft;
                 const fallbackError = draftSave
-                    ? "Website appearance settings were not saved. The last saved options were restored; your theme draft is still open for correction."
+                    ? uiText("Website appearance settings were not saved. The last saved options were restored; your theme draft is still open for correction.")
                     : stylesheetDraft !== undefined
-                        ? "Website appearance settings were not saved. The last saved options were restored; your stylesheet edit is still shown for correction."
-                        : "Website appearance settings were not saved; the last saved values were restored.";
+                        ? uiText("Website appearance settings were not saved. The last saved options were restored; your stylesheet edit is still shown for correction.")
+                        : uiText("Website appearance settings were not saved; the last saved values were restored.");
                 report(data.error || fallbackError, true);
             }
         } else {
@@ -939,13 +942,13 @@ document.addEventListener("WebUIMessage", event => {
                     activePresetIndex = -1;
                     activePresetTheme = null;
                     renderAll();
-                    report("Website appearance options restored to defaults. Legacy enable choices were kept.");
+                    report(uiText("Website appearance options restored to defaults. Legacy enable choices were kept."));
                 } else if (isLocalFix) {
                     renderAll();
-                    report("Local compatibility rules saved.");
+                    report(uiText("Local compatibility rules saved."));
                 } else {
                     renderAll();
-                    report("Website appearance settings saved.");
+                    report(uiText("Website appearance settings saved."));
                 }
                 evaluateCurrentSite();
             }
@@ -955,7 +958,7 @@ document.addEventListener("WebUIMessage", event => {
     } else if (name === "forceDarkSiteSummary" && data.requestId === lastSiteRequest && data.url === siteContext) {
         renderSitePolicy(data);
     } else if (name === "forceDarkImportResult" && data.requestId === lastImportRequest) {
-        if (!data.ok) { report(data.error || "Settings import could not be validated.", true); return; }
+        if (!data.ok) { report(data.error || uiText("Settings import could not be validated."), true); return; }
         const diagnostics = Array.isArray(data.diagnostics)
             ? data.diagnostics.slice(0, 8).map(item => (typeof item === "string" ? item : JSON.stringify(item)).slice(0, 500)).join("\n")
             : "";
@@ -963,26 +966,26 @@ document.addEventListener("WebUIMessage", event => {
         const profileCount = Array.isArray(data.options?.customThemes) ? data.options.customThemes.length : 0;
         const overrideCount = data.siteOverrides && typeof data.siteOverrides === "object" ? Object.keys(data.siteOverrides).length : 0;
         const importDetails = [
-            `Options version: ${data.options?.version ?? 1}`,
-            `${presetCount} named presets; ${profileCount} site profiles; ${overrideCount} site overrides`,
-            data.enabled === undefined ? "Global enable choice is unchanged" : `Global Force Dark: ${data.enabled ? "on" : "off"}`,
+            uiText`Options version: ${data.options?.version ?? 1}`,
+            uiText`${presetCount} named presets; ${profileCount} site profiles; ${overrideCount} site overrides`,
+            data.enabled === undefined ? uiText("Global enable choice is unchanged") : uiText`Global Force Dark: ${data.enabled ? uiText("on") : uiText("off")}`,
         ].join("\n");
-        const summary = `Import these website appearance settings?\n\n${importDetails}${diagnostics ? `\n\nNotes:\n${diagnostics}` : ""}`;
-        if (!confirm(summary)) { report("Settings import cancelled."); return; }
+        const summary = uiText`Import these website appearance settings?\n\n${importDetails}${diagnostics ? uiText`\n\nNotes:\n${diagnostics}` : ""}`;
+        if (!confirm(summary)) { report(uiText("Settings import cancelled.")); return; }
         const requestId = data.requestId;
         lastApplyRequest = requestId;
         ladybird.sendMessage("applyForceDarkImport", { requestId, options: data.options, enabled: data.enabled, siteOverrides: data.siteOverrides });
-        report("Applying imported settings…");
+        report(uiText("Applying imported settings…"));
     } else if (name === "forceDarkImportApplied" && data.requestId === lastApplyRequest) {
-        if (!data.ok) report(data.error || "Imported settings were not applied.", true);
-        else { report("Imported settings applied."); ladybird.sendMessage("loadCurrentSettings"); }
+        if (!data.ok) report(data.error || uiText("Imported settings were not applied."), true);
+        else { report(uiText("Imported settings applied.")); ladybird.sendMessage("loadCurrentSettings"); }
     } else if (name === "forceDarkSettingsExportResult" && data.requestId === lastApplyRequest) {
-        if (!data.ok) { report(data.error || "Settings export failed.", true); return; }
+        if (!data.ok) { report(data.error || uiText("Settings export failed."), true); return; }
         downloadText("ladybird-website-appearance.json", data.text || "{}", "application/json");
-        report("Settings exported.");
+        report(uiText("Settings exported."));
     } else if (name === "forceDarkStylesheetExportResult" && data.requestId === lastApplyRequest) {
-        if (!data.ok) { report(data.error || "Stylesheet export failed.", true); return; }
+        if (!data.ok) { report(data.error || uiText("Stylesheet export failed."), true); return; }
         downloadText("ladybird-site-appearance.css", data.text || "", "text/css");
-        report("Site stylesheet exported.");
+        report(uiText("Site stylesheet exported."));
     }
 });

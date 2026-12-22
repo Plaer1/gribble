@@ -30,7 +30,7 @@ ForceDarkPopover::ForceDarkPopover(QWidget* parent, WebView::Settings& settings)
     , WebView::SettingsObserver(settings)
     , m_settings(settings)
 {
-    setAccessibleName("Force dark mode");
+    setAccessibleName(QObject::tr("Force dark mode"));
     card().setObjectName("LadybirdSiteSettingsPopover");
 
     auto* outer = new QVBoxLayout(&card());
@@ -73,18 +73,18 @@ ForceDarkPopover::ForceDarkPopover(QWidget* parent, WebView::Settings& settings)
     auto* row_layout = new QHBoxLayout(row);
     row_layout->setContentsMargins(16, 4, 16, 8);
     row_layout->setSpacing(10);
-    auto* label = new QLabel(QStringLiteral("This site"), row);
+    auto* label = new QLabel(QObject::tr("This site"), row);
     label->setMinimumWidth(0);
     row_layout->addWidget(label, 1);
     m_override = new QComboBox(row);
-    m_override->setAccessibleName(QStringLiteral("Website dark appearance override for this site"));
+    m_override->setAccessibleName(QObject::tr("Website dark appearance override for this site"));
     m_override->setMinimumContentsLength(12);
     m_override->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_override->setMaximumWidth(150);
-    m_override->addItem(QStringLiteral("Use global rule"), -1);
-    m_override->addItem(QStringLiteral("Always request dark"), 1);
-    m_override->addItem(QStringLiteral("Never request dark"), 0);
-    m_override->setToolTip(QStringLiteral("Saved site override. This is the configured request, not whether a filter is applied to an already-dark page."));
+    m_override->addItem(QObject::tr("Use global rule"), -1);
+    m_override->addItem(QObject::tr("Always request dark"), 1);
+    m_override->addItem(QObject::tr("Never request dark"), 0);
+    m_override->setToolTip(QObject::tr("Saved site override. This is the configured request, not whether a filter is applied to an already-dark page."));
     QObject::connect(m_override, &QComboBox::currentIndexChanged, this, [this](int) {
         if (!m_site_supported || m_host.is_empty())
             return;
@@ -103,25 +103,33 @@ ForceDarkPopover::ForceDarkPopover(QWidget* parent, WebView::Settings& settings)
     auto* links_layout = new QVBoxLayout(links);
     links_layout->setContentsMargins(12, 0, 12, 10);
     links_layout->setSpacing(2);
-    m_background_link = make_link(*links, QStringLiteral("Background picker"));
+    m_background_link = make_link(*links, QObject::tr("Background picker"));
     m_background_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    m_background_link->setToolTip(QStringLiteral("Pick an element to give it a semi-opaque card background on this site."));
+    m_background_link->setToolTip(QObject::tr("Pick an element to give it a semi-opaque card background on this site."));
     QObject::connect(m_background_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_pick_background)
             on_pick_background();
     });
     links_layout->addWidget(m_background_link);
-    m_invert_link = make_link(*links, QStringLiteral("Dark mode picker"));
+    m_invert_link = make_link(*links, QObject::tr("Dark mode picker"));
     m_invert_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    m_invert_link->setToolTip(QStringLiteral("Pick an element to make it dark mode on this site — light backgrounds go dark and text goes light, keeping colours right."));
+    m_invert_link->setToolTip(QObject::tr("Pick an element to make it dark mode on this site — light backgrounds go dark and text goes light, keeping colours right."));
     QObject::connect(m_invert_link, &QPushButton::clicked, this, [this] {
         close();
         if (on_pick_invert)
             on_pick_invert();
     });
     links_layout->addWidget(m_invert_link);
-    m_appearance_link = make_link(*links, QStringLiteral("Full appearance settings…"));
+
+    m_reset_styles = make_link(*links, QObject::tr("Reset site picks"));
+    m_reset_styles->setToolTip(QObject::tr("Reset element styles for this site"));
+    QObject::connect(m_reset_styles, &QPushButton::clicked, this, [this] {
+        if (m_site_supported && !m_private_window && !m_host.is_empty())
+            m_settings.reset_site_element_styles(m_host);
+    });
+    links_layout->addWidget(m_reset_styles);
+    m_appearance_link = make_link(*links, QObject::tr("Full appearance settings…"));
     m_appearance_link->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     QObject::connect(m_appearance_link, &QPushButton::clicked, this, [this] {
         close();
@@ -139,7 +147,7 @@ void ForceDarkPopover::set_site(String const& host, bool site_supported, bool pr
     m_host = host;
     m_site_supported = site_supported;
     m_private_window = private_window;
-    m_host_label->setText(m_host.is_empty() ? QStringLiteral("This page") : qstring_from_ak_string(m_host));
+    m_host_label->setText(m_host.is_empty() ? QObject::tr("This page") : qstring_from_ak_string(m_host));
     content_settings_changed();
     m_override->setEnabled(site_supported && !m_host.is_empty());
     auto picker_enabled = site_supported && !private_window && !m_host.is_empty();
@@ -150,7 +158,10 @@ void ForceDarkPopover::set_site(String const& host, bool site_supported, bool pr
 
 void ForceDarkPopover::content_settings_changed()
 {
-    auto explicit_override = m_settings.content_settings().force_dark_per_host.get(m_host);
+    auto const& content = m_settings.content_settings();
+    m_reset_styles->setEnabled(m_site_supported && !m_private_window && !m_host.is_empty()
+        && (content.element_background_selectors_per_host.contains(m_host) || content.element_invert_selectors_per_host.contains(m_host)));
+    auto explicit_override = content.force_dark_per_host.get(m_host);
     if (m_private_window && m_settings.has_private_force_dark_for_host(m_host))
         explicit_override = m_settings.force_dark_for_host(m_host, WebView::IsPrivate::Yes);
     QSignalBlocker blocker(m_override);
@@ -171,13 +182,13 @@ void ForceDarkPopover::update_status()
 {
     QString status;
     if (!m_site_supported)
-        status = QStringLiteral("Force dark is available on HTTP and HTTPS pages.");
+        status = QObject::tr("Force dark is available on HTTP and HTTPS pages.");
     else if (m_private_window)
-        status = QStringLiteral("Changes in this private window are temporary.");
+        status = QObject::tr("Changes in this private window are temporary.");
     else if (m_skin_active)
         status = m_skin_light ? tr("Gribble is forcing light mode on this site.") : tr("Gribble is forcing dark mode on this site.");
     else
-        status = QStringLiteral("This site is following the global Force dark rule.");
+        status = QObject::tr("This site is following the global Force dark rule.");
     m_status_label->setText(status);
 }
 

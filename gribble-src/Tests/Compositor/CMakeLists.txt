@@ -32,3 +32,10 @@ target_link_libraries(TestCompositor PRIVATE compositorservice LibCompositing Li
 if ("TestVulkanVideoFrameAlpha.cpp" IN_LIST TEST_SOURCES)
     target_link_libraries(TestCompositor PRIVATE LibMedia LibMediaCodecs LibPlatformFeatures Vulkan::Vulkan)
 endif()
+
+if (APPLE AND NOT IOS)
+    add_executable(MetalFxSmoke MetalFxSmoke.mm)
+    target_link_libraries(MetalFxSmoke PRIVATE compositorservice LibGfx skia "-framework Metal" "-weak_framework MetalFX")
+    add_test(NAME MetalFxSmoke COMMAND MetalFxSmoke)
+    set_tests_properties(MetalFxSmoke PROPERTIES SKIP_RETURN_CODE 77)
+endif()

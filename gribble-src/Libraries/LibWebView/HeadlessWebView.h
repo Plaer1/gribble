@@ -32,6 +32,20 @@ public:
 
     void reset_viewport_size(Web::DevicePixelSize);
 
+#if defined(AK_OS_ANDROID)
+    // Child windows are owned by the root, including those opened from another child.
+    Function<void(HeadlessWebView&)> on_child_adopted;
+    Function<void(HeadlessWebView&)> on_child_discarded;
+    Function<void()> on_discard_ready;
+    bool supports_discarding() const override { return !!on_discard_ready; }
+    void did_request_discard() override
+    {
+        if (on_discard_ready)
+            on_discard_ready();
+    }
+    Core::AnonymousBuffer android_theme() const { return m_theme; }
+#endif
+
     void close_child_web_views()
     {
         for (auto& child : m_child_web_views) {

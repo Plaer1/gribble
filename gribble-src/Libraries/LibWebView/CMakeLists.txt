@@ -190,7 +190,7 @@ set(SOURCES
     WorkerAgentManager.cpp
 )
 
-if (APPLE)
+if (APPLE AND NOT IOS)
     list(APPEND SOURCES
         BluetoothAdvertScannerMacOS.mm
         CrashReportPOSIX.cpp
@@ -203,6 +203,14 @@ if (APPLE)
         StringConversionsMacOS.mm
     )
     set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+elseif (IOS)
+    # Portable POSIX pieces only. The *MacOS.* backends need AppKit / LaunchServices
+    # quarantine / IOHIDManager, none of which exist on iOS. CrashReportPOSIX.cpp
+    # takes CrashReportDataLinux.h (elf.h/link.h) when AK_OS_MACOS is unset, which
+    # also does not compile on Mach-O iOS. ProcessReaperProtocol.h needs
+    # libproc.h / proc_pidinfo (macOS-only). Named gap: those backends are missing here.
+elseif (ANDROID)
+    list(APPEND SOURCES ${LADYBIRD_SOURCE_DIR}/Meta/Android/AndroidViewport.cpp AudioDaemonSocket.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp)
 elseif (LINUX)
     list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
 endif()
@@ -309,8 +317,10 @@ if (LINUX)
     endif()
 endif()
 
-if (APPLE)
+if (APPLE AND NOT IOS)
     target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreBluetooth" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
+elseif (IOS)
+    target_link_libraries(LibWebView PRIVATE "-framework Foundation" "-framework Security")
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")

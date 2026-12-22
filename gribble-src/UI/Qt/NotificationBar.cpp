@@ -63,8 +63,8 @@ NotificationBar::NotificationBar(QWidget& parent, QString const& message, Vector
         m_close_button->setAutoRaise(true);
         m_close_button->setFixedSize(CLOSE_BUTTON_SIZE, CLOSE_BUTTON_SIZE);
         m_close_button->setIconSize({ CLOSE_ICON_SIZE, CLOSE_ICON_SIZE });
-        m_close_button->setToolTip("Dismiss");
-        m_close_button->setAccessibleName("Dismiss");
+        m_close_button->setToolTip(QObject::tr("Dismiss"));
+        m_close_button->setAccessibleName(QObject::tr("Dismiss"));
         QObject::connect(m_close_button, &QToolButton::clicked, this, [on_close = AK::move(on_close)] {
             on_close();
         });

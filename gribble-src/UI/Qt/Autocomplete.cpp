@@ -264,9 +264,9 @@ public:
         if (source == WebView::AutocompleteSuggestionSource::Search || source == WebView::AutocompleteSuggestionSource::ChooseSearchEngine)
             detail_text = subtitle_text;
         else if (source == WebView::AutocompleteSuggestionSource::Bookmark)
-            detail_text = title_text.isEmpty() ? QStringLiteral("Bookmark") : QStringLiteral("Bookmark · %1").arg(url_text);
+            detail_text = title_text.isEmpty() ? QObject::tr("Bookmark") : QObject::tr("Bookmark · %1").arg(url_text);
         else if (source == WebView::AutocompleteSuggestionSource::Tab)
-            detail_text = QStringLiteral("Open tab · %1").arg(url_text);
+            detail_text = QObject::tr("Open tab · %1").arg(url_text);
         else if (!title_text.isEmpty())
             detail_text = url_text;
 

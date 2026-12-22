@@ -241,7 +241,13 @@ set(CONTENT_BLOCKING_RESOURCES
 )
 list(TRANSFORM CONTENT_BLOCKING_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/content-blocking/")
 
+set(UI_CATALOGS
+    "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/locales/zh-CN.json"
+    "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/locales/hi.json"
+)
+
 set(ABOUT_PAGES
+    localization.js
     about.html
     bookmarks.html
     certificate.html
@@ -610,6 +616,7 @@ set(ABOUT_NEWTAB_GRAPHICS_RESOURCES
     kene-tail-batch.js
     lcars-status-sweep.js
     matrix-glyphs.js
+    starfield.js
     theme-defaults.js
 )
 list(TRANSFORM ABOUT_NEWTAB_GRAPHICS_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/about-pages/newtab/graphics/")
@@ -773,6 +780,10 @@ function(copy_resources_to_build base_directory bundle_target)
     )
     add_dependencies(${bundle_target} generate_licenses)
 
+    copy_resource_set(ladybird/locales RESOURCES ${UI_CATALOGS}
+        DESTINATION ${base_directory} TARGET ${bundle_target}
+    )
+
     copy_resource_set(ladybird/about-pages RESOURCES ${ABOUT_PAGES}
         DESTINATION ${base_directory} TARGET ${bundle_target}
     )
@@ -850,6 +861,7 @@ function(install_ladybird_resources destination component)
     install(FILES ${LADYBIRD_BRAND_RESOURCES} DESTINATION "${destination}/ladybird/icons" COMPONENT ${component})
     install(FILES ${RADIAL_COMMAND_ICONS} DESTINATION "${destination}/ladybird/icons/commands" COMPONENT ${component})
     install(FILES ${CONTENT_BLOCKING_RESOURCES} DESTINATION "${destination}/ladybird/content-blocking" COMPONENT ${component})
+    install(FILES ${UI_CATALOGS} DESTINATION "${destination}/ladybird/locales" COMPONENT ${component})
     install(FILES ${ABOUT_PAGES} DESTINATION "${destination}/ladybird/about-pages" COMPONENT ${component})
     install(FILES ${ABOUT_SETTINGS_RESOURCES} DESTINATION "${destination}/ladybird/about-pages/settings" COMPONENT ${component})
     install(FILES ${DARK_APPEARANCE_RESOURCES} DESTINATION "${destination}/ladybird/dark-appearance" COMPONENT ${component})

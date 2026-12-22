@@ -46,7 +46,6 @@ void offset_appkit_window_controls(QWidget&, int x_offset, int y_offset);
 // AppKit puts the window controls back in their default place when the window title changes; this moves them back
 // to their offset right away, before the next frame is drawn.
 void reapply_appkit_window_control_offsets(QWidget&);
-void hide_appkit_window_controls(QWidget&);
 void install_appkit_event_capture();
 // Popups, such as popovers and menus, move along with the window they hang from, and cannot be moved on their own.
 void install_appkit_popup_attachment();

@@ -16,7 +16,48 @@
 #include <LibCore/EventLoop.h>
 #include <LibIPC/Transport.h>
 
+#ifdef AK_OS_ANDROID
+#    include <fcntl.h>
+#    include <sys/stat.h>
+#    include <unistd.h>
+#endif
+
 namespace AudioServer {
+
+#ifdef AK_OS_ANDROID
+// Opened once before starting any mixer threads. The app owns the read end
+// and AudioTrack. Never let a suspended UI stall the media clock.
+static int s_android_output = -1;
+
+void Tabs::open_android_output()
+{
+    auto* home = getenv("HOME");
+    if (!home)
+        return;
+    auto path = ByteString::formatted("{}/audio.fifo", home);
+    int fd = open(path.characters(), O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return;
+    struct stat status {};
+    if (fstat(fd, &status) < 0 || !S_ISFIFO(status.st_mode) || status.st_uid != getuid()) {
+        close(fd);
+        return;
+    }
+    s_android_output = fd;
+}
+
+static void send_android_audio(ReadonlySpan<float> samples)
+{
+    ReadonlyBytes bytes { reinterpret_cast<u8 const*>(samples.data()), samples.size() * sizeof(float) };
+    while (!bytes.is_empty()) {
+        // Each write fits PIPE_BUF and contains only complete stereo frames.
+        auto size = min(bytes.size(), static_cast<size_t>(4096));
+        if (write(s_android_output, bytes.data(), size) != static_cast<ssize_t>(size))
+            break;
+        bytes = bytes.slice(size);
+    }
+}
+#endif
 
 // The device never underruns, since the mix is silence where no client has frames, so its own buffer can stay well
 // below the lookahead the clients keep in their rings.
@@ -54,6 +95,17 @@ static NonnullRefPtr<Audio::PlaybackStream::CreatePromise> create_device_stream(
 {
     if (audio_output == Audio::AudioOutput::Null) {
         auto promise = Audio::PlaybackStream::CreatePromise::construct();
+#ifdef AK_OS_ANDROID
+        if (s_android_output >= 0) {
+            auto forward = [mix = move(callback)](Span<float> buffer, MonotonicTime start) {
+                auto result = mix(buffer, start);
+                send_android_audio(result);
+                return result;
+            };
+            promise->resolve(Audio::NullPlaybackStream::create({ 44100, Audio::ChannelMap::stereo() }, state, target_latency_ms, move(forward)));
+            return promise;
+        }
+#endif
         promise->resolve(Audio::NullPlaybackStream::create(state, target_latency_ms, move(callback)));
         return promise;
     }

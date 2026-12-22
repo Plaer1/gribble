@@ -12,7 +12,8 @@
 
 namespace Core {
 
-#ifdef AK_OS_MACOS
+// ObjC autorelease pools exist on macOS and iOS; other platforms get an empty type.
+#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
 
 class CORE_API ScopedAutoreleasePool {
     AK_MAKE_NONCOPYABLE(ScopedAutoreleasePool);

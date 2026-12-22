@@ -54,6 +54,11 @@ Agent& surrounding_agent()
     return *s_surrounding_agent;
 }
 
+bool has_surrounding_agent()
+{
+    return s_surrounding_agent != nullptr;
+}
+
 void set_surrounding_agent(NonnullOwnPtr<Agent> agent)
 {
     VERIFY(!s_surrounding_agent);

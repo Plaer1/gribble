@@ -42,7 +42,11 @@ if (LINUX)
     list(APPEND SOURCES FFmpeg/SystemFFmpeg.cpp)
 endif()
 
-if (APPLE)
+if (APPLE AND NOT IOS)
+    # VideoToolboxVideoDecoder.mm needs Core::IOSurfaceHandle and Gfx::video_surface_pixel_*,
+    # which LibGfx's VideoSurfaceImage.mm provides only on macOS (the IOSurface path is
+    # gated AK_OS_MACOS). Named gap: no hardware VideoToolbox decode on iOS; FFmpeg
+    # software decode still registers.
     list(APPEND SOURCES VideoToolbox/VideoToolboxVideoDecoder.mm)
 endif()
 

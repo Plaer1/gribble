@@ -302,7 +302,7 @@ static Optional<ReportFileStatus> owned_regular_file_status(struct stat const& s
 {
     if (!S_ISREG(status.st_mode) || status.st_uid != getuid())
         return {};
-#    if defined(AK_OS_MACOS)
+#    if defined(AK_OS_BSD_GENERIC)
     auto modified = status.st_mtimespec;
 #    else
     auto modified = status.st_mtim;

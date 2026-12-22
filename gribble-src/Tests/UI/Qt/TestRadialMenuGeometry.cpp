@@ -337,3 +337,29 @@ TEST_CASE(connection_paths_follow_layout_and_are_independent_of_window_origin)
     options.layout = RadialMenuLayout::Petals;
     EXPECT(RadialMenuGeometry::connection_paths(geometry, options).isEmpty());
 }
+
+TEST_CASE(radial_wheels_fit_dense_command_sets_on_one_page)
+{
+    auto safe = QRectF(0, 0, 800, 600);
+    RadialMenuConfiguration options;
+    for (auto style : { RadialMenuStyle::TrueRadial, RadialMenuStyle::FullTrueRadial, RadialMenuStyle::HexRadial }) {
+        options.style = style;
+        for (int count : { 24, 49, 128 }) {
+            auto wheel = RadialMenuGeometry::calculate(safe, safe.bottomRight(), count, options);
+            EXPECT_EQ(wheel.page_size, count);
+            ASSERT(wheel.nodes.size() == count);
+            EXPECT(targets_are_separated(wheel, wheel.nodes.first().rect.width()));
+            if (style == RadialMenuStyle::HexRadial && count == 24) {
+                auto at = [&](int index) { return wheel.nodes[index].target_center; };
+                // The top two tips are level. The gap between arms exceeds
+                // the pitch between adjacent cells in the same cluster.
+                EXPECT(std::abs(at(18).y() - at(23).y()) < 0.01);
+                EXPECT(QLineF(at(0), at(1)).length() > QLineF(at(0), at(6)).length());
+            }
+            for (int i = 0; i < count; ++i) {
+                EXPECT_EQ(wheel.nodes[i].item_index, i);
+                EXPECT(safe.contains(wheel.nodes[i].rect));
+            }
+        }
+    }
+}

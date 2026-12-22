@@ -127,7 +127,7 @@ public:
         , m_size(size)
     {
         setFixedSize(SIDE, SIDE);
-        setAccessibleName(QStringLiteral("QR code to scan with your phone"));
+        setAccessibleName(QObject::tr("QR code to scan with your phone"));
     }
 
 private:
@@ -173,7 +173,7 @@ static Optional<int> qr_code_size(ReadonlyBytes modules)
 PasskeyPopover::PasskeyPopover(QWidget* parent)
     : Popover(parent)
 {
-    setAccessibleName("Passkey");
+    setAccessibleName(QObject::tr("Passkey"));
     card().setObjectName("LadybirdPasskeyPrompt");
     card().setFixedWidth(PASSKEY_PROMPT_WIDTH);
 
@@ -302,13 +302,13 @@ void PasskeyPopover::show_choice(WebView::PasskeyChoiceKind kind, QString const&
 {
     if (options.is_empty()) {
 #if defined(AK_OS_MACOS)
-        auto explanation = QStringLiteral("Passkeys from other browsers and from iCloud Keychain are not available in " BROWSER_NAME ". Sign in another way, then create a passkey here.");
+        auto explanation = QObject::tr("Passkeys from other browsers and from iCloud Keychain are not available in " BROWSER_NAME ". Sign in another way, then create a passkey here.");
 #else
-        auto explanation = QStringLiteral("Passkeys from other browsers are not available in " BROWSER_NAME ". Sign in another way, then create a passkey here.");
+        auto explanation = QObject::tr("Passkeys from other browsers are not available in " BROWSER_NAME ". Sign in another way, then create a passkey here.");
 #endif
-        auto& layout = begin_step(Step::Choice, ChromeIcon::Passkey, QStringLiteral("No passkey for %1").arg(site), explanation);
+        auto& layout = begin_step(Step::Choice, ChromeIcon::Passkey, QObject::tr("No passkey for %1").arg(site), explanation);
         m_on_choice = AK::move(on_choice);
-        auto& close = add_button(layout, "LadybirdPasskeyPromptClose", QStringLiteral("OK"));
+        auto& close = add_button(layout, "LadybirdPasskeyPromptClose", QObject::tr("OK"));
         QObject::connect(&close, &QPushButton::clicked, this, [this] { leave(); });
         present(nullptr);
         return;
@@ -316,18 +316,18 @@ void PasskeyPopover::show_choice(WebView::PasskeyChoiceKind kind, QString const&
 
     bool is_other_ways = kind == WebView::PasskeyChoiceKind::OtherWaysToSignIn || kind == WebView::PasskeyChoiceKind::OtherWaysToCreate || kind == WebView::PasskeyChoiceKind::PasskeysNotRead;
     bool is_for_new_passkey = kind == WebView::PasskeyChoiceKind::Authenticator || kind == WebView::PasskeyChoiceKind::OtherWaysToCreate;
-    auto body = is_for_new_passkey ? QStringLiteral("Choose where to keep the passkey.") : QStringLiteral("Choose a passkey to sign in with.");
+    auto body = is_for_new_passkey ? QObject::tr("Choose where to keep the passkey.") : QObject::tr("Choose a passkey to sign in with.");
     if (is_other_ways)
-        body = QStringLiteral(BROWSER_NAME " could not confirm that it is you.");
+        body = QObject::tr(BROWSER_NAME " could not confirm that it is you.");
     if (kind == WebView::PasskeyChoiceKind::PasskeysNotRead) {
 #if defined(AK_OS_MACOS)
-        body = QStringLiteral(BROWSER_NAME " could not read your passkeys from the keychain.");
+        body = QObject::tr(BROWSER_NAME " could not read your passkeys from the keychain.");
 #else
-        body = QStringLiteral(BROWSER_NAME " could not read your passkeys. The keyring that keeps them can be locked.");
+        body = QObject::tr(BROWSER_NAME " could not read your passkeys. The keyring that keeps them can be locked.");
 #endif
     }
     auto& layout = begin_step(Step::Choice, ChromeIcon::Passkey,
-        is_for_new_passkey ? QStringLiteral("Create a passkey for %1").arg(site) : QStringLiteral("Sign in to %1").arg(site), body);
+        is_for_new_passkey ? QObject::tr("Create a passkey for %1").arg(site) : QObject::tr("Sign in to %1").arg(site), body);
     m_on_choice = AK::move(on_choice);
 
     auto* rows_widget = new QWidget(m_content);
@@ -388,7 +388,7 @@ void PasskeyPopover::show_choice(WebView::PasskeyChoiceKind kind, QString const&
     }
 
     layout.addSpacing(8);
-    auto& cancel = add_button(layout, "LadybirdPasskeyPromptCancel", QStringLiteral("Cancel"));
+    auto& cancel = add_button(layout, "LadybirdPasskeyPromptCancel", QObject::tr("Cancel"));
     QObject::connect(&cancel, &QPushButton::clicked, this, [this] { leave(); });
     // The user is in a form control of the page, and can go on typing there.
     if (kind == WebView::PasskeyChoiceKind::AccountForFormControl)
@@ -401,10 +401,10 @@ void PasskeyPopover::show_security_key_prompt(WebView::SecurityKeyPromptKind kin
 {
     auto qr_code_size = Ladybird::qr_code_size(qr_code);
     auto& layout = begin_step(Step::SecurityKey, ChromeIcon::Passkey,
-        kind == WebView::SecurityKeyPromptKind::SignIn ? QStringLiteral("Sign in to %1").arg(site) : QStringLiteral("Create a passkey for %1").arg(site),
+        kind == WebView::SecurityKeyPromptKind::SignIn ? QObject::tr("Sign in to %1").arg(site) : QObject::tr("Create a passkey for %1").arg(site),
         qr_code_size.has_value()
-            ? QStringLiteral("Scan this code with the camera of your phone, or connect your security key and touch it.")
-            : QStringLiteral("Connect your security key and touch it."));
+            ? QObject::tr("Scan this code with the camera of your phone, or connect your security key and touch it.")
+            : QObject::tr("Connect your security key and touch it."));
     m_on_cancel = AK::move(on_cancel);
 
     if (qr_code_size.has_value()) {
@@ -422,7 +422,7 @@ void PasskeyPopover::show_security_key_prompt(WebView::SecurityKeyPromptKind kin
         layout.addWidget(new TouchIndicator(m_content));
     }
     layout.addSpacing(8);
-    auto& cancel = add_button(layout, "LadybirdPasskeyPromptCancel", QStringLiteral("Cancel"));
+    auto& cancel = add_button(layout, "LadybirdPasskeyPromptCancel", QObject::tr("Cancel"));
     QObject::connect(&cancel, &QPushButton::clicked, this, [this] { leave(); });
     present(nullptr);
 }
@@ -437,19 +437,19 @@ void PasskeyPopover::show_phone_state(WebView::PhonePromptState state)
     case WebView::PhonePromptState::ShowsQRCode:
         break;
     case WebView::PhonePromptState::BluetoothIsOff:
-        status = QStringLiteral("Turn on Bluetooth on this computer to use your phone.");
+        status = QObject::tr("Turn on Bluetooth on this computer to use your phone.");
         break;
     case WebView::PhonePromptState::BluetoothIsNotAllowed:
-        status = QStringLiteral("Allow " BROWSER_NAME " to use Bluetooth in the settings of this computer to use your phone.");
+        status = QObject::tr("Allow " BROWSER_NAME " to use Bluetooth in the settings of this computer to use your phone.");
         break;
     case WebView::PhonePromptState::NoBluetooth:
-        status = QStringLiteral("This computer has no Bluetooth, so it cannot use your phone.");
+        status = QObject::tr("This computer has no Bluetooth, so it cannot use your phone.");
         break;
     case WebView::PhonePromptState::Connecting:
-        status = QStringLiteral("Connecting to your phone…");
+        status = QObject::tr("Connecting to your phone…");
         break;
     case WebView::PhonePromptState::WaitingForUser:
-        status = QStringLiteral("Continue on your phone.");
+        status = QObject::tr("Continue on your phone.");
         break;
     }
     // NB: A phone that scanned the QR code has no more use for it, and no other phone can use it.
@@ -469,21 +469,21 @@ void PasskeyPopover::show_pin_prompt(WebView::PinPromptReason reason, QString co
     switch (reason) {
     case WebView::PinPromptReason::SecurityKeyRequired:
     case WebView::PinPromptReason::SecurityKeyWrong:
-        title = QStringLiteral("Enter the PIN of your security key");
-        body = QStringLiteral("Your security key needs its PIN for %1.").arg(site);
-        accessible_name = QStringLiteral("PIN of the security key");
+        title = QObject::tr("Enter the PIN of your security key");
+        body = QObject::tr("Your security key needs its PIN for %1.").arg(site);
+        accessible_name = QObject::tr("PIN of the security key");
         m_shortest_pin = SHORTEST_SECURITY_KEY_PIN;
         break;
     case WebView::PinPromptReason::NewBrowserPin:
-        title = QStringLiteral("Choose a PIN for your passkeys");
-        body = QStringLiteral(BROWSER_NAME " asks for this PIN each time you use a passkey that it keeps. Use at least %1 characters. If you forget the PIN, those passkeys are lost.").arg(WebView::shortest_browser_pin);
-        accessible_name = QStringLiteral("New PIN for your passkeys");
+        title = QObject::tr("Choose a PIN for your passkeys");
+        body = QObject::tr(BROWSER_NAME " asks for this PIN each time you use a passkey that it keeps. Use at least %1 characters. If you forget the PIN, those passkeys are lost.").arg(WebView::shortest_browser_pin);
+        accessible_name = QObject::tr("New PIN for your passkeys");
         break;
     case WebView::PinPromptReason::BrowserPinRequired:
     case WebView::PinPromptReason::BrowserPinWrong:
-        title = QStringLiteral("Enter the PIN of your passkeys");
-        body = QStringLiteral(BROWSER_NAME " needs the PIN of your passkeys for %1.").arg(site);
-        accessible_name = QStringLiteral("PIN of your passkeys");
+        title = QObject::tr("Enter the PIN of your passkeys");
+        body = QObject::tr(BROWSER_NAME " needs the PIN of your passkeys for %1.").arg(site);
+        accessible_name = QObject::tr("PIN of your passkeys");
         break;
     }
     auto& layout = begin_step(Step::Pin, ChromeIcon::Passkey, title, body);
@@ -501,14 +501,14 @@ void PasskeyPopover::show_pin_prompt(WebView::PinPromptReason reason, QString co
     m_pin_field = add_pin_field(QStringLiteral("PIN"), accessible_name);
     // NB: A new PIN that the user mistyped would cost them the passkeys that it then keeps.
     if (reason == WebView::PinPromptReason::NewBrowserPin)
-        m_pin_confirmation_field = add_pin_field(QStringLiteral("PIN again"), QStringLiteral("New PIN for your passkeys, again"));
+        m_pin_confirmation_field = add_pin_field(QObject::tr("PIN again"), QObject::tr("New PIN for your passkeys, again"));
 
     if (reason == WebView::PinPromptReason::SecurityKeyWrong || reason == WebView::PinPromptReason::BrowserPinWrong) {
         // NB: Nothing gives back a PIN of the browser that the user forgot. The only way on is a new PIN, and the user
         //     gets to choose one when the browser keeps no passkeys.
         auto text = reason == WebView::PinPromptReason::BrowserPinWrong
-            ? QStringLiteral("That PIN was not correct. Try again. If you forgot the PIN, remove your passkeys in Settings to choose a new one.")
-            : QStringLiteral("That PIN was not correct. Try again.");
+            ? QObject::tr("That PIN was not correct. Try again. If you forgot the PIN, remove your passkeys in Settings to choose a new one.")
+            : QObject::tr("That PIN was not correct. Try again.");
         auto* error = new QLabel(text, m_content);
         error->setObjectName("LadybirdPasskeyPromptError");
         error->setWordWrap(true);
@@ -520,13 +520,13 @@ void PasskeyPopover::show_pin_prompt(WebView::PinPromptReason reason, QString co
     buttons->setSpacing(8);
     layout.addLayout(buttons);
 
-    auto* cancel = new QPushButton(QStringLiteral("Cancel"), m_content);
+    auto* cancel = new QPushButton(QObject::tr("Cancel"), m_content);
     cancel->setObjectName("LadybirdPasskeyPromptCancel");
     cancel->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     buttons->addWidget(cancel, 1);
     QObject::connect(cancel, &QPushButton::clicked, this, [this] { leave(); });
 
-    m_pin_submit_button = new QPushButton(QStringLiteral("Continue"), m_content);
+    m_pin_submit_button = new QPushButton(QObject::tr("Continue"), m_content);
     m_pin_submit_button->setObjectName("LadybirdPasskeyPromptPrimary");
     m_pin_submit_button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     m_pin_submit_button->setEnabled(false);
@@ -581,35 +581,35 @@ void PasskeyPopover::show_message(WebView::PasskeyMessage message, QString const
     QString body;
     switch (message) {
     case WebView::PasskeyMessage::SecurityKeyHasNoPasskey:
-        title = QStringLiteral("No passkey for %1 on this security key").arg(site);
-        body = QStringLiteral("Sign in another way, or use the security key that has your passkey for this site.");
+        title = QObject::tr("No passkey for %1 on this security key").arg(site);
+        body = QObject::tr("Sign in another way, or use the security key that has your passkey for this site.");
         break;
     case WebView::PasskeyMessage::SecurityKeyAlreadyHasPasskey:
-        title = QStringLiteral("This security key already has your passkey");
-        body = QStringLiteral("It has a passkey for your account on %1, so it needs no other.").arg(site);
+        title = QObject::tr("This security key already has your passkey");
+        body = QObject::tr("It has a passkey for your account on %1, so it needs no other.").arg(site);
         break;
     case WebView::PasskeyMessage::SecurityKeyPinBlocked:
-        title = QStringLiteral("This security key takes no more PINs");
-        body = QStringLiteral("Remove the key and connect it again to try once more. After too many wrong PINs, a key must be reset before it works again.");
+        title = QObject::tr("This security key takes no more PINs");
+        body = QObject::tr("Remove the key and connect it again to try once more. After too many wrong PINs, a key must be reset before it works again.");
         break;
     case WebView::PasskeyMessage::SecurityKeyNotSupported:
-        title = QStringLiteral("This security key cannot do what %1 asks for").arg(site);
+        title = QObject::tr("This security key cannot do what %1 asks for").arg(site);
         break;
     case WebView::PasskeyMessage::PhoneHasNoPasskey:
-        title = QStringLiteral("No passkey for %1 on this phone").arg(site);
-        body = QStringLiteral("Sign in another way, or use the device that has your passkey for this site.");
+        title = QObject::tr("No passkey for %1 on this phone").arg(site);
+        body = QObject::tr("Sign in another way, or use the device that has your passkey for this site.");
         break;
     case WebView::PasskeyMessage::PhoneAlreadyHasPasskey:
-        title = QStringLiteral("This phone already has your passkey");
-        body = QStringLiteral("It has a passkey for your account on %1, so it needs no other.").arg(site);
+        title = QObject::tr("This phone already has your passkey");
+        body = QObject::tr("It has a passkey for your account on %1, so it needs no other.").arg(site);
         break;
     case WebView::PasskeyMessage::PhoneNotSupported:
-        title = QStringLiteral("This phone cannot do what %1 asks for").arg(site);
+        title = QObject::tr("This phone cannot do what %1 asks for").arg(site);
         break;
     }
 
     auto& layout = begin_step(Step::Message, ChromeIcon::Warning, title, body);
-    auto& close = add_button(layout, "LadybirdPasskeyPromptClose", QStringLiteral("OK"));
+    auto& close = add_button(layout, "LadybirdPasskeyPromptClose", QObject::tr("OK"));
     QObject::connect(&close, &QPushButton::clicked, this, [this] { leave(); });
     present(nullptr);
 }

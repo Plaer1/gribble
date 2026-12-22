@@ -6,6 +6,10 @@
 
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/DownloadCenterWindow.h>
+#include <UI/Qt/DownloadDrag.h>
+#include <UI/Qt/DownloadPickerDialog.h>
 #include <UI/Qt/DownloadsPage.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/RemoteDownloadCenter.h>
@@ -106,6 +110,34 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
         return;
     }
 
+    if (name == "newDownloads"sv || name == "quickDownload"sv || name == "openDownloadManager"sv) {
+        if (!consume_user_activation() || !m_owner_view_id.has_value())
+            return;
+        auto* owner = RemoteView::find(*m_owner_view_id);
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            auto* window = qobject_cast<BrowserWindow*>(widget);
+            if (!owner || !window || window->is_private() != m_is_private || !window->tab_for_view(*owner))
+                continue;
+            if (name == "newDownloads"sv)
+                DownloadPickerDialog::open_for(*window, *m_owner_view_id, m_is_private);
+            else if (name == "quickDownload"sv)
+                DownloadPickerDialog::open_quick_for(*window, *m_owner_view_id, m_is_private);
+            else
+                DownloadCenterWindow::show_for(window, *m_owner_view_id, m_is_private);
+            return;
+        }
+        send_message("downloadsError"_string, "The download window is no longer available."_string);
+        return;
+    }
+    if (name == "selectedDownloadsAction"sv && data.is_object()) {
+        auto action = data.as_object().get_string("action"sv);
+        auto ids = data.as_object().get_array("ids"sv);
+        if (!action.has_value() || !ids.has_value() || ids->is_empty() || !consume_user_activation())
+            return;
+        if (*action == "pause"sv || *action == "resume"sv || *action == "forceStart"sv || *action == "retry"sv || *action == "cancel"sv)
+            queue_action(*action, *ids);
+        return;
+    }
     if (name == "pruneInactiveDownloads"sv) {
         JsonArray ids;
         for (auto const& entry : m_jobs.values()) {
@@ -114,7 +146,7 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
             if (id.has_value() && is_finished_job(job))
                 ids.must_append(*id);
         }
-        if (!ids.is_empty())
+        if (!ids.is_empty() && consume_user_activation())
             queue_action("remove"sv, move(ids));
         return;
     }
@@ -124,9 +156,9 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
     auto id = data.as_object().get_string("id"sv);
     if (!id.has_value())
         return;
-    if (name == "openDownload"sv || name == "showDownloadInFolder"sv) {
+    if (name == "openDownload"sv || name == "showDownloadInFolder"sv || name == "dragDownload"sv) {
         if (consume_user_activation())
-            open_download(*id, name == "showDownloadInFolder"sv);
+            handle_file_action(*id, name);
         return;
     }
 
@@ -197,8 +229,11 @@ bool DownloadsPage::load_downloads()
     m_snapshot_timer.stop();
     JsonObject request;
     request.set("operation"sv, "snapshot"sv);
-    if (m_owner_view_id.has_value())
-        request.set("viewId"sv, *m_owner_view_id);
+    if (!m_owner_view_id.has_value()) {
+        send_message("downloadsError"_string, "The download page is no longer connected to its browsing session."_string);
+        return false;
+    }
+    request.set("viewId"sv, *m_owner_view_id);
 
     auto result = RemoteDownloadCenter::the().request(request);
     if (!result.is_object() || !result.as_object().get_bool("ok"sv).value_or(false)) {
@@ -249,11 +284,17 @@ bool DownloadsPage::load_downloads()
         serialized_downloads.must_append(move(row));
     }
 
+    if (auto preferences = result.as_object().get_object("preferences"sv); preferences.has_value()) {
+        JsonObject display;
+        display.set("showURL"sv, preferences->get_bool("showURL"sv).value_or(true));
+        display.set("showTooltips"sv, preferences->get_bool("showTooltips"sv).value_or(true));
+        send_message("downloadDisplayPreferences"_string, move(display));
+    }
     send_message("loadDownloads"_string, move(serialized_downloads));
     return true;
 }
 
-void DownloadsPage::open_download(String const& id, bool show_folder)
+void DownloadsPage::handle_file_action(String const& id, StringView action)
 {
     if (!load_downloads())
         return;
@@ -267,7 +308,12 @@ void DownloadsPage::open_download(String const& id, bool show_folder)
             return;
         }
         QFileInfo file(qstring_from_ak_string(*path));
-        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(show_folder ? file.absolutePath() : file.absoluteFilePath())))
+        if (action == "dragDownload"sv) {
+            if (QApplication::mouseButtons().testFlag(Qt::LeftButton))
+                drag_download_files({ file.filePath() });
+            return;
+        }
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(action == "showDownloadInFolder"sv ? file.absolutePath() : file.absoluteFilePath())))
             send_message("downloadsError"_string, "Unable to open the downloaded file."_string);
         return;
     }

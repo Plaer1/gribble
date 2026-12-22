@@ -682,3 +682,21 @@ TEST_CASE(timeout_drops_buffered_press)
     EXPECT_EQ(target.releases, 0);
     EXPECT_EQ(commands, 0);
 }
+
+TEST_CASE(pointer_lock_preserves_triggering_press_and_releases_gesture_capture)
+{
+    Fixture fixture;
+    send_press(fixture.target, Qt::LeftButton, Qt::LeftButton);
+    fixture.filter->pointer_locked();
+    send_release(fixture.target, Qt::LeftButton);
+    EXPECT_EQ(fixture.target.presses, 1);
+    EXPECT_EQ(fixture.target.releases, 1);
+    EXPECT_EQ(fixture.cancellations, 0);
+
+    send_press(fixture.target, Qt::RightButton, Qt::RightButton);
+    EXPECT_EQ(fixture.target.presses, 1);
+    fixture.filter->pointer_locked();
+    send_release(fixture.target, Qt::RightButton);
+    EXPECT_EQ(fixture.target.releases, 2);
+    EXPECT_EQ(fixture.commands, 0);
+}

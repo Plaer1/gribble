@@ -29,7 +29,7 @@ static QWidget* dialog_parent()
 
 void choose_extension_to_install()
 {
-    auto path = QFileDialog::getOpenFileName(dialog_parent(), "Install Extension", QDir::homePath(), "Extensions (*.xpi *.zip)");
+    auto path = QFileDialog::getOpenFileName(dialog_parent(), QObject::tr("Install Extension"), QDir::homePath(), QObject::tr("Extensions (*.xpi *.zip)"));
     if (path.isEmpty())
         return;
     if (auto* hub = HubConnection::the_if_connected())
@@ -94,7 +94,7 @@ void show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt)
 
     auto* dialog = new QDialog(dialog_parent());
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(prompt.is_update ? "Update Extension" : "Add Extension");
+    dialog->setWindowTitle(prompt.is_update ? QObject::tr("Update Extension") : QObject::tr("Add Extension"));
     dialog->setMinimumWidth(440);
     dialog->setMaximumSize(640, 720);
 
@@ -145,7 +145,7 @@ void show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt)
 
     auto* buttons = new QDialogButtonBox(dialog);
     auto* cancel_button = buttons->addButton(QDialogButtonBox::Cancel);
-    auto* accept_button = buttons->addButton(prompt.is_update ? "Update" : "Add", QDialogButtonBox::AcceptRole);
+    auto* accept_button = buttons->addButton(prompt.is_update ? QObject::tr("Update") : QObject::tr("Add"), QDialogButtonBox::AcceptRole);
     // NB: The default answer installs nothing, so that a key pressed by mistake as the prompt appears adds nothing.
     //     Escape declines, as it rejects the dialog.
     accept_button->setAutoDefault(false);
@@ -174,7 +174,7 @@ void show_extension_notice(String const& title, String const& text)
     auto* dialog = new QMessageBox(dialog_parent());
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setIcon(QMessageBox::Information);
-    dialog->setWindowTitle("Extensions");
+    dialog->setWindowTitle(QObject::tr("Extensions"));
     dialog->setTextFormat(Qt::PlainText);
     dialog->setText(qstring_from_ak_string(title));
     dialog->setInformativeText(qstring_from_ak_string(text));

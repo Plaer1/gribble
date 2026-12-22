@@ -9,7 +9,7 @@
 
 namespace WebView {
 
-#if !defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)
+#if (!defined(AK_OS_MACOS) && !defined(AK_OS_LINUX)) || defined(AK_OS_ANDROID)
 // FIXME: Scan with the Windows Runtime on Windows.
 bool BluetoothAdvertScanner::is_supported()
 {

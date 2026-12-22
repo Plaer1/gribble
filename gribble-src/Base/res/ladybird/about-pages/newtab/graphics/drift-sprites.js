@@ -53,8 +53,10 @@ export function rasterGem(shard, radius, bright, colors, outline, opacity, pixel
 
 const NATIVE_DRIFT_EMOJI = [...'😀😎🥳🤖👻🎃😺💖💎🔥🌈⭐🌙🌞🌻🌵🍄🐶🐱🦊🐼🐸🐙🦋🐝🍎🍉🍒🍋🍓🍕🍩🍦🍪🎈🎉🎨🚀⚽🎸'];
 
-export function nativeDriftSprite(cache, index) {
-    const glyph = NATIVE_DRIFT_EMOJI[index % NATIVE_DRIFT_EMOJI.length];
+let shuffledGlyphs;
+export function nativeDriftSprite(cache, index, shuffle) {
+    shuffledGlyphs ??= shuffle(NATIVE_DRIFT_EMOJI.slice());
+    const glyph = shuffledGlyphs[index % shuffledGlyphs.length];
     return nativeEmojiSprite(cache, glyph, 96);
 }
 

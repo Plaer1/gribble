@@ -21,9 +21,12 @@
 
 #include <QEvent>
 #include <QPainter>
+#include <QRandomGenerator>
+#include <QSet>
 #include <QWidget>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 namespace Ladybird {
 
@@ -90,7 +93,7 @@ static QImage packed_sprite(u32 seed)
     return sprite;
 }
 
-static QImage standard_sprite(u32 seed)
+static Vector<String> const& standard_files()
 {
     static auto const files = []() {
         Vector<String> files;
@@ -103,6 +106,12 @@ static QImage standard_sprite(u32 seed)
         }
         return files;
     }();
+    return files;
+}
+
+static QImage standard_sprite(u32 seed)
+{
+    auto const& files = standard_files();
     if (files.is_empty())
         return {};
     auto uri = String::formatted("resource://ladybird/about-pages/newtab/emoji-assets/twemoji/{}", files[seed % files.size()]);
@@ -127,10 +136,13 @@ static QImage system_sprite(QString const& glyph, QFont font)
     return image;
 }
 
-static double noise(int seed)
+// Replaying the same shuffled decks on resize keeps existing slots stable.
+static QVector<u32> shuffled_indices(qsizetype count, QRandomGenerator& random)
 {
-    auto value = std::sin(seed * 12.9898 + 78.233) * 43758.5453;
-    return value - std::floor(value);
+    QVector<u32> deck(count);
+    std::iota(deck.begin(), deck.end(), 0u);
+    std::shuffle(deck.begin(), deck.end(), random);
+    return deck;
 }
 
 bool WindowBackdrop::enabled()
@@ -151,6 +163,7 @@ WindowBackdrop::WindowBackdrop(QWidget& window)
     : QObject(&window)
     , WebView::SettingsObserver(Application::settings())
     , m_window(window)
+    , m_scene_seed(QRandomGenerator::global()->generate())
 {
     window.installEventFilter(this);
     m_artwork_clock.start();
@@ -271,19 +284,19 @@ void WindowBackdrop::rebuild_scene()
         return controls.has_value() ? controls->get_double_with_precision_loss(key).value_or(fallback) : fallback;
     };
     auto size = preference->size;
-    auto speed = setting("driftSpeed"sv, 10) * setting("speedGain"sv, 100) / 10'000.0;
-    auto speed_variation = setting("driftSpeedVariation"sv, 20) / 100.0;
-    auto span = setting("gemSizeVariation"sv, 69) * 5.0 / 9.0;
+    auto speed = setting("driftSpeed"sv, 5) * setting("speedGain"sv, 100) / 10'000.0;
+    auto speed_variation = setting("driftSpeedVariation"sv, 12) / 100.0;
+    auto span = setting("gemSizeVariation"sv, 100) * 5.0 / 9.0;
     auto ceiling = setting("gemSizeCeiling"sv, 100 + span);
     auto floor = std::min(ceiling, setting("gemSizeFloor"sv, std::max(100.0 / 6.0, 100 - span)));
-    auto quantity = setting("totalQuantity"sv, 145) / 100.0;
-    auto intensity = preference->intensity * setting("middleIntensity"sv, 100) / 100.0;
+    auto quantity = setting("totalQuantity"sv, 115) / 100.0;
+    auto intensity = preference->intensity * setting("middleIntensity"sv, 200) / 100.0;
     m_intensity = intensity;
     auto intensity_variation = setting("intensityVariation"sv, 0) / 100.0;
-    auto spin_chance = setting("rotationLikelihood"sv, 82) / 100.0;
-    auto spin_speed = setting("rotationSpeed"sv, 3) / 100.0;
-    auto spin_variation = setting("rotationSpeedVariation"sv, 33) / 100.0;
-    auto glow_chance = setting("glowLikelihood"sv, 11) / 100.0;
+    auto spin_chance = setting("rotationLikelihood"sv, 71) / 100.0;
+    auto spin_speed = setting("rotationSpeed"sv, 5) / 100.0;
+    auto spin_variation = setting("rotationSpeedVariation"sv, 18) / 100.0;
+    auto glow_chance = setting("glowLikelihood"sv, 6) / 100.0;
     bool unified = !controls.has_value() || controls->get_bool("useOneEmojiPool"sv).value_or(true);
     auto pack_chance = unified ? 512.0 / (512 + 96) : setting("emojiKitchenLikelihood"sv, 50) / 100.0;
     auto width = m_scene_size.width(), height = m_scene_size.height();
@@ -293,13 +306,32 @@ void WindowBackdrop::rebuild_scene()
     m_moving = speed > 0;
     auto const& catalog = system_emoji();
     bool pack_available = !Web::Appearance::bundled_emoji_pack_image(0).is_empty();
+    QRandomGenerator random(m_scene_seed);
+    auto glyphs = shuffled_indices(catalog.size(), random);
+    auto standard = shuffled_indices(pack_available ? static_cast<qsizetype>(standard_files().size()) : 0, random);
+    qsizetype standard_index = 0;
+    QSet<u8 const*> kitchen;
     for (int i = 0; i < std::min(count, max_sprites); ++i) {
-        u32 seed = static_cast<u32>(i + 1) * 0x9e3779b9u;
-        auto glyph = catalog.at(static_cast<qsizetype>(noise(i * 47 + 1) * catalog.size()));
-        auto artwork = pack_available ? (noise(i + 85) < pack_chance ? Artwork::Kitchen : Artwork::Standard) : Artwork::System;
+        auto glyph = catalog.at(glyphs[i % glyphs.size()]);
+        auto artwork = pack_available ? (random.generateDouble() < pack_chance ? Artwork::Kitchen : Artwork::Standard) : Artwork::System;
+        u32 seed = 0;
+        if (artwork == Artwork::Standard && !standard.isEmpty()) {
+            seed = standard[standard_index++ % standard.size()];
+        } else if (artwork == Artwork::Kitchen) {
+            // Pack lookup maps seeds modulo the actual catalogue size. Compare
+            // immutable slices without decoding, bounding retries for tiny packs.
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                seed = random.generate();
+                auto image = Web::Appearance::bundled_emoji_pack_image(seed);
+                if (!kitchen.contains(image.data())) {
+                    kitchen.insert(image.data());
+                    break;
+                }
+            }
+        }
         QImage image;
         bool packed = false;
-        if (i < previous_sprites.size() && previous_sprites[i].artwork == artwork) {
+        if (i < previous_sprites.size() && previous_sprites[i].artwork == artwork && previous_sprites[i].seed == seed) {
             image = std::move(previous_sprites[i].image);
             packed = previous_sprites[i].packed;
         }
@@ -325,6 +357,7 @@ void WindowBackdrop::rebuild_scene()
         .rotation_variation = spin_variation,
         .intensity_variation = intensity_variation,
         .glow_likelihood = glow_chance,
+        .scene_seed = m_scene_seed,
     }, static_cast<size_t>(count), static_cast<size_t>(m_sprites.size())));
 }
 

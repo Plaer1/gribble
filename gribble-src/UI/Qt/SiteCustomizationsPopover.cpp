@@ -61,27 +61,27 @@ static QString script_activity_label(String const& state)
 {
     auto value = state.bytes_as_string_view();
     if (value == "pending"sv)
-        return QStringLiteral("Waiting to run");
+        return QObject::tr("Waiting to run");
     if (value == "ran"sv)
-        return QStringLiteral("Ran on this page");
+        return QObject::tr("Ran on this page");
     if (value == "failed"sv)
-        return QStringLiteral("Failed on this page");
+        return QObject::tr("Failed on this page");
     if (value == "not-matched"sv)
-        return QStringLiteral("Not run on this page");
-    return QStringLiteral("Activity unavailable");
+        return QObject::tr("Not run on this page");
+    return QObject::tr("Activity unavailable");
 }
 
 static QString style_activity_label(WebView::Customization::SiteHotlistRow const& item)
 {
     if (item.style_active_here)
-        return QStringLiteral("Applied to this page");
+        return QObject::tr("Applied to this page");
     if (item.style_activity_known)
-        return QStringLiteral("Not applied to this page");
+        return QObject::tr("Not applied to this page");
     if (item.metadata_preview_unavailable)
-        return QStringLiteral("Style match unavailable");
+        return QObject::tr("Style match unavailable");
     if (item.metadata_matches)
-        return QStringLiteral("Matches this page");
-    return QStringLiteral("Style state unavailable");
+        return QObject::tr("Matches this page");
+    return QObject::tr("Style state unavailable");
 }
 
 static bool is_relevant_customization(WebView::Customization::SiteHotlistRow const& item)
@@ -118,7 +118,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     : Popover(parent)
     , m_settings_file(settings_file.isEmpty() ? site_customization_ui_settings_file() : settings_file)
 {
-    setAccessibleName("Site scripts and user CSS");
+    setAccessibleName(QObject::tr("Site scripts and user CSS"));
     card().setObjectName("LadybirdSiteSettingsPopover");
 
     auto* outer = new QVBoxLayout(&card());
@@ -136,7 +136,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     header_layout->addWidget(m_favicon);
     auto* title_stack = new QVBoxLayout;
     title_stack->setSpacing(2);
-    auto* title = new QLabel(QStringLiteral("Scripts and user CSS"), header);
+    auto* title = new QLabel(QObject::tr("Scripts and user CSS"), header);
     title->setObjectName("LadybirdPopoverHeading");
     title->setWordWrap(true);
     title->setMinimumWidth(0);
@@ -170,7 +170,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     m_reload_message->setObjectName("LadybirdSiteSettingsDetail");
     m_reload_message->setWordWrap(true);
     reload_layout->addWidget(m_reload_message, 1);
-    m_reload_button = new QPushButton(QStringLiteral("Reload"), m_reload_row);
+    m_reload_button = new QPushButton(QObject::tr("Reload"), m_reload_row);
     m_reload_button->setObjectName("LadybirdPopoverValueButton");
     m_reload_button->setCursor(Qt::PointingHandCursor);
     QObject::connect(m_reload_button, &QPushButton::clicked, this, [this] {
@@ -203,18 +203,18 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
         section_title->setMinimumWidth(0);
         section_title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         header_row->addWidget(section_title, 1);
-        auto* new_button = make_link(section, QStringLiteral("New"));
+        auto* new_button = make_link(section, QObject::tr("New"));
         new_button->setObjectName("LadybirdSiteSectionAction");
-        new_button->setAccessibleName(QStringLiteral("Create a new %1").arg(is_style ? QStringLiteral("user style") : QStringLiteral("user script")));
+        new_button->setAccessibleName(QObject::tr("Create a new %1").arg(is_style ? QObject::tr("user style") : QObject::tr("user script")));
         QObject::connect(new_button, &QPushButton::clicked, this, [this, is_style] {
             close();
             if (on_open_manager)
                 on_open_manager(is_style ? ManagerView::Styles : ManagerView::Scripts, {}, true);
         });
         header_row->addWidget(new_button);
-        auto* manage_button = make_link(section, QStringLiteral("Manage"));
+        auto* manage_button = make_link(section, QObject::tr("Manage"));
         manage_button->setObjectName("LadybirdSiteSectionAction");
-        manage_button->setAccessibleName(QStringLiteral("Manage %1").arg(is_style ? QStringLiteral("user styles") : QStringLiteral("userscripts")));
+        manage_button->setAccessibleName(QObject::tr("Manage %1").arg(is_style ? QObject::tr("user styles") : QStringLiteral("userscripts")));
         QObject::connect(manage_button, &QPushButton::clicked, this, [this, is_style] {
             close();
             if (on_open_manager)
@@ -225,7 +225,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
 
         auto* gate_row = new QHBoxLayout;
         gate_row->setContentsMargins(0, 2, 0, 2);
-        auto* gate_label = new QLabel(is_style ? QStringLiteral("Allow user CSS on this site") : QStringLiteral("Allow scripts on this site"), &section);
+        auto* gate_label = new QLabel(is_style ? QObject::tr("Allow user CSS on this site") : QObject::tr("Allow scripts on this site"), &section);
         gate_label->setObjectName("LadybirdPopoverDetail");
         gate_label->setWordWrap(true);
         gate_label->setMinimumWidth(0);
@@ -236,7 +236,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
             m_styles_gate = gate;
         else
             m_scripts_gate = gate;
-        gate->setAccessibleName(is_style ? QStringLiteral("Allow user CSS on this site") : QStringLiteral("Allow userscripts on this site"));
+        gate->setAccessibleName(is_style ? QObject::tr("Allow user CSS on this site") : QObject::tr("Allow userscripts on this site"));
         gate->setObjectName(is_style ? "LadybirdSiteStylesGate" : "LadybirdSiteScriptsGate");
         QObject::connect(gate, &QCheckBox::toggled, this, [this, is_style](bool enabled) {
             if (m_site_supported && !m_is_private && on_set_site_enabled)
@@ -249,8 +249,8 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
         rows->setSpacing(2);
         layout->addLayout(rows);
     };
-    make_section(*m_scripts_section, QStringLiteral("Scripts"), false, m_scripts_rows);
-    make_section(*m_styles_section, QStringLiteral("User CSS"), true, m_styles_rows);
+    make_section(*m_scripts_section, QObject::tr("Scripts"), false, m_scripts_rows);
+    make_section(*m_styles_section, QObject::tr("User CSS"), true, m_styles_rows);
     m_on_page_section = new QWidget(body);
     m_on_page_section->setObjectName("LadybirdSiteOnPageSection");
     m_on_page_rows = new QVBoxLayout(m_on_page_section);
@@ -268,12 +268,12 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     auto* tabs_layout = new QHBoxLayout(m_tabs_row);
     tabs_layout->setContentsMargins(0, 0, 0, 2);
     tabs_layout->setSpacing(4);
-    m_scripts_tab_button = make_link(*m_tabs_row, QStringLiteral("Scripts"));
-    m_styles_tab_button = make_link(*m_tabs_row, QStringLiteral("User CSS"));
+    m_scripts_tab_button = make_link(*m_tabs_row, QObject::tr("Scripts"));
+    m_styles_tab_button = make_link(*m_tabs_row, QObject::tr("User CSS"));
     m_scripts_tab_button->setObjectName("LadybirdSiteCustomizationTab");
     m_styles_tab_button->setObjectName("LadybirdSiteCustomizationTab");
-    m_scripts_tab_button->setAccessibleName(QStringLiteral("Show scripts tab"));
-    m_styles_tab_button->setAccessibleName(QStringLiteral("Show user CSS tab"));
+    m_scripts_tab_button->setAccessibleName(QObject::tr("Show scripts tab"));
+    m_styles_tab_button->setAccessibleName(QObject::tr("Show user CSS tab"));
     QObject::connect(m_scripts_tab_button, &QPushButton::clicked, this, [this] { select_section(false); });
     QObject::connect(m_styles_tab_button, &QPushButton::clicked, this, [this] { select_section(true); });
     tabs_layout->addWidget(m_scripts_tab_button);
@@ -290,8 +290,8 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     auto* paging_layout = new QHBoxLayout(paging);
     paging_layout->setContentsMargins(0, 0, 0, 0);
     paging_layout->setSpacing(4);
-    m_previous_button = make_link(*paging, QStringLiteral("Previous"));
-    m_previous_button->setAccessibleName(QStringLiteral("Show previous matching customization"));
+    m_previous_button = make_link(*paging, QObject::tr("Previous"));
+    m_previous_button->setAccessibleName(QObject::tr("Show previous matching customization"));
     m_previous_button->setEnabled(false);
     m_previous_button->setVisible(false);
     QObject::connect(m_previous_button, &QPushButton::clicked, this, [this] {
@@ -307,8 +307,8 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     m_page_label->setObjectName("LadybirdSiteSettingsDetail");
     m_page_label->setAlignment(Qt::AlignCenter);
     paging_layout->addWidget(m_page_label, 1);
-    m_next_button = make_link(*paging, QStringLiteral("Next"));
-    m_next_button->setAccessibleName(QStringLiteral("Show next matching customization"));
+    m_next_button = make_link(*paging, QObject::tr("Next"));
+    m_next_button->setAccessibleName(QObject::tr("Show next matching customization"));
     m_next_button->setVisible(false);
     QObject::connect(m_next_button, &QPushButton::clicked, this, [this] {
         if (m_retry_page_request) {
@@ -339,7 +339,7 @@ SiteCustomizationsPopover::SiteCustomizationsPopover(QWidget* parent, QString se
     });
     paging_layout->addWidget(m_next_button);
     body_layout->addWidget(paging);
-    m_combined_manager = make_link(*body, QStringLiteral("Manage scripts and styles"));
+    m_combined_manager = make_link(*body, QObject::tr("Manage scripts and styles"));
     m_combined_manager->setObjectName("LadybirdSiteSectionAction");
     QObject::connect(m_combined_manager, &QPushButton::clicked, this, [this] {
         close();
@@ -391,7 +391,7 @@ void SiteCustomizationsPopover::set_site(String host, String url, bool is_privat
     m_site_supported = site_supported;
     m_favicon->setPixmap(favicon.isNull() ? create_chrome_icon(ChromeIcon::Globe, Theme::panel().muted).pixmap(QSize(16, 16), devicePixelRatioF()) : favicon.pixmap(QSize(16, 16), devicePixelRatioF()));
     m_current_site_favicon = AK::move(favicon);
-    m_host_label->setText(m_host.is_empty() ? QStringLiteral("This page") : qstring_from_ak_string(m_host));
+    m_host_label->setText(m_host.is_empty() ? QObject::tr("This page") : qstring_from_ak_string(m_host));
     m_executed_scripts = 0;
     m_active_styles = 0;
     m_activity_complete = false;
@@ -458,7 +458,7 @@ void SiteCustomizationsPopover::set_page(WebView::Customization::SiteHotlistPage
     if (page.offset > 0 && page.activity_revision != m_page.activity_revision) {
         // Activity changed while the user paged through a bounded candidate scan. Restart the
         // cursor so rows from different active-document snapshots are never mixed.
-        m_status->setText(QStringLiteral("Refreshing current-page matches…"));
+        m_status->setText(QObject::tr("Refreshing current-page matches…"));
         m_status->setVisible(true);
         m_pending_visible_start.clear();
         m_expected_page_offset = 0;
@@ -544,7 +544,7 @@ void SiteCustomizationsPopover::set_page(WebView::Customization::SiteHotlistPage
 void SiteCustomizationsPopover::set_reload_required(bool required, QString message)
 {
     m_reload_row->setVisible(required);
-    m_reload_message->setText(message.isEmpty() ? QStringLiteral("Changes to active items take effect after a reload.") : message);
+    m_reload_message->setText(message.isEmpty() ? QObject::tr("Changes to active items take effect after a reload.") : message);
     fit_to_page(false);
 }
 
@@ -580,22 +580,22 @@ void SiteCustomizationsPopover::rebuild_sections()
         site_icon->setObjectName("LadybirdSiteCustomizationSiteIcon");
         site_icon->setFixedSize(16, 16);
         site_icon->setAlignment(Qt::AlignCenter);
-        auto site_key = m_host.is_empty() ? QStringLiteral("(this page)") : qstring_from_ak_string(m_host);
+        auto site_key = m_host.is_empty() ? QObject::tr("(this page)") : qstring_from_ak_string(m_host);
         auto cached = m_row_favicon_cache.constFind(site_key);
         auto icon = m_is_private ? m_current_site_favicon : cached == m_row_favicon_cache.constEnd() ? QIcon {} : cached->icon;
         if (icon.isNull())
             icon = create_chrome_icon(ChromeIcon::Globe, Theme::panel().muted);
         site_icon->setPixmap(icon.pixmap(QSize(16, 16), devicePixelRatioF()));
         site_icon->setToolTip(site_key);
-        site_icon->setAccessibleName(QStringLiteral("Site: %1").arg(site_key));
+        site_icon->setAccessibleName(QObject::tr("Site: %1").arg(site_key));
         row_layout->addWidget(site_icon, 0, Qt::AlignVCenter);
         auto* kind_icon = new QLabel(row);
         kind_icon->setObjectName("LadybirdSiteCustomizationKindIcon");
         kind_icon->setFixedSize(16, 16);
         kind_icon->setAlignment(Qt::AlignCenter);
         kind_icon->setPixmap(create_chrome_icon(is_script ? ChromeIcon::UserScript : ChromeIcon::UserStyle, Theme::panel().body).pixmap(QSize(16, 16), devicePixelRatioF()));
-        kind_icon->setToolTip(is_script ? QStringLiteral("User script") : QStringLiteral("User style"));
-        kind_icon->setAccessibleName(is_script ? QStringLiteral("User script") : QStringLiteral("User style"));
+        kind_icon->setToolTip(is_script ? QObject::tr("User script") : QObject::tr("User style"));
+        kind_icon->setAccessibleName(is_script ? QObject::tr("User script") : QObject::tr("User style"));
         row_layout->addWidget(kind_icon, 0, Qt::AlignVCenter);
         auto* detail_stack = new QVBoxLayout;
         detail_stack->setContentsMargins(0, 0, 0, 0);
@@ -616,20 +616,20 @@ void SiteCustomizationsPopover::rebuild_sections()
         detail->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         auto name = qstring_from_ak_string(item.name);
         auto status = is_script
-            ? (item.metadata_preview_unavailable && item.script_activity == "not-matched"sv ? QStringLiteral("Match unavailable") : script_activity_label(item.script_activity))
+            ? (item.metadata_preview_unavailable && item.script_activity == "not-matched"sv ? QObject::tr("Match unavailable") : script_activity_label(item.script_activity))
             : style_activity_label(item);
         if (item.site_disabled)
-            status = QStringLiteral("Disabled for this site");
+            status = QObject::tr("Disabled for this site");
         else if (!item.enabled)
-            status = QStringLiteral("Off in manager");
+            status = QObject::tr("Off in manager");
         else if (is_script && !m_page.scripts_globally_enabled)
-            status = QStringLiteral("Scripts are off for this site");
+            status = QObject::tr("Scripts are off for this site");
         else if (!is_script && !m_page.styles_globally_enabled)
-            status = QStringLiteral("User CSS is off for this site");
+            status = QObject::tr("User CSS is off for this site");
         title->setText(name);
         title->setToolTip(name);
         {
-            auto activity = is_script ? QStringLiteral("Script") : QStringLiteral("User style");
+            auto activity = is_script ? QObject::tr("Script") : QObject::tr("User style");
             status = item.site_disabled || !item.enabled || !(is_script ? m_page.scripts_globally_enabled : m_page.styles_globally_enabled)
                 ? activity + QStringLiteral(" · ") + status
                 : activity;
@@ -641,22 +641,22 @@ void SiteCustomizationsPopover::rebuild_sections()
         row_layout->addLayout(detail_stack, 1);
 
         auto* enabled = new PopoverSwitch(row);
-        enabled->setAccessibleName(QStringLiteral("Enable %1 for this site").arg(name));
+        enabled->setAccessibleName(QObject::tr("Enable %1 for this site").arg(name));
         bool global_enabled = is_script ? m_page.scripts_globally_enabled : m_page.styles_globally_enabled;
         enabled->setChecked(item.enabled && global_enabled && !item.site_disabled);
         enabled->setEnabled(m_site_supported && item.enabled && global_enabled && m_page.error.is_empty() && !m_retry_page_request);
-        enabled->setToolTip(item.site_disabled ? QStringLiteral("Disabled for this site") : !item.enabled ? QStringLiteral("This item is off in the manager") : !global_enabled ? QStringLiteral("All items of this kind are off for this site") : QStringLiteral("Enabled for this site"));
+        enabled->setToolTip(item.site_disabled ? QObject::tr("Disabled for this site") : !item.enabled ? QObject::tr("This item is off in the manager") : !global_enabled ? QObject::tr("All items of this kind are off for this site") : QObject::tr("Enabled for this site"));
         QObject::connect(enabled, &QCheckBox::toggled, this, [this, item](bool is_enabled) {
             bool script_already_ran = !item.is_style && item.script_activity == "ran"sv;
             if (!is_enabled && script_already_ran)
-                set_reload_required(true, QStringLiteral("This script has already changed the current page. Reload to remove its changes."));
+                set_reload_required(true, QObject::tr("This script has already changed the current page. Reload to remove its changes."));
             if (on_set_item_enabled)
                 on_set_item_enabled(item, is_enabled);
         });
         row_layout->addWidget(enabled);
 
-        auto* edit = make_link(*row, QStringLiteral("Edit"));
-        edit->setAccessibleName(QStringLiteral("Open %1 manager for %2").arg(is_script ? QStringLiteral("userscript") : QStringLiteral("user style"), name));
+        auto* edit = make_link(*row, QObject::tr("Edit"));
+        edit->setAccessibleName(QObject::tr("Open %1 manager for %2").arg(is_script ? QStringLiteral("userscript") : QObject::tr("user style"), name));
         QObject::connect(edit, &QPushButton::clicked, this, [this, is_script, item] {
             close();
             if (on_open_manager)
@@ -672,13 +672,13 @@ void SiteCustomizationsPopover::rebuild_sections()
     if (!m_page.error.is_empty())
         status_text = qstring_from_ak_string(m_page.error);
     else if (!m_site_supported)
-        status_text = QStringLiteral("Scripts and user CSS are available on HTTP and HTTPS pages.");
+        status_text = QObject::tr("Scripts and user CSS are available on HTTP and HTTPS pages.");
     else if (!m_has_received_page)
-        status_text = QStringLiteral("Loading matching items…");
+        status_text = QObject::tr("Loading matching items…");
     else if (m_filtered_rows.is_empty() && !has_more_rows()) {
-        status_text = m_activity_complete ? QStringLiteral("No scripts ran or styles applied on this page.") : QStringLiteral("No matching scripts or user styles yet.");
+        status_text = m_activity_complete ? QObject::tr("No scripts ran or styles applied on this page.") : QObject::tr("No matching scripts or user styles yet.");
     } else if (m_visible_row_offset >= m_filtered_rows.size() && has_more_rows())
-        status_text = QStringLiteral("Checking more installed items…");
+        status_text = QObject::tr("Checking more installed items…");
     m_status->setText(status_text);
     m_status->setVisible(!status_text.isEmpty());
 
@@ -688,17 +688,17 @@ void SiteCustomizationsPopover::rebuild_sections()
     m_previous_button->setVisible(has_previous);
     m_previous_button->setEnabled(has_previous && !m_expected_page_offset.has_value());
     m_next_button->setVisible(has_next);
-    m_next_button->setText(m_retry_page_request ? QStringLiteral("Retry") : QStringLiteral("Next"));
+    m_next_button->setText(m_retry_page_request ? QObject::tr("Retry") : QObject::tr("Next"));
     m_next_button->setEnabled(has_next && !m_expected_page_offset.has_value());
     bool show_page_index = m_filtered_rows.size() > m_visible_row_count || has_more_rows() || has_previous;
     if (m_visible_row_count > 0) {
         auto first_index = m_visible_row_offset + 1;
         auto last_index = m_visible_row_offset + m_visible_row_count;
         auto page_text = first_index == last_index
-            ? QStringLiteral("Item %1").arg(static_cast<qulonglong>(first_index))
-            : QStringLiteral("Items %1–%2").arg(static_cast<qulonglong>(first_index)).arg(static_cast<qulonglong>(last_index));
+            ? QObject::tr("Item %1").arg(static_cast<qulonglong>(first_index))
+            : QObject::tr("Items %1–%2").arg(static_cast<qulonglong>(first_index)).arg(static_cast<qulonglong>(last_index));
         if (!has_more_rows())
-            page_text += QStringLiteral(" of %1").arg(static_cast<qulonglong>(m_filtered_rows.size()));
+            page_text += QObject::tr(" of %1").arg(static_cast<qulonglong>(m_filtered_rows.size()));
         m_page_label->setText(page_text);
     } else {
         m_page_label->clear();
@@ -708,11 +708,11 @@ void SiteCustomizationsPopover::rebuild_sections()
 
 void SiteCustomizationsPopover::update_summary()
 {
-    auto script_summary = QStringLiteral("%1 %2 ran").arg(m_executed_scripts).arg(m_executed_scripts == 1 ? QStringLiteral("script") : QStringLiteral("scripts"));
-    auto style_summary = QStringLiteral("%1 %2 applied").arg(m_active_styles).arg(m_active_styles == 1 ? QStringLiteral("style") : QStringLiteral("styles"));
+    auto script_summary = QObject::tr("%1 %2 ran").arg(m_executed_scripts).arg(m_executed_scripts == 1 ? QStringLiteral("script") : QStringLiteral("scripts"));
+    auto style_summary = QObject::tr("%1 %2 applied").arg(m_active_styles).arg(m_active_styles == 1 ? QStringLiteral("style") : QStringLiteral("styles"));
     m_activity_summary->setText(m_activity_complete
             ? script_summary + QStringLiteral(" · ") + style_summary
-            : QStringLiteral("At least ") + script_summary + QStringLiteral(" · ") + style_summary + QStringLiteral(" · Some activity is unavailable"));
+            : QObject::tr("At least ") + script_summary + QStringLiteral(" · ") + style_summary + QObject::tr(" · Some activity is unavailable"));
 }
 
 void SiteCustomizationsPopover::fit_to_page(bool rebuild_rows)
@@ -758,7 +758,7 @@ void SiteCustomizationsPopover::fit_to_page(bool rebuild_rows)
     QLabel row_height_probe(&card());
     row_height_probe.setObjectName("LadybirdSiteSettingsDetail");
     row_height_probe.setWordWrap(true);
-    row_height_probe.setText(QStringLiteral("M\nM"));
+    row_height_probe.setText(QObject::tr("M\nM"));
     row_height_probe.ensurePolished();
     auto minimum_row_height = max(1, 2 * QFontMetrics(row_height_probe.font()).height() + 2);
     auto maximum_row_budget = max(1, maximum_height / minimum_row_height);

@@ -40,7 +40,8 @@ private:
     void select_tab(JsonValue const&);
     void refresh_dom(JsonValue const&);
     void inspect_node(JsonValue const&);
-    void edit_attribute(JsonValue const&);
+    enum class NodeEdit { Attribute, Text };
+    void edit_dom_node(JsonValue const&, NodeEdit);
     void highlight_node(JsonValue const&);
     void clear_highlight(JsonValue const&);
     void evaluate(JsonValue const&);

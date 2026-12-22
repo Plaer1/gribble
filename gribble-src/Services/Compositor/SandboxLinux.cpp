@@ -31,7 +31,10 @@ ErrorOr<void> restrict_filesystem(StringView resource_root)
     auto shared_policy = sandbox_policy(resource_root);
     for (auto const& path : shared_policy.paths)
         TRY(Sandbox::add_path_if_exists(paths, path.path, path.access));
+#if !defined(AK_OS_ANDROID)
+    // Android does not use the desktop DRI, GLVND or Vulkan driver search paths.
     TRY(Sandbox::add_gpu_driver_paths(paths));
+#endif
 
     TRY(Sandbox::restrict_filesystem(paths.span()));
     return {};

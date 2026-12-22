@@ -32,7 +32,7 @@ test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME requestserver_service
 add_dependencies(requestserver_service-test AK LibUnicode LibURL)
 
 add_executable(RequestServer main.cpp)
-if (LINUX)
+if (LINUX OR ANDROID)
     target_sources(RequestServer PRIVATE CertificateBundleLinux.cpp SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(RequestServer PRIVATE SandboxMacOS.cpp)

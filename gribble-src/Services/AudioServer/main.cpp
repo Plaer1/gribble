@@ -84,6 +84,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 #endif
 
+#ifdef AK_OS_ANDROID
+    if (is_headless)
+        AudioServer::Tabs::open_android_output();
+#endif
+
     if (!disable_sandbox)
         TRY(AudioServer::apply_sandbox(mach_server_name));
 

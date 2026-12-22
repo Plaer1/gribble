@@ -31,7 +31,7 @@ private:
     void schedule_snapshot();
     bool load_downloads();
     void queue_action(StringView action, JsonArray ids);
-    void open_download(String const& id, bool show_folder);
+    void handle_file_action(String const& id, StringView action);
 
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     Optional<u64> m_owner_view_id;

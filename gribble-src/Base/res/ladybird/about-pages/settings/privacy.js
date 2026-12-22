@@ -50,16 +50,18 @@ function loadSettings(settings) {
         BROWSING_DATA.diskCache = { maxSize: Number(diskCache.value) * MiB };
         showBrowsingDataSettings();
     }
-    estimateBrowsingDataSizes();
 }
+
+// Estimating storage walks profile stores. Only request it when the size is visible.
+document.addEventListener("PrivacyPanelShown", estimateBrowsingDataSizes);
 
 function updateBrowsingDataSizes(sizes) {
     const totalSize = sizes.totalCacheSize + sizes.totalSiteDataSize;
 
-    browsingDataTotalSize.innerText = `Your browsing data is currently using ${byteFormatter.formatBytes(totalSize)} of disk space`;
+    browsingDataTotalSize.innerText = uiText`Your browsing data is currently using ${byteFormatter.formatBytes(totalSize)} of disk space`;
 
-    clearBrowsingDataCachedFilesSize.innerText = ` (remove ${byteFormatter.formatBytes(sizes.cacheSizeSinceRequestedTime)})`;
-    clearBrowsingDataSiteDataSize.innerText = ` (remove ${byteFormatter.formatBytes(sizes.siteDataSizeSinceRequestedTime)})`;
+    clearBrowsingDataCachedFilesSize.innerText = uiText` (remove ${byteFormatter.formatBytes(sizes.cacheSizeSinceRequestedTime)})`;
+    clearBrowsingDataSiteDataSize.innerText = uiText` (remove ${byteFormatter.formatBytes(sizes.siteDataSizeSinceRequestedTime)})`;
 }
 
 function formatDiskCacheSize(bytes) {
@@ -182,7 +184,7 @@ clearBrowsingDataRemoveData.addEventListener("click", () => {
     }
 
     clearBrowsingDataPending = true;
-    clearBrowsingDataStatus.textContent = "Removing the selected data…";
+    clearBrowsingDataStatus.textContent = uiText("Removing the selected data…");
     clearBrowsingDataStatus.hidden = false;
     setRemoveDataEnabledState();
 
@@ -202,12 +204,12 @@ passkeysShow.addEventListener("click", () => {
     ladybird.sendMessage("loadPasskeys");
 });
 
-const dateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+const dateFormatter = new Intl.DateTimeFormat(uiText.locale, { dateStyle: "medium" });
 
 function updatePasskeys(data) {
     passkeysList.replaceChildren();
     if (!data.available) {
-        passkeysDescription.textContent = "Ladybird cannot keep passkeys on this device yet.";
+        passkeysDescription.textContent = uiText("Ladybird cannot keep passkeys on this device yet.");
         passkeysShow.disabled = true;
         return;
     }
@@ -215,7 +217,7 @@ function updatePasskeys(data) {
     if (data.failed) {
         const failure = document.createElement("p");
         failure.className = "card-group description";
-        failure.textContent = "Ladybird could not read the passkeys on this device. Try again.";
+        failure.textContent = uiText("Ladybird could not read the passkeys on this device. Try again.");
         passkeysList.appendChild(failure);
         return;
     }
@@ -224,7 +226,7 @@ function updatePasskeys(data) {
     if (data.passkeys.length === 0) {
         const empty = document.createElement("p");
         empty.className = "card-group description";
-        empty.textContent = "There are no passkeys in Ladybird.";
+        empty.textContent = uiText("There are no passkeys in Ladybird.");
         passkeysList.appendChild(empty);
         return;
     }
@@ -237,15 +239,15 @@ function updatePasskeys(data) {
         label.textContent = passkey.site;
         const account = document.createElement("p");
         account.className = "description";
-        account.textContent = passkey.account || "No account name";
+        account.textContent = passkey.account || uiText("No account name");
         label.appendChild(account);
 
         const dates = [];
         if (Object.hasOwn(passkey, "created")) {
-            dates.push(`Created ${dateFormatter.format(new Date(passkey.created))}`);
+            dates.push(uiText`Created ${dateFormatter.format(new Date(passkey.created))}`);
         }
         if (Object.hasOwn(passkey, "lastUsed")) {
-            dates.push(`Last used ${dateFormatter.format(new Date(passkey.lastUsed))}`);
+            dates.push(uiText`Last used ${dateFormatter.format(new Date(passkey.lastUsed))}`);
         }
         if (dates.length > 0) {
             const usage = document.createElement("p");
@@ -256,11 +258,11 @@ function updatePasskeys(data) {
 
         const remove = document.createElement("button");
         remove.className = "secondary-button";
-        remove.textContent = "Remove";
-        const name = passkey.account ? `${passkey.account} on ${passkey.site}` : passkey.site;
-        remove.setAttribute("aria-label", `Remove the passkey for ${name}`);
+        remove.textContent = uiText("Remove");
+        const name = passkey.account ? uiText`${passkey.account} on ${passkey.site}` : passkey.site;
+        remove.setAttribute("aria-label", uiText`Remove the passkey for ${name}`);
         remove.addEventListener("click", () => {
-            if (!window.confirm(`Remove the passkey for ${name}? You can then no longer sign in with it.`)) {
+            if (!window.confirm(uiText`Remove the passkey for ${name}? You can then no longer sign in with it.`)) {
                 return;
             }
             ladybird.sendMessage("removePasskey", passkey.id);
@@ -289,12 +291,12 @@ document.addEventListener("WebUIMessage", event => {
         estimateBrowsingDataSizes();
     } else if (event.detail.name === "clearBrowsingDataFailed") {
         clearBrowsingDataPending = false;
-        clearBrowsingDataStatus.textContent = "Some data may already have been removed. The selected data could not all be cleared. You can retry.";
+        clearBrowsingDataStatus.textContent = uiText("Some data may already have been removed. The selected data could not all be cleared. You can retry.");
         clearBrowsingDataStatus.hidden = false;
         setRemoveDataEnabledState();
     } else if (event.detail.name === "loadPasskeys") {
         updatePasskeys(event.detail.data);
     } else if (event.detail.name === "passkeyRemovalFailed") {
-        window.alert("Ladybird could not remove the passkey. It is still on this device.");
+        window.alert(uiText("Ladybird could not remove the passkey. It is still on this device."));
     }
 });

@@ -3851,7 +3851,7 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
         // https://w3c.github.io/pointerevents/#the-pointerdown-event
         // The user agent MUST fire a pointer event named pointerdown when a pointer enters the active buttons state.
         name = UIEvents::EventNames::pointerdown;
-    } else if (input.type == Web::MouseEvent::Type::MouseUp && pointer.buttons == 0)
+    } else if (input.type == Web::MouseEvent::Type::MouseUp)
         name = UIEvents::EventNames::pointerup;
     auto button = input.type == Web::MouseEvent::Type::MouseMove ? i16 { -1 } : UIEvents::mouse_button_to_button_code(input.button);
     auto movement = name == UIEvents::EventNames::pointermove && previous_position.has_value() ? screen_position - previous_position->screen_position : CSSPixelPoint {};

@@ -15,7 +15,6 @@
 namespace Core::Platform {
 
 static auto user_hz = sysconf(_SC_CLK_TCK);
-static auto ncpu_online = sysconf(_SC_NPROCESSORS_ONLN);
 
 // The memory a process keeps alive: its anonymous and shared memory pages, and what it has in swap. Pages of files are
 // the page cache's, shared with every other process that maps the same libraries, so they are left out.
@@ -63,6 +62,16 @@ static Optional<u64> own_memory_bytes(pid_t pid)
         return {};
     return bytes.value();
 }
+
+#if defined(AK_OS_ANDROID)
+// Android allows counters for our own processes, but restricts the system-wide /proc/stat.
+// The tab monitor uses process_resource_usage below and its own monotonic clock.
+ErrorOr<void> update_process_statistics(ProcessStatistics&)
+{
+    return {};
+}
+#else
+static auto ncpu_online = sysconf(_SC_NPROCESSORS_ONLN);
 
 ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
 {
@@ -123,6 +132,8 @@ ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
 
     return {};
 }
+
+#endif
 
 Optional<ProcessResourceUsage> process_resource_usage(ProcessInfo const& process)
 {

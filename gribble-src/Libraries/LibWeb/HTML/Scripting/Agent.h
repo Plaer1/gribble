@@ -89,6 +89,10 @@ private:
 
 // The agent of the current thread, which has one if it runs any web code at all.
 WEB_API Agent& surrounding_agent();
+// Whether the current thread has one yet. A thread that hosts in-process
+// WebContent creates its own (Services/WebContent/Worker/WorkerThread.cpp:60),
+// so a caller needs to know before it makes one.
+WEB_API bool has_surrounding_agent();
 
 // NB: Whatever creates the agent of a thread gives the thread the agent, and takes it back when it shuts the agent
 //     down. The agent of the window agent's thread lives as long as the process does.

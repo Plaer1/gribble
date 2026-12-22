@@ -1,0 +1,23 @@
+[package]
+name = "gribble_pairing"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+bundled = ["rusqlite/bundled"]
+
+[dependencies]
+rusqlite = "0.37"
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

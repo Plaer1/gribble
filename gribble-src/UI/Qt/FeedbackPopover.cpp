@@ -77,7 +77,7 @@ static QVBoxLayout* create_row_text(QPushButton& row, QString const& title)
 FeedbackPopover::FeedbackPopover(QWidget* parent)
     : Popover(parent)
 {
-    setAccessibleName("Send feedback");
+    setAccessibleName(QObject::tr("Send feedback"));
     card().setObjectName("LadybirdFeedbackPopover");
     card().setFixedWidth(POPOVER_WIDTH);
 
@@ -173,7 +173,7 @@ void FeedbackPopover::set_reportable_host(QString const& host)
 
 void FeedbackPopover::set_crash_report_count(size_t count)
 {
-    m_crash_reports_count->setText(QString("%1 to review").arg(count));
+    m_crash_reports_count->setText(QString(QObject::tr("%1 to review")).arg(count));
     m_crash_reports_section->setVisible(count > 0);
 }
 

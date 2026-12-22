@@ -73,7 +73,7 @@ public:
         // it order every window to the front whenever Ladybird is activated, bringing browser windows forward too.
         keep_appkit_window_visible_while_inactive(*this);
 #endif
-        setWindowTitle("Picture-in-Picture");
+        setWindowTitle(QObject::tr("Picture-in-Picture"));
 
         auto available = screen->availableGeometry();
 

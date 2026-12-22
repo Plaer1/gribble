@@ -15,6 +15,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/WebCompatReport.h>
+#include <UI/Qt/DownloadDrag.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
@@ -507,7 +508,7 @@ public:
         : ToolbarButton(parent)
     {
         setObjectName("LadybirdDownloadsButton");
-        setAccessibleName("Downloads");
+        setAccessibleName(QObject::tr("Downloads"));
         // NB: The button stays checked while the list of downloads is open.
         setCheckable(true);
         setAutoRaise(true);
@@ -645,8 +646,8 @@ public:
         : ToolbarButton(parent)
     {
         setObjectName("LadybirdFeedbackButton");
-        setToolTip("Send feedback");
-        setAccessibleName("Send feedback");
+        setToolTip(QObject::tr("Send feedback"));
+        setAccessibleName(QObject::tr("Send feedback"));
         // NB: The button stays checked while the popover is open.
         setCheckable(true);
         setAutoRaise(true);
@@ -670,7 +671,7 @@ public:
         if (m_crash_reports_waiting == crash_reports_waiting)
             return;
         m_crash_reports_waiting = crash_reports_waiting;
-        setAccessibleName(crash_reports_waiting ? "Send feedback, crash reports waiting" : "Send feedback");
+        setAccessibleName(crash_reports_waiting ? QObject::tr("Send feedback, crash reports waiting") : QObject::tr("Send feedback"));
 
         // A dot that is already there when a window opens was not just earned, so it does not animate.
         m_dot_animation.stop();
@@ -848,7 +849,7 @@ public:
         else
             round_appkit_view_corners(*this, 0, Qt::transparent);
 #elif defined(USE_DIRECTX)
-        m_layer->set_corner_radius(m_expanded ? ChromeStyle::LOCATION_EDIT_CORNER_RADIUS : 0);
+        m_layer->set_corner_radius(m_expanded ? Theme::chrome_corner_radius(ChromeStyle::LOCATION_EDIT_CORNER_RADIUS) : 0);
 #endif
     }
 
@@ -1002,7 +1003,7 @@ public:
             return button;
         };
 
-        m_pause_button = make_action(ChromeIcon::Pause, "Pause", [](DownloadRow& row) {
+        m_pause_button = make_action(ChromeIcon::Pause, QObject::tr("Pause"), [](DownloadRow& row) {
             if (row.m_is_paused) {
                 if (row.on_resume_download)
                     row.on_resume_download(row.m_download_id);
@@ -1010,20 +1011,20 @@ public:
                 row.on_pause_download(row.m_download_id);
             }
         });
-        m_cancel_button = make_action(ChromeIcon::Close, "Cancel", [](DownloadRow& row) {
+        m_cancel_button = make_action(ChromeIcon::Close, QObject::tr("Cancel"), [](DownloadRow& row) {
             if (row.on_cancel_download)
                 row.on_cancel_download(row.m_download_id);
         });
-        m_retry_button = make_action(ChromeIcon::Reload, "Retry", [](DownloadRow& row) {
+        m_retry_button = make_action(ChromeIcon::Reload, QObject::tr("Retry"), [](DownloadRow& row) {
             if (row.on_resume_download)
                 row.on_resume_download(row.m_download_id);
         });
 #if defined(AK_OS_MACOS)
-        auto show_in_folder_name = "Show in Finder";
+        auto show_in_folder_name = QObject::tr("Show in Finder");
 #elif defined(AK_OS_WINDOWS)
-        auto show_in_folder_name = "Show in Explorer";
+        auto show_in_folder_name = QObject::tr("Show in Explorer");
 #else
-        auto show_in_folder_name = "Show in Files";
+        auto show_in_folder_name = QObject::tr("Show in Files");
 #endif
         m_show_in_folder_button = make_action(ChromeIcon::Folder, show_in_folder_name, [](DownloadRow& row) {
             if (row.on_show_in_folder)
@@ -1041,7 +1042,9 @@ public:
 
         auto basename = qstring_from_ak_string(download.destination.basename());
         m_file_name_label->setText(basename);
-        m_file_name_label->setToolTip(qstring_from_ak_string(download.destination.string()));
+        auto path = qstring_from_ak_string(download.destination.string());
+        m_file_name_label->setToolTip(path);
+        m_drag_path = download.status == WebView::FileDownloader::DownloadStatus::Completed ? path : QString {};
         m_file_icon->set_extension(qstring_from_ak_string(download.destination.extension()));
 
         auto status_text = qstring_from_ak_string(download_status_text(download));
@@ -1070,7 +1073,7 @@ public:
 
         m_is_paused = download.status == WebView::FileDownloader::DownloadStatus::Paused;
         m_pause_button->setIcon(create_chrome_icon(m_is_paused ? ChromeIcon::Download : ChromeIcon::Pause, Theme::chrome_palette(*this)));
-        m_pause_button->setToolTip(m_is_paused ? "Resume" : "Pause");
+        m_pause_button->setToolTip(m_is_paused ? QObject::tr("Resume") : QObject::tr("Pause"));
         m_pause_button->setAccessibleName(m_pause_button->toolTip());
 
         set_visible(*m_pause_button, download.can_resume && is_active);
@@ -1087,6 +1090,36 @@ public:
     Function<void(u64)> on_show_in_folder;
 
 private:
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (event->button() == Qt::LeftButton && !m_drag_path.isEmpty()) {
+            m_drag_origin = event->pos();
+            event->accept();
+            return;
+        }
+        QFrame::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        m_drag_origin.clear();
+        QFrame::mouseReleaseEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (m_drag_origin.has_value() && event->buttons().testFlag(Qt::LeftButton)
+            && (event->pos() - *m_drag_origin).manhattanLength() >= QApplication::startDragDistance()) {
+            m_drag_origin.clear();
+            event->accept();
+            drag_download_files({ m_drag_path });
+            return;
+        }
+        QFrame::mouseMoveEvent(event);
+    }
+
+    Optional<QPoint> m_drag_origin;
+    QString m_drag_path;
     u64 m_download_id { 0 };
     bool m_is_paused { false };
     DownloadFileIcon* m_file_icon { nullptr };
@@ -1185,10 +1218,10 @@ public:
 
         auto* header = new QHBoxLayout;
         header->setContentsMargins(10, 0, 6, 6);
-        auto* title = new QLabel("Downloads", this);
+        auto* title = new QLabel(QObject::tr("Downloads"), this);
         title->setObjectName("LadybirdDownloadsPopoverTitle");
         header->addWidget(title, 1);
-        m_clear_button = new QPushButton("Clear finished", this);
+        m_clear_button = new QPushButton(QObject::tr("Clear finished"), this);
         m_clear_button->setObjectName("LadybirdPopoverHeaderButton");
         m_clear_button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
         m_clear_button->setEnabled(false);
@@ -1199,7 +1232,7 @@ public:
         header->addWidget(m_clear_button);
         layout->addLayout(header);
 
-        m_empty_label = new QLabel("No downloads", this);
+        m_empty_label = new QLabel(QObject::tr("No downloads"), this);
         m_empty_label->setObjectName("LadybirdDownloadsEmpty");
         m_empty_label->setAlignment(Qt::AlignCenter);
         m_empty_label->setMinimumHeight(80);
@@ -1245,7 +1278,7 @@ public:
         });
         layout->addWidget(m_expand_button);
 
-        auto* show_all_button = new QPushButton("Show all downloads", this);
+        auto* show_all_button = new QPushButton(QObject::tr("Show all downloads"), this);
         show_all_button->setObjectName("LadybirdPopoverRow");
         QObject::connect(show_all_button, &QPushButton::clicked, this, [this] {
             if (on_open_all_downloads)
@@ -1315,8 +1348,8 @@ public:
             geometry_changed = true;
         }
         if (can_expand) {
-            m_expand_button->setText(expanded || manually_sized ? QStringLiteral("Show less")
-                                              : QStringLiteral("Show latest %1 downloads").arg(min(downloads.size(), expanded_download_count)));
+            m_expand_button->setText(expanded || manually_sized ? QObject::tr("Show less")
+                                              : QObject::tr("Show latest %1 downloads").arg(min(downloads.size(), expanded_download_count)));
         }
         auto visible_downloads = recent_downloads_for_popover(downloads, expanded || manually_sized ? expanded_download_count : compact_download_count);
 
@@ -1505,8 +1538,8 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
 
     m_extensions_button = new ToolbarButton(m_toolbar);
     m_extensions_button->setObjectName("LadybirdExtensionsButton");
-    m_extensions_button->setToolTip("Extensions");
-    m_extensions_button->setAccessibleName("Extensions");
+    m_extensions_button->setToolTip(QObject::tr("Extensions"));
+    m_extensions_button->setAccessibleName(QObject::tr("Extensions"));
     // NB: The button stays checked while the popup of an extension is open.
     m_extensions_button->setCheckable(true);
     m_extensions_button->setAutoRaise(true);
@@ -1552,8 +1585,8 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     QObject::connect(m_reload_action, &QAction::triggered, application.reload_action(), &QAction::trigger);
     m_reload_bypassing_cache_action = new QAction(application.reload_bypassing_cache_action()->text(), this);
     QObject::connect(m_reload_bypassing_cache_action, &QAction::triggered, application.reload_bypassing_cache_action(), &QAction::trigger);
-    m_stop_action = new QAction("Stop", this);
-    m_stop_action->setToolTip("Stop loading this page");
+    m_stop_action = new QAction(QObject::tr("Stop"), this);
+    m_stop_action->setToolTip(QObject::tr("Stop loading this page"));
     QObject::connect(m_stop_action, &QAction::triggered, this, [this] {
         if (m_tab && m_tab->is_loaded())
             m_tab->view().stop_loading();
@@ -1570,15 +1603,17 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_maximize_window_button = window_control_buttons.maximize;
     m_close_window_button = window_control_buttons.close;
 
-    QObject::connect(m_minimize_window_button, &QToolButton::clicked, this, [this] {
-        window()->showMinimized();
-    });
-    QObject::connect(m_maximize_window_button, &QToolButton::clicked, this, [this] {
-        activate_window_zoom(*window());
-    });
-    QObject::connect(m_close_window_button, &QToolButton::clicked, this, [this] {
-        window()->close();
-    });
+    if constexpr (!uses_macos_titlebar()) {
+        QObject::connect(m_minimize_window_button, &QToolButton::clicked, this, [this] {
+            window()->showMinimized();
+        });
+        QObject::connect(m_maximize_window_button, &QToolButton::clicked, this, [this] {
+            activate_window_zoom(*window());
+        });
+        QObject::connect(m_close_window_button, &QToolButton::clicked, this, [this] {
+            window()->close();
+        });
+    }
 
     auto* navigation_button_cluster = new QWidget(m_toolbar);
     navigation_button_cluster->setObjectName("LadybirdNavigationButtons");
@@ -1599,7 +1634,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     navigation_button_layout->addWidget(m_reload_button);
 
     m_home_action = new QAction(application.navigate_home_action()->text(), this);
-    m_home_action->setToolTip("Go to the new tab page");
+    m_home_action->setToolTip(QObject::tr("Go to the new tab page"));
     QObject::connect(m_home_action, &QAction::triggered, application.navigate_home_action(), &QAction::trigger);
     m_home_button = create_toolbar_button(*navigation_button_cluster, *m_home_action);
     navigation_button_layout->addWidget(m_home_button);
@@ -1634,11 +1669,11 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     search_field_layout->setSpacing(TOOLBAR_SPACING);
     m_search_field = new QLineEdit(m_search_field_container);
     m_search_field->setObjectName("LadybirdSearchField");
-    m_search_field->setPlaceholderText(QStringLiteral("Search the web"));
+    m_search_field->setPlaceholderText(QObject::tr("Search the web"));
     m_search_field->setMinimumWidth(120);
     m_search_field_button = new QToolButton(m_search_field_container);
     m_search_field_button->setObjectName("LadybirdSearchFieldButton");
-    m_search_field_button->setText("Search");
+    m_search_field_button->setText(QObject::tr("Search"));
     m_search_field_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_search_field_button->setIconSize({ 16, 16 });
     m_search_field_button->setAutoRaise(true);
@@ -2301,6 +2336,13 @@ void WindowToolbar::set_all_tabs_button(QWidget* button, bool visible)
     m_all_tabs_button = button;
     if (!button)
         return;
+    if constexpr (uses_macos_titlebar()) {
+        auto* row = m_field_row_layout ? m_field_row_layout : qobject_cast<QHBoxLayout*>(m_toolbar->layout());
+        if (row && row->indexOf(button) != row->count() - 1)
+            row->addWidget(button, 0, Qt::AlignVCenter);
+        button->setVisible(visible && row);
+        return;
+    }
     if (!visible) {
         if (button->parentWidget() == m_window_controls) {
             if (auto* controls_layout = m_window_controls->layout())
@@ -2482,7 +2524,7 @@ void WindowToolbar::set_window_controls_visible(bool visible)
         return;
 
 
-    m_window_controls_separator->setVisible(visible);
+    m_window_controls_separator->setVisible(visible && !uses_macos_titlebar());
     m_window_controls->setVisible(visible);
     m_toolbar->setFixedHeight(toolbar_height(visible));
     m_toolbar->layout()->setContentsMargins(toolbar_left_margin(visible && m_window_controls_on_left), 0, toolbar_right_margin(visible && !m_window_controls_on_left), 0);
@@ -2544,7 +2586,7 @@ void WindowToolbar::update_window_control_icons()
     auto is_maximized = window()->isMaximized();
     m_minimize_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowMinimize, Theme::chrome_palette(*this)));
     m_maximize_window_button->setIcon(create_chrome_icon(is_maximized ? ChromeIcon::WindowRestore : ChromeIcon::WindowMaximize, Theme::chrome_palette(*this)));
-    m_maximize_window_button->setToolTip(is_maximized ? "Restore" : "Maximize");
+    m_maximize_window_button->setToolTip(is_maximized ? QObject::tr("Restore") : QObject::tr("Maximize"));
     m_close_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowClose, Theme::chrome_palette(*this)));
 }
 
@@ -2681,10 +2723,10 @@ void WindowToolbar::update_search_field()
     m_search_field_button->setVisible(show_button);
     if (auto engine = Application::settings().search_engine_for(m_is_private); engine.has_value()) {
         if (settings.show_engine_nickname && !engine->nickname.is_empty())
-            m_search_field->setPlaceholderText(QStringLiteral("Search with @") + qstring_from_ak_string(engine->nickname));
+            m_search_field->setPlaceholderText(QObject::tr("Search with @") + qstring_from_ak_string(engine->nickname));
         else
-            m_search_field->setPlaceholderText(QStringLiteral("Search with ") + qstring_from_ak_string(engine->name));
-        auto accessible_search_name = QStringLiteral("Search with ") + qstring_from_ak_string(engine->name);
+            m_search_field->setPlaceholderText(QObject::tr("Search with ") + qstring_from_ak_string(engine->name));
+        auto accessible_search_name = QObject::tr("Search with ") + qstring_from_ak_string(engine->name);
         m_search_field->setAccessibleName(accessible_search_name);
         m_search_field_button->setAccessibleName(accessible_search_name);
         auto search_icon = settings.show_engine_icon ? create_chrome_icon(ChromeIcon::Search, Theme::chrome(*m_search_field_button).text) : QIcon {};
@@ -2698,11 +2740,11 @@ void WindowToolbar::update_search_field()
             m_search_field_engine_icon_action = m_search_field->addAction(search_icon, QLineEdit::LeadingPosition);
         m_search_field_button->setToolTip(accessible_search_name);
     } else {
-        m_search_field->setPlaceholderText(QStringLiteral("Choose a search engine in Settings"));
-        m_search_field->setAccessibleName(QStringLiteral("Search the web"));
-        m_search_field_button->setAccessibleName(QStringLiteral("Choose a search engine in Settings"));
+        m_search_field->setPlaceholderText(QObject::tr("Choose a search engine in Settings"));
+        m_search_field->setAccessibleName(QObject::tr("Search the web"));
+        m_search_field_button->setAccessibleName(QObject::tr("Choose a search engine in Settings"));
         m_search_field_button->setIcon(settings.show_engine_icon ? create_chrome_icon(ChromeIcon::Search, Theme::chrome(*m_search_field_button).text) : QIcon {});
-        m_search_field_button->setToolTip(QStringLiteral("Choose a search engine in Settings"));
+        m_search_field_button->setToolTip(QObject::tr("Choose a search engine in Settings"));
         if (m_search_field_engine_icon_action) {
             m_search_field->removeAction(m_search_field_engine_icon_action);
             delete m_search_field_engine_icon_action;
@@ -2728,8 +2770,7 @@ void WindowToolbar::query_search_field_suggestions(QString const& text)
 void WindowToolbar::submit_search_field()
 {
     auto show_error = [this](StringView message) {
-        auto owned_message = MUST(String::from_utf8(message));
-        browser_window().statusBar()->showMessage(qstring_from_ak_string(owned_message), 8000);
+        browser_window().statusBar()->showMessage(translated_ui_text(message), 8000);
     };
     VERIFY(++m_search_field_suggestion_query_id != 0);
     m_search_field_suggestion_provider->cancel();
@@ -3016,10 +3057,10 @@ void WindowToolbar::show_extension_button_menu(String const& extension_id)
 {
     auto* menu = new QMenu(this);
     menu->setAttribute(Qt::WA_DeleteOnClose);
-    QObject::connect(menu->addAction("Remove from Toolbar"), &QAction::triggered, this, [extension_id] {
+    QObject::connect(menu->addAction(QObject::tr("Remove from Toolbar")), &QAction::triggered, this, [extension_id] {
         HubConnection::the().async_set_extension_pinned(extension_id, false);
     });
-    QObject::connect(menu->addAction("Manage Extensions"), &QAction::triggered, this, [this] {
+    QObject::connect(menu->addAction(QObject::tr("Manage Extensions")), &QAction::triggered, this, [this] {
         open_extensions_page();
     });
     menu->popup(QCursor::pos());
@@ -3058,9 +3099,9 @@ static QWidgetAction* extension_menu_row(QMenu& menu, Hub::ExtensionAction const
 
     auto* pin_button = new QToolButton(row);
     pin_button->setAutoRaise(true);
-    pin_button->setText("Pin");
-    pin_button->setToolTip("Pin to Toolbar");
-    pin_button->setAccessibleName(QString("Pin %1 to Toolbar").arg(qstring_from_ak_string(action.display_name)));
+    pin_button->setText(QObject::tr("Pin"));
+    pin_button->setToolTip(QObject::tr("Pin to Toolbar"));
+    pin_button->setAccessibleName(QString(QObject::tr("Pin %1 to Toolbar")).arg(qstring_from_ak_string(action.display_name)));
     QObject::connect(pin_button, &QToolButton::clicked, &menu, [&menu, on_pin = move(on_pin)] {
         menu.close();
         on_pin();
@@ -3100,7 +3141,7 @@ void WindowToolbar::show_extensions_menu()
     m_extensions_menu->clear();
     auto in_private_window = m_is_private == WebView::IsPrivate::Yes;
     if (in_private_window) {
-        auto* note = m_extensions_menu->addAction("Extensions are off in private windows");
+        auto* note = m_extensions_menu->addAction(QObject::tr("Extensions are off in private windows"));
         note->setEnabled(false);
         m_extensions_menu->addSeparator();
     }
@@ -3120,7 +3161,7 @@ void WindowToolbar::show_extensions_menu()
     }
     if (has_rows)
         m_extensions_menu->addSeparator();
-    QObject::connect(m_extensions_menu->addAction("Manage Extensions"), &QAction::triggered, this, [this] {
+    QObject::connect(m_extensions_menu->addAction(QObject::tr("Manage Extensions")), &QAction::triggered, this, [this] {
         open_extensions_page();
     });
 
@@ -3351,7 +3392,7 @@ void WindowToolbar::update_update_button_corner()
 
     // NB: The button's fill starts as far after the button before it as the address field ends before the button after it.
     m_update_button_margins = QMargins(TOOLBAR_LOCATION_FOCUS_RING_ROOM, 0, in_window_corner ? trailing_room_in_corner : 0, 0);
-    auto top_trailing_radius = in_window_corner ? window_corner_radius - gap_above_button : static_cast<int>(ChromeStyle::CONTROL_FRAME_RADIUS);
+    auto top_trailing_radius = in_window_corner ? window_corner_radius - gap_above_button : qRound(Theme::chrome_corner_radius(ChromeStyle::CONTROL_FRAME_RADIUS));
     if (auto style_sheet = ChromeStyle::update_button_style_sheet(m_update_button_margins, top_trailing_radius); m_update_button->styleSheet() != style_sheet)
         m_update_button->setStyleSheet(style_sheet);
 }
@@ -3432,15 +3473,9 @@ int WindowToolbar::room_for_popover_at_button(Popover const& popover, QWidget co
 
 void WindowToolbar::download_added(WebView::FileDownloader::Download const& download)
 {
-    // NB: A window lists the downloads of its own browsing session only.
-    if (download.is_private != m_is_private)
-        return;
-    update_downloads_button();
-    if (browser_window().isActiveWindow()) {
-        show_downloads_popover();
-        return;
-    }
-    update_downloads_popover();
+    // The progress ring signals new transfers. Refresh an open list without
+    // raising a popup over the page or stealing focus from a download dialog.
+    download_updated(download);
 }
 
 void WindowToolbar::download_updated(WebView::FileDownloader::Download const& download)

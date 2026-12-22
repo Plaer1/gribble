@@ -1609,6 +1609,7 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
             if (result.is_error())
                 dbgln("Failed to clear native appearance stylesheet: {}", result.error());
             document->set_native_appearance_user_style_sheet_text({});
+            document->DOM::Node::set_needs_repaint();
         }
         navigable.set_native_appearance_theme({});
     };
@@ -1925,10 +1926,20 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
         }
     }
 
+    // A saved picker filter would invert the already transformed subtree,
+    // including its text and any nested media compensation filters.
+    if (dynamic_engine)
+        stylesheet_builder.append("\n:root { --gribble-picker-filter: none !important; }\n"sv);
+
     bool use_window_backdrop = false;
     if (is_top_level) {
         // Wallpaper enabled in Appearance is enough; Force Dark's useBrowserBackground is optional.
         bool wants_background = theme->get_bool("useBrowserBackground"sv).value_or(false) || has_window_emoji_backdrop();
+#if defined(AK_OS_ANDROID)
+        // Android paints the shared wallpaper in WebsiteBackground instead of a Qt window.
+        if (m_website_background_preferences.has_value() && m_website_background_preferences->get_string("pattern"sv).value_or(String {}) == "clanker-emoji-drift"sv)
+            wants_background = true;
+#endif
         use_window_backdrop = has_window_emoji_backdrop() && document->is_html_document()
             && (document->is_pdf_viewer()
                 || document->url().scheme().is_one_of("http"sv, "https"sv, "about"sv, "file"sv));
@@ -1940,6 +1951,18 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
             stylesheet_builder.append("\n@media screen { :root, :root > body { background: transparent !important; } }\n"sv);
         else if (wants_background && update_website_background(*document, mode == 1 ? dark_background : light_background))
             stylesheet_builder.append("\n@media screen { :root, :root > body { background-color: transparent !important; } }\n"sv);
+        else
+            wants_background = false;
+
+        if (wants_background && !document->is_pdf_viewer() && document->url().scheme().is_one_of("http"sv, "https"sv)) {
+            if (auto panels = result.get_string("panelCSS"sv); panels.has_value()) {
+                // Native dynamic paint may preserve an already dark site. Its reading
+                // surfaces need the actual palette even when no recoloring takes place.
+                if (dynamic_engine)
+                    stylesheet_builder.appendff("\n:root {{ --gribble-panel-background: {}; }}\n", (mode == 1 ? dark_background : light_background).to_string_without_alpha());
+                stylesheet_builder.append(panels->bytes_as_string_view());
+            }
+        }
     }
 
     auto css = Utf16String::from_utf8(stylesheet_builder.string_view());
@@ -1951,6 +1974,9 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
             return;
         }
         document->set_native_appearance_user_style_sheet_text(move(css));
+        // A live site fix can change CSS while the paint theme stays identical.
+        // An idle page needs a frame to apply the new rules before the next input.
+        document->DOM::Node::set_needs_repaint();
     }
 
     document->set_applied_light_skin(mode == 0);

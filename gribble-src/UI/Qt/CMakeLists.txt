@@ -13,6 +13,10 @@ if (LINUX AND NOT ANDROID)
 endif()
 
 add_library(ladybird_impl STATIC
+    PairingClient.cpp
+    PairingDownloads.cpp
+    PairingIntegration.cpp
+    PairingTabs.cpp
     AllTabsPopover.cpp
     Application.cpp
     ApplicationActions.cpp
@@ -364,3 +368,45 @@ qt_deploy_runtime_dependencies(
         COMMAND_EXPAND_LISTS
     )
 endif()
+
+find_package(Qt6 REQUIRED COMPONENTS Network)
+find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
+set(pairing_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../Libraries/LibWebCommon/Rust/pairing")
+set(pairing_target "${CMAKE_CURRENT_BINARY_DIR}/pairing")
+set(pairing_output "${pairing_target}")
+set(pairing_target_args)
+if (APPLE AND CMAKE_OSX_ARCHITECTURES MATCHES "^(x86_64|arm64)$")
+    string(REPLACE "arm64" "aarch64" pairing_arch "${CMAKE_OSX_ARCHITECTURES}")
+    set(pairing_target_args --target "${pairing_arch}-apple-darwin")
+    set(pairing_output "${pairing_target}/${pairing_arch}-apple-darwin")
+endif()
+set(pairing_archive "${pairing_output}/release/${CMAKE_STATIC_LIBRARY_PREFIX}gribble_pairing${CMAKE_STATIC_LIBRARY_SUFFIX}")
+add_custom_command(OUTPUT "${pairing_archive}"
+    COMMAND cargo build --locked --release ${pairing_target_args} --manifest-path "${pairing_dir}/Cargo.toml" --target-dir "${pairing_target}"
+    DEPENDS "${pairing_dir}/Cargo.toml" "${pairing_dir}/Cargo.lock"
+        "${pairing_dir}/src/lib.rs" "${pairing_dir}/src/journal.rs" "${pairing_dir}/src/wire.rs"
+    VERBATIM)
+add_custom_target(build_gribble_pairing DEPENDS "${pairing_archive}")
+add_dependencies(ladybird_impl build_gribble_pairing)
+target_link_libraries(ladybird_impl PRIVATE "${pairing_archive}" Qt6::Network OpenSSL::Crypto)
+if (TARGET SQLite3::SQLite3)
+    target_link_libraries(ladybird_impl PRIVATE SQLite3::SQLite3)
+else()
+    target_link_libraries(ladybird_impl PRIVATE SQLite::SQLite3)
+endif()
+if (LINUX AND NOT ANDROID)
+    pkg_check_modules(LIBSECRET IMPORTED_TARGET libsecret-1)
+    if (LIBSECRET_FOUND)
+        target_link_libraries(ladybird_impl PRIVATE PkgConfig::LIBSECRET)
+        target_compile_definitions(ladybird_impl PRIVATE GRIBBLE_HAS_LIBSECRET=1)
+    endif()
+elseif (APPLE)
+    target_link_libraries(ladybird_impl PRIVATE "-framework Security" "-framework CoreFoundation")
+elseif (WIN32)
+    target_link_libraries(ladybird_impl PRIVATE advapi32)
+endif()
+
+add_executable(gribble-mcp GribbleMcp.cpp)
+target_link_libraries(gribble-mcp PRIVATE Qt6::Core Qt6::Network)
+install(TARGETS gribble-mcp RUNTIME DESTINATION bin)
+add_dependencies(ladybird gribble-mcp)

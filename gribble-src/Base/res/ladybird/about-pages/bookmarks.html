@@ -308,6 +308,8 @@
             <div class="rows" id="rows" role="list"></div>
         </main>
 
+        <!-- GRIBBLE_UI_MESSAGES -->
+        <script src="resource://ladybird/about-pages/localization.js"></script>
         <script type="module">
             const FOLDER_SVG = `<svg class="folder-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2c0-.6.4-1 1-1h3.3l1.4 1.5H13c.6 0 1 .4 1 1v6.6c0 .6-.4 1-1 1H3c-.6 0-1-.4-1-1z"/></svg>`;
             const GLOBE_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.6 1.6 2.3 3.5 2.3 5.5S9.6 11.9 8 13.5M8 2.5C6.4 4.1 5.7 6 5.7 8s.7 3.9 2.3 5.5"/></svg>`;
@@ -346,7 +348,7 @@
             }
 
             function bookmarkCount(count) {
-                return count === 1 ? "1 bookmark" : `${count} bookmarks`;
+                return count === 1 ? uiText("1 bookmark") : uiText`${count} bookmarks`;
             }
 
             function displayUrl(url) {
@@ -470,7 +472,7 @@
                 link.append(
                     createElement("span", {
                         className: "name",
-                        textContent: folder ? folder.title || "(no title)" : "Bookmarks bar",
+                        textContent: folder ? folder.title || uiText("(no title)") : uiText("Bookmarks bar"),
                     }),
                     createElement("span", { className: "count", textContent: String(children.length) })
                 );
@@ -510,7 +512,7 @@
                 if (item.type === "folder") {
                     row.append(createElement("span", { className: "favicon", innerHTML: FOLDER_SVG }));
                     const title = createElement("a", { href: "#", className: "title", draggable: false });
-                    title.append(...highlightText(item.title || "(no title)", SEARCH_QUERY));
+                    title.append(...highlightText(item.title || uiText("(no title)"), SEARCH_QUERY));
                     title.addEventListener("click", event => {
                         event.preventDefault();
                         CURRENT_FOLDER_ID = item.id;
@@ -538,7 +540,7 @@
                 }
 
                 const moreButton = createElement("button", { className: "more-button", innerHTML: MORE_SVG });
-                moreButton.setAttribute("aria-label", `More actions for ${item.title || item.url || "folder"}`);
+                moreButton.setAttribute("aria-label", uiText`More actions for ${item.title || item.url || "folder"}`);
                 moreButton.addEventListener("click", event => showContextMenu(event, item, parentId, moreButton));
                 row.append(moreButton);
 
@@ -554,11 +556,11 @@
                 rowsContainer.replaceChildren();
 
                 if (SEARCH_QUERY) {
-                    folderTitle.textContent = "Search results";
+                    folderTitle.textContent = uiText("Search results");
                     const matches = matchingItems(BOOKMARKS, SEARCH_QUERY);
                     if (matches.length === 0) {
                         rowsContainer.append(
-                            createElement("div", { className: "empty", textContent: "No bookmarks match your search." })
+                            createElement("div", { className: "empty", textContent: uiText("No bookmarks match your search.") })
                         );
                         return;
                     }
@@ -568,12 +570,12 @@
 
                 const folder = CURRENT_FOLDER_ID === null ? null : findFolder(BOOKMARKS, CURRENT_FOLDER_ID);
                 if (CURRENT_FOLDER_ID !== null && !folder) CURRENT_FOLDER_ID = null;
-                folderTitle.textContent = folder ? folder.title || "(no title)" : "Bookmarks bar";
+                folderTitle.textContent = folder ? folder.title || uiText("(no title)") : uiText("Bookmarks bar");
 
                 const items = currentItems();
                 if (items.length === 0) {
                     rowsContainer.append(
-                        createElement("div", { className: "empty", textContent: "No bookmarks here yet." })
+                        createElement("div", { className: "empty", textContent: uiText("No bookmarks here yet.") })
                     );
                     return;
                 }
@@ -767,7 +769,7 @@
 
                         html += `${pad}    <DT><A ${attrs}>${title}</A>\n`;
                     } else if (item.type === "folder") {
-                        const title = item.title ? escapeHtml(item.title) : "Untitled Folder";
+                        const title = item.title ? escapeHtml(item.title) : uiText("Untitled Folder");
                         const addDate = item.dateAdded ? Math.floor(item.dateAdded / 1000) : 0;
                         const lastModified = item.lastModified ? Math.floor(item.lastModified / 1000) : 0;
 

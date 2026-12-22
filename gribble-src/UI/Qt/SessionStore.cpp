@@ -428,7 +428,7 @@ ErrorOr<SessionStore::PersistedStorage> SessionStore::PersistedStorage::create(D
     statements.select_open_sessions = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :open_window_kind ORDER BY activation_sequence, id;"sv));
     statements.select_restore_at_launch_session = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :closed_window_kind AND origin = :close_action_origin AND restore_at_launch != 0 ORDER BY close_sequence DESC, id DESC LIMIT 1;"sv));
     statements.clear_restore_at_launch = TRY(database.prepare_statement("UPDATE Sessions SET restore_at_launch = 0 WHERE restore_at_launch != 0;"sv));
-    statements.reopen_closed_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :open_window_kind, closed_time = 0, close_sequence = 0, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
+    statements.reopen_closed_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :open_window_kind, closed_time = 0, close_sequence = 0, source_window_id = NULL, source_tab_index = NULL, origin = :origin, restore_at_launch = 0 WHERE id = :id;"sv));
     statements.recover_open_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :closed_window_kind, closed_time = :closed_time, close_sequence = :close_sequence, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
     statements.delete_empty_open_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind = :open_window_kind AND NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id);"sv));
     statements.delete_closed_units_left_closed = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind != :open_window_kind AND restore_at_launch = 0;"sv));
@@ -1974,13 +1974,13 @@ RestoredSessionWindow SessionStore::adopt_recovered_window(RecoveredWindow windo
     return restored;
 }
 
-ErrorOr<Vector<SessionStore::RecoveredTab>> SessionStore::PersistedStorage::reopen_recovery_tabs(SessionWindowId id)
+ErrorOr<Vector<SessionStore::RecoveredTab>> SessionStore::PersistedStorage::reopen_window_tabs(SessionWindowId id)
 {
     Vector<RecoveredTab> tabs;
     TRY(database->transaction([&]() -> ErrorOr<void> {
         tabs = TRY(read_recovered_tabs(id));
         if (tabs.is_empty())
-            return Error::from_string_literal("Recovery window contains no readable tabs");
+            return Error::from_string_literal("Closed window contains no readable tabs");
         TRY(reopen_session(id));
         // Pinned-only launch may have already moved pinned roots to another window.
         // Keep the remaining tree and verify it against native identities during restore.
@@ -2008,16 +2008,34 @@ ErrorOr<Vector<SessionStore::RecoveredTab>> SessionStore::PersistedStorage::reop
     return tabs;
 }
 
-ErrorOr<Optional<RestoredSessionWindow>> SessionStore::reopen_recovery_window(SessionWindowId id)
+ErrorOr<Optional<RestoredSessionWindow>> SessionStore::reopen_closed_window(SessionWindowId id)
 {
-    if (!m_persisted_storage.has_value() || m_reserved_closed_units.contains(id))
+    if (m_reserved_closed_units.contains(id))
         return Optional<RestoredSessionWindow> {};
     auto unit = m_transient_storage.closed_units().first_matching([&](auto const& entry) { return entry.session_id == id; });
-    if (!unit.has_value() || unit->kind != UnitKind::ClosedWindow || unit->origin != ClosedSessionUnit::Origin::StartupRecovery)
+    if (!unit.has_value() || unit->kind != UnitKind::ClosedWindow || unit->tabs.is_empty())
         return Optional<RestoredSessionWindow> {};
-    auto tabs = TRY(m_persisted_storage->reopen_recovery_tabs(id));
-    auto active = tabs.find_first_index_if([&](auto const& tab) { return tab.ordinal == unit->active_tab_index; });
-    auto restored = adopt_recovered_window({ .id = id, .tabs = move(tabs), .active_tab_index = index_as_i64(active.value_or(0)), .geometry = unit->geometry });
+
+    // Demotion kept the window and tab identities with the saved stack snapshot.
+    // Reopen those same rows so the normal session restore can validate that snapshot.
+    RestoredSessionWindow restored;
+    if (m_persisted_storage.has_value()) {
+        auto tabs = TRY(m_persisted_storage->reopen_window_tabs(id));
+        auto active = tabs.find_first_index_if([&](auto const& tab) { return tab.ordinal == unit->active_tab_index; });
+        restored = adopt_recovered_window({ .id = id, .tabs = move(tabs), .active_tab_index = index_as_i64(active.value_or(0)), .geometry = unit->geometry });
+    } else {
+        auto active_index = clamp(unit->active_tab_index, 0, index_as_i64(unit->tabs.size() - 1));
+        restored = { .window_id = id, .tabs = {}, .active_tab_index = active_index, .geometry = unit->geometry };
+        m_transient_storage.open_window(id);
+        for (auto const& tab : unit->tabs) {
+            restored.tabs.append({ .tab_id = tab.tab_id, .url = tab.active_url, .pinned = tab.pinned });
+            (void)m_transient_storage.open_tab(id, tab.tab_id,
+                OpenTab { .window_id = id, .url = tab.active_url, .current_used_step_index = tab.current_used_step_index, .history = tab.history, .dirty = false, .pinned = tab.pinned });
+        }
+        m_transient_storage.set_active_tab(restored.tabs[active_index].tab_id);
+        if (unit->geometry.has_value())
+            m_transient_storage.set_geometry(id, *unit->geometry);
+    }
     (void)m_transient_storage.take_closed_unit(id);
     if (on_closed_units_changed)
         on_closed_units_changed();

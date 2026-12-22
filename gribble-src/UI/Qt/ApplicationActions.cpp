@@ -72,7 +72,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
 {
     auto* menu_bar = new QMenuBar();
 
-    auto* file_menu = menu_bar->addMenu("&File");
+    auto* file_menu = menu_bar->addMenu(QObject::tr("&File"));
     file_menu->addAction(m_new_tab_action);
     file_menu->addAction(m_new_window_action);
     file_menu->addAction(m_new_private_window_action);
@@ -87,7 +87,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
     file_menu->addSeparator();
     file_menu->addAction(m_quit_action);
 
-    auto* edit_menu = menu_bar->addMenu("&Edit");
+    auto* edit_menu = menu_bar->addMenu(QObject::tr("&Edit"));
     if (for_browser_window == ForBrowserWindow::Yes) {
         edit_menu->addAction(m_undo_action);
         edit_menu->addAction(m_redo_action);
@@ -107,7 +107,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
     }
     edit_menu->addAction(m_open_settings_action);
 
-    auto* view_menu = menu_bar->addMenu("&View");
+    auto* view_menu = menu_bar->addMenu(QObject::tr("&View"));
     if (for_browser_window == ForBrowserWindow::Yes) {
         view_menu->addAction(m_open_next_tab_action);
         view_menu->addAction(m_open_previous_tab_action);
@@ -130,7 +130,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
         view_menu->addAction(m_move_focus_action);
         view_menu->addSeparator();
 
-        auto* zoom_menu = view_menu->addMenu("&Zoom");
+        auto* zoom_menu = view_menu->addMenu(QObject::tr("&Zoom"));
         zoom_menu->addAction(m_zoom_in_action);
         zoom_menu->addAction(m_zoom_out_action);
         zoom_menu->addAction(m_reset_zoom_action);
@@ -138,7 +138,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
 
         // The translation menu is the active tab's, so it's filled in as it opens.
         if (Application::the().has_translator()) {
-            auto* translation_menu = view_menu->addMenu("&Translation");
+            auto* translation_menu = view_menu->addMenu(QObject::tr("&Translation"));
 
             QObject::connect(translation_menu, &QMenu::aboutToShow, translation_menu, [this, translation_menu]() {
                 if (auto* tab = active_tab(); tab && tab->is_loaded())
@@ -149,9 +149,9 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
         }
         view_menu->addSeparator();
     }
-    view_menu->addMenu("Color Scheme")->addActions(m_color_scheme_actions->actions());
-    view_menu->addMenu("Contrast")->addActions(m_contrast_actions->actions());
-    view_menu->addMenu("Motion")->addActions(m_motion_actions->actions());
+    view_menu->addMenu(QObject::tr("Color Scheme"))->addActions(m_color_scheme_actions->actions());
+    view_menu->addMenu(QObject::tr("Contrast"))->addActions(m_contrast_actions->actions());
+    view_menu->addMenu(QObject::tr("Motion"))->addActions(m_motion_actions->actions());
     view_menu->addSeparator();
 
     if constexpr (show_menu_bar_option_available())
@@ -165,7 +165,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
     } else {
         // The Task Manager needs no browser window, so it can be opened while none is focused, such as right after
         // it was closed.
-        auto* inspect_menu = menu_bar->addMenu("&Inspect");
+        auto* inspect_menu = menu_bar->addMenu(QObject::tr("&Inspect"));
         inspect_menu->addAction(m_open_task_manager_action);
     }
     menu_bar->addMenu(help_menu());
@@ -208,10 +208,10 @@ void Application::add_global_application_actions(QWidget& parent)
 void Application::create_application_actions(PageOptions const& options)
 {
     m_bookmarks_menu = &m_bookmarks->create_menu(*m_application_menu_owner);
-    m_history_menu = ChromeStyle::create_width_limited_menu("Hi&story", *m_application_menu_owner);
-    m_inspect_menu = new QMenu("&Inspect", m_application_menu_owner);
-    m_debug_menu = new QMenu("Debu&g", m_application_menu_owner);
-    m_help_menu = new QMenu("&Help", m_application_menu_owner);
+    m_history_menu = ChromeStyle::create_width_limited_menu(QObject::tr("Hi&story"), *m_application_menu_owner);
+    m_inspect_menu = new QMenu(QObject::tr("&Inspect"), m_application_menu_owner);
+    m_debug_menu = new QMenu(QObject::tr("Debu&g"), m_application_menu_owner);
+    m_help_menu = new QMenu(QObject::tr("&Help"), m_application_menu_owner);
 
     auto make_action = [&](StringView text, Function<void()> callback = {}) {
         return create_action(*m_application_menu_owner, text, move(callback));
@@ -593,7 +593,7 @@ void Application::create_debug_actions(PageOptions const& options)
         });
     };
 
-    auto* dump_menu = m_debug_menu->addMenu("Dump");
+    auto* dump_menu = m_debug_menu->addMenu(QObject::tr("Dump"));
     add_menu_action(*dump_menu, "Session History Tree"sv, debug_request("dump-session-history"sv))->setObjectName("COMMAND_DEBUG_DUMP_SESSION_HISTORY");
     add_menu_action(*dump_menu, "DOM Tree"sv, debug_request("dump-dom-tree"sv))->setObjectName("COMMAND_DEBUG_DUMP_DOM");
     add_menu_action(*dump_menu, "Layout Tree"sv, debug_request("dump-layout-tree"sv))->setObjectName("COMMAND_DEBUG_DUMP_LAYOUT");
@@ -645,7 +645,7 @@ void Application::create_debug_actions(PageOptions const& options)
     add_menu_action(*m_debug_menu, "Crash Compositor Process"sv, []() { HubConnection::the().async_crash_compositor_process(); });
     m_debug_menu->addSeparator();
 
-    auto* spoof_user_agent_menu = m_debug_menu->addMenu("Spoof User Agent");
+    auto* spoof_user_agent_menu = m_debug_menu->addMenu(QObject::tr("Spoof User Agent"));
     spoof_user_agent_menu->setObjectName("COMMAND_OPEN_USER_AGENT_CHOOSER");
     auto* user_agent_group = new QActionGroup(spoof_user_agent_menu);
 
@@ -664,7 +664,7 @@ void Application::create_debug_actions(PageOptions const& options)
     for (auto const& user_agent : WebView::user_agents)
         add_user_agent(user_agent.key, user_agent.value);
 
-    auto* navigator_compatibility_mode_menu = m_debug_menu->addMenu("Navigator Compatibility Mode");
+    auto* navigator_compatibility_mode_menu = m_debug_menu->addMenu(QObject::tr("Navigator Compatibility Mode"));
     navigator_compatibility_mode_menu->setObjectName("COMMAND_OPEN_NAVIGATOR_MODE_CHOOSER");
     auto* navigator_group = new QActionGroup(navigator_compatibility_mode_menu);
 
@@ -704,7 +704,7 @@ void Application::create_debug_actions(PageOptions const& options)
 
 void Application::create_help_actions()
 {
-    auto* send_feedback_menu = m_help_menu->addMenu("Send Feedback");
+    auto* send_feedback_menu = m_help_menu->addMenu(QObject::tr("Send Feedback"));
 
     // A page of the Send Feedback menu opens next to the current tab, or in a new window while there is none.
     auto open_feedback_page = [this](URL::URL const& url) {
@@ -759,7 +759,7 @@ void Application::update_review_crash_reports_action()
 
     // Like the feedback panel, the menu offers the crash reports only while some are waiting.
     auto count = WebView::CrashReportOutbox::the().waiting_report_count();
-    m_review_crash_reports_action->setText(qformatted("Crash Reports ({} to Review)", count));
+    m_review_crash_reports_action->setText(ui_formatted("Crash Reports ({} to Review)", count));
     m_review_crash_reports_action->setVisible(count > 0);
 }
 
@@ -786,7 +786,7 @@ void Application::update_actions_for_active_view() const
 
 void Application::update_devtools_action(bool enabled)
 {
-    m_toggle_devtools_action->setText(enabled ? "Disable DevTools" : "Enable DevTools");
+    m_toggle_devtools_action->setText(enabled ? QObject::tr("Disable DevTools") : QObject::tr("Enable DevTools"));
 }
 
 void Application::update_website_color_scheme_actions()
@@ -804,7 +804,7 @@ void Application::update_vertical_tabs_action() const
     m_toggle_sidebar_action->setVisible(tab_settings.vertical_tabs_enabled);
 
     auto expanded = window ? window->is_sidebar_expanded() : tab_settings.vertical_tabs_expanded;
-    m_toggle_sidebar_action->setText(expanded ? "Hide Sidebar" : "Show Sidebar");
+    m_toggle_sidebar_action->setText(expanded ? QObject::tr("Hide Sidebar") : QObject::tr("Show Sidebar"));
     m_toggle_sidebar_action->setToolTip(m_toggle_sidebar_action->text());
 }
 

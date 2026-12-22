@@ -46,6 +46,8 @@ class QWidget;
 
 namespace Ladybird {
 
+class PairingClient;
+
 class WebUIPages;
 
 class BackgroundTabLoader;
@@ -206,6 +208,7 @@ public:
 #endif
 
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
+    void activate_or_open_tab_with_url(URL::URL const&);
     void update_reopen_recently_closed_actions() const;
     void update_actions_for_active_view() const;
     void update_vertical_tabs_action() const;
@@ -230,6 +233,7 @@ public:
     QAction* search_tabs_action() const { return m_search_tabs_action; }
 
     QAction* open_settings_action() const { return m_open_settings_action; }
+    PairingClient& pairing_client();
     QAction* open_downloads_action() const { return m_open_downloads_action; }
     QAction* undo_action() const { return m_undo_action; }
     QAction* redo_action() const { return m_redo_action; }
@@ -330,7 +334,6 @@ private:
 
     Vector<BookmarkItem::Bookmark> bookmarks_for_all_tabs_in_active_window() const;
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment) const;
-    void activate_or_open_tab_with_url(URL::URL const&);
 
     BrowserWindow* window_of_view(u64 view_id) const;
     BrowserWindow* window_for_new_tab(Optional<u64> source_view_id, WebView::IsPrivate) const;

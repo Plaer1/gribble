@@ -43,6 +43,9 @@ public:
     ErrorOr<void> initialize(Optional<WebView::CanonicalTraversable&>);
     InitialState initial_state_for_related_view() const;
 
+    bool start_pairing_navigation(u64 request_id, Web::HTML::CrossProcessId, URL::URL);
+    Web::HTML::CrossProcessId pairing_document() const;
+    virtual void did_pairing_page(WebView::WebContentPage&, u64 request_id, Web::HTML::CrossProcessId, String) override;
     ViewState current_state() const;
     virtual Optional<WebView::LogicalTabIdentity> logical_tab_identity() const override { return m_logical_tab_identity; }
     virtual Optional<WebView::SessionWindowId> logical_window_id() const override { return m_logical_window_id; }
