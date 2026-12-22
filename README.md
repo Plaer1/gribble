@@ -1,6 +1,6 @@
 # Gribble
 
-![gribble — alpha 1.0.1](gribble-src/Documentation/Images/gribble-keycaps-alpha-1.0.1.jpg)
+![gribble — alpha 0.1.1.1](gribble-src/Documentation/Images/gribble-keycaps-alpha-0.1.1.1.jpg)
 
 Gribble is a [Ladybird](https://ladybird.org/) fork with tab stacks, tiled pages, mouse gestures, and built-in tools for customizing websites.
 
