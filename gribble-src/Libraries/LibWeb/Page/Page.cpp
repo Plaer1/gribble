@@ -1816,11 +1816,16 @@ void Page::update_native_appearance_for(HTML::LocalNavigable& navigable)
     auto border_variable = non_static_engine ? "#808080"_string : "#777777"_string;
     auto selection_background_variable = non_static_engine ? "#b3d7ff"_string : "#4a78b8"_string;
 
+    // Dynamic paint skips pages declaring a dark color scheme. Compatibility
+    // rules can still supply their surfaces (e.g. Google's --xhUGwc), so
+    // neutral colors must be readable even without a second paint pass.
+    auto neutral_background = dynamic_engine && mode == 1 ? dark_background.to_string_without_alpha() : background_variable;
+    auto neutral_text = dynamic_engine && mode == 1 ? dark_text.to_string_without_alpha() : text_variable;
     StringBuilder stylesheet_builder;
     stylesheet_builder.append(":root {"sv);
     stylesheet_builder.appendff(
         " --gribble-appearance-background: {}; --gribble-appearance-text: {}; --gribble-appearance-border: {}; --gribble-appearance-foreground: {}; --gribble-appearance-neutral-background: {}; --gribble-appearance-neutral-text: {}; --gribble-appearance-selection-background: {}; --gribble-appearance-selection-text: {}; }}",
-        background_variable, text_variable, border_variable, text_variable, background_variable, text_variable,
+        background_variable, text_variable, border_variable, text_variable, neutral_background, neutral_text,
         selection_background_variable, text_variable);
     stylesheet_builder.append("\n"sv);
     if (auto compatibility_stylesheet = result.get_string("stylesheet"sv); compatibility_stylesheet.has_value())

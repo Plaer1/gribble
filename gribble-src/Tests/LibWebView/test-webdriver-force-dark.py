@@ -421,6 +421,16 @@ def run_test(default):
                 wait_for_page(dark_url)
                 wait_for_condition(has_effect)
                 assert_themed_panels()
+                # Google AI Overview uses a compatibility variable for its panel.
+                # A declared dark scheme skips the native color transform.
+                assert evaluate("""const overview = document.createElement('section');
+                    overview.style.cssText = '--xhUGwc:var(--gribble-appearance-neutral-background);background:var(--xhUGwc);color:var(--gribble-appearance-neutral-text)';
+                    document.body.append(overview);
+                    const style = getComputedStyle(overview);
+                    const rgb = color => color.match(/\\d+/g).slice(0, 3).map(Number);
+                    const readable = Math.max(...rgb(style.backgroundColor)) < 128 && Math.min(...rgb(style.color)) > 128;
+                    overview.remove();
+                    return readable"""), "Compatibility surfaces must stay dark with readable text on a native dark page"
                 switch_to(settings_handle)
                 evaluate("document.querySelector('#fd-detectDarkTheme').click()")
                 switch_to(site_handle)
