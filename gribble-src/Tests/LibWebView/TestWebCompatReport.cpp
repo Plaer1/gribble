@@ -143,95 +143,16 @@ TEST_CASE(web_compat_report)
     VERIFY(!report.send("The menu does not open"_string, MUST(ByteBuffer::copy(screenshot_png.bytes())),
                       WebCompatReport::IncludePageDumps::Yes)
             .has_value());
-    VERIFY(report.is_sending());
-    Core::EventLoop::current().spin_until([&] { return outcome.is_finished(); });
-    VERIFY(outcome.sent);
-    VERIFY(server.has_answered_everything());
-    VERIFY(server.requests.size() == 2);
-
-    auto const& upload = server.requests[1];
-    VERIFY(upload.path == "/api/v1/reports"sv);
-    auto manifest_text = multipart_part(upload.body, "manifest"sv);
-    auto diagnostics = multipart_part(upload.body, "diagnostics"sv);
-    VERIFY(diagnostics == report.diagnostics(WebCompatReport::IncludePageDumps::Yes));
-    VERIFY(diagnostics.ends_with(page_dumps));
-    VERIFY(multipart_part(upload.body, "screenshot"sv) == screenshot_png);
-    VERIFY(upload.body.contains("Content-Disposition: form-data; name=\"screenshot\"; filename=\"screenshot.png\"\r\nContent-Type: image/png\r\n"sv));
-
-    auto manifest = JsonValue::from_string(manifest_text).release_value().as_object();
-    VERIFY(manifest.get_string("kind"sv) == "web_compat"sv);
-    VERIFY(manifest.get_string("client_version"sv) == BROWSER_VERSION ""sv);
-    VERIFY(manifest_field(manifest, "browser_name"sv)->as_string() == BROWSER_NAME ""sv);
-    VERIFY(manifest_field(manifest, "description"sv)->as_string() == "The menu does not open"sv);
-    VERIFY(manifest_field(manifest, "url"sv)->as_string() == "https://example.com/broken?query"sv);
-    VERIFY(manifest_field(manifest, "user_agent"sv)->as_string() == "Mozilla/5.0 Ladybird/1.0"sv);
-    VERIFY(manifest_field(manifest, "viewport_size"sv)->as_string() == "1280x720"sv);
-    VERIFY(manifest_field(manifest, "device_pixel_ratio"sv)->get_double_with_precision_loss() == 2.);
-    VERIFY(manifest_field(manifest, "zoom_level"sv)->get_double_with_precision_loss() == 1.1);
-    VERIFY(manifest_field(manifest, "platform"sv).has_value());
-    VERIFY(manifest_field(manifest, "git_commit"sv).has_value());
-    VERIFY(manifest_field(manifest, "install_method"sv).has_value());
-    // The platform features are only sent when chosen.
-    VERIFY(!manifest_field(manifest, "platform_features"sv).has_value());
-
-    auto attachments = manifest.get_array("attachments"sv).value();
-    VERIFY(attachments.size() == 2);
-    auto const& described_diagnostics = attachments.at(0).as_object();
-    VERIFY(described_diagnostics.get_string("id"sv) == "diagnostics"sv);
-    VERIFY(described_diagnostics.get_string("name"sv) == "webcompat-diagnostics.txt"sv);
-    VERIFY(described_diagnostics.get_string("media_type"sv) == "text/plain"sv);
-    VERIFY(described_diagnostics.get_string("sha256"sv)->bytes_as_string_view() == sha256_hex(diagnostics));
-    auto const& described_screenshot = attachments.at(1).as_object();
-    VERIFY(described_screenshot.get_string("id"sv) == "screenshot"sv);
-    VERIFY(described_screenshot.get_string("media_type"sv) == "image/png"sv);
-    VERIFY(described_screenshot.get_integer<size_t>("size"sv) == screenshot_png.length());
-    VERIFY(described_screenshot.get_string("sha256"sv)->bytes_as_string_view() == sha256_hex(screenshot_png));
-
-    // Without a screenshot or dumps, only the diagnostics go along. Trying again after a failure sends the same
-    // manifest, submission ID included.
-    server.requests.clear();
-    WebCompatReport plain_report { test_page() };
-    plain_report.set_page_dumps(String::from_utf8_without_validation(page_dumps.bytes()));
-    track(plain_report, outcome);
-    server.respond_with({ 400, "{}", {} });
-    VERIFY(!plain_report.send("Text overlaps"_string, {}, WebCompatReport::IncludePageDumps::No).has_value());
-    Core::EventLoop::current().spin_until([&] { return outcome.is_finished(); });
-    VERIFY(outcome.failure == ReportSubmission::Failure::Sending);
-    VERIFY(outcome.reason == "Report server returned 400 while requesting a challenge."sv);
-    VERIFY(!plain_report.is_sending());
-
-    track(plain_report, outcome);
-    server.respond_with(challenge("second"sv));
-    server.respond_with({ 200, R"({"receipt":"receipt-2"})", {} });
-    plain_report.retry();
-    Core::EventLoop::current().spin_until([&] { return outcome.is_finished(); });
-    VERIFY(outcome.sent);
-    VERIFY(server.requests.size() == 3);
-    VERIFY(server.requests[0].body == server.requests[1].body);
-
-    auto const& plain_upload = server.requests[2];
-    VERIFY(!plain_upload.body.contains("name=\"screenshot\""sv));
-    VERIFY(!multipart_part(plain_upload.body, "diagnostics"sv).contains("Layout tree:"sv));
-    manifest = JsonValue::from_string(multipart_part(plain_upload.body, "manifest"sv)).release_value().as_object();
-    VERIFY(manifest.get_array("attachments"sv)->size() == 1);
-
-    // A canceled report stops sending and hears nothing more, not even about the request it was waiting on.
-    server.requests.clear();
-    WebCompatReport canceled_report { test_page() };
-    track(canceled_report, outcome);
-    VERIFY(!canceled_report.send("Nothing happens"_string, {}, WebCompatReport::IncludePageDumps::No).has_value());
-    Core::EventLoop::current().spin_until([&] { return server.requests.size() == 1; });
-    canceled_report.cancel_sending();
-    VERIFY(!canceled_report.is_sending());
-
-    auto has_waited = false;
-    auto wait = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(200), [&] { has_waited = true; });
-    wait->start();
-    Core::EventLoop::current().spin_until([&] { return has_waited; });
-    VERIFY(!outcome.is_finished());
-    VERIFY(server.requests.size() == 1);
-
-    outln("PASS: Web compatibility reports reach the report server in the format it expects");
+    // Gribble never sends diagnostics, even with an explicit report endpoint.
+    VERIFY(!report.is_sending());
+    VERIFY(outcome.failure.has_value());
+    VERIFY(!outcome.sent);
+    VERIFY(server.requests.is_empty());
+    track(report, outcome);
+    report.retry();
+    VERIFY(outcome.failure.has_value());
+    VERIFY(!report.is_sending());
+    VERIFY(server.requests.is_empty());
 }
 
 static WebCompatReport::Page issue_draft_page()

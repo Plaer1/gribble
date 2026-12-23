@@ -6,11 +6,13 @@
 
 #pragma once
 
+#include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
+#include <AK/Platform.h>
 #include <LibCore/Forward.h>
 
 namespace WebView {
@@ -27,8 +29,11 @@ public:
         Function<void(pid_t, ObservationErrorKind, int error_code)> observation_error_handler);
     ~ProcessMonitor();
 
-    void add_process(Core::Process const&);
     bool add_auxiliary_process(Core::Process const&);
+    ErrorOr<void> add_process(Core::Process const&);
+#if !defined(AK_OS_WINDOWS)
+    void handle_exited_processes();
+#endif
 
 private:
     enum class MonitoredProcessKind : u8 {

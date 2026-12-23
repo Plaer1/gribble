@@ -99,16 +99,18 @@ impl Server {
         total < 256 && issuer < 64
     }
 
-    pub(super) fn start_browser_navigation(self: &Rc<Self>, client: &Rc<Client>, message: StartBrowserNavigation) {
+    pub(super) fn start_browser_navigation(
+        self: &Rc<Self>,
+        client: &Rc<Client>,
+        message: StartBrowserNavigation,
+    ) -> StartBrowserNavigationResponse {
         let id = message.request_id;
         if !client.is_browser.get() || client.last_navigation_id.get().is_some_and(|last| id <= last) {
-            client.post(StartBrowserNavigationResponse { accepted: false });
-            return;
+            return StartBrowserNavigationResponse { accepted: false };
         }
         client.last_navigation_id.set(Some(id));
         let Some(url) = parse_url(&message.url).filter(|url| self.admits_navigation(client, &message, url)) else {
-            client.post(StartBrowserNavigationResponse { accepted: false });
-            return;
+            return StartBrowserNavigationResponse { accepted: false };
         };
         let key = self.create_transfer_lease(client, id);
         let weak = self.this.clone();
@@ -159,14 +161,22 @@ impl Server {
                     document_url: None,
                     document_id: None,
                     chain_id: 0,
+                    allows_http_authentication: false,
                 }),
+                authentication_entry_id: None,
             },
             (message.originating_process_id, message.originating_page_id),
         );
         self.keep_request(client, id, request.clone());
         client.request_bursts.note_request_started(client.id);
-        client.post(StartBrowserNavigationResponse { accepted: true });
-        request.borrow_mut().begin_navigation();
+        // The sync handler sends admission before any response callbacks.
+        let pending = Rc::downgrade(&request);
+        tokio::task::spawn_local(async move {
+            if let Some(request) = pending.upgrade() {
+                request.borrow_mut().begin_navigation();
+            }
+        });
+        StartBrowserNavigationResponse { accepted: true }
     }
 
     pub(super) fn navigation_metadata(&self, issuer: i32, id: u64) -> Metadata {
@@ -280,7 +290,7 @@ impl Server {
             let mut request = request.borrow_mut();
             request.release_transfer_lease();
             if request.is_complete() {
-                client.remove_completed_request_later(lease.request_id, RequestServer_RequestType::Fetch);
+                client.remove_completed_request_later(lease.request_id, RequestType::Fetch);
             }
         }
         true

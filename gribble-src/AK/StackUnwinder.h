@@ -10,6 +10,17 @@
 
 namespace AK {
 
+inline FlatPtr strip_pointer_authentication(FlatPtr address)
+{
+#if ARCH(AARCH64)
+    register FlatPtr link_register asm("x30") = address;
+    asm("xpaclri" : "+r"(link_register));
+    return link_register;
+#else
+    return address;
+#endif
+}
+
 // A frame record, in the order that the platform's code keeps one. Rust walkers fill this in, so update the layout
 // assertions in AK/Rust/src/stack.rs when changing it.
 struct StackFrame {

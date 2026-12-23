@@ -49,16 +49,18 @@ impl CSSMarginRule {
 
     // https://drafts.csswg.org/cssom/#dom-cssmarginrule-style
     pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSStyleProperties>> {
-        Ok(self.rule.declarations_object(cx))
+        Ok(self
+            .rule
+            .declarations_object(cx.vm(), CSSStyleProperties::create_for_rule))
     }
 
-    pub(crate) fn serialized(&self, vm: &Vm) -> Utf16String {
+    pub(crate) fn serialized(&self, _: &Vm) -> Utf16String {
         // AD-HOC: There is currently no spec for serializing CSSMarginRule.
         let mut text = RuleText::new("@");
         text.push(&self.rule.native_rule().at_rule_name());
         text.push_str(" { ");
         if !self.rule.native_rule().has_no_declarations() {
-            text.push(&self.rule.serialized_declarations(vm));
+            text.push(&self.rule.serialized_declarations());
             text.push_str(" ");
         }
         text.push_str("}");

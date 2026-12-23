@@ -1,4 +1,8 @@
 const tabLayoutGroup = document.querySelector("#tab-layout-group");
+const discardHiddenTabsAfter = document.querySelector("#discard-hidden-tabs-after");
+const tabProcesses = document.querySelector("#tab-processes");
+const keepSpareWebContentProcess = document.querySelector("#keep-spare-web-content-process");
+const horizontalTabMinWidthPreset = document.querySelector("#horizontal-tab-min-width-preset");
 const tabBarPosition = document.querySelector("#tab-bar-position");
 const tabsOnTop = document.querySelector("#tabs-on-top");
 const verticalTabsExpandOnHover = document.querySelector("#vertical-tabs-expand-on-hover");
@@ -80,6 +84,7 @@ const updateVerticalTabsDependentSettings = () => {
     const verticalTabsEnabled = position === "left" || position === "right";
     document.querySelector("#show-sidebar-button-group").classList.toggle("hidden", !verticalTabsAvailable || !(verticalTabsEnabled || position === "unified"));
     document.querySelector("#show-bookmarks-bar").parentElement.classList.toggle("hidden", position === "unified");
+    horizontalTabMinWidthPreset.parentElement.classList.toggle("hidden", verticalTabsEnabled || position === "unified");
     verticalTabsExpandRow.classList.toggle("hidden", !verticalTabsAvailable || !verticalTabsEnabled);
 };
 
@@ -97,6 +102,15 @@ const loadSettings = settings => {
 
     TAB_SETTINGS = settings.tabs || {};
 
+    horizontalTabMinWidthPreset.value = TAB_SETTINGS.horizontalTabSize || "small";
+    const discardMinutes = String(TAB_SETTINGS.discardHiddenTabsAfterMinutes ?? 120);
+    // A value set outside this page, such as in the settings file, gets an option of its own, so the menu shows it.
+    if (![...discardHiddenTabsAfter.options].some(option => option.value === discardMinutes)) {
+        discardHiddenTabsAfter.add(new Option(uiText`After ${discardMinutes} minutes`, discardMinutes));
+    }
+    discardHiddenTabsAfter.value = discardMinutes;
+    tabProcesses.value = TAB_SETTINGS.tabProcesses || "perOrigin";
+    keepSpareWebContentProcess.checked = TAB_SETTINGS.keepSpareWebContentProcess ?? false;
     tabBarPosition.value = configuredTabBarPosition();
     tabsOnTop.checked = !!TAB_SETTINGS.tabsOnTop;
     verticalTabsExpandOnHover.checked = !!TAB_SETTINGS.verticalTabsExpandOnHover;
@@ -287,6 +301,26 @@ automaticHibernationTimeout.addEventListener("change", () => {
     const option = [...automaticHibernationPolicy.options].find(item => item.value === "custom");
     if (option) option.textContent = uiText`Custom (${value} minutes)`;
     automaticHibernationPolicy.value = "custom";
+    saveTabSettings();
+});
+
+horizontalTabMinWidthPreset.addEventListener("change", () => {
+    TAB_SETTINGS.horizontalTabSize = horizontalTabMinWidthPreset.value;
+    saveTabSettings();
+});
+
+discardHiddenTabsAfter.addEventListener("change", () => {
+    TAB_SETTINGS.discardHiddenTabsAfterMinutes = Number(discardHiddenTabsAfter.value);
+    saveTabSettings();
+});
+
+tabProcesses.addEventListener("change", () => {
+    TAB_SETTINGS.tabProcesses = tabProcesses.value;
+    saveTabSettings();
+});
+
+keepSpareWebContentProcess.addEventListener("change", () => {
+    TAB_SETTINGS.keepSpareWebContentProcess = keepSpareWebContentProcess.checked;
     saveTabSettings();
 });
 

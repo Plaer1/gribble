@@ -21,6 +21,7 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::aggregate_error::AggregateError;
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::native_function::{
@@ -168,18 +169,16 @@ impl Deref for PromiseResolvingElementFunction {
 impl PromiseResolvingElementFunction {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        vm: &Vm,
         realm: Gc<Realm>,
         class: &'static Class,
         index: usize,
         values: Gc<PromiseValueList>,
         capability: Gc<PromiseCapability>,
         remaining_elements: Gc<RemainingElements>,
-        prototype: Gc<Object>,
         resolve_element: ResolveElement,
     ) -> PromiseResolvingElementFunction {
         PromiseResolvingElementFunction {
-            base: NativeFunction::new_with_prototype(vm, class, realm, prototype, None),
+            base: NativeFunction::new_with_native_function_shape(class, realm, None),
             index: Cell::new(index),
             values: Cell::new(values),
             capability: Cell::new(capability),
@@ -192,7 +191,6 @@ impl PromiseResolvingElementFunction {
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         (NATIVE_FUNCTION_METHODS.initialize)(object, vm, realm);
 
-        object.unsafe_set_shape(realm.native_function_shape());
         object.initialize_direct(realm.native_function_length_offset(), Value::from_i32(1));
         object.initialize_direct(
             realm.native_function_name_offset(),
@@ -265,13 +263,12 @@ macro_rules! define_promise_resolving_element_function {
                     vm,
                     |_| $type {
                         base: PromiseResolvingElementFunction::new(
-                            vm, realm,
+                            realm,
                             Self::CLASS,
                             index,
                             values,
                             capability,
                             remaining_elements,
-                            realm.function_prototype(),
                             $resolve_element,
                         ),
                     },
@@ -333,7 +330,7 @@ fn promise_all_settled_resolve_element(
     object
         .create_data_property_or_throw(
             vm,
-            &vm.names.status,
+            &NAMES.status,
             Value::from_string(PrimitiveString::create_from_fly_string(
                 vm,
                 &Utf16FlyString::from_utf8("fulfilled"),
@@ -343,7 +340,7 @@ fn promise_all_settled_resolve_element(
 
     // 11. Perform ! CreateDataPropertyOrThrow(obj, "value", x).
     object
-        .create_data_property_or_throw(vm, &vm.names.value, vm.argument(0))
+        .create_data_property_or_throw(vm, &NAMES.value, vm.argument(0))
         .must();
 
     // 12. Set values[index] to obj.
@@ -389,7 +386,7 @@ fn promise_all_settled_reject_element(function: &PromiseResolvingElementFunction
     object
         .create_data_property_or_throw(
             vm,
-            &vm.names.status,
+            &NAMES.status,
             Value::from_string(PrimitiveString::create_from_fly_string(
                 vm,
                 &Utf16FlyString::from_utf8("rejected"),
@@ -399,7 +396,7 @@ fn promise_all_settled_reject_element(function: &PromiseResolvingElementFunction
 
     // 11. Perform ! CreateDataPropertyOrThrow(obj, "reason", x).
     object
-        .create_data_property_or_throw(vm, &vm.names.reason, vm.argument(0))
+        .create_data_property_or_throw(vm, &NAMES.reason, vm.argument(0))
         .must();
 
     // 12. Set values[index] to obj.
@@ -449,7 +446,7 @@ fn promise_any_reject_element(function: &PromiseResolvingElementFunction, vm: &V
             ..Default::default()
         };
         error
-            .define_property_or_throw(vm, &vm.names.errors, &mut descriptor)
+            .define_property_or_throw(vm, &NAMES.errors, &mut descriptor)
             .must();
 
         // c. Return ? Call(promiseCapability.[[Reject]], undefined, « error »).

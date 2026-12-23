@@ -13,8 +13,8 @@
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Animations/RustFFI.h>
-#include <LibWeb/Bindings/Animatable.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/Export.h>
 
 namespace Web::Animations {

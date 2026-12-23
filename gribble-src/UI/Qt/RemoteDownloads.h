@@ -22,6 +22,7 @@ public:
 
     static RemoteDownloads& the();
 
+    void set_has_detached_downloads(bool active) { m_has_detached_downloads = active; }
     void set_downloads(ReadonlySpan<Hub::DownloadState>);
     void did_add(Hub::DownloadState const&);
     void did_update(Hub::DownloadState const&);
@@ -36,8 +37,10 @@ public:
     void cancel_download(u64 id);
     void pause_download(u64 id);
     void resume_download(u64 id);
+    void retry_download(u64 id);
     void open(u64 id);
     void show_in_folder(u64 id);
+    void remove_inactive_download(u64 id);
     void prune_inactive_downloads(WebView::IsPrivate);
     void pause_active_downloads();
     void cancel_unresumable_downloads();
@@ -47,6 +50,8 @@ private:
 
     static void open_path(ByteString const& path, StringView error_message);
 
+    // A transfer without a private window still needs a quit warning, but its details stay in the Hub.
+    bool m_has_detached_downloads { false };
     Vector<Download> m_downloads;
     HashMap<u64, Vector<WebView::FileDownloader::SegmentProgress>> m_segments;
     Vector<RemoteDownloadsObserver&> m_observers;

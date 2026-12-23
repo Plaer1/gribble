@@ -611,6 +611,15 @@ void BookmarksBar::show_context_menu(QPoint position, Optional<BookmarkItem cons
     execute_context_menu_later(m_context_menu, menu, position);
 }
 
+void BookmarksBar::show_context_menu_for_items(QPoint position, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete)
+{
+    if (!current_view())
+        return;
+
+    auto& menu = Application::bookmarks().create_context_menu_for_items(*this, item_ids, AK::move(on_move), AK::move(on_delete));
+    execute_context_menu_later(m_context_menu, menu, position);
+}
+
 bool BookmarksBar::eventFilter(QObject* object, QEvent* event)
 {
     if (event == m_move_sent_to_menu)
@@ -1340,6 +1349,10 @@ void BookmarksBar::changeEvent(QEvent* event)
 
 bool BookmarksBar::handle_middle_mouse_click(QMouseEvent* event, QObject* item)
 {
+    auto* view = current_view();
+    if (!view)
+        return true;
+
     auto activate_tab = event->modifiers().testFlag(Qt::ShiftModifier) ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
 
     if (auto* button = as_if<QToolButton>(item)) {
@@ -1347,13 +1360,13 @@ bool BookmarksBar::handle_middle_mouse_click(QMouseEvent* event, QObject* item)
         extract_item_properties(action);
 
         if (m_selected_bookmark_menu_item_type == "bookmark")
-            Application::bookmarks().open_in_new_tab(m_selected_bookmark_menu_item_id, activate_tab);
+            Application::bookmarks().open_in_new_tab(m_selected_bookmark_menu_item_id, activate_tab, view);
     } else if (auto* menu = as_if<QMenu>(item)) {
         if (auto* action = menu->actionAt(event->pos())) {
             extract_item_properties(action);
 
             if (m_selected_bookmark_menu_item_type == "bookmark") {
-                Application::bookmarks().open_in_new_tab(m_selected_bookmark_menu_item_id, activate_tab);
+                Application::bookmarks().open_in_new_tab(m_selected_bookmark_menu_item_id, activate_tab, view);
                 m_opened_new_tab_on_menu_press = true;
             }
         }

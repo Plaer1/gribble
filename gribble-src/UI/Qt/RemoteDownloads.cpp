@@ -28,7 +28,7 @@ static RemoteDownloads::Download download_from(Hub::DownloadState const& state)
         .total_size = state.total_size,
         .error = state.error,
         .can_resume = state.can_resume,
-        .connection_count = state.connection_count,
+        .can_retry = state.can_retry,
         .bytes_per_second = state.bytes_per_second,
         .is_waiting_to_retry = state.is_waiting_to_retry,
         .created_time = state.created_time,
@@ -95,12 +95,12 @@ Optional<RemoteDownloads::Download const&> RemoteDownloads::download(u64 id) con
 
 bool RemoteDownloads::has_active_downloads() const
 {
-    return any_of(m_downloads, [](auto const& download) { return WebView::FileDownloader::status_is_active(download.status); });
+    return m_has_detached_downloads || any_of(m_downloads, [](auto const& download) { return WebView::FileDownloader::status_is_active(download.status); });
 }
 
 bool RemoteDownloads::has_unresumable_downloads() const
 {
-    return any_of(m_downloads, [](auto const& download) { return WebView::FileDownloader::status_is_active(download.status) && !download.can_resume; });
+    return m_has_detached_downloads || any_of(m_downloads, [](auto const& download) { return WebView::FileDownloader::status_is_active(download.status) && !download.can_resume_after_quit(); });
 }
 
 void RemoteDownloads::cancel_download(u64 id)
@@ -116,6 +116,11 @@ void RemoteDownloads::pause_download(u64 id)
 void RemoteDownloads::resume_download(u64 id)
 {
     HubConnection::the().async_resume_download(id);
+}
+
+void RemoteDownloads::retry_download(u64 id)
+{
+    HubConnection::the().async_retry_download(id);
 }
 
 void RemoteDownloads::open_path(ByteString const& path, StringView error_message)
@@ -141,6 +146,11 @@ void RemoteDownloads::show_in_folder(u64 id)
     if (!download.has_value() || download->status != WebView::FileDownloader::DownloadStatus::Completed)
         return;
     open_path(download->destination.dirname(), "Unable to show downloaded file: path cannot be represented by this frontend"sv);
+}
+
+void RemoteDownloads::remove_inactive_download(u64 id)
+{
+    HubConnection::the().async_remove_inactive_download(id);
 }
 
 void RemoteDownloads::prune_inactive_downloads(WebView::IsPrivate is_private)

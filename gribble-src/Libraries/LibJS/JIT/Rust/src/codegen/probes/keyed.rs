@@ -127,7 +127,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let CacheRegisters { object, entry, .. } = registers;
         self.masm.load64(entry, &property);
         self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, miss);
-        self.masm.store64(&property, source);
+        self.store_value_in_cell(&property, source);
         self.masm.jump(done);
         let Some(addition) = addition else {
             return;
@@ -224,6 +224,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             KeyName::Value(key) => {
                 self.branch_on_tag(Condition::NotEqual, key, value::STRING_TAG, scratch, miss);
                 self.emit_unbox_cell(name, key);
+                self.branch_if_string_is_deferred(name, miss);
                 self.masm
                     .load64(name, &Address::new(name, layout.primitive_string_storage as i32));
             }
@@ -441,7 +442,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         executable: u32,
         cache: u32,
     ) -> Result<(), CompileFailure> {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let (base, key, source) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
         let output = self.output(node);
@@ -470,16 +470,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_lookup_cache_entry_type_add_own_property as i32,
             add,
         );
-        self.masm.load8(
-            scratch,
+        self.masm.branch_test8_memory(
+            Condition::Zero,
             &Address::new(entry, layout.property_lookup_cache_entry_writes_data_property as i32),
+            fail,
         );
-        self.masm.branch_test32(Condition::Zero, scratch, 0xFF, fail);
         // NB: The address uses the scratch register, so the tag check must not.
         let property = self.keyed_cache_property_address(object, entry, shape);
         self.masm.load64(entry, &property);
         self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, fail);
-        self.masm.store64(&property, source);
+        self.store_value_in_cell(&property, source);
         self.masm.jump(stored);
 
         self.masm.bind(add);
@@ -504,13 +504,49 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         Ok(())
     }
 
+    /// A `ProbeFieldDefinition` node: an entry of the property lookup cache
+    /// for the addition of a field of the constructor in input 1.
+    pub(in crate::codegen) fn emit_probe_field_definition(
+        &mut self,
+        node: NodeId,
+        executable: u32,
+        cache: u32,
+    ) -> Result<(), CompileFailure> {
+        let (base, key, source) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
+        let output = self.output(node);
+        let registers = CacheRegisters {
+            object: self.temp(node, 0),
+            shape: self.temp(node, 1),
+            entry: self.temp(node, 2),
+        };
+        let storage = self.temp(node, 3);
+        let (failure, done) = (self.probe_failure_label(), self.masm.new_label());
+        let fail = failure.0;
+        self.unbox_object_or_branch(registers.object, base, fail);
+        // NB: The embedder has a say in what gets private elements.
+        self.masm.load16(
+            registers.shape,
+            &Address::new(registers.object, self.runtime.offsets.object_flags as i32),
+        );
+        let platform_object = u32::from(self.runtime.layout.object_flag_is_platform_object);
+        self.masm
+            .branch_test32(Condition::NonZero, registers.shape, platform_object, fail);
+        let key = MegamorphicKey::Keyed { key };
+        self.probe_cache_entry(&registers, executable, cache, key, fail)?;
+        let fields = self.site_addition_entry_fields();
+        self.emit_add_own_property(node, &registers, fields, source, storage, fail);
+        self.masm.move_imm32(output, 1);
+        self.bind_probe_failure(output, 0, failure, done);
+        Ok(())
+    }
+
     /// A `ProbeHasProperty` node: whether the object in input 0 has the
     /// property the key in input 1 names, as its own (if `own`) or at all,
     /// where the VM can tell without running code. Inline: own properties
     /// the VM's keyed lookup cache has for the shape and a string key,
     /// absent ones of plain objects (which have only the properties of
-    /// their shape), and for `in`, elements of packed or holey storage.
-    /// The runtime's helper answers out of line otherwise.
+    /// their shape), and elements of packed or holey storage. The
+    /// runtime's helper answers out of line otherwise.
     pub(in crate::codegen) fn emit_probe_has_property(&mut self, node: NodeId, own: bool) {
         let (object, key, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let scratch = self.pinned.scratch;
@@ -531,7 +567,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             miss: failure.0,
         });
         self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, scratch, failure.0);
-        if own && self.graph.node(node).inputs.len() == 4 {
+        // An own property also answers `in`, even when the loop iterates over
+        // a different object of the same shape.
+        if self.graph.node(node).inputs.len() == 4 {
             let probe_cache = self.masm.new_label();
             self.emit_unbox_cell(registers.object, object);
             self.emit_enumerated_property(
@@ -545,7 +583,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             );
             self.masm.bind(probe_cache);
         }
-        if !own {
+        // NB: An element of the storage is an own property. A constant key
+        //     that is no int32 names none.
+        let key_node = self.graph.node(node).inputs[1];
+        if self
+            .graph
+            .constant_value(key_node)
+            .is_none_or(|bits| value::tag(bits) == value::INT32_TAG)
+        {
             self.emit_has_element(object, key, &registers, output, probe, done);
         }
         if self.emit_vm_keyed_cache_entry(

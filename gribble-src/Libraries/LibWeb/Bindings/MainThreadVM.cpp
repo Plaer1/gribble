@@ -9,7 +9,6 @@
  */
 
 #include <AK/Atomic.h>
-#include <AK/FFIHelpers.h>
 #include <AK/Math.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
@@ -23,7 +22,6 @@
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/Element.h>
 #include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
@@ -49,8 +47,6 @@
 #include <LibWeb/HTML/Scripting/WorkerAgent.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/HTML/WorkerGlobalScope.h>
-#include <LibWeb/HTML/WorkletGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
@@ -140,8 +136,6 @@ extern "C" {
 
 void web_html_async_wait_post_to_event_loop(AsyncWaitEventLoop*, void* context, void (*run)(void*), void (*release)(void*));
 void web_html_async_wait_destroy_event_loop(AsyncWaitEventLoop*);
-i32 web_html_async_wait_run_steps_after_a_timeout(Wrappable* global, i32 milliseconds, GC::Cell*, void (*steps)(void*));
-void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer);
 
 void web_html_async_wait_post_to_event_loop(AsyncWaitEventLoop* event_loop, void* context, void (*run)(void*), void (*release)(void*))
 {
@@ -161,28 +155,6 @@ void web_html_async_wait_post_to_event_loop(AsyncWaitEventLoop* event_loop, void
 void web_html_async_wait_destroy_event_loop(AsyncWaitEventLoop* event_loop)
 {
     delete event_loop;
-}
-
-i32 web_html_async_wait_run_steps_after_a_timeout(Wrappable* global, i32 milliseconds, GC::Cell* cell, void (*steps)(void*))
-{
-    auto timeout_step = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps) {
-        steps(cell.ptr());
-    });
-    if (auto* worklet = as_if<HTML::WorkletGlobalScope>(*global))
-        return worklet->run_steps_after_a_timeout(milliseconds, timeout_step);
-    if (auto* window = as_if<HTML::Window>(*global))
-        return window->run_steps_after_a_timeout(milliseconds, timeout_step);
-    return as<HTML::WorkerGlobalScope>(*global).run_steps_after_a_timeout(milliseconds, timeout_step);
-}
-
-void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer)
-{
-    if (auto* worklet = as_if<HTML::WorkletGlobalScope>(*global))
-        worklet->cancel_timeout_steps(timer);
-    else if (auto* window = as_if<HTML::Window>(*global))
-        window->cancel_timeout_steps(timer);
-    else
-        as<HTML::WorkerGlobalScope>(*global).cancel_timeout_steps(timer);
 }
 }
 
@@ -206,9 +178,9 @@ void initialize_agent(HTML::AgentType type)
         // same for worker agents). Only the first one owns the main-thread slot.
         if (!main_thread_similar_origin_window_agent_ptr())
             DOM::register_rust_rooted_node_lists();
+        heap.register_sweep_callback([] { DOM::RustFFI::rust_dom_did_collect_garbage(); });
     } else {
         ++s_worker_agent_count;
-        ladybird_did_start_short_lived_thread();
     }
     HTML::set_surrounding_agent(create_agent(heap, type));
     auto& agent = HTML::surrounding_agent();
@@ -278,7 +250,6 @@ void shut_down_agent()
     //     this thread's allocator still holds goes back when the thread exits.
     Fetch::Engine::WholeBodyTransport::forget_all_on_this_thread();
     ak_kmalloc_collect();
-    ladybird_did_end_short_lived_thread();
 
     --s_worker_agent_count;
 }
@@ -439,14 +410,14 @@ private:
 
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
     Queue<QueuedInputEvent> m_input_event_queue;
-    HTML::CrossProcessIdAllocator m_cross_process_id_allocator { .namespace_id = NumericLimits<u64>::max() };
+    HTML::CrossProcessIdAllocator m_cross_process_id_allocator { .namespace_id = HTML::CrossProcessId::in_process_namespace_id };
 };
 
 GC_DEFINE_ALLOCATOR(HeadlessPageClient);
 
 }
 
-HTML::Window& create_a_window_for_testing()
+HTML::Window& create_a_window_for_testing(URL::Origin top_level_origin)
 {
     ensure_main_thread_vm_initialized();
 
@@ -462,7 +433,7 @@ HTML::Window& create_a_window_for_testing()
         execution_context,
         nullptr,
         URL::about_blank(),
-        URL::Origin::create_opaque(),
+        move(top_level_origin),
         {},
         HTML::CrossOriginIsolationMode::None);
 

@@ -30,7 +30,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 
 use libgc_api::Trace;
-use libgc_api::member::write_barrier;
+use libgc_api::member::store_member;
 
 use super::hooks;
 use super::node::NodeCell;
@@ -130,8 +130,7 @@ impl MutationObserverMember {
 
     #[inline(always)]
     fn set(&self, compressed: u32) {
-        write_barrier(self.0.as_ptr(), compressed);
-        self.0.set(compressed);
+        store_member(&self.0, compressed);
     }
 }
 
@@ -401,6 +400,18 @@ impl RareDataField {
         Some(unsafe { &*rare_data.add(RARE_DATA_EXTRAS_OFFSET).cast() })
     }
 
+    /// The GC::Member at `offset` in the rare data, one of the collections it keeps, or none where the node has no rare
+    /// data.
+    #[inline(always)]
+    pub(super) fn collection_slot<'a>(&self, offset: usize) -> Option<&'a Cell<u32>> {
+        let rare_data = self.0.get();
+        if rare_data.is_null() {
+            return None;
+        }
+        // SAFETY: Node::RareData keeps the member at the offset, which Node.cpp asserts, and lives as long as its node.
+        Some(unsafe { &*rare_data.add(offset).cast() })
+    }
+
     /// The core of a Text node in its rare data, or none where the node has no rare data.
     ///
     /// # Safety
@@ -459,6 +470,17 @@ fn note_observed_types(node: NodeRef, options: u8) {
         flags |= DOCUMENT_OBSERVES_CHARACTER_DATA;
     }
     node.document_core().add_flags(flags);
+}
+
+/// Has the node document of `node` note the record types the registered observers of `node` ask for, as the node is
+/// adopted into it.
+pub(super) fn note_observed_types_of_registered_observers(node: NodeRef) {
+    let options = registered_observer_list(node).map_or(0, |list| {
+        list.entries()
+            .iter()
+            .fold(0, |options, entry| options | entry.options.get())
+    });
+    note_observed_types(node, options);
 }
 
 /// Removes the registered observers for which `predicate` answers true from `node`'s registered observer list.
@@ -563,6 +585,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
             previous_sibling,
             next_sibling,
         );
+        crate::translation::did_mutate(main_thread, target, facts);
     }
 
     // OPTIMIZATION: Without an observer of this type in the document, or without registered observers on an inclusive
@@ -649,6 +672,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
 /// https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
 ///
 /// The caller roots the nodes of `added_nodes` and `removed_nodes`.
+#[inline]
 pub(crate) fn queue_a_tree_mutation_record(
     main_thread: &mut MainThread<'_>,
     target: NodeRef,
@@ -908,24 +932,6 @@ pub fn remove_registered_observers_of(
                 }
             }
     });
-}
-
-/// Has the node document of `node` note the record types the registered observers of `node` ask for, as the node is
-/// adopted into it.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_note_observed_types(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
-    let options = registered_observer_list(node).map_or(0, |list| {
-        list.entries()
-            .iter()
-            .fold(0, |options, entry| options | entry.options.get())
-    });
-    note_observed_types(node, options);
 }
 
 /// Frees the buffer of a registered observer list, and the attribute filters of its entries, as C++ destroys the rare

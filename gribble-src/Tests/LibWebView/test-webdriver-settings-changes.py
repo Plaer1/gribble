@@ -59,7 +59,7 @@ def run_test(webdriver_binary):
                 }
             )
         )
-        process, port = helpers["launch_webdriver"](webdriver_binary, "--force-cpu-painting", "--profile-path", directory)
+        process, port = helpers["launch_webdriver"](webdriver_binary, "--profile-path", directory)
         session = None
         try:
             status, payload, raw = helpers["request"](
@@ -133,6 +133,30 @@ def run_test(webdriver_binary):
                     && draftInput === document.activeElement && draftInput.value === '999'
                     && document.querySelector('#dns-server').value === 'unfinished.example';
             """), "An unrelated update replaced an unfinished edit"
+
+            assert script("""
+                return [...document.querySelectorAll('#horizontal-tab-min-width-preset option')].map(option => option.label);
+            """) == ["Small", "Medium", "Large"], "Unexpected minimum tab width presets"
+            assert script("return document.querySelector('#horizontal-tab-min-width-preset').value;") == "small"
+            for preset in ("medium", "large", "small"):
+                saved_preset = script(
+                    """
+                    const saved = new Promise(resolve => {
+                        document.addEventListener('WebUIMessage', function onSettings({ detail }) {
+                            if (detail.name !== 'loadSettings' || !detail.data.tabs) return;
+                            document.removeEventListener('WebUIMessage', onSettings);
+                            resolve(detail.data.tabs.horizontalTabSize);
+                        });
+                    });
+                    const select = document.querySelector('#horizontal-tab-min-width-preset');
+                    select.value = arguments[0];
+                    select.dispatchEvent(new Event('change'));
+                    return saved;
+                """,
+                    preset,
+                )
+                assert saved_preset == preset
+                assert json.loads((config / "Settings.json").read_text())["tabs"]["horizontalTabSize"] == preset
 
             # Software painting must not offer hardware modes, even after
             # restoring preferences from another computer.

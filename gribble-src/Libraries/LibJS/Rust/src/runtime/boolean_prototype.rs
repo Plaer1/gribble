@@ -11,7 +11,9 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::boolean_object::BooleanObject;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -54,6 +56,9 @@ fn this_boolean_value(vm: &Vm, value: Value) -> ThrowCompletionOr<bool> {
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"Boolean"])
 }
 
+/// %Boolean.prototype.valueOf%, which the JIT knows.
+pub(crate) static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(BooleanPrototype::value_of);
+
 impl BooleanPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<BooleanPrototype> {
         realm.create_prototype_object(vm, |_| BooleanPrototype {
@@ -66,21 +71,13 @@ impl BooleanPrototype {
         object.define_native_function(
             vm,
             realm,
-            &vm.names.toString,
+            &NAMES.toString,
             raw_native!(BooleanPrototype::to_string),
             0,
             attr,
             None,
         );
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.valueOf,
-            raw_native!(BooleanPrototype::value_of),
-            0,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &NAMES.valueOf, VALUE_OF_FUNCTION, 0, attr, None);
     }
 
     // 20.3.3.2 Boolean.prototype.toString ( ), https://tc39.es/ecma262/#sec-boolean.prototype.tostring

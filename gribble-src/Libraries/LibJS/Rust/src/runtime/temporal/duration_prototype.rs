@@ -14,10 +14,12 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     RoundingMode, construct, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
 use crate::runtime::big_int::SignedBigInteger;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -53,6 +55,17 @@ use crate::runtime::temporal::zoned_date_time::{
     add_zoned_date_time, difference_zoned_date_time_with_rounding, difference_zoned_date_time_with_total,
 };
 use crate::utf16::{Utf16StringBuilder, Utf16View};
+
+pub(crate) static YEARS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::years_getter);
+pub(crate) static MONTHS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::months_getter);
+pub(crate) static WEEKS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::weeks_getter);
+pub(crate) static DAYS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::days_getter);
+pub(crate) static HOURS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::hours_getter);
+pub(crate) static MINUTES_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::minutes_getter);
+pub(crate) static SECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::seconds_getter);
+pub(crate) static MILLISECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::milliseconds_getter);
+pub(crate) static MICROSECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::microseconds_getter);
+pub(crate) static NANOSECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::nanoseconds_getter);
 
 // 7.3 Properties of the Temporal.Duration Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-duration-prototype-object
 #[repr(C)]
@@ -111,7 +124,7 @@ impl DurationPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 7.3.2 Temporal.Duration.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.duration.prototype-%symbol.tostringtag%
         object.define_direct_property(
@@ -131,16 +144,16 @@ impl DurationPrototype {
                 PropertyAttributes::new(Attribute::CONFIGURABLE),
             );
         };
-        define_getter(&names.years, raw_native!(DurationPrototype::years_getter));
-        define_getter(&names.months, raw_native!(DurationPrototype::months_getter));
-        define_getter(&names.weeks, raw_native!(DurationPrototype::weeks_getter));
-        define_getter(&names.days, raw_native!(DurationPrototype::days_getter));
-        define_getter(&names.hours, raw_native!(DurationPrototype::hours_getter));
-        define_getter(&names.minutes, raw_native!(DurationPrototype::minutes_getter));
-        define_getter(&names.seconds, raw_native!(DurationPrototype::seconds_getter));
-        define_getter(&names.milliseconds, raw_native!(DurationPrototype::milliseconds_getter));
-        define_getter(&names.microseconds, raw_native!(DurationPrototype::microseconds_getter));
-        define_getter(&names.nanoseconds, raw_native!(DurationPrototype::nanoseconds_getter));
+        define_getter(&names.years, YEARS_GETTER);
+        define_getter(&names.months, MONTHS_GETTER);
+        define_getter(&names.weeks, WEEKS_GETTER);
+        define_getter(&names.days, DAYS_GETTER);
+        define_getter(&names.hours, HOURS_GETTER);
+        define_getter(&names.minutes, MINUTES_GETTER);
+        define_getter(&names.seconds, SECONDS_GETTER);
+        define_getter(&names.milliseconds, MILLISECONDS_GETTER);
+        define_getter(&names.microseconds, MICROSECONDS_GETTER);
+        define_getter(&names.nanoseconds, NANOSECONDS_GETTER);
         define_getter(&names.sign, raw_native!(DurationPrototype::sign_getter));
         define_getter(&names.blank, raw_native!(DurationPrototype::blank_getter));
 
@@ -466,7 +479,7 @@ impl DurationPrototype {
         //     c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
         // 5. Else,
         //     a. Set roundTo to ? GetOptionsObject(roundTo).
-        let round_to = get_options_or_string_option(vm, round_to_value, &vm.names.smallestUnit)?;
+        let round_to = get_options_or_string_option(vm, round_to_value, &NAMES.smallestUnit)?;
 
         // 6. Let smallestUnitPresent be true.
         let mut smallest_unit_present = true;
@@ -479,8 +492,7 @@ impl DurationPrototype {
         //    GetRoundingModeOption reads "roundingMode").
 
         // 9. Let largestUnit be ? GetTemporalUnitValuedOption(roundTo, "largestUnit", UNSET).
-        let mut largest_unit =
-            get_temporal_unit_valued_option(vm, &round_to, &vm.names.largestUnit, UnitDefault::Unset)?;
+        let mut largest_unit = get_temporal_unit_valued_option(vm, &round_to, &NAMES.largestUnit, UnitDefault::Unset)?;
 
         // 10. Let relativeToRecord be ? GetTemporalRelativeToOption(roundTo).
         // 11. Let zonedRelativeTo be relativeToRecord.[[ZonedRelativeTo]].
@@ -497,10 +509,10 @@ impl DurationPrototype {
 
         // 15. Let smallestUnit be ? GetTemporalUnitValuedOption(roundTo, "smallestUnit", UNSET).
         let mut smallest_unit =
-            get_temporal_unit_valued_option(vm, &round_to, &vm.names.smallestUnit, UnitDefault::Unset)?;
+            get_temporal_unit_valued_option(vm, &round_to, &NAMES.smallestUnit, UnitDefault::Unset)?;
 
         // 16. Perform ? ValidateTemporalUnitValue(smallestUnit, DATETIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::DateTime, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::DateTime, &[])?;
 
         // 17. If smallestUnit is UNSET, then
         if smallest_unit == UnitValue::Unset {
@@ -754,7 +766,7 @@ impl DurationPrototype {
         //     c. Perform ! CreateDataPropertyOrThrow(totalOf, "unit", paramString).
         // 5. Else,
         //     a. Set totalOf to ? GetOptionsObject(totalOf).
-        let total_of = get_options_or_string_option(vm, total_of_value, &vm.names.unit)?;
+        let total_of = get_options_or_string_option(vm, total_of_value, &NAMES.unit)?;
 
         // 6. NOTE: The following steps read options and perform independent validation in alphabetical order
         //    (GetTemporalRelativeToOption reads "relativeTo").
@@ -765,10 +777,10 @@ impl DurationPrototype {
         let relative_to_record = get_temporal_relative_to_option(vm, &total_of)?;
 
         // 10. Let unit be ? GetTemporalUnitValuedOption(totalOf, "unit", REQUIRED).
-        let unit = get_temporal_unit_valued_option(vm, &total_of, &vm.names.unit, UnitDefault::Required)?;
+        let unit = get_temporal_unit_valued_option(vm, &total_of, &NAMES.unit, UnitDefault::Required)?;
 
         // 11. Perform ? ValidateTemporalUnitValue(unit, DATETIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, unit, UnitGroup::DateTime, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, unit, UnitGroup::DateTime, &[])?;
         let UnitValue::Unit(unit_value) = unit else {
             unreachable!("the unit was validated");
         };
@@ -898,10 +910,10 @@ impl DurationPrototype {
 
         // 7. Let smallestUnit be ? GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", UNSET).
         let smallest_unit =
-            get_temporal_unit_valued_option(vm, &resolved_options, &vm.names.smallestUnit, UnitDefault::Unset)?;
+            get_temporal_unit_valued_option(vm, &resolved_options, &NAMES.smallestUnit, UnitDefault::Unset)?;
 
         // 8. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
 
         // 9. If smallestUnit is either HOUR or MINUTE, throw a RangeError exception.
         if let UnitValue::Unit(unit) = smallest_unit
@@ -910,7 +922,7 @@ impl DurationPrototype {
             return vm.throw_completion(
                 ErrorKind::RangeError,
                 ErrorType::OptionIsNotValidValue,
-                &[&temporal_unit_to_string(unit), &vm.names.smallestUnit],
+                &[&temporal_unit_to_string(unit), &NAMES.smallestUnit],
             );
         }
 

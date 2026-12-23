@@ -26,6 +26,7 @@
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ServiceWorkerStore.h>
@@ -46,11 +47,24 @@ BrowsingSession::BrowsingSession(IsPrivate is_private, u64 session_id)
     VERIFY(m_session_id > 0);
 }
 
+bool BrowsingSession::may_start_download() const
+{
+    // A reset can replace the session before the old windows finish closing.
+    return m_is_private == IsPrivate::No || Application::private_session_if_open().ptr() == this;
+}
+
+void BrowsingSession::remove_browsing_owner()
+{
+    VERIFY(m_browsing_owners);
+    if (--m_browsing_owners || m_is_private == IsPrivate::No || !Application::is_initialized())
+        return;
+
+    m_browsing_has_ended = true;
+    Application::the().private_browsing_did_end(*this);
+}
+
 BrowsingSession::~BrowsingSession()
 {
-    // A session that a reset replaced outlives it until its views are gone, and the overrides by then are the new one's.
-    if (m_is_private == IsPrivate::Yes && Application::is_initialized() && !Application::the().another_private_session_is_current(*this))
-        Application::settings().forget_private_host_settings();
     if (on_destroy) {
         auto callback = move(on_destroy);
         callback(*this);
@@ -60,6 +74,11 @@ BrowsingSession::~BrowsingSession()
     // the session's Manager/Runtime members are destroyed. During Application teardown the dispatcher has already
     // been shut down and makes this a no-op without touching the dead process manager or event loop.
     Customization::UserCSSCompilerDispatcher::the().cancel_session(m_session_id);
+    if (m_is_private == IsPrivate::Yes && Application::is_initialized()) {
+        RequestServerManager::the().retire_session(*this);
+        if (!m_browsing_has_ended)
+            Application::the().private_browsing_did_end(*this);
+    }
     if (fetch_executor)
         fetch_executor->shutdown();
     IndexedDBRegistry::the().remove_session(m_id);

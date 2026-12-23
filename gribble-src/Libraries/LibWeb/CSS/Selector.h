@@ -49,31 +49,15 @@ public:
         {
         }
 
-        PseudoElementSelector(PseudoElement type, Utf16String serialized, Utf16FlyString highlight_name = {})
-            : m_type(type)
-            , m_serialized(move(serialized))
-            , m_highlight_name(move(highlight_name))
-        {
-        }
-
-        bool operator==(PseudoElementSelector const& other) const
-        {
-            return m_type == other.m_type && serialize() == other.serialize();
-        }
         [[nodiscard]] static bool is_known_pseudo_element_type(PseudoElement type)
         {
             return to_underlying(type) < to_underlying(PseudoElement::KnownPseudoElementCount);
         }
 
         Utf16String serialize() const;
-        PseudoElement type() const { return m_type; }
-
-        Utf16FlyString const& highlight_name() const { return m_highlight_name; }
 
     private:
         PseudoElement m_type;
-        Utf16String m_serialized;
-        Utf16FlyString m_highlight_name;
     };
 
     static NonnullRefPtr<Selector> create(SelectorFFI::RustSelector*);

@@ -456,7 +456,7 @@ TEST_CASE(appearance_roundness_is_bounded_and_roundtrips)
     reloaded.set_appearance(appearance);
     auto disabled = WebView::Settings::create(settings_path()).appearance();
     EXPECT_EQ(disabled.chrome_roundness, 0);
-    EXPECT_EQ(disabled.effective_chrome_roundness(), 50);
+    EXPECT_EQ(disabled.effective_chrome_roundness(), WebView::Appearance::default_chrome_roundness);
     EXPECT(!disabled.specify_edge_hardness);
     EXPECT(disabled.mac_window_control_style.value_or(false));
     EXPECT(!disabled.mac_window_controls_on_left.value_or(true));

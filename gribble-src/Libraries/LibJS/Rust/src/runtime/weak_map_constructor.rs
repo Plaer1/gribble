@@ -12,6 +12,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call_function_object, ordinary_create_from_constructor_of};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -46,7 +47,7 @@ impl WeakMapConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.WeakMap.as_string().clone()),
+                Some(NAMES.WeakMap.as_string().clone()),
             ),
         })
     }
@@ -55,14 +56,14 @@ impl WeakMapConstructor {
         // 24.3.2.1 WeakMap.prototype, https://tc39.es/ecma262/#sec-weakmap.prototype
         object.define_direct_property(
             vm,
-            &vm.names.prototype,
+            &NAMES.prototype,
             Value::from_object(realm.intrinsics().weak_map_prototype(vm)),
             PropertyAttributes::new(0),
         );
 
         object.define_direct_property(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             Value::from_i32(0),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -74,20 +75,29 @@ impl WeakMapConstructor {
         vm.throw_completion(ErrorKind::TypeError, ErrorType::ConstructorWithoutNew, &[&"WeakMap"])
     }
 
-    // 24.3.1.1 WeakMap ( [ iterable ] ), https://tc39.es/ecma262/#sec-weakmap-iterable
-    fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
-        let realm = vm.current_realm().expect("a constructor runs in a realm");
-        let iterable = vm.argument(0);
-
+    /// Steps 2 and 3 of `new WeakMap(iterable)` with NewTarget, in the realm of the constructor.
+    pub(crate) fn create_weak_map(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        new_target: Gc<FunctionObject>,
+    ) -> ThrowCompletionOr<Gc<WeakMap>> {
         // 2. Let map be ? OrdinaryCreateFromConstructor(NewTarget, "%WeakMap.prototype%", « [[WeakMapData]] »).
         // 3. Set map.[[WeakMapData]] to a new empty List.
-        let map = ordinary_create_from_constructor_of(
+        ordinary_create_from_constructor_of(
             vm,
             realm,
             new_target,
             Intrinsics::weak_map_prototype,
             |defer_gc, prototype| WeakMap::new(defer_gc, vm, realm, prototype),
-        )?;
+        )
+    }
+
+    // 24.3.1.1 WeakMap ( [ iterable ] ), https://tc39.es/ecma262/#sec-weakmap-iterable
+    fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        let realm = vm.current_realm().expect("a constructor runs in a realm");
+        let iterable = vm.argument(0);
+
+        let map = Self::create_weak_map(vm, realm, new_target)?;
 
         // 4. If iterable is either undefined or null, return map.
         if iterable.is_nullish() {
@@ -95,7 +105,7 @@ impl WeakMapConstructor {
         }
 
         // 5. Let adder be ? Get(map, "set").
-        let adder = map.get(vm, &vm.names.set)?;
+        let adder = map.get(vm, &NAMES.set)?;
 
         // 6. If IsCallable(adder) is false, throw a TypeError exception.
         if !adder.is_function() {

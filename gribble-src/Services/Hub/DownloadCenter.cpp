@@ -791,6 +791,7 @@ JsonValue DownloadCenter::make_snapshot(WebView::IsPrivate is_private) const
         if (download.error.has_value())
             object.set("error"sv, *download.error);
         object.set("canResume"sv, download.can_resume);
+        object.set("canRetry"sv, download.can_retry);
         jobs.must_append(object);
     }
     result.set("jobs"sv, jobs);
@@ -1132,6 +1133,7 @@ void DownloadCenter::discard_private_queue()
     had_private_state = had_private_state || !m_private_native_statuses.is_empty();
     m_private_native_statuses.clear();
     m_private_preferences = {};
+    m_private_session_id.clear();
     if (had_private_state)
         changed(WebView::IsPrivate::Yes, false);
 }
@@ -1311,6 +1313,9 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
         for (auto index : candidates) {
             if (active_count >= prefs.global_limit && !m_jobs[index].force_start)
                 continue;
+            WebView::FileDownloader::DownloadSource source { is_private };
+            if (is_private == WebView::IsPrivate::Yes && (!source.private_session || source.private_session->id() != m_private_session_id))
+                continue;
             auto host = download_host_group(m_jobs[index].url);
             auto host_count = host_counts.get(host).value_or(0uz);
             auto host_limit = prefs.host_limits.get_integer<u32>(host).value_or(prefs.per_host_limit);
@@ -1363,7 +1368,7 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
                 if (parsed_referrer.has_value() && is_http_url(*parsed_referrer))
                     request_context.referrer = parsed_referrer.release_value();
             }
-            auto native_id = WebView::Application::the().file_downloader().download_file(is_private, url, lexical_path(destination.bytes_as_string_view()), may_replace ? WebView::FileDownloader::MayReplaceDestination::Yes : WebView::FileDownloader::MayReplaceDestination::No, {}, [this, job_id, is_private](u64 id) {
+            auto native_id = WebView::Application::the().file_downloader().download_file(source, url, lexical_path(destination.bytes_as_string_view()), may_replace ? WebView::FileDownloader::MayReplaceDestination::Yes : WebView::FileDownloader::MayReplaceDestination::No, {}, [this, job_id, is_private](u64 id) {
                 if (auto* pending = find_job(job_id, is_private)) {
                     pending->download_id = id;
                     index_job_download(job_id, id, is_private);
@@ -1399,10 +1404,18 @@ void DownloadCenter::pump(WebView::IsPrivate is_private)
 
 JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
 {
+    if (!view.session().may_start_download())
+        return error_result("This browsing session has ended.");
     auto operation = request.get_string("operation"sv);
     if (!operation.has_value())
         return error_result("A Download Center operation is required.");
     auto is_private = view.is_private();
+    if (is_private == WebView::IsPrivate::Yes) {
+        // Closing the last private window can end a session without an explicit reset.
+        if (m_private_session_id.has_value() && *m_private_session_id != view.session().id())
+            discard_private_queue();
+        m_private_session_id = view.session().id();
+    }
     auto& prefs = is_private == WebView::IsPrivate::Yes ? m_private_preferences : m_normal_preferences;
 
     if (*operation == "plan"sv) {
@@ -2068,7 +2081,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 if (id.starts_with("download:"sv)) {
                     auto native_id = id.substring_view("download:"sv.length()).to_number<u64>();
                     auto download = native_id.has_value() ? downloader.download(*native_id) : Optional<WebView::FileDownloader::Download const&> {};
-                    if (download.has_value() && download->is_private == is_private && WebView::FileDownloader::status_is_active(download->status))
+                    if (download.has_value() && !download->is_detached && download->is_private == is_private && WebView::FileDownloader::status_is_active(download->status))
                         return error_result("Removing an active transfer requires confirmation; it will be canceled first.");
                     continue;
                 }
@@ -2079,7 +2092,7 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                     return error_result("Removing an active transfer requires confirmation; it will be canceled first.");
                 if (job->download_id.has_value()) {
                     auto download = downloader.download(*job->download_id);
-                    if (download.has_value() && download->is_private == is_private && WebView::FileDownloader::status_is_active(download->status))
+                    if (download.has_value() && !download->is_detached && download->is_private == is_private && WebView::FileDownloader::status_is_active(download->status))
                         return error_result("Removing an active transfer requires confirmation; it will be canceled first.");
                 }
             }
@@ -2217,12 +2230,14 @@ JsonValue DownloadCenter::request(JsonObject const& request, View const& view)
                 if (!parsed_id.has_value())
                     continue;
                 auto native_download = downloader.download(*parsed_id);
-                if (!native_download.has_value() || native_download->is_private != is_private)
+                if (!native_download.has_value() || native_download->is_detached || native_download->is_private != is_private)
                     continue;
                 if (*action == "pause"sv)
                     downloader.pause_download(*parsed_id);
                 else if (*action == "resume"sv || *action == "forceStart"sv)
                     downloader.resume_download(*parsed_id);
+                else if (*action == "retry"sv)
+                    downloader.retry_download(*parsed_id);
                 else if (*action == "cancel"sv)
                     downloader.cancel_download(*parsed_id);
                 else if (*action == "remove"sv) {

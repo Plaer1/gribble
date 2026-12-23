@@ -17,7 +17,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::Trace;
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
@@ -25,7 +25,7 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::CppWorkerGlobalScope;
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::navigator_mixins;
 use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities};
@@ -58,11 +58,11 @@ impl WorkerNavigator {
 
     pub(crate) fn user_agent_data(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         unsafe extern "C" {
-            fn web_html_create_worker_navigator_ua_data(settings: *mut c_void) -> *mut c_void;
+            fn web_html_create_navigator_ua_data(settings: *mut c_void) -> *mut c_void;
         }
         let data = self.user_agent_data.get_or_init(|| {
             // SAFETY: The settings object lives through the call, which returns a new NavigatorUAData.
-            unsafe { CppCell::from_raw(web_html_create_worker_navigator_ua_data(Self::settings(cx).as_ptr())) }
+            unsafe { CppCell::from_raw(web_html_create_navigator_ua_data(Self::settings(cx).as_ptr())) }
         });
         // SAFETY: The traced cell keeps the NavigatorUAData wrappable alive.
         Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, NonNull::new(data.as_ptr()).unwrap())) })
@@ -162,17 +162,14 @@ impl WorkerNavigator {
     }
 }
 
-/// A new WorkerNavigator of the WorkerGlobalScope.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_worker_navigator_create(global_scope: *mut c_void) -> *mut c_void {
-    // SAFETY: LibWeb passes a live WorkerGlobalScope.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(global_scope) };
-    // SAFETY: LibWeb passes a live WorkerGlobalScope.
-    let global_scope = unsafe { CppWorkerGlobalScope::from_raw(global_scope) };
-    cell_into_abi(allocate(vm, |_| WorkerNavigator {
-        global_scope,
-        user_agent_data: OnceCell::new(),
-        media_capabilities: OnceCell::new(),
-        permissions: OnceCell::new(),
-    }))
+impl WorkerNavigator {
+    /// A new WorkerNavigator of the WorkerGlobalScope.
+    pub(crate) fn create(vm: &Vm, global_scope: CppWorkerGlobalScope) -> Ref<Self> {
+        allocate(vm, |_| WorkerNavigator {
+            global_scope,
+            user_agent_data: OnceCell::new(),
+            media_capabilities: OnceCell::new(),
+            permissions: OnceCell::new(),
+        })
+    }
 }

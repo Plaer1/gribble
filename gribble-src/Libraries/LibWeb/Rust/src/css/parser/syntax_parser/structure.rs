@@ -20,20 +20,17 @@ use super::{
     is_accepted_position_try_property, is_font_feature_value_rule_name, is_margin_rule_name, starts_with_ascii,
 };
 use crate::css::css_tokenizer::{
-    CssNumberType, ParserSource, ParserString, ParserTokenKind, SourcePosition, SourceStorage, TokenizerInput,
+    LineCursor, ParserSource, ParserString, ParserTokenKind, SourcePosition, SourceStorage, TokenizerInput,
     filter_code_points,
 };
 use crate::css::parser::block::Unit;
 use crate::css::parser::component_value::{
     ComponentKind, ComponentValue, ComponentValueList, MAXIMUM_COMPONENT_VALUE_NESTING_DEPTH,
 };
-use crate::css::parser::lexer::{
-    Escapes, Kind, Lexer, Text, Token, flag, name_of, number_of, string_of, unescape, url_of,
-};
-use crate::css::parser::rows::{Name, Rows, closer_of};
+use crate::css::parser::lexer::{Escapes, Kind, Lexer, Token, flag, name_of, unescape};
+use crate::css::parser::rows::{Name, Rows};
 use crate::css::property_metadata::property_id_from_name;
 use crate::css::selector_parser::StyleNestingParent;
-use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
@@ -42,22 +39,6 @@ use std::sync::Arc;
 // https://drafts.csswg.org/css-syntax-3/#input-preprocessing
 pub(super) fn source_of(input: TokenizerInput<'_>) -> Arc<SourceStorage> {
     Arc::new(SourceStorage::from_input(filter_code_points(input).as_input()))
-}
-
-fn parser_string(text: Text<'_>) -> ParserString {
-    fn widen<T: Copy + Into<u16>>(units: &[T]) -> ParserString {
-        if units.len() <= 16 {
-            ParserString::Inline(units.iter().map(|&unit| unit.into()).collect())
-        } else {
-            ParserString::Owned(units.iter().map(|&unit| unit.into()).collect())
-        }
-    }
-    match text {
-        Text::Source(TokenizerInput::Latin1(units)) => widen(units),
-        Text::Source(TokenizerInput::Utf16(units)) => widen(units),
-        Text::Unescaped(units) if units.len() <= 16 => ParserString::Inline(SmallVec::from_slice(&units)),
-        Text::Unescaped(units) => ParserString::Owned(units.into_boxed_slice()),
-    }
 }
 
 fn source_end(value: &ComponentValue) -> usize {
@@ -159,63 +140,7 @@ impl<'a, U: Unit> Stream<'a, U> {
     }
 
     fn name(&self, token: Token) -> ParserString {
-        parser_string(name_of(self.units, token))
-    }
-
-    fn kind_of(&self, token: Token) -> ParserTokenKind {
-        let number = || {
-            let (start, end) = token.number_range();
-            let number_type = if !token.has(flag::INTEGER) {
-                CssNumberType::Number
-            } else if token.has(flag::SIGNED) {
-                CssNumberType::IntegerWithExplicitSign
-            } else {
-                CssNumberType::Integer
-            };
-            (number_of(&self.units[start..end]), number_type)
-        };
-        match token.kind {
-            Kind::EndOfFile => ParserTokenKind::EndOfFile,
-            Kind::Ident => ParserTokenKind::Ident(self.name(token)),
-            Kind::Function => ParserTokenKind::Function(self.name(token)),
-            Kind::AtKeyword => ParserTokenKind::AtKeyword(self.name(token)),
-            Kind::Hash => ParserTokenKind::Hash {
-                value: self.name(token),
-                is_id: token.has(flag::ID),
-            },
-            Kind::String => ParserTokenKind::String(parser_string(string_of(self.units, token))),
-            Kind::BadString => ParserTokenKind::BadString,
-            Kind::Url => ParserTokenKind::Url(parser_string(url_of(self.units, token))),
-            Kind::BadUrl => ParserTokenKind::BadUrl,
-            Kind::Delim => ParserTokenKind::Delim(self.units[token.start as usize].code()),
-            Kind::Number => {
-                let (value, number_type) = number();
-                ParserTokenKind::Number { value, number_type }
-            }
-            Kind::Percentage => {
-                let (value, number_type) = number();
-                ParserTokenKind::Percentage { value, number_type }
-            }
-            Kind::Dimension => {
-                let (value, number_type) = number();
-                ParserTokenKind::Dimension {
-                    value,
-                    number_type,
-                    unit: self.name(token),
-                }
-            }
-            Kind::Cdo => ParserTokenKind::Cdo,
-            Kind::Cdc => ParserTokenKind::Cdc,
-            Kind::Colon => ParserTokenKind::Colon,
-            Kind::Semicolon => ParserTokenKind::Semicolon,
-            Kind::Comma => ParserTokenKind::Comma,
-            Kind::OpenSquare => ParserTokenKind::OpenSquare,
-            Kind::CloseSquare => ParserTokenKind::CloseSquare,
-            Kind::OpenParen => ParserTokenKind::OpenParen,
-            Kind::CloseParen => ParserTokenKind::CloseParen,
-            Kind::OpenCurly => ParserTokenKind::OpenCurly,
-            Kind::CloseCurly => ParserTokenKind::CloseCurly,
-        }
+        name_of(self.units, token).into()
     }
 
     fn token_value(&self, kind: ParserTokenKind, start: usize, end: usize) -> ComponentValue {
@@ -229,47 +154,27 @@ impl<'a, U: Unit> Stream<'a, U> {
         }
     }
 
-    /// Appends the whitespace and comments before the next token to `values`, as the whitespace tokens that component
-    /// values have for them: one for each run of whitespace, and one for each run of comments.
-    ///
-    /// The next token then no longer says that it follows them: a block that the source ends in has them, and what
-    /// the block is in must not have them too.
     #[inline]
     fn push_gap(&mut self, values: &mut Vec<ComponentValue>) {
-        if self.token.follows_a_gap() {
-            self.push_gap_slow(values);
-            self.token.flags &= !(flag::SPACE_BEFORE | flag::COMMENT_BEFORE);
+        if !self.token.has(flag::SPACE_BEFORE) {
+            return;
         }
-    }
-
-    fn push_gap_slow(&self, values: &mut Vec<ComponentValue>) {
-        let (start, end) = (self.previous_end, self.token.start as usize);
+        // NB: Whitespace at EOF belongs to the innermost open block.
+        self.token.flags &= !flag::SPACE_BEFORE;
+        let (mut start, end) = (self.previous_end, self.token.start as usize);
         if !self.token.has(flag::COMMENT_BEFORE) {
             values.push(self.token_value(ParserTokenKind::Whitespace, start, end));
             return;
         }
-        let at = |index: usize| self.units[index].code();
-        let mut position = start;
-        while position < end {
-            let run_start = position;
-            if at(position) == 0x2F {
-                // NB: Whitespace and comments are all that is here, so a solidus starts a comment.
-                loop {
-                    let mut close = position + 2;
-                    while close + 1 < end && !(at(close) == 0x2A && at(close + 1) == 0x2F) {
-                        close += 1;
-                    }
-                    position = if close + 1 < end { close + 2 } else { end };
-                    if !(position + 1 < end && at(position) == 0x2F && at(position + 1) == 0x2A) {
-                        break;
-                    }
-                }
-            } else {
-                while position < end && at(position) != 0x2F {
-                    position += 1;
-                }
+        while start < end {
+            let (kind, next) = self
+                .lexer
+                .gap_at(start)
+                .expect("only comments and whitespace precede the token");
+            if kind == Kind::Whitespace {
+                values.push(self.token_value(ParserTokenKind::Whitespace, start, next.min(end)));
             }
-            values.push(self.token_value(ParserTokenKind::Whitespace, run_start, position));
+            start = next;
         }
     }
 
@@ -281,8 +186,8 @@ impl<'a, U: Unit> Stream<'a, U> {
         let token = self.token;
         self.advance();
         let (start, end) = (token.start as usize, token.end as usize);
-        let Some(closer) = closer_of(token.kind) else {
-            return Ok(self.token_value(self.kind_of(token), start, end));
+        let Some(closer) = token.kind.closer() else {
+            return Ok(self.token_value(ParserTokenKind::from_lexer(self.units, token, None), start, end));
         };
         if depth + 1 > MAXIMUM_COMPONENT_VALUE_NESTING_DEPTH {
             return Err(());
@@ -326,7 +231,7 @@ impl<'a, U: Unit> Stream<'a, U> {
                 }
             } else {
                 ComponentKind::SimpleBlock {
-                    opening: self.kind_of(token),
+                    opening: ParserTokenKind::from_lexer(self.units, token, None),
                     values,
                 }
             },
@@ -512,49 +417,6 @@ impl std::fmt::Debug for DeclarationValue {
     }
 }
 
-/// Finds the line and column of places in a source that it is asked for in order.
-#[derive(Default)]
-struct LineCursor {
-    offset: usize,
-    line: usize,
-    column: usize,
-}
-
-impl LineCursor {
-    fn position<U: Unit>(&mut self, units: &[U], offset: usize) -> SourcePosition {
-        if offset < self.offset {
-            *self = Self::default();
-        }
-        // NB: The places are near each other, so this reads the units between them once.
-        let units = &units[self.offset..offset];
-        let mut lines = 0;
-        let mut line_start = 0;
-        // NB: The source has no lone surrogate, so each low surrogate is the second unit of a code point.
-        let mut low_surrogates = 0;
-        for (index, unit) in units.iter().enumerate() {
-            let code = unit.code();
-            if code == 0x0A {
-                lines += 1;
-                line_start = index + 1;
-                low_surrogates = 0;
-            } else if U::WIDE && code & 0xFC00 == 0xDC00 {
-                low_surrogates += 1;
-            }
-        }
-        if lines != 0 {
-            self.line += lines;
-            self.column = 0;
-        }
-        self.column += units.len() - line_start - low_surrogates;
-        self.offset = offset;
-        SourcePosition {
-            // NB: A position past what 32 bits hold is at the last one, as no sheet is that long.
-            line: u32::try_from(self.line).unwrap_or(u32::MAX),
-            column: u32::try_from(self.column).unwrap_or(u32::MAX),
-        }
-    }
-}
-
 /// The prelude of a qualified rule: where it is in the source. It starts at its first token, and ends where the block of
 /// the rule starts.
 #[derive(Clone)]
@@ -632,16 +494,6 @@ pub(super) trait Sink {
     fn end_declarations(&mut self);
 }
 
-/// Takes nothing.
-struct NoSink;
-
-impl Sink for NoSink {
-    fn begin_rule(&mut self, _: Rule, _: Option<&Rows>) {}
-    fn end_rule(&mut self) {}
-    fn declaration(&mut self, _: Declaration) {}
-    fn end_declarations(&mut self) {}
-}
-
 pub(super) struct Core<'a, U: Unit> {
     stream: Stream<'a, U>,
     rule_context: Vec<RuleContext>,
@@ -702,7 +554,7 @@ impl<'a, U: Unit> Core<'a, U> {
             self.prelude_rows.push(token);
         }
         self.stream.advance();
-        let Some(closer) = closer_of(token.kind) else {
+        let Some(closer) = token.kind.closer() else {
             return Ok(token.end as usize);
         };
         let mut note_function = |stream: &Stream<'a, U>, token: Token| {
@@ -730,7 +582,7 @@ impl<'a, U: Unit> Core<'a, U> {
                 if self.closers.is_empty() {
                     return Ok(token.end as usize);
                 }
-            } else if let Some(closer) = closer_of(token.kind) {
+            } else if let Some(closer) = token.kind.closer() {
                 note_function(&self.stream, token);
                 self.closers.push(closer);
             } else if matches!(token.kind, Kind::CloseParen | Kind::CloseSquare | Kind::CloseCurly) {
@@ -752,7 +604,7 @@ impl<'a, U: Unit> Core<'a, U> {
                     }
                 }
                 _ => {
-                    if self.consume_qualified_rule(None, Nested::No, sink).is_ok() {
+                    if self.consume_qualified_rule(false, Nested::No, sink).is_ok() {
                         return true;
                     }
                 }
@@ -766,7 +618,7 @@ impl<'a, U: Unit> Core<'a, U> {
         let is_rule = match self.kind() {
             Kind::EndOfFile => return false,
             Kind::AtKeyword => self.consume_at_rule(nested, sink),
-            _ => self.consume_qualified_rule(None, nested, sink).is_ok(),
+            _ => self.consume_qualified_rule(false, nested, sink).is_ok(),
         };
         is_rule && self.kind() == Kind::EndOfFile
     }
@@ -827,7 +679,7 @@ impl<'a, U: Unit> Core<'a, U> {
     /// Consumes a qualified rule, and gives it to `sink`.
     fn consume_qualified_rule<S: Sink>(
         &mut self,
-        stop: Option<Kind>,
+        accepts_declarations: bool,
         nested: Nested,
         sink: &mut S,
     ) -> Result<(), QualifiedRuleResult> {
@@ -848,18 +700,18 @@ impl<'a, U: Unit> Core<'a, U> {
         loop {
             let token = self.stream.token;
             let kind = token.kind;
-            if kind == Kind::EndOfFile || stop == Some(kind) {
+            if kind == Kind::EndOfFile || (accepts_declarations && kind == Kind::Semicolon) {
                 return Err(QualifiedRuleResult::Invalid);
             }
             match kind {
                 Kind::CloseCurly if nested == Nested::Yes => return Err(QualifiedRuleResult::Invalid),
                 Kind::OpenCurly => {
                     if looks_like_custom_property {
-                        if nested == Nested::Yes {
+                        if accepts_declarations {
                             self.consume_bad_declaration(nested);
                         } else {
                             // NB: Nothing in the block is part of the style sheet.
-                            self.consume_block(&mut NoSink);
+                            self.skip_block();
                         }
                         return Err(QualifiedRuleResult::Invalid);
                     }
@@ -934,7 +786,7 @@ impl<'a, U: Unit> Core<'a, U> {
             self.stream.advance();
             if self.closers.last() == Some(&token.kind) {
                 self.closers.pop();
-            } else if let Some(closer) = closer_of(token.kind) {
+            } else if let Some(closer) = token.kind.closer() {
                 self.closers.push(closer);
             }
         }
@@ -943,6 +795,21 @@ impl<'a, U: Unit> Core<'a, U> {
     // https://drafts.csswg.org/css-syntax-3/#consume-block-contents
     /// Consumes the contents of a block, and gives the rules and the declarations in them to `sink`.
     fn consume_block_contents<S: Sink>(&mut self, sink: &mut S) {
+        // AD-HOC: CSS Syntax uses declaration recovery in every block. In a rule list that can turn the tail of an
+        // invalid selector into a rule of its own or discard the next rule along with it.
+        let accepts_declarations = match self.rule_context.last().copied() {
+            Some(
+                RuleContext::AtContainer
+                | RuleContext::AtLayer
+                | RuleContext::AtMedia
+                | RuleContext::AtStartingStyle
+                | RuleContext::AtSupports,
+            ) => self
+                .rule_context
+                .iter()
+                .any(|context| matches!(context, RuleContext::Style | RuleContext::AtFunction)),
+            _ => true,
+        };
         loop {
             match self.kind() {
                 Kind::Semicolon => self.stream.advance(),
@@ -955,7 +822,7 @@ impl<'a, U: Unit> Core<'a, U> {
                     self.consume_at_rule(Nested::Yes, sink);
                 }
                 kind => {
-                    if kind == Kind::Ident {
+                    if accepts_declarations && kind == Kind::Ident {
                         let start = self.stream.checkpoint();
                         let name = self.stream.token;
                         self.stream.advance();
@@ -969,7 +836,7 @@ impl<'a, U: Unit> Core<'a, U> {
                         self.stream.restore(start);
                     }
                     if self
-                        .consume_qualified_rule(Some(Kind::Semicolon), Nested::Yes, sink)
+                        .consume_qualified_rule(accepts_declarations, Nested::Yes, sink)
                         .is_err()
                         && self.kind() == Kind::Semicolon
                     {
@@ -1105,14 +972,6 @@ impl<'a, U: Unit> Core<'a, U> {
             ]
             .iter()
             .any(|property| self.stream.name_is(name, property)),
-            RuleContext::AtContainer
-            | RuleContext::AtLayer
-            | RuleContext::AtMedia
-            | RuleContext::AtStartingStyle
-            | RuleContext::AtSupports => self
-                .rule_context
-                .iter()
-                .any(|context| matches!(context, RuleContext::Style | RuleContext::AtFunction)),
             RuleContext::AtPositionTry => {
                 property_id_from_name(self.stream.name(name).as_ref()).is_some_and(is_accepted_position_try_property)
             }
@@ -1385,9 +1244,10 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_that_the_source_ends_in_is_whitespace() {
-        assert_eq!(values_of("a /* b"), values_of("a /* b*/").replace("/* b*/", "/* b"));
-        assert_eq!(values_of("a/*"), "ident \"a\" \"a\", Whitespace \"/*\", ");
+    fn comments_are_not_component_values() {
+        assert_eq!(values_of("a /* b"), values_of("a "));
+        assert_eq!(values_of("a/*"), values_of("a"));
+        assert_eq!(values_of("a/**/b"), "ident \"a\" \"a\", ident \"b\" \"b\", ");
     }
 
     #[test]
@@ -1422,6 +1282,13 @@ mod tests {
         let mut depths = Depths::default();
         Parser::new(&source, Vec::new()).parse_stylesheet(&mut depths);
         assert_eq!(depths.deepest, MAXIMUM_RULE_NESTING_DEPTH + 1);
+        assert_eq!((depths.open, depths.rules, depths.declarations), (0, 2, 1));
+
+        let deep = "@media all {".to_string() + &"--x:{".repeat(count) + &"}".repeat(count + 1) + " d { e: f }";
+        let source = source_of(deep.as_bytes().into());
+        let mut depths = Depths::default();
+        Parser::new(&source, Vec::new()).parse_stylesheet(&mut depths);
+        assert_eq!(depths.deepest, 1);
         assert_eq!((depths.open, depths.rules, depths.declarations), (0, 2, 1));
 
         let source = source_of(format!("{}}}", "a {".repeat(count)).as_bytes().into());

@@ -373,5 +373,9 @@ pub unsafe extern "C" fn render_clock_lanes_handle_message(
         lanes_are_ticked: lanes_are_ticked(lanes_are_ticked_by_hand_for_a_test),
     };
     // SAFETY: The caller hands over a message of the render clock channel.
-    unsafe { message.hand_to(|bytes, attachments| render_clock_client::dispatch(&mut stub, bytes, attachments)) };
+    unsafe {
+        message.hand_to(|bytes, attachments, reply_to| {
+            render_clock_client::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
+    };
 }

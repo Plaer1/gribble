@@ -79,7 +79,7 @@ enum RestConstraint {
 
 impl InputConstraints {
     /// How many of the first inputs have their own constraint.
-    const FIRST_COUNT: usize = 4;
+    const FIRST_COUNT: usize = 5;
 
     /// The constraints of `len` inputs that the node finds each as `constraint` says.
     fn all(constraint: InputConstraint, len: usize) -> Self {
@@ -126,7 +126,9 @@ impl InputConstraints {
 
     /// Makes the node find each input from `index` on as `constraint` says.
     fn set_from(&mut self, index: usize, constraint: InputConstraint) {
-        self.first[index..].fill(constraint);
+        if let Some(first) = self.first.get_mut(index..) {
+            first.fill(constraint);
+        }
         self.rest = RestConstraint::Each(constraint);
     }
 }
@@ -153,10 +155,10 @@ pub enum OutputConstraint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clobbers {
     Nothing,
-    /// Every floating point register: its out of line code calls the runtime saving only the general purpose
-    /// registers that may hold values (see `slow_path_saved_registers()`). Float64 values live across it get stack
-    /// slots, like values live across a call.
-    Floats,
+    /// Every register a call clobbers that holds no value living across the node: its out of line code calls the
+    /// runtime, saving the registers of both classes that hold such values (see `Codegen::emit_save_across_call()`
+    /// and `Codegen::emit_call_slow_path()`).
+    Unsaved,
     /// Every register a call clobbers: it is a call (`NodeProperties::is_call`).
     CallerSaved,
 }
@@ -221,11 +223,11 @@ impl LoweringInfo {
         Self { temps, ..self }
     }
 
-    /// Calls the runtime out of line saving only the general purpose registers, in the saves area.
+    /// Calls the runtime out of line saving the registers that hold values living across it, in the saves area.
     fn saving_registers(self) -> Self {
         debug_assert_eq!(self.clobbers, Clobbers::Nothing, "calls clobber more");
         Self {
-            clobbers: Clobbers::Floats,
+            clobbers: Clobbers::Unsaved,
             uses_saves_area: true,
             ..self
         }
@@ -237,12 +239,29 @@ impl LoweringInfo {
         self
     }
 
-    /// An element access of `kind`, whose last input is the typed array it accesses if it accesses one: no code reads
-    /// it, so it stays wherever it is, where the garbage collector finds it up to the access (see `Op::LoadElementAt`).
-    fn keeping_typed_array_alive(mut self, kind: ElementsKind) -> Self {
-        if let ElementsKind::TypedArray(_) = kind {
-            self.inputs.set(self.inputs.len() - 1, InputConstraint::Anywhere);
+    /// When input `address_input` supplies the object's CellAddress, code generation reads
+    /// that address instead of decoding the tagged object in input 0 (see Codegen::cell_address_of()).
+    /// Keep the object live without loading it into another register.
+    fn with_object_address(mut self, address_input: usize) -> Self {
+        if self.inputs.len() > address_input {
+            self.inputs.set(0, InputConstraint::Anywhere);
         }
+        self
+    }
+
+    /// An element access of `kind`, whose last input is the typed array it accesses if it accesses one (see
+    /// `keeping_view_alive()`).
+    fn keeping_typed_array_alive(self, kind: ElementsKind) -> Self {
+        match kind {
+            ElementsKind::TypedArray(_) => self.keeping_view_alive(),
+            _ => self,
+        }
+    }
+
+    /// An access of the storage of a typed array or a DataView, whose last input is the view: no code reads it, so it
+    /// stays wherever it is, where the garbage collector finds it up to the access (see `Op::LoadElementAt`).
+    fn keeping_view_alive(mut self) -> Self {
+        self.inputs.set(self.inputs.len() - 1, InputConstraint::Anywhere);
         self
     }
 
@@ -265,6 +284,10 @@ impl LoweringInfo {
 
 /// What the lowering of `node` needs. Nodes without code (constants, phis, virtual objects, refinements and legacy
 /// arguments guards, which are gone before register allocation) need nothing but what every node does.
+///
+/// OPTIMIZATION: Inline this match and the one for branches so callers that only need a field or two
+/// (e.g. the clobbers in the liveness walk) don't have to compute the others.
+#[inline(always)]
 pub fn lowering_info(node: &Node) -> LoweringInfo {
     let plain = LoweringInfo::plain(node);
     match &node.op {
@@ -274,12 +297,16 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::LoadSlot { .. } | Op::StoreSlot { .. } | Op::PublishFrame | Op::Suspend { .. } => plain,
         // A value and a cursor for filling the registers and locals.
         Op::InitializeFrame | Op::EnsureFrameInitialized => plain.with_temps(2),
-        Op::LoadOuterEnvironment | Op::LoadEnvironmentBinding { .. } => plain,
+        Op::LoadOuterEnvironment | Op::LoadEnvironmentBinding { .. } | Op::LoadImmutableEnvironmentBinding { .. } => {
+            plain
+        }
         // The environment's binding values.
         Op::StoreEnvironmentBinding { .. } => plain.with_temps(1),
-        // The index of the appended binding.
-        Op::AppendEnvironmentBinding => plain.with_temps(1),
-        Op::BoxCell | Op::SetLexicalEnvironment | Op::LeavePrivateEnvironment | Op::IsCallable => plain,
+        Op::BoxCell
+        | Op::SetLexicalEnvironment
+        | Op::SetLexicalAndVariableEnvironment
+        | Op::LeavePrivateEnvironment
+        | Op::IsCallable => plain,
         // The function, besides the scratch register.
         Op::KeepOwnEnvironments => plain.with_temps(1),
         Op::ToBoolean => LoweringInfo {
@@ -287,14 +314,22 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             output: OutputConstraint::Return,
             ..plain
         },
-        // NB: The VM is the first argument.
-        Op::PrimitiveToString | Op::CallIntrinsic { .. } | Op::ToObject | Op::ArrayCreate => {
-            LoweringInfo::runtime_call(node)
+        // NB: The VM is the first argument. The values of a last
+        //     `HelperOperand::Values` go on the native stack from wherever
+        //     they are, so their count needs no registers.
+        Op::CallIntrinsic { intrinsic } => {
+            let mut info = LoweringInfo::runtime_call(node);
+            if let Some(first) = intrinsic.helper_call().and_then(|call| call.values_input()) {
+                info.inputs.set_from(first, InputConstraint::Anywhere);
+            }
+            info
         }
-        // NB: The inserted values go on the native stack.
+        Op::PrimitiveToString | Op::ToObject | Op::ArrayCreate => LoweringInfo::runtime_call(node),
+        // NB: The inserted values go on the native stack from wherever they
+        //     are.
         Op::CallArraySplice => {
             let mut info = LoweringInfo::runtime_call(node);
-            info.inputs.set_from(3, InputConstraint::RegisterOrConstant);
+            info.inputs.set_from(3, InputConstraint::Anywhere);
             info
         }
         Op::Generic { opcode, .. } => LoweringInfo {
@@ -390,12 +425,16 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         Op::Int32Compare { .. } | Op::TaggedEquals { .. } => plain.with_immediate(1),
         // The object's address.
-        Op::CheckElements { .. } | Op::CheckTypedArray | Op::CheckArray => plain.with_temps(1),
+        Op::CheckElements { .. } | Op::CheckTypedArray | Op::CheckArray | Op::CheckDate => plain.with_temps(1),
         Op::CheckPropertyAbsenceCacheable => plain.with_temps(2),
         Op::CheckNonNegativeInt32
         | Op::CheckUint32IsInt32
         | Op::LoadTypedArrayLength
-        | Op::LoadTypedArrayDataOffset => plain,
+        | Op::LoadTypedArrayDataOffset
+        | Op::LoadAtomicTypedArrayLength
+        | Op::LoadAtomicTypedArrayDataOffset
+        | Op::LoadTypedArrayKind
+        | Op::LoadDateValue => plain,
         Op::TypedArrayDataAddress => LoweringInfo {
             reuses_first_input: true,
             ..plain
@@ -413,6 +452,21 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
                 info.with_immediate(2)
             }
         }
+        // The address of the first byte. Constant byte indices and byte orders are immediates.
+        Op::LoadDataViewValue { .. } => plain
+            .with_immediate(1)
+            .with_immediate(2)
+            .with_temps(1)
+            .keeping_view_alive(),
+        // The zero-extended index, then the status of exclusive stores (see `atomic_rmw32()`).
+        Op::AtomicsAccess { .. } => plain.with_temps(1).keeping_view_alive(),
+        Op::SpinLoopHint => plain,
+        // The address of the first byte. Stores of swapped bytes swap them in the scratch register.
+        Op::StoreDataViewValue { .. } => plain
+            .with_immediate(1)
+            .with_immediate(3)
+            .with_temps(1)
+            .keeping_view_alive(),
         Op::CheckNotHole | Op::CheckInitialized | Op::CellAddress => plain,
         // The heap and a value.
         Op::AllocateObject { .. } => plain.with_temps(2).saving_registers(),
@@ -432,26 +486,30 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain
         },
         // The tag of an operand, with a bit that tells two of the tags apart set.
+        Op::CheckNoAlias => plain,
         Op::CheckIdentityComparable => plain.with_temps(1),
-        Op::CheckObject => plain,
+        Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
         Op::CheckClosure { .. } => plain.with_temps(1),
         Op::LoadFunctionEnvironment { .. } | Op::CheckValue { .. } => plain,
         Op::EmptyToUndefined | Op::Typeof | Op::TypeofIs { .. } => plain,
-        Op::CheckShape { .. } | Op::CheckPrototypeChainValid { .. } => plain,
+        Op::CheckShape { .. } | Op::ShapeSwitch { .. } => plain.with_object_address(1),
+        Op::CheckPrototypeChainValid { .. } => plain,
         // The object whose prototype comes next.
         Op::HasInPrototypeChain => plain.with_temps(1),
         Op::AssumeValid | Op::CheckInterrupt | Op::LoadGlobalBinding { .. } => plain,
         // The environment's binding values.
         Op::StoreGlobalBinding { .. } => plain.with_temps(1),
         // The object's property storage, then the accessor.
-        Op::CheckAccessorFunction { .. } => plain.with_temps(1),
-        Op::LoadAccessorFunction { .. } | Op::LoadNamed { .. } => plain,
+        Op::CheckAccessorFunction { .. } => plain.with_object_address(1).with_temps(1),
+        Op::LoadDirectGetter { .. } => plain.with_temps(1),
+        Op::ProbeDirectIndexedGetter => plain.with_temps(2),
+        Op::LoadAccessorFunction { .. } | Op::LoadNamed { .. } => plain.with_object_address(1),
         // The object's property storage.
-        Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_temps(1),
+        Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_object_address(2).with_temps(1),
         Op::Jump { .. } => plain,
         Op::Branch { condition, .. } => branch_lowering_info(*condition, plain),
-        Op::BranchTruthy { .. } | Op::BranchOnPc { .. } | Op::ShapeSwitch { .. } => plain,
+        Op::BranchTruthy { .. } | Op::BranchOnPc { .. } => plain,
         Op::Return => LoweringInfo {
             inputs: InputConstraints::all(InputConstraint::Fixed(FixedRegister::Return), 1),
             ..plain
@@ -481,14 +539,20 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             };
             if *saves_registers {
                 LoweringInfo {
-                    clobbers: Clobbers::Floats,
+                    clobbers: Clobbers::Unsaved,
                     ..info
                 }
             } else {
                 info
             }
         }
-        Op::UnboxInt32 | Op::Int32Abs | Op::Int32Min | Op::Int32Max | Op::Uint32Min | Op::Int32ToFloat64 => plain,
+        Op::UnboxInt32
+        | Op::Int32Abs
+        | Op::Int32CountLeadingZeros
+        | Op::Int32Min
+        | Op::Int32Max
+        | Op::Uint32Min
+        | Op::Int32ToFloat64 => plain,
         Op::BoolToInt32 => LoweringInfo {
             reuses_first_input: true,
             ..plain
@@ -510,8 +574,9 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::Uint32ShiftRight => plain.with_shift_amount(1),
         Op::Uint32ToFloat64 | Op::StringAddress | Op::StringLength | Op::LoadStringCodeUnit => plain,
         Op::SingleCharacterString => plain,
-        // The first string's address, then its length or its storage word.
-        Op::StringsEqual => plain.with_temps(1),
+        Op::SameValue | Op::StrictlyEquals { .. } => plain.saving_registers(),
+        // Both string addresses, then their storage words.
+        Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => plain.with_temps(2).saving_registers(),
         // The new rope string, its length and a temp.
         Op::ConcatenateStrings { .. } => plain.with_temps(3).saving_registers(),
         Op::IntegerToString => plain,
@@ -519,13 +584,12 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CheckAppendableArray => plain.with_temps(2),
         Op::LoadElementsLength => plain,
         // The object's elements.
-        Op::LoadElementsCapacity | Op::AppendElement => plain.with_temps(1),
+        Op::LoadElementsCapacity | Op::AppendElement | Op::PopElement => plain.with_temps(1),
         Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration | Op::OpenPropertyIteration => {
             plain.saving_registers()
         }
         Op::LoadArrayIteratorArray | Op::LoadArrayIteratorIndex => plain,
         Op::StoreArrayIteratorIndex | Op::FinishArrayIterator => plain,
-        Op::LoadGeneratorCompletionType | Op::LoadGeneratorCompletionValue => plain,
         Op::LoadPropertyIteratorKeyCount | Op::LoadPropertyIteratorKey => plain,
         // NB: The output comes from where the slow path call left it.
         Op::SlowPathOutput { .. } => LoweringInfo {
@@ -539,7 +603,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         // The object, its shape, the cache entry and the named property storage of property additions.
         // NB: It calls no runtime function: the subroutine that grows named property storage keeps every register
         //     but the scratch register, saving the ones it uses in the saves area.
-        Op::ProbeKeyedStore { .. } => LoweringInfo {
+        Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => LoweringInfo {
             uses_saves_area: true,
             ..plain.with_temps(4)
         },
@@ -557,6 +621,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
 }
 
 /// What a branch on `condition` needs, beyond `plain`.
+#[inline(always)]
 fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> LoweringInfo {
     match condition {
         BranchCondition::Bool
@@ -567,9 +632,11 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::IndexInBounds
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
+        | BranchCondition::OrdinaryIsExtensible
         | BranchCondition::ArrayIterator
-        | BranchCondition::GeneratorObject
         | BranchCondition::ProxyObject
+        | BranchCondition::DataView
+        | BranchCondition::TypedArray
         | BranchCondition::HoldsValidWatchpointSet
         | BranchCondition::Shape(_)
         | BranchCondition::Float64(_)
@@ -582,7 +649,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         // NB: Comparisons take a constant right-hand side as an immediate.
         BranchCondition::Int32(_) | BranchCondition::TaggedEquals { .. } => plain.with_immediate(1),
         // The address of the object.
-        BranchCondition::ElementsKind(_) => plain.with_temps(1),
+        BranchCondition::ElementsKind(_) | BranchCondition::Date => plain.with_temps(1),
         // The array's prototypes.
         BranchCondition::HoleFillableArray => plain.with_temps(1),
         // The tag of an operand, with a bit set.
@@ -593,10 +660,6 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => plain.with_temps(1),
         // The function object.
         BranchCondition::Builtin(_) => plain.with_temps(1),
-        // The binding's index, and a temp.
-        BranchCondition::BindingMutable { .. } => plain.with_temps(2),
-        // The environment's shape and the binding's index.
-        BranchCondition::NextBindingOfShape { .. } => plain.with_temps(2),
         // The object, the property iterator cache, and a temp.
         BranchCondition::PropertyIteratorCacheValid => plain.with_temps(2),
     }

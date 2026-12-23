@@ -16,17 +16,17 @@
 
 namespace Web::DOM {
 
-AbstractElement::AbstractElement(GC::Ref<Element> element, Optional<CSS::PseudoElement> pseudo_element, Utf16FlyString highlight_name)
+AbstractElement::AbstractElement(GC::Ref<Element> element, Optional<CSS::PseudoElement> pseudo_element, Utf16FlyString name_argument)
     : m_element(element)
     , m_pseudo_element(move(pseudo_element))
-    , m_highlight_name(move(highlight_name))
+    , m_name_argument(move(name_argument))
 {
 }
 
-AbstractElement::AbstractElement(Element const& element, Optional<CSS::PseudoElement> pseudo_element, Utf16FlyString highlight_name)
+AbstractElement::AbstractElement(Element const& element, Optional<CSS::PseudoElement> pseudo_element, Utf16FlyString name_argument)
     : m_element(const_cast<Element&>(element))
     , m_pseudo_element(move(pseudo_element))
-    , m_highlight_name(move(highlight_name))
+    , m_name_argument(move(name_argument))
 {
 }
 
@@ -43,42 +43,6 @@ void AbstractElement::visit_edges(GC::Cell::Visitor& visitor) const
 Document& AbstractElement::document() const
 {
     return m_element->document();
-}
-
-AbstractElement::TreeCountingFunctionResolutionContext AbstractElement::tree_counting_function_resolution_context() const
-{
-    // FIXME: When used on an element-backed pseudo-element which is also a real element, the tree counting functions
-    //        resolve for that real element. For other pseudo elements, they resolve as if they were resolved against
-    //        the originating element. It follows that for nested pseudo elements the resolution will recursively walk
-    //        the originating elements until a real element is found.
-
-    // FIXME: A tree counting function is a tree-scoped reference where it references an implicit tree-scoped name for
-    //        the element it resolves against. This is done to not leak tree information to an outer tree. A tree
-    //        counting function that is scoped to an outer tree relative to the element it resolves against, will alway
-    //        resolve to 0.
-    auto const& element_to_resolve_tree_counting_function_against = element();
-
-    // The sibling-count() functional notation represents, as an <integer>, the total number of child elements in the
-    // parent of the element on which the notation is used.
-    auto const& parent = element_to_resolve_tree_counting_function_against.parent_element();
-
-    // If there is no parent we are the root node
-    if (!parent)
-        return { .sibling_count = 1, .sibling_index = 1 };
-
-    size_t count = 0;
-    size_t index = 0;
-
-    for (auto const* child = parent->first_child_of_type<DOM::Element>(); child; child = child->next_element_sibling()) {
-        ++count;
-        if (child == &element_to_resolve_tree_counting_function_against)
-            index = count;
-    }
-
-    return {
-        .sibling_count = count,
-        .sibling_index = index
-    };
 }
 
 Layout::NodeWithStyle* AbstractElement::layout_node(Layout::BegunRead const& read)
@@ -151,10 +115,10 @@ CSS::ComputedValuesFFI::StyleRecordGroups const* AbstractElement::style_record_g
     return m_element->style_record_groups(m_pseudo_element);
 }
 
-GC::Ptr<CSS::CSSStyleProperties const> AbstractElement::inline_style() const
+CSS::Parser::ValueParserFFI::DeclarationBlock const* AbstractElement::inline_style_declarations() const
 {
     if (!m_pseudo_element.has_value())
-        return m_element->inline_style();
+        return m_element->inline_style_declarations();
 
     if (!CSS::is_element_reference_pseudo_element(*m_pseudo_element))
         return nullptr;
@@ -164,7 +128,7 @@ GC::Ptr<CSS::CSSStyleProperties const> AbstractElement::inline_style() const
     if (!pseudo_element.has_value())
         return nullptr;
 
-    return as<ElementReferencePseudoElement>(*pseudo_element).referenced_element()->inline_style();
+    return as<ElementReferencePseudoElement>(*pseudo_element).referenced_element()->inline_style_declarations();
 }
 
 RefPtr<CSS::CustomPropertyData const> AbstractElement::custom_property_data() const
@@ -204,9 +168,9 @@ Utf16String AbstractElement::debug_description() const
         builder.append(m_element->debug_description());
         builder.append_ascii("::"sv);
         builder.append_ascii(CSS::pseudo_element_name(*m_pseudo_element));
-        if (!m_highlight_name.is_empty()) {
+        if (!m_name_argument.is_empty()) {
             builder.append_code_unit('(');
-            builder.append(m_highlight_name);
+            builder.append(m_name_argument);
             builder.append_code_unit(')');
         }
         return builder.to_string();
@@ -214,7 +178,7 @@ Utf16String AbstractElement::debug_description() const
     return m_element->debug_description();
 }
 
-CSS::StyleScope const& AbstractElement::style_scope() const
+CSS::StyleScope AbstractElement::style_scope() const
 {
     return m_element->style_scope();
 }

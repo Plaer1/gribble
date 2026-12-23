@@ -66,7 +66,6 @@ struct NotificationDataAbi {
 
 extern "C" {
 // Defined in Bindings/Rust/src/notifications_api/notification.rs.
-u64 web_rust_notifications_api_id_for_testing(Notification*);
 DOM::Document* web_rust_notifications_api_document(Notification*);
 bool web_rust_notifications_api_is_pending(Notification*);
 void web_rust_notifications_api_icon_bytes_arrived(Notification*);
@@ -90,11 +89,6 @@ void web_notifications_api_handle_notification_click(HTML::Window*, u64 notifica
 static_assert(to_underlying(Bindings::NotificationDirection::Auto) == 0);
 static_assert(to_underlying(Bindings::NotificationDirection::Ltr) == 1);
 static_assert(to_underlying(Bindings::NotificationDirection::Rtl) == 2);
-
-u64 Notification::id_for_testing() const
-{
-    return web_rust_notifications_api_id_for_testing(const_cast<Notification*>(this));
-}
 
 DOM::Document const* Notification::document() const
 {
@@ -246,7 +240,10 @@ void web_notifications_api_show_notification(HTML::Window* window, u64 notificat
         .renotify = data->renotify,
     };
     RefPtr<Gfx::Bitmap const> icon_resource = icon ? icon->m_resource : nullptr;
-    window->page().client().page_did_request_show_notification(notification_id, window->associated_document().id(), notification_data, icon_resource);
+    window->page().client().page_did_request_show_notification(notification_id, window->associated_document().id(), notification_data, icon_resource,
+        GC::create_function(window->heap(), GC::captures(window->page(), notification_id), [](auto& page, auto id, bool shown) {
+            page.notification_shown(id, shown);
+        }));
 }
 
 void web_notifications_api_request_close_notification(HTML::Window* window, u64 notification_id)

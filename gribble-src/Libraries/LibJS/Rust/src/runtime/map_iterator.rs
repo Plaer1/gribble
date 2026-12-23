@@ -16,6 +16,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::iterator::{BuiltinIteratorNext, BuiltinIteratorStep};
@@ -24,7 +25,9 @@ use crate::runtime::map_prototype::MapPrototype;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
 };
+use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints::{inherits_without_own_properties, maps_are_iterated_with_builtin_iterators};
 
 /// Returns true if iterating a Map with iterator_method cannot be observed: iterator_method is this realm's original
 /// Map.prototype.entries, and %MapIteratorPrototype%.next is still the original data property. Walking the Map's
@@ -43,7 +46,7 @@ pub fn map_iteration_is_unobservable(vm: &Vm, realm: Gc<Realm>, iterator_method:
     //     is observable, so it makes the caller take the generic path.
     let next_method = get_own_property_without_side_effects(
         &realm.intrinsics().map_iterator_prototype(),
-        &vm.names.next,
+        &NAMES.next,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::MapIterationIsUnobservableNextMethod),
     );
     next_method.is_function() && {
@@ -71,6 +74,30 @@ define_object_class!(MapIterator, extends: [Object], methods: {
 });
 
 impl MapIterator {
+    /// The Map iterator that GetIterator gets for `value` without running any code, whose next method is the builtin
+    /// %MapIteratorPrototype%.next of `realm`: a new iterator of the entries of a Map that inherits from %Map.prototype%
+    /// of the realm without an own @@iterator, as %Map.prototype.entries% makes it, or a Map iterator that inherits from
+    /// %MapIteratorPrototype% without an own @@iterator or `next`, which %IteratorPrototype%[@@iterator] returns (see
+    /// `realm_watchpoints::maps_are_iterated_with_builtin_iterators()`). None for other values.
+    pub fn get_iterator_without_running_code(vm: &Vm, realm: Gc<Realm>, value: Value) -> Option<Gc<MapIterator>> {
+        if !value.is_object() {
+            return None;
+        }
+        let object = value.as_object();
+        let iterator_key = PropertyKey::from(vm.well_known_symbols().iterator);
+        if let Some(map) = object.downcast::<Map>() {
+            let map_prototype = realm.intrinsics().map_prototype(vm);
+            return (inherits_without_own_properties(object, map_prototype, &[&iterator_key])
+                && maps_are_iterated_with_builtin_iterators(vm, realm))
+            .then(|| MapIterator::create(vm, realm, map, PropertyKind::KeyAndValue));
+        }
+        let iterator = object.downcast::<MapIterator>()?;
+        let iterator_prototype = realm.intrinsics().map_iterator_prototype();
+        (inherits_without_own_properties(object, iterator_prototype, &[&iterator_key, &NAMES.next])
+            && maps_are_iterated_with_builtin_iterators(vm, realm))
+        .then_some(iterator)
+    }
+
     pub fn create(vm: &Vm, realm: Gc<Realm>, map: Gc<Map>, iteration_kind: PropertyKind) -> Gc<MapIterator> {
         realm.create_object(vm, |_| MapIterator {
             base: Object::new_with_prototype(
@@ -114,32 +141,41 @@ impl MapIterator {
         reason = "the step of a builtin iterator can throw for other iterators"
     )]
     pub fn next(&self, vm: &Vm, done: &mut bool, value: &mut Value) -> ThrowCompletionOr<()> {
-        if self.done.get() {
+        let Some(step) = self.step(vm) else {
             *done = true;
             *value = Value::UNDEFINED;
             return Ok(());
-        }
+        };
+        *value = step;
+        Ok(())
+    }
 
+    /// The value of the next step, or None where the iterator is done or has no entry left, which makes it done. JIT
+    /// code steps iterators with this too.
+    #[inline]
+    pub fn step(&self, vm: &Vm) -> Option<Value> {
+        if self.done.get() {
+            return None;
+        }
         if self.iterator.is_end() {
             self.done.set(true);
-            *done = true;
-            *value = Value::UNDEFINED;
-            return Ok(());
+            return None;
         }
 
         let entry = self.iterator.current();
         self.iterator.advance();
         if self.iteration_kind == PropertyKind::Key {
-            *value = entry.key;
-            return Ok(());
+            return Some(entry.key);
         }
         if self.iteration_kind == PropertyKind::Value {
-            *value = entry.value;
-            return Ok(());
+            return Some(entry.value);
         }
 
         let realm = vm.current_realm().expect("an iterator steps in a realm");
-        *value = Value::from_object(Array::create_from(vm, realm, &[entry.key, entry.value]));
-        Ok(())
+        Some(Value::from_object(Array::create_from(
+            vm,
+            realm,
+            &[entry.key, entry.value],
+        )))
     }
 }

@@ -54,7 +54,8 @@ use crate::bindings::promise::{
 };
 use crate::bindings::realm_data::is_of_another_world;
 use crate::bindings::world_value::{
-    operation_promise_object_for_world_of_call, promise_object_for_world_of_call, set_value_for_world_of_call,
+    operation_promise_object_for_world_of_call, promise_object_for_world_of_call,
+    same_platform_object_in_realm as same_platform_object_in_realm_of, set_value_for_world_of_call,
     value_for_world_of_call,
 };
 use crate::bindings::{CallContext, Exception, WebIdlResult};
@@ -215,8 +216,8 @@ impl<'w> BrandedCallContext<'w> {
 
     /// The promise that the C++ steps of an operation return, which is for the call alone, as script of the world of
     /// the call sees it: the promise itself if it is of that world, and else the promise of the realm of the call that
-    /// mirrors it, which reports its rejection in place of the promise. Only the bindings call this.
-    pub(in crate::bindings) fn operation_promise(&self, promise: Gc<raw::Promise>) -> Promise<'w> {
+    /// mirrors it, which reports its rejection in place of the promise.
+    pub(crate) fn operation_promise(&self, promise: Gc<raw::Promise>) -> Promise<'w> {
         Object::new(operation_promise_object_for_world_of_call(self.call_context(), promise))
     }
 
@@ -637,13 +638,14 @@ impl<T: ToWorldValue + Trace + Clone + 'static> ToWorldValue for &MarkedVec<'_, 
     }
 }
 
-/// Types whose ToJs conversion makes a primitive, which is of every world.
+/// Types whose ToJs conversion makes a primitive, which is of every world. `$reason` is why the conversion does not
+/// throw.
 macro_rules! primitive_to_world_value {
-    ($($type:ty),*) => {
+    ($reason:literal: $($type:ty),*) => {
         $(
             impl ToWorldValue for $type {
                 fn to_world_value<'w>(self, cx: &BrandedCallContext<'w>) -> Value<'w> {
-                    Value::new(self.to_js(cx).expect("converting a primitive to a JS value does not throw"))
+                    Value::new(self.to_js(cx).expect($reason))
                 }
             }
         )*
@@ -651,6 +653,7 @@ macro_rules! primitive_to_world_value {
 }
 
 primitive_to_world_value!(
+    "converting a primitive other than a string to a JS value does not throw":
     (),
     bool,
     u8,
@@ -661,7 +664,13 @@ primitive_to_world_value!(
     i64,
     u64,
     f32,
-    f64,
+    f64
+);
+
+// NB: Converting a string throws if it is longer than a JS string can be. This conversion cannot throw, so such a
+//     string aborts here, as it does wherever a string is created without checking its length first.
+primitive_to_world_value!(
+    "a string converted for a world is within the length limit of a JS string":
     Utf16String,
     Utf16FlyString,
     UsvString,
@@ -798,4 +807,13 @@ impl<T: ToWorldValue> ToWorldValue for IteratorResult<T> {
 /// promises they wait for in a promise of the realm, and for the values that exceptions throw into the realm.
 pub(in crate::bindings) fn value_for_world_of_realm(vm: &Vm, realm: Gc<raw::Realm>, value: raw::Value) -> raw::Value {
     CallContext::new(vm, realm).with_brand(|cx| value.to_world_value(cx).value)
+}
+
+/// The wrapper in the realm of the same platform object as the object, if it is one, which no script runs to find.
+pub(crate) fn same_platform_object_in_realm(
+    vm: &Vm,
+    realm: Gc<raw::Realm>,
+    object: Gc<raw::Object>,
+) -> Option<Gc<raw::Object>> {
+    same_platform_object_in_realm_of(vm, realm, object)
 }

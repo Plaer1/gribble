@@ -19,7 +19,6 @@
 #include <LibGfx/RustFFI.h>
 #include <core/SkBitmap.h>
 #include <core/SkBlender.h>
-#include <core/SkCanvas.h>
 #include <core/SkColorFilter.h>
 #include <core/SkColorSpace.h>
 #include <core/SkData.h>
@@ -51,25 +50,6 @@ static_assert(to_underlying(PathVerb::Cubic) == to_underlying(SkPathVerb::kCubic
 static_assert(to_underlying(PathVerb::Close) == to_underlying(SkPathVerb::kClose));
 static_assert(sizeof(PathVerb) == sizeof(SkPathVerb));
 static_assert(sizeof(FloatPoint) == sizeof(SkPoint));
-
-void draw_tile_image_rect(SkCanvas& canvas, SkImage const& image, SkRect const& source_rect, SkRect const& target_rect, bool filtered, SkPaint const& paint)
-{
-    if (filtered) {
-        canvas.drawImageRect(&image, source_rect, target_rect, SkSamplingOptions { SkFilterMode::kLinear }, &paint, SkCanvas::kFast_SrcRectConstraint);
-        return;
-    }
-    // On the CPU, Skia copies the pixels of an image drawn at a whole pixel offset, but samples those of a source rect
-    // that does not start at the image's origin one by one through a shader, which is several times slower. A tile's
-    // pixels start inside its border, so the whole image is drawn instead, clipped to the target rect.
-    if (!image.isTextureBacked() && source_rect.width() == target_rect.width() && source_rect.height() == target_rect.height() && canvas.getTotalMatrix().isTranslate()) {
-        canvas.save();
-        canvas.clipRect(target_rect);
-        canvas.drawImage(&image, target_rect.x() - source_rect.x(), target_rect.y() - source_rect.y(), {}, &paint);
-        canvas.restore();
-        return;
-    }
-    canvas.drawImageRect(&image, source_rect, target_rect, {}, &paint, SkCanvas::kStrict_SrcRectConstraint);
-}
 
 SkMatrix to_skia_matrix(AffineTransform const& affine_transform)
 {
@@ -521,7 +501,8 @@ sk_sp<SkImage> sk_image_from_bitmap(Bitmap const& bitmap, ColorSpace const& colo
 
 sk_sp<SkImage> sk_image_from_decoded_image_frame(DecodedImageFrame const& frame)
 {
-    return sk_image_borrowing_pixels(frame.size(), frame.format(), frame.alpha_type(), frame.color_space(), frame.pixels().data(), frame.pitch());
+    auto image = sk_image_borrowing_pixels(frame.size(), frame.format(), frame.alpha_type(), frame.color_space(), frame.pixels().data(), frame.pitch());
+    return tone_mapped_image(frame.color_space(), move(image), nullptr);
 }
 
 sk_sp<SkImage> sk_texture_image_sharing_pixels_of_decoded_image_frame([[maybe_unused]] DecodedImageFrame const& frame, [[maybe_unused]] SkiaBackendContext& skia_backend_context)
@@ -550,8 +531,9 @@ sk_sp<SkImage> sk_texture_image_sharing_pixels_of_decoded_image_frame([[maybe_un
     GrMtlTextureInfo texture_info;
     texture_info.fTexture = sk_ret_cfp(metal_texture->texture());
     auto backend_texture = GrBackendTextures::MakeMtl(frame.width(), frame.height(), skgpu::Mipmapped::kNo, texture_info);
-    return SkImages::BorrowTextureFrom(gr_context, backend_texture, kTopLeft_GrSurfaceOrigin,
+    auto image = SkImages::BorrowTextureFrom(gr_context, backend_texture, kTopLeft_GrSurfaceOrigin,
         to_skia_color_type(frame.format()), to_skia_alpha_type(frame.format(), frame.alpha_type()), to_skia_color_space(frame.color_space()));
+    return tone_mapped_image(frame.color_space(), move(image), gr_context);
 #else
     return nullptr;
 #endif

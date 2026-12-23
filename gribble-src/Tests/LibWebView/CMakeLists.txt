@@ -8,6 +8,7 @@ if (BUILD_TESTING AND NOT WIN32)
         ladybird_python_test(test-iframe-console.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-console-previews.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-console-output-escapes-control-characters.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-hub-launcher-exit.py ARGS $<TARGET_FILE:Hub>)
         ladybird_python_test(test-message-port-collection.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-shared-stylesheet-memory.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
         ladybird_python_test(test-stderr-gone.py ARGS $<TARGET_FILE:ladybird>)
@@ -36,6 +37,8 @@ if (BUILD_TESTING AND NOT WIN32)
     # The browser's UI runs on Qt's offscreen platform here, with no display. The macOS UI takes every window for an
     # AppKit view, which only the Cocoa platform makes.
     if (LINUX)
+        ladybird_python_test(test-webdriver-bookmarks-page.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-graphical-picture-in-picture.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-pointer-actions.py ARGS $<TARGET_FILE:WebDriver>)
     endif()
 
@@ -102,6 +105,7 @@ add_dependencies(TestLibWebView Compositor ImageDecoder RequestServer SystemProb
 set(TEST_SOURCES
     TestAccessibilityTreeManager.cpp
     TestAudioServerActivity.cpp
+    TestAuthenticationStore.cpp
     TestAutocompleteMuxer.cpp
     TestAutocompleteRanker.cpp
     TestBackgroundNetworking.cpp
@@ -142,6 +146,9 @@ set(TEST_SOURCES
     TestDownloadStore.cpp
     TestDownloadPlanner.cpp
     TestDynamicContentBlockingRules.cpp
+    TestDNSSettings.cpp
+    TestExtension.cpp
+    TestExtensionNewTab.cpp
     TestExternalURLHandler.cpp
     TestFaviconStore.cpp
     TestForceDarkSettings.cpp
@@ -187,6 +194,7 @@ set(TEST_SOURCES
     TestTabModelSnapshot.cpp
     TestViewportScrollCapture.cpp
     TestUserscriptMetadata.cpp
+    TestTabSettings.cpp
     TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
 )
@@ -200,9 +208,7 @@ if (APPLE OR LINUX)
         TestCrashReport.cpp
         TestCrashReportReview.cpp
         TestCrashReportStore.cpp
-        TestFontService.cpp
         TestOpenLocalFileForRenderer.cpp
-        TestRendererFontService.cpp
     )
 endif()
 
@@ -251,6 +257,9 @@ if (NOT WIN32)
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
+        TestExtensionCommands.cpp
+        TestExtensionIdentity.cpp
+        TestExternalURLNavigation.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
         TestFindInPageResults.cpp
@@ -259,6 +268,8 @@ if (NOT WIN32)
         TestFreshTabNavigatesRemoteFrame.cpp
         TestFullPageScreenshot.cpp
         TestGamepadExposure.cpp
+        TestHTTPAuthentication.cpp
+        TestHeadlessTestEnvironment.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp
@@ -268,15 +279,23 @@ if (NOT WIN32)
         TestNavigationFetch.cpp
         TestNavigationRequestServerClients.cpp
         TestNavigationStop.cpp
+        TestPasteShortcuts.cpp
+        TestPermissionPromptCancellation.cpp
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
+        TestRendererAllocatedIds.cpp
         TestRendererAttentionClaims.cpp
         TestRendererClipboardFormats.cpp
         TestRendererCookieAccess.cpp
+        TestRendererExtensionTeardown.cpp
         TestRendererOriginClaims.cpp
+        TestRendererPermissionSnapshots.cpp
+        TestRendererPostedMessages.cpp
         TestRendererResponseBodyClaims.cpp
+        TestRendererTraversals.cpp
         TestRendererViolationReports.cpp
+        TestRendererWebDriverContext.cpp
         TestRequestServerClientSessions.cpp
         TestRequestServerDiskCaches.cpp
         TestRequestServerRelaunchFailure.cpp
@@ -290,6 +309,7 @@ if (NOT WIN32)
         TestViewSource.cpp
         TestWebCompatReport.cpp
         TestWebContentRelaunchFailure.cpp
+        TestWorkerSettings.cpp
     )
     list(APPEND TEST_SOURCES ${HEADLESS_TEST_SOURCES})
 endif()

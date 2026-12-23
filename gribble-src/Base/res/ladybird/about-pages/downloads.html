@@ -97,6 +97,7 @@
                 <button class="secondary-button" data-action="forceStart">Start now</button><button class="secondary-button" data-action="retry">Retry</button>
                 <button class="secondary-button" data-action="cancel">Cancel</button><button class="secondary-button" data-action="openDownload">Open</button>
                 <button class="secondary-button" data-action="showDownloadInFolder">Show in folder</button>
+                <button class="secondary-button" data-action="remove">Remove from list</button>
                 <button id="prune-inactive-downloads" class="secondary-button" disabled>Clear finished</button>
             </div>
             <div id="downloads-status" class="downloads-status">Loading downloads…</div>
@@ -198,7 +199,7 @@
                     ];
 
                     if (download.status === "in-progress") {
-                        if (download.connectionCount > 1) parts.push(uiText`${download.connectionCount} connections`);
+                        if (download.unfinishedSegments > 1) parts.push(uiText`${download.unfinishedSegments} segments`);
                     }
 
                     return parts.join(" · ");
@@ -220,7 +221,8 @@
                     case "pause": return download.status === "queued" || (download.status === "in-progress" && download.canResume);
                     case "resume": return download.status === "paused";
                     case "forceStart": return download.status === "queued" || download.status === "paused";
-                    case "retry": return download.id.startsWith("queue:") && ["failed", "canceled"].includes(download.status);
+                    case "retry": return (download.canRetry || download.id.startsWith("queue:")) && ["failed", "canceled"].includes(download.status);
+                    case "remove": return ["failed", "canceled", "completed"].includes(download.status);
                     case "cancel": return ["queued", "paused", "in-progress"].includes(download.status);
                     case "openDownload":
                     case "showDownloadInFolder": return download.status === "completed";
@@ -325,6 +327,7 @@
 
             function updateDownloadRow(row, download) {
                 const title = row.querySelector(".download-title");
+                row.title = showTooltips ? download.url : "";
                 title.textContent = download.fileName;
                 title.title = showTooltips ? download.fileName : "";
                 const checkbox = row.querySelector("input");

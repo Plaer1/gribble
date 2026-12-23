@@ -237,8 +237,7 @@ static String value_broadcast_batch(StringView origin_id, u64 request_id, String
 TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
 {
     Core::EventLoop event_loop;
-    Web::Platform::FontPlugin font_plugin(false);
-    Web::Platform::FontPlugin::install(font_plugin);
+    Web::Platform::FontPlugin::install(false);
     auto& bootstrap = Web::Bindings::create_a_window_for_testing();
     auto client = GC::Heap::the().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
@@ -259,7 +258,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document,
         "<!doctype html><script>window.authorRan = true; window.authorSawPrivateMarker = typeof privateMarker !== 'undefined'; window.authorSawDocumentExpando = typeof document.extensionMarker !== 'undefined'; window.authorSawComment = false; for (let i = 0; i < document.childNodes.length; ++i) { const node = document.childNodes[i]; if (node.nodeType === 8 && node.data === 'customized-before-author') window.authorSawComment = true; } if (window.authorSawPrivateMarker || window.authorSawDocumentExpando || !window.authorSawComment) throw new Error('document-start invariant failed');</script>"sv,
         Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
-    parser->run_until_completion();
+    parser->run();
 
     EXPECT_EQ(client->m_injection_count, 1u);
     VERIFY(client->m_world);
@@ -399,7 +398,7 @@ TEST_CASE(document_start_world_is_private_and_runs_before_inline_author_script)
     // Reuse the same Document with a replacement parser after removing the prior parsed tree.
     document->remove_all_children();
     auto another_parser = Web::HTML::HTMLParser::create_from_byte_string(*document, "<p>replacement parser</p>"sv, Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
-    another_parser->run_until_completion();
+    another_parser->run();
     EXPECT_EQ(client->m_injection_count, 1u);
     EXPECT(client->m_hook_calls >= 2);
 

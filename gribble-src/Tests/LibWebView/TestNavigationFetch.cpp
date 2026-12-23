@@ -10,6 +10,8 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Fetching/EngineFetching.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibIPC/Transport.h>
 #include <LibRequests/RequestClient.h>
@@ -73,6 +75,18 @@ void spin_until(Function<bool()> condition)
     auto wake_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
     wake_timer->start();
     Core::EventLoop::current().spin_until(move(condition));
+}
+
+// Settings changes compile on the thread pool. Dispatch the fetch only after the UI process has
+// published the new policy, and wait for cleanup before destroying the application's event loop.
+void install_custom_filters(String filters)
+{
+    auto& settings = WebView::Application::settings();
+    if (settings.custom_content_blocker_filters() == filters)
+        return;
+    auto generation = Web::ContentBlocker::the().generation();
+    settings.set_custom_content_blocker_filters(move(filters));
+    spin_until([&] { return Web::ContentBlocker::the().generation() != generation; });
 }
 
 // Runs the event loop for a while. What has not happened by then is taken not to happen.
@@ -143,7 +157,7 @@ public:
 
     void send_headers(u64 request_id, u32 status_code, Vector<HTTP::Header> headers = {})
     {
-        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {})));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false)));
     }
 
     void send_finished(u64 request_id)
@@ -257,7 +271,7 @@ URL::Origin origin_of(StringView url)
 
 NonnullRefPtr<WebView::CanonicalSessionHistoryEntry> initial_history_entry()
 {
-    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {})));
+    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}, {})));
 }
 
 WebView::CanonicalBrowsingContext::BrowsingContextAndDocument give_active_document(WebView::CanonicalTraversable& traversable, URL::Origin origin)
@@ -270,18 +284,17 @@ WebView::CanonicalBrowsingContext::BrowsingContextAndDocument give_active_docume
 
 WebView::CanonicalNavigable& append_iframe(WebView::CanonicalTraversable& traversable, WebView::CanonicalBrowsingContext::BrowsingContextAndDocument const& container, Vector<Web::ContentSecurityPolicy::SerializedPolicy> container_document_csp_list = {})
 {
-    Web::HTML::ReplicatedContainerState embedder {
-        .is_in_document_tree = true,
-        .document_policy_container = { .csp_list = move(container_document_csp_list), .embedder_policy = {}, .referrer_policy = {}, .force_load_at_top = false, .insecure_requests_policy = {}, .upgrade_insecure_navigations_set = {} },
-        .local_name = "iframe"_utf16_fly_string,
+    WebView::CanonicalNavigableContainer embedder {
+        .node_document = container.document,
+        .element = { .is_in_document_tree = true, .local_name = "iframe"_utf16_fly_string },
+        .reported_node_document_policy_container = { .csp_list = move(container_document_csp_list), .embedder_policy = {}, .referrer_policy = {}, .force_load_at_top = false, .insecure_requests_policy = {}, .upgrade_insecure_navigations_set = {} },
     };
     auto frame_document = WebView::CanonicalBrowsingContext::create_a_new_browsing_context_and_document(container.document.ptr(), embedder, *container.browsing_context->group(), {}, {}).document;
-    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, container.document));
+    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, move(embedder)));
     frame.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, frame_document)));
     frame.set_hosted_state({
         .active_document_is_fully_active = true,
         .is_closing = false,
-        .container = embedder,
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     });
@@ -314,7 +327,7 @@ Web::HTML::SerializedEnvironmentSettingsObject settings_claiming_an_origin(WebVi
 
 Web::HTML::NavigationPopulationRequest population_request(WebView::CanonicalNavigable const& navigable, StringView url, Web::HTML::NavigationSourceSnapshot source_snapshot_params = Web::HTML::create_navigation_source_snapshot_without_a_source_document())
 {
-    auto history_entry = Web::HTML::create_pending_session_history_entry_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}));
+    auto history_entry = Web::HTML::create_pending_session_history_entry_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}, {}));
     history_entry.url = URL::Parser::basic_parse(url).release_value();
     return {
         .navigable_id = navigable.id(),
@@ -581,13 +594,52 @@ TEST_CASE(the_pdf_viewer_uses_its_own_document_params_and_keeps_the_pdf_response
     EXPECT_EQ(*loader->history_entry_updates().request_referrer, fetched_request_referrer);
 }
 
+TEST_CASE(a_rewritten_url_needs_its_own_read_permission)
+{
+    Test::HeadlessTestEnvironment environment { "TestRewrittenURLPermission"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+
+    class ReadableURLs final : public Web::Fetch::Fetching::URLSet {
+    public:
+        virtual bool contains(URL::URL const& url) const override { return url.serialize() == "https://a.test/page?ref=x"sv; }
+    };
+
+    auto origin = URL::Parser::basic_parse("https://b.test/"sv)->origin();
+    Web::Fetch::Fetching::set_urls_readable_by_origin(origin, adopt_ref(*new ReadableURLs));
+    install_custom_filters("/page$removeparam=ref"_string);
+    ScopeGuard clear_settings = [&] {
+        install_custom_filters({});
+        Web::Fetch::Fetching::set_urls_readable_by_origin(origin, nullptr);
+    };
+
+    auto request = Request::create();
+    request->set_url_list({ URL::Parser::basic_parse("https://a.test/page?ref=x"sv).release_value() });
+    request->set_origin(origin);
+    request->set_mode(Request::Mode::CORS);
+    request->set_initiator_type(Request::InitiatorType::Fetch);
+    request->set_use_cors_preflight(true);
+    request->set_policy_container(Web::HTML::PolicyContainer::create());
+    request->set_referrer(Request::Referrer::NoReferrer);
+
+    Clients clients;
+    auto outcome = make_ref_counted<Outcome>();
+    auto fetch = WebView::fetch(WebView::Application::default_session(), move(request), clients.loader(NetworkLoader::ContentBlocking::Enabled), FetchController::ResponseBody::Delivered, FetchController::ManualRedirects::NotProcessed, recording(outcome));
+    auto& server = clients.wait_for_request_server(0);
+    auto id = server.wait_for_request("OPTIONS"sv);
+    EXPECT_EQ(server.url_of(id).serialize(), "https://a.test/page"sv);
+    server.send_headers(id, 200);
+    server.send_finished(id);
+    spin_until([&] { return outcome->responses.size() == 1; });
+    EXPECT(outcome->responses[0]->is_network_error());
+}
+
 TEST_CASE(a_blocked_request_gets_no_client)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationFetchBlocked"sv };
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
-    WebView::Application::settings().set_custom_content_blocker_filters("||blocked.test^"_string);
-    ScopeGuard clear_filters = [] { WebView::Application::settings().set_custom_content_blocker_filters({}); };
+    install_custom_filters("||blocked.test^"_string);
+    ScopeGuard clear_filters = [] { install_custom_filters({}); };
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
@@ -619,8 +671,8 @@ TEST_CASE(a_request_under_a_site_without_content_blocking_is_not_filtered)
     Test::HeadlessTestEnvironment environment { "TestNavigationFetchUnblockedSite"sv };
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
-    WebView::Application::settings().set_custom_content_blocker_filters("||blocked.test^"_string);
-    ScopeGuard clear_filters = [] { WebView::Application::settings().set_custom_content_blocker_filters({}); };
+    install_custom_filters("||blocked.test^"_string);
+    ScopeGuard clear_filters = [] { install_custom_filters({}); };
 
     WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };
     (void)give_active_document(traversable, origin_of("http://a.test/"sv));
@@ -720,8 +772,8 @@ TEST_CASE(a_blob_url_is_fetched_from_the_sessions_store)
         .origin = origin,
         .environment_policy_container = {},
     };
-    auto url = "blob:http://a.test/b8b6b0d6-7c3e-4c8e-9d2a-9a1f3f3d1c1a"sv;
-    (void)session.blob_url_store->add_entry(Utf16String::from_utf8(url), move(entry), WeakPtr<WebView::WebContentClient> {});
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto url = url_string.bytes_as_string_view();
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
@@ -1602,8 +1654,8 @@ TEST_CASE(a_blob_responses_policy_container_is_its_entrys_after_the_entry_is_rev
         .origin = origin_of("http://a.test/"sv),
         .environment_policy_container = move(environment_policy_container),
     };
-    auto url = "blob:http://a.test/0e2c6c0e-4c55-4c1b-9a43-6c8d0f1c5e2b"sv;
-    (void)session.blob_url_store->add_entry(Utf16String::from_utf8(url), move(entry), WeakPtr<WebView::WebContentClient> {});
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin_of("http://a.test/"sv), WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto url = url_string.bytes_as_string_view();
 
     WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };
     (void)give_active_document(traversable, URL::Origin::create_opaque());

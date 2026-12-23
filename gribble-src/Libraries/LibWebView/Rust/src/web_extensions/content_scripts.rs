@@ -8,10 +8,11 @@
 //! it creates.
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/content_scripts
 
-use liburl_rust::{BasicParseOptions, Url, basic_parse};
+use liburl_rust::Url;
 use libwebcommon_rust::web_extensions::content_script::{ContentScriptMatcher, ContentScriptMatcherInit, DocumentInfo};
 
 use super::manifest::{ContentScriptEntry, ContentScriptWorld, RunAt};
+use super::parse_url;
 use super::registry::{ContentScript, ContentScriptFile};
 
 /// When a file of a content script goes into a document.
@@ -25,6 +26,8 @@ pub enum ContentScriptInjection {
     DocumentStart,
     DocumentEnd,
     DocumentIdle,
+    /// The API script of the user scripts that go into the document, which runs once before the first of them.
+    UserScriptApiScript,
 }
 
 /// The matcher of the documents that the entry goes into, or why its match patterns or globs are not valid.
@@ -38,7 +41,7 @@ pub fn matcher_of(entry: &ContentScriptEntry) -> Result<ContentScriptMatcher, St
         include_globs: entry.include_globs.as_deref().map(strings),
         exclude_globs: entry.exclude_globs.as_deref().map(strings),
         all_frames: entry.all_frames,
-        match_about_blank: entry.match_about_blank,
+        match_about_blank: entry.match_about_blank || entry.match_origin_as_fallback,
     })
     .map_err(|error| error.to_string())
 }
@@ -64,12 +67,17 @@ impl ContentScripts {
         content_scripts: &'a [ContentScript],
         url: &str,
         principal_url: Option<&str>,
+        fallback_url: Option<&str>,
         is_top_level: bool,
         mut on_file: impl FnMut(ContentScriptInjection, ContentScriptWorld, &'a ContentScriptFile),
     ) {
         let matching = self.matching_entries(url, principal_url, is_top_level);
-        for (script, matches) in content_scripts.iter().zip(matching) {
-            if !matches {
+        let matching_fallback =
+            fallback_url.map(|fallback_url| self.matching_entries(fallback_url, None, is_top_level));
+        for (index, (script, matches)) in content_scripts.iter().zip(matching).enumerate() {
+            let matches_fallback = script.entry.match_origin_as_fallback
+                && matching_fallback.as_ref().is_some_and(|matching| matching[index]);
+            if !matches && !matches_fallback {
                 continue;
             }
             for file in &script.css {
@@ -95,11 +103,10 @@ impl ContentScripts {
 
     /// Whether each entry goes into the document with the URL.
     pub(super) fn matching_entries(&self, url: &str, principal_url: Option<&str>, is_top_level: bool) -> Vec<bool> {
-        let parse = |text: &str| -> Option<Url> { basic_parse(text, BasicParseOptions::new()) };
-        let Some(url) = parse(url) else {
+        let Some(url) = parse_url(url) else {
             return vec![false; self.matchers.len()];
         };
-        let principal_url = principal_url.and_then(parse);
+        let principal_url = principal_url.and_then(parse_url);
         let document = DocumentInfo {
             url: url.as_url_ref(),
             principal_url: principal_url.as_ref().map(Url::as_url_ref),
@@ -130,6 +137,7 @@ mod tests {
             scripts,
             url,
             principal_url,
+            None,
             is_top_level,
             |kind, world, file| match world {
                 ContentScriptWorld::Isolated => files.push(format!("{kind:?} {}", file.path)),
@@ -210,6 +218,30 @@ mod tests {
         ] {
             assert!(files_of(&scripts(), url, None, true).is_empty(), "{url}");
         }
+    }
+
+    #[test]
+    fn an_origin_to_fall_back_on_takes_no_blank_matching_away() {
+        let scripts = scripts();
+        let files = |principal_url, fallback_url, is_top_level| {
+            let mut files = Vec::new();
+            ContentScripts::new(scripts.iter().map(|script| &script.entry)).for_each_file_of_document(
+                &scripts,
+                "about:blank",
+                principal_url,
+                fallback_url,
+                is_top_level,
+                |_, _, file| files.push(file.path.as_str()),
+            );
+            files
+        };
+        assert_eq!(files(None, None, true), ["all.js"]);
+        assert_eq!(files(None, Some("https://b.example/"), true), ["all.js"]);
+        assert_eq!(files(Some("https://a.example/page"), None, false), ["all.js"]);
+        assert_eq!(
+            files(Some("https://a.example/page"), Some("https://a.example/"), false),
+            ["all.js"]
+        );
     }
 
     #[test]

@@ -9,14 +9,17 @@
 
 use super::bridge::element_adjustment_fact;
 use super::computed::{StyleRecordView, ViewLonghands};
-use super::pipeline::drive::drive_font_metric;
+use super::pipeline::compute::RootFontInputs;
 use super::tree::{StyleNodeID, TreeScopeID};
 use super::{RetainedState, bridge};
 use crate::css::animated_overlay::AnimatedOverlay;
 use crate::css::color_resolution::{ColorResolutionInput, Rgba, to_color};
 use crate::css::computed_longhand_table::FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS;
-use crate::css::computed_value_types::FontValues;
+use crate::css::computed_value_types::{FontValues, MiscInteractionValues, RetainedWillChangePropertyList};
+use crate::css::computed_value_views::ComputedValuesView;
+use crate::css::computed_values::{GroupShares, patch_group_payload};
 use crate::css::css_pixels::CssPixels;
+use crate::css::media_features::FfiViewportSize;
 use crate::css::property_metadata::property_id as prop;
 use crate::css::style_compute::{
     AnimationSampleInput, FfiAnimationLengthContexts, FfiEffectiveColorSchemeInput, FfiFontMetrics,
@@ -27,7 +30,7 @@ use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::table_group_builder::{FfiFontGroupBuildInputs, group_index};
 
 /// One record's font, as a length resolves against it.
-struct RecordFont {
+pub(crate) struct RecordFont {
     metrics: FfiFontMetrics,
     depends_on_viewport_metrics: bool,
     inline_axis_is_horizontal: bool,
@@ -36,15 +39,8 @@ struct RecordFont {
 impl RecordFont {
     fn of(view: &super::StyleRecordView<'_>) -> Self {
         let font = unsafe { view.payloads[group_index::FONT].cast::<FontValues>().deref() };
-        let first_available = font.first_available_font_metrics();
         Self {
-            metrics: FfiFontMetrics {
-                font_size: font.font_size_for_lengths(),
-                x_height: drive_font_metric(first_available.x_height),
-                cap_height: drive_font_metric(first_available.cap_height),
-                zero_advance: drive_font_metric(first_available.zero_advance),
-                line_height: font.line_height_used().to_double(),
-            },
+            metrics: FfiFontMetrics::of(font),
             depends_on_viewport_metrics: view.dependency_flags & FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS != 0,
             inline_axis_is_horizontal: view.payloads.inherited_bits().writing_mode()
                 == crate::css::css_enums::writing_mode::HORIZONTAL_TB,
@@ -58,41 +54,83 @@ impl RetainedState {
         self.held_style_records.get(node)
     }
 
-    /// https://drafts.csswg.org/css-viewport/#effective-zoom
-    /// The effective zoom of the document element, which the font a `rem` resolves against is zoomed by.
-    fn root_effective_zoom(&self) -> f64 {
-        self.held_root_font_inputs
-            .unwrap_or_else(|| {
-                super::pipeline::compute::RootFontInputs::from_document(&self.document_style_computation_inputs)
-            })
-            .effective_zoom()
+    /// The record the host holds for one of the pseudo-elements of the element `node`, by its kind.
+    fn held_pseudo_record(&self, node: StyleNodeID, kind: u8) -> Option<&std::sync::Arc<super::pipeline::Record>> {
+        let target = super::pipeline::PseudoElementTarget::of_kind(kind);
+        let held = self.held_pseudo_style_records.get(&node)?;
+        let &(_, record) = held.iter().find(|&&(held_target, _)| held_target == target)?;
+        self.computed_group_sets.host_record(record)
     }
 
-    /// The font a `rem` resolves against, and whether it reads the viewport: the font of the record
-    /// the host holds for the document element, which the document inputs only describe as of the
-    /// transaction they were published with.
-    fn root_font_metrics(&self) -> (FfiFontMetrics, bool) {
-        self.held_root_font_inputs
-            .unwrap_or_else(|| {
-                super::pipeline::compute::RootFontInputs::from_document(&self.document_style_computation_inputs)
+    /// What lengths resolve against as the style the host holds for an element or pseudo-element computes them, but for
+    /// its query containers, and the used color scheme of that style. The host names the viewport, which it can change
+    /// between the passes that the document inputs are published for.
+    pub(crate) fn held_length_resolution_context_and_color_scheme(
+        &self,
+        node: StyleNodeID,
+        pseudo_kind: Option<u8>,
+        viewport: FfiViewportSize,
+    ) -> Option<(FfiLengthResolutionContext, u8)> {
+        let record = match pseudo_kind {
+            Some(kind) => self.held_pseudo_record(node, kind),
+            None => self.held_record(node),
+        }?;
+        let view = super::StyleRecordView::of_host_record(record);
+        let font = RecordFont::of(&view);
+        let length = FfiLengthResolutionContext::new(
+            (viewport.width, viewport.height),
+            (font.metrics, font.depends_on_viewport_metrics),
+            self.root_font_metrics(),
+            font.inline_axis_is_horizontal,
+        );
+        let color_scheme = ComputedValuesView::of(view.payloads).inherited_ui().color_scheme;
+        Some((length, color_scheme))
+    }
+
+    /// What a `rem` resolves against: the font of the record the host holds for the document element as it is now,
+    /// which the document's fonts only describe as of the last transaction.
+    pub(super) fn root_font(&self) -> RootFontInputs {
+        self.held_root_font
+            .map_or(self.document_fonts.root, |(document_element, held)| {
+                self.held_record(document_element).map_or(held, |record| {
+                    let view = StyleRecordView::of_host_record(record);
+                    RootFontInputs::from_payloads(view.payloads, view.dependency_flags)
+                })
             })
-            .font_metrics()
+    }
+
+    /// https://drafts.csswg.org/css-viewport/#effective-zoom
+    /// The effective zoom of the document element, which the font a `rem` resolves against is zoomed by.
+    pub(crate) fn root_effective_zoom(&self) -> f64 {
+        self.root_font().effective_zoom()
+    }
+
+    /// The metrics of the font a `rem` resolves against, and whether it reads the viewport.
+    fn root_font_metrics(&self) -> (FfiFontMetrics, bool) {
+        self.root_font().font_metrics()
     }
 
     /// The three length-resolution contexts a sample of an element's animations computes keyframe
     /// values in over `record`, the record the host holds for it: the font context, which
     /// reads the record its inheritance parent holds; the line-height context, the element's own
     /// font with the line height it inherits; and the one everything else resolves against, the
-    /// element's own font. A mirror of the host's `make_length_resolution_context` over the working
-    /// set it reconstructs from that record, without the container bases only the host resolves.
+    /// element's own font. A sample the host asks for reads the font of its working set, `working_set_font`, in place
+    /// of the record's, and the initial line height where no parent gives one, as the host's contexts did.
     pub(crate) fn animation_sample_length_contexts(
         &self,
         node: StyleNodeID,
         pseudo_kind: Option<u8>,
         record: &std::sync::Arc<super::pipeline::Record>,
+        working_set_font: Option<RecordFont>,
     ) -> FfiAnimationLengthContexts {
         let inputs = &self.document_style_computation_inputs;
-        let own = RecordFont::of(&super::StyleRecordView::of_host_record(record));
+        let host_basis = working_set_font.is_some();
+        let own = working_set_font.unwrap_or_else(|| RecordFont::of(&super::StyleRecordView::of_host_record(record)));
+        let initial_line_height = if host_basis {
+            self.document_fonts.initial.line_height
+        } else {
+            0.0
+        };
         // A pseudo-element inherits from its originating element.
         let parent = match pseudo_kind {
             Some(_) => Some(node),
@@ -105,17 +143,16 @@ impl RetainedState {
             self.projection.adjustment_facts(node) & element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0;
         let document_root = self.root_font_metrics();
         let own_font = (own.metrics, own.depends_on_viewport_metrics);
-        let length_context = |font, root| length_resolution_context(inputs, font, root, own.inline_axis_is_horizontal);
+        let length_context = |font, root| {
+            FfiLengthResolutionContext::new(inputs.viewport_size(), font, root, own.inline_axis_is_horizontal)
+        };
 
         // The font context is the parent's own, or the document's initial font's where there is no
-        // parent to read. The initial line height is zero.
+        // parent to read.
         let initial = (
             FfiFontMetrics {
-                font_size: inputs.initial_font_size,
-                x_height: inputs.initial_font_x_height,
-                cap_height: inputs.initial_font_cap_height,
-                zero_advance: inputs.initial_font_zero_advance,
-                line_height: 0.0,
+                line_height: initial_line_height,
+                ..self.document_fonts.initial
             },
             false,
         );
@@ -133,14 +170,14 @@ impl RetainedState {
             FfiFontMetrics {
                 line_height: parent_font
                     .as_ref()
-                    .map_or(0.0, |parent_font| parent_font.metrics.line_height),
+                    .map_or(initial_line_height, |parent_font| parent_font.metrics.line_height),
                 ..own.metrics
             },
             own.depends_on_viewport_metrics,
         );
         let line_height = length_context(
             line_height_font,
-            if is_document_element {
+            if is_document_element && (pseudo_kind.is_none() || !host_basis) {
                 line_height_font
             } else {
                 document_root
@@ -162,20 +199,43 @@ impl RetainedState {
         }
     }
 
+    /// The contexts of [`Self::animation_sample_length_contexts`], with the container bases `unit_mask` asks for, which
+    /// the engine keeps for the host as what the sample read of the element's query containers.
+    pub(crate) fn animation_sample_length_contexts_with_container_bases(
+        &mut self,
+        node: StyleNodeID,
+        pseudo_kind: Option<u8>,
+        record: &std::sync::Arc<super::pipeline::Record>,
+        working_set_font: RecordFont,
+        unit_mask: u8,
+    ) -> FfiAnimationLengthContexts {
+        let mut contexts = self.animation_sample_length_contexts(node, pseudo_kind, record, Some(working_set_font));
+        if unit_mask != 0 {
+            let bases = self.container_unit_bases(node, pseudo_kind.is_some());
+            for context in [&mut contexts.font, &mut contexts.line_height, &mut contexts.remaining] {
+                bases.apply_to(context);
+            }
+            let inline_axis_is_horizontal = contexts.remaining.subject_inline_axis_is_horizontal;
+            let axes = crate::css::style_compute::container_relative_axes_read(unit_mask, inline_axis_is_horizontal);
+            self.note_length_reads_for_host(node, axes, pseudo_kind.is_some(), false);
+        }
+        contexts
+    }
+
     /// What a transition on an element resolves its lengths against: the font of `record`, the
     /// record the element has installed, a sampled animated font included, the root's font and the
     /// viewport. A mirror of the host's computation context for `color` over that record.
     pub(crate) fn transition_length_resolution_context(
         &self,
         record: &std::sync::Arc<super::pipeline::Record>,
-    ) -> crate::css::animation::FfiAnimationLengthResolutionContext {
+    ) -> FfiLengthResolutionContext {
         let record = RecordFont::of(&super::StyleRecordView::of_host_record(record));
-        crate::css::style_compute::animation_length_resolution_context(&length_resolution_context(
-            &self.document_style_computation_inputs,
+        FfiLengthResolutionContext::new(
+            self.document_style_computation_inputs.viewport_size(),
             (record.metrics, record.depends_on_viewport_metrics),
             self.root_font_metrics(),
             record.inline_axis_is_horizontal,
-        ))
+        )
     }
 
     /// Compose an element's sampled animation overlay into the payloads of its overlay record,
@@ -217,16 +277,13 @@ impl RetainedState {
             }
             let group = crate::css::property_metadata::property_style_group_index(entry.property)?;
             let readers = match entry.property {
-                prop::COLOR => Self::current_color_dependent_group_mask(longhands)?,
+                prop::COLOR => longhands.current_color_groups(),
                 _ => 0,
             };
             Some(groups | 1 << group | readers)
         });
         let rebuilds_every_group = named_groups.is_none();
         let mut groups = named_groups.unwrap_or((1 << group_index::COUNT) - 1);
-        if !overlay.implicit_will_change.is_empty() {
-            groups |= 1 << group_index::MISC_INTERACTION;
-        }
         // The surround group duplicates `position-anchor` for layout, so rebuilding the anchor
         // group refreshes it too.
         if groups & (1 << group_index::ANCHOR) != 0 {
@@ -252,17 +309,11 @@ impl RetainedState {
         }
         let font_inputs = font.filter(|_| rebuilds_font);
         let own_font = match font_inputs {
-            Some(font) => FfiFontMetrics {
-                font_size: font.font_size,
-                x_height: drive_font_metric(font.font_x_height),
-                cap_height: drive_font_metric(font.font_cap_height),
-                zero_advance: drive_font_metric(font.font_zero_advance),
-                line_height: CssPixels::from_raw(font.line_height_used_raw).to_double(),
-            },
+            Some(font) => built_font_metrics(font),
             None => record.metrics,
         };
-        let length = length_resolution_context(
-            &self.document_style_computation_inputs,
+        let length = FfiLengthResolutionContext::new(
+            self.document_style_computation_inputs.viewport_size(),
             (own_font, record.depends_on_viewport_metrics),
             self.root_font_metrics(),
             record.inline_axis_is_horizontal,
@@ -305,6 +356,26 @@ impl RetainedState {
         };
         unsafe {
             crate::css::table_group_builder::build_group_payloads(&source, groups, &build_inputs, &mut rebuilt);
+        }
+        // A sample may add a will-change hint without changing any interaction longhand.
+        // In that case keep the base group's scrolling, snapping and selection values.
+        // When an interaction longhand changed, the builder above already put the hints
+        // in the new group.
+        let interaction = group_index::MISC_INTERACTION;
+        if !overlay.implicit_will_change.is_empty() && groups & (1 << interaction) == 0 {
+            // SAFETY: The view keeps the base interaction payload live for the patch.
+            rebuilt[interaction] = unsafe {
+                patch_group_payload(
+                    interaction,
+                    payloads[interaction],
+                    |values: &mut MiscInteractionValues| {
+                        values.implicit_will_change =
+                            RetainedWillChangePropertyList::from_vec(overlay.implicit_will_change.clone());
+                    },
+                    GroupShares::new(build_inputs.defaults, interaction, None),
+                )
+            };
+            groups |= 1 << interaction;
         }
         let mut rebuilt_groups = 0;
         for (group, payload) in rebuilt.into_iter().enumerate() {
@@ -403,6 +474,7 @@ impl super::StyleEngine {
             {
                 Some(current_key) => {
                     composed.push(anim::SampledAnimationEffect {
+                        accumulated_iterations: timing.accumulated_iterations(effect.keyframe_set.as_deref(), samples),
                         description: effect.description().clone(),
                         current_key,
                     });
@@ -610,7 +682,7 @@ impl super::StyleEngine {
             device_pixels_per_css_pixel: inputs.device_pixels_per_css_pixel,
             initial_font_size_raw: inputs.initial_font_size_raw,
             default_font_size_raw: inputs.default_font_size_raw,
-            root_effective_zoom: self.root_effective_zoom(),
+            root_effective_zoom: 0.0,
         };
         let input = AnimationSampleInput {
             record_dependencies: true,
@@ -626,7 +698,6 @@ impl super::StyleEngine {
                 // A sample that animates a custom property is the host's, so none composes over the element's own.
                 base: store,
                 inheritance: inheritance_store,
-                element_declares_custom_properties: false,
             },
             custom_property_environments,
             inheritance_parent_record,
@@ -1024,29 +1095,93 @@ impl super::StyleEngine {
     /// What the font group of `node`'s record is built from over `overlay`, with the font the document's font resolver
     /// resolves for it, which the engine asks the resolver for where it has not yet. None where the document published
     /// no resolver.
-    fn animated_font_group_inputs(
+    /// The font of the working set of `node` whose record is `working_set_record` and whose overlay is `overlay`, with
+    /// the writing mode of `record`, the record the host holds for it.
+    pub(crate) fn working_set_font(
+        &mut self,
+        node: StyleNodeID,
+        working_set_record: &std::sync::Arc<super::pipeline::Record>,
+        overlay: Option<&AnimatedOverlay>,
+        record: &std::sync::Arc<super::pipeline::Record>,
+    ) -> RecordFont {
+        let base = RecordFont::of(&super::StyleRecordView::of_host_record(working_set_record));
+        let inputs = overlay.and_then(|overlay| {
+            self.animated_font_group_inputs(node, ViewLonghands::of_record(working_set_record), overlay)
+        });
+        RecordFont {
+            metrics: inputs.map_or(base.metrics, |inputs| built_font_metrics(&inputs)),
+            depends_on_viewport_metrics: base.depends_on_viewport_metrics,
+            inline_axis_is_horizontal: RecordFont::of(&super::StyleRecordView::of_host_record(record))
+                .inline_axis_is_horizontal,
+        }
+    }
+
+    pub(crate) fn animated_font_group_inputs(
         &mut self,
         node: StyleNodeID,
         longhands: ViewLonghands<'_>,
         overlay: &AnimatedOverlay,
     ) -> Option<FfiFontGroupBuildInputs> {
-        let values = |property| Some(longhands.effective_value(Some(overlay), property));
-        let request = font_resolution_request(values, &self.document_style_computation_inputs, || {
-            self.font_feature_values_scope(node)
-        });
-        let lookup = |engine: &Self| engine.font_resolution.as_ref()?.lookup(request);
-        let resolved = match lookup(self) {
-            Some(resolved) => resolved,
-            None => {
-                if self.host.font_resolver.is_none() || self.font_resolution.is_none() {
-                    return None;
-                }
-                self.refill_font_request(node, super::font_resolution::FontRequest::new(request));
-                lookup(self)?
-            }
-        };
+        let scope = self.font_feature_values_scope(node);
+        self.font_group_inputs(longhands, Some(overlay), node, scope)
+    }
+
+    /// What the font group of a style of `longhands` over `overlay` is built from, with the font the document's font
+    /// resolver resolves for it in `scope`, which the engine asks the resolver for as `node`'s where it has not yet. None
+    /// where the document published no resolver.
+    pub(crate) fn font_group_inputs(
+        &mut self,
+        longhands: ViewLonghands<'_>,
+        overlay: Option<&AnimatedOverlay>,
+        node: StyleNodeID,
+        scope: TreeScopeID,
+    ) -> Option<FfiFontGroupBuildInputs> {
+        let values = |property| Some(longhands.effective_value(overlay, property));
+        let (request, resolved) = self.resolve_font(longhands, overlay, node, scope)?;
         let line_height_used = used_line_height(values, &request, &resolved);
         Some(font_group_build_inputs(values, &request, line_height_used, &resolved))
+    }
+
+    /// The used line height of a style of `longhands` over `overlay`, and the normal line height of its first available
+    /// font, which the engine resolves as [`Self::font_group_inputs`] does.
+    pub(crate) fn line_height_metrics(
+        &mut self,
+        longhands: ViewLonghands<'_>,
+        overlay: Option<&AnimatedOverlay>,
+        node: StyleNodeID,
+    ) -> Option<(f64, f64)> {
+        let values = |property| Some(longhands.effective_value(overlay, property));
+        let scope = self.font_feature_values_scope(node);
+        let (request, resolved) = self.resolve_font(longhands, overlay, node, scope)?;
+        Some((
+            used_line_height(values, &request, &resolved),
+            normal_line_height(&resolved),
+        ))
+    }
+
+    fn resolve_font(
+        &mut self,
+        longhands: ViewLonghands<'_>,
+        overlay: Option<&AnimatedOverlay>,
+        node: StyleNodeID,
+        scope: TreeScopeID,
+    ) -> Option<(bridge::FontResolutionRequest, bridge::ResolvedFont)> {
+        let values = |property| Some(longhands.effective_value(overlay, property));
+        let request = font_resolution_request(
+            values,
+            &self.document_style_computation_inputs,
+            self.generic_font_language(node),
+            || scope,
+        );
+        let lookup = |engine: &Self| engine.font_resolution.as_ref()?.lookup(request);
+        if let Some(resolved) = lookup(self) {
+            return Some((request, resolved));
+        }
+        if self.host.font_resolver.is_none() || self.font_resolution.is_none() {
+            return None;
+        }
+        self.refill_font_request(node, super::font_resolution::FontRequest::new(request));
+        Some((request, lookup(self)?))
     }
 }
 
@@ -1228,31 +1363,13 @@ pub(crate) fn release_rebuilt_overlay_payloads(payloads: &[*const std::ffi::c_vo
     }
 }
 
-/// A length-resolution context over the document's viewport and the given fonts, without
-/// container bases.
-fn length_resolution_context(
-    inputs: &bridge::FfiDocumentStyleComputationInputs,
-    (font_metrics, font_metrics_depend_on_viewport_metrics): (FfiFontMetrics, bool),
-    (root_font_metrics, root_font_metrics_depend_on_viewport_metrics): (FfiFontMetrics, bool),
-    subject_inline_axis_is_horizontal: bool,
-) -> FfiLengthResolutionContext {
-    FfiLengthResolutionContext {
-        viewport_width: inputs.viewport_width,
-        viewport_height: inputs.viewport_height,
-        font_metrics,
-        root_font_metrics,
-        font_metrics_depend_on_viewport_metrics,
-        root_font_metrics_depend_on_viewport_metrics,
-        has_container_width_basis: false,
-        has_container_height_basis: false,
-        container_width_basis: 0.0,
-        container_height_basis: 0.0,
-        container_width_basis_depends_on_viewport_metrics: false,
-        container_height_basis_depends_on_viewport_metrics: false,
-        subject_inline_axis_is_horizontal,
-        resolved_viewport_relative_length: std::ptr::null_mut(),
-        zoom: 1.0,
-    }
+/// The metrics of the font that a font group is built from.
+fn built_font_metrics(font: &crate::css::table_group_builder::FfiFontGroupBuildInputs) -> FfiFontMetrics {
+    FfiFontMetrics::new(
+        font.font_size,
+        [font.font_x_height, font.font_cap_height, font.font_zero_advance],
+        CssPixels::from_raw(font.line_height_used_raw).to_double(),
+    )
 }
 
 /// What resolving an element's font asks the document's resolver, as the C++ font computer would
@@ -1263,8 +1380,9 @@ fn length_resolution_context(
 pub(super) fn font_resolution_request<'a>(
     values: impl Fn(u16) -> Option<&'a RetainedStyleValueData>,
     inputs: &bridge::FfiDocumentStyleComputationInputs,
+    language: bridge::GenericFontLanguage,
     feature_values_scope: impl FnOnce() -> TreeScopeID,
-) -> bridge::FfiFontResolutionRequest {
+) -> bridge::FontResolutionRequest {
     let value_of = |property| values(property).and_then(RetainedStyleValueData::optional_data);
     let handle_of = |property| {
         bridge::FfiHostHandle::from_pointer(values(property).map_or(std::ptr::null(), |value| value.pointer().cast()))
@@ -1348,8 +1466,9 @@ pub(super) fn font_resolution_request<'a>(
     let feature_values_scope = (names_alternates || names_palette)
         .then(feature_values_scope)
         .unwrap_or(TreeScopeID::DOCUMENT);
-    bridge::FfiFontResolutionRequest {
+    bridge::FontResolutionRequest {
         font_family: handle_of(prop::FONT_FAMILY),
+        generic_font_language: language.for_family(value_of(prop::FONT_FAMILY)),
         font_feature_values,
         font_size_raw,
         font_slope,
@@ -1397,8 +1516,8 @@ pub(crate) fn font_size_adjust_of(value: Option<&StyleValueData>) -> (bridge::Fo
 /// The computed value of a `font-size-adjust: from-font` that `request` names, against the font it
 /// resolved to.
 pub(super) fn computed_font_size_adjust_from_font(
-    request: &bridge::FfiFontResolutionRequest,
-    resolved: &bridge::FfiResolvedFont,
+    request: &bridge::FontResolutionRequest,
+    resolved: &bridge::ResolvedFont,
 ) -> StyleValueData {
     use crate::css::css_enums::font_size_adjust_metric as metric_code;
     // https://drafts.csswg.org/css-fonts-5/#valdef-font-size-adjust-from-font
@@ -1461,7 +1580,7 @@ const _: () = {
 };
 
 /// The line height `normal` uses for a resolved font.
-pub(super) fn normal_line_height(resolved: &bridge::FfiResolvedFont) -> f64 {
+pub(super) fn normal_line_height(resolved: &bridge::ResolvedFont) -> f64 {
     let metric = |value: f32| i64::from(value.round_ties_even() as i32);
     (metric(resolved.ascent) + metric(resolved.descent) + metric(resolved.line_gap)) as f64
 }
@@ -1471,8 +1590,8 @@ pub(super) fn normal_line_height(resolved: &bridge::FfiResolvedFont) -> f64 {
 /// shapes.
 pub(super) fn used_line_height<'a>(
     values: impl Fn(u16) -> Option<&'a RetainedStyleValueData>,
-    request: &bridge::FfiFontResolutionRequest,
-    resolved: &bridge::FfiResolvedFont,
+    request: &bridge::FontResolutionRequest,
+    resolved: &bridge::ResolvedFont,
 ) -> f64 {
     match values(prop::LINE_HEIGHT).and_then(RetainedStyleValueData::optional_data) {
         Some(StyleValueData::Keyword { keyword }) if *keyword == keyword::NORMAL => normal_line_height(resolved),
@@ -1488,9 +1607,9 @@ pub(super) fn used_line_height<'a>(
 /// `resolved`, with the computed values `values`.
 pub(super) fn font_group_build_inputs<'a>(
     values: impl Fn(u16) -> Option<&'a RetainedStyleValueData>,
-    request: &bridge::FfiFontResolutionRequest,
+    request: &bridge::FontResolutionRequest,
     line_height_used: f64,
-    resolved: &bridge::FfiResolvedFont,
+    resolved: &bridge::ResolvedFont,
 ) -> FfiFontGroupBuildInputs {
     let keyword_code =
         |property, map: fn(u16) -> Option<u8>| match values(property).and_then(RetainedStyleValueData::optional_data) {

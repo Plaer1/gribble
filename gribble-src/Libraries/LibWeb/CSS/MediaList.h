@@ -9,7 +9,6 @@
 #pragma once
 
 #include <LibGC/Ptr.h>
-#include <LibWeb/Bindings/MediaList.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/Forward.h>
@@ -29,7 +28,5 @@ public:
     void set_associated_style_sheet(NonnullRefPtr<StyleSheetState>);
     void set_associated_rule(GC::Ref<CSSRule>);
 };
-
-void invalidate_style_sheet_for_media_change(StyleSheetState&);
 
 }

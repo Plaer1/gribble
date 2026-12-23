@@ -11,8 +11,10 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::big_int::{BigInt, number_to_bigint};
 use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -21,6 +23,10 @@ use crate::runtime::native_function::{NativeFunction, define_native_function_cla
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::realm::Realm;
 use crate::runtime::value::PreferredType;
+
+/// BigInt.asIntN and BigInt.asUintN, which JIT code calls through runtime helpers.
+pub(crate) static AS_INT_N_FUNCTION: RawNativeFunctionPointer = raw_native!(BigIntConstructor::as_int_n);
+pub(crate) static AS_UINT_N_FUNCTION: RawNativeFunctionPointer = raw_native!(BigIntConstructor::as_uint_n);
 
 #[repr(C)]
 #[derive(Trace)]
@@ -43,7 +49,7 @@ impl BigIntConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.BigInt.as_string().clone()),
+                Some(NAMES.BigInt.as_string().clone()),
             ),
         })
     }
@@ -52,34 +58,18 @@ impl BigIntConstructor {
         // 21.2.2.3 BigInt.prototype, https://tc39.es/ecma262/#sec-bigint.prototype
         object.define_direct_property(
             vm,
-            &vm.names.prototype,
+            &NAMES.prototype,
             Value::from_object(realm.intrinsics().bigint_prototype(vm)),
             PropertyAttributes::new(0),
         );
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.asIntN,
-            raw_native!(BigIntConstructor::as_int_n),
-            2,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.asUintN,
-            raw_native!(BigIntConstructor::as_uint_n),
-            2,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &NAMES.asIntN, AS_INT_N_FUNCTION, 2, attr, None);
+        object.define_native_function(vm, realm, &NAMES.asUintN, AS_UINT_N_FUNCTION, 2, attr, None);
 
         object.define_direct_property(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             Value::from_i32(1),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );

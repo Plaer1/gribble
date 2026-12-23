@@ -13,6 +13,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/ProcessSnapshot.h>
+#include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
@@ -327,6 +328,7 @@ static CanUnloadState can_unload_state(WebView::ProcessTabSnapshot const& tab)
         Description { DiscardBlockers::RecentlyPlayedAudio, QT_TRANSLATE_NOOP("QObject", "It played sound in the last minute") },
         Description { DiscardBlockers::CapturingAudio, QT_TRANSLATE_NOOP("QObject", "It's using the microphone") },
         Description { DiscardBlockers::CapturingVideo, QT_TRANSLATE_NOOP("QObject", "It's using the camera") },
+        Description { DiscardBlockers::SharingDisplay, QT_TRANSLATE_NOOP("QObject", "It's sharing your screen or a window") },
         Description { DiscardBlockers::UsingLocation, QT_TRANSLATE_NOOP("QObject", "It's using your location") },
         Description { DiscardBlockers::OwnsAView, QT_TRANSLATE_NOOP("QObject", "It has a Picture-in-Picture window") },
         Description { DiscardBlockers::DevToolsConnected, QT_TRANSLATE_NOOP("QObject", "DevTools are open for it") },
@@ -483,12 +485,14 @@ ProcessManagerWindow::ProcessManagerWindow(Source source)
     layout->setSpacing(0);
 
     m_title_bar = new QWidget(content);
+    m_title_bar->setProperty(MOVES_WINDOW_ON_PRESS_PROPERTY, true);
     m_title_bar->setObjectName("LadybirdTaskManagerTitleBar");
     m_title_bar->setFixedHeight(TITLE_BAR_HEIGHT);
     auto* title_bar_layout = new QHBoxLayout(m_title_bar);
     title_bar_layout->setContentsMargins(TITLE_LEADING_MARGIN, 0, 12, 0);
     m_title = new QLabel(tr("Task Manager"), m_title_bar);
     m_title->setObjectName("LadybirdTaskManagerTitle");
+    m_title->setAttribute(Qt::WA_TransparentForMouseEvents);
     title_bar_layout->addWidget(m_title);
     title_bar_layout->addStretch();
     m_search = new QLineEdit(m_title_bar);

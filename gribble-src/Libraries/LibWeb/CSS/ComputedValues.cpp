@@ -12,16 +12,12 @@
 #include <LibWeb/CSS/InstalledStyle.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Page/Page.h>
@@ -217,18 +213,9 @@ static_assert(to_underlying(ColorSyntax::Legacy) == 0);
 static_assert(to_underlying(ColorSyntax::Modern) == 1);
 static_assert(to_underlying(StyleValueList::Separator::Space) == 0);
 static_assert(to_underlying(StyleValueList::Separator::Comma) == 1);
-static_assert(to_underlying(TimeUnit::Ms) == 0);
-static_assert(to_underlying(TimeUnit::S) == 1);
 static_assert(to_underlying(PaintOrder::Fill) == 0);
 static_assert(to_underlying(PaintOrder::Stroke) == 1);
 static_assert(to_underlying(PaintOrder::Markers) == 2);
-
-static NonnullRefPtr<StyleValue const> animation_style_value(ComputedValuesFFI::ComputedStyleValueHandle const& handle)
-{
-    VERIFY(handle.pointer);
-    return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(
-        static_cast<StyleValueFFI::StyleValueData const*>(handle.pointer)));
-}
 
 Gfx::FontCascadeList const& ComputedValues::FontValues::font_list_value() const
 {
@@ -252,6 +239,13 @@ Optional<Utf16FlyString> ComputedValues::MiscInteractionValues::view_transition_
     return css_string_from_rust(&value->custom_ident.custom_ident);
 }
 
+bool ComputedValues::MiscInteractionValues::view_transition_name_is_match_element() const
+{
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(view_transition_name.pointer);
+    VERIFY(value);
+    return value->tag == StyleValueFFI::StyleValueData::Tag::Keyword && static_cast<Keyword>(value->keyword.keyword) == Keyword::MatchElement;
+}
+
 static bool is_image(StyleValueFFI::StyleValueData const* data)
 {
     VERIFY(data);
@@ -268,15 +262,11 @@ bool ComputedValues::InheritedListTableValues::has_list_style_image() const
     return is_image(static_cast<StyleValueFFI::StyleValueData const*>(list_style_image.pointer));
 }
 
-NonnullRefPtr<StyleValue const> ComputedValues::ContentValues::computed_content_value() const
-{
-    return animation_style_value(content);
-}
-
 bool ComputedValues::ContentValues::content_is_normal() const
 {
-    auto value = animation_style_value(content);
-    return value->is_keyword() && value->to_keyword() == Keyword::Normal;
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(content.pointer);
+    VERIFY(value);
+    return value->tag == StyleValueFFI::StyleValueData::Tag::Keyword && static_cast<Keyword>(value->keyword.keyword) == Keyword::Normal;
 }
 
 bool ComputedValues::BackgroundValues::has_background_image() const
@@ -293,13 +283,27 @@ bool ComputedValues::BackgroundValues::has_background_image() const
     return false;
 }
 
-Optional<URL> ComputedValues::MaskValues::clip_path_value() const
+static Optional<URL> resource_url(void const* pointer)
 {
-    auto const* value_data = static_cast<StyleValueFFI::StyleValueData const*>(clip_path.pointer);
+    auto const* value_data = static_cast<StyleValueFFI::StyleValueData const*>(pointer);
     VERIFY(value_data);
     if (value_data->tag == StyleValueFFI::StyleValueData::Tag::Url)
         return url_from_rust_data(value_data->url._0->url, value_data->url._0->url_type, value_data->url._0->modifiers);
     return {};
+}
+
+Optional<URL> ComputedValues::MaskValues::mask_source_url() const
+{
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(mask_image.pointer);
+    VERIFY(value);
+    if (value->tag == StyleValueFFI::StyleValueData::Tag::ValueList && value->value_list.values.length() == 1)
+        return resource_url(value->value_list.values.pointer[0].pointer);
+    return resource_url(value);
+}
+
+Optional<URL> ComputedValues::MaskValues::clip_path_value() const
+{
+    return resource_url(clip_path.pointer);
 }
 
 ComputedValues::ComputedValues() = default;
@@ -365,63 +369,6 @@ RefPtr<StyleValue const> ComputedValues::style_value_from_handle(PropertyID prop
         m_style_value_cache = make<HashMap<PropertyID, NonnullRefPtr<StyleValue const>>>();
     m_style_value_cache->set(property_id, value);
     return value;
-}
-
-RustStyleValueHandle const* ComputedValues::stored_style_value_handle(PropertyID property_id) const
-{
-    auto from_ffi_handle = [](ComputedValuesFFI::ComputedStyleValueHandle const& handle) -> RustStyleValueHandle const* {
-        static_assert(sizeof(RustStyleValueHandle) == sizeof(handle));
-        return reinterpret_cast<RustStyleValueHandle const*>(&handle);
-    };
-    auto non_empty = [](RustStyleValueHandle const* handle) -> RustStyleValueHandle const* {
-        return (handle && *handle) ? handle : nullptr;
-    };
-    switch (property_id) {
-    case PropertyID::Cx:
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->cx));
-    case PropertyID::Cy:
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->cy));
-    case PropertyID::D:
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->d));
-    case PropertyID::GridAutoColumns:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_auto_columns_style_value));
-    case PropertyID::GridAutoRows:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_auto_rows_style_value));
-    case PropertyID::GridColumnEnd:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_column_end_style_value));
-    case PropertyID::GridColumnStart:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_column_start_style_value));
-    case PropertyID::GridRowEnd:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_row_end_style_value));
-    case PropertyID::GridRowStart:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_row_start_style_value));
-    case PropertyID::GridTemplateAreas:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_template_areas_style_value));
-    case PropertyID::GridTemplateColumns:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_template_columns_style_value));
-    case PropertyID::GridTemplateRows:
-        return non_empty(from_ffi_handle(m_noninherited.grid->grid_template_rows_style_value));
-    case PropertyID::LetterSpacing:
-        return non_empty(from_ffi_handle(m_inherited.text->letter_spacing_style_value));
-    case PropertyID::R:
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->r));
-    case PropertyID::Rx:
-        if (m_noninherited.svg_reset->rx.is_auto)
-            return nullptr;
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->rx.value));
-    case PropertyID::Ry:
-        if (m_noninherited.svg_reset->ry.is_auto)
-            return nullptr;
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->ry.value));
-    case PropertyID::WordSpacing:
-        return non_empty(from_ffi_handle(m_inherited.text->word_spacing_style_value));
-    case PropertyID::X:
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->x));
-    case PropertyID::Y:
-        return non_empty(from_ffi_handle(m_noninherited.svg_reset->y));
-    default:
-        return nullptr;
-    }
 }
 
 RefPtr<StyleValue const> ComputedValues::background_color_style_value() const

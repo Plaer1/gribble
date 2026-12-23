@@ -20,6 +20,59 @@ test("basic with statement functionality", () => {
     expect(bar).toBe(99);
 });
 
+test("strict writes through a with binding propagate a proxy's exception without inspecting the property", () => {
+    const target = Object.defineProperty({}, "x", { value: 1 });
+    const exception = new Error("set failed");
+    let descriptorLookups = 0;
+    const proxy = new Proxy(target, {
+        set() {
+            throw exception;
+        },
+        getOwnPropertyDescriptor(target, key) {
+            ++descriptorLookups;
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+    });
+
+    let caught;
+    with (proxy) {
+        try {
+            (function () {
+                "use strict";
+                x = 2;
+            })();
+        } catch (error) {
+            caught = error;
+        }
+    }
+    expect(caught).toBe(exception);
+    expect(descriptorLookups).toBe(0);
+});
+
+test("a proxy rejecting a strict with binding write does not trigger a descriptor lookup", () => {
+    let descriptorLookups = 0;
+    const proxy = new Proxy(
+        { x: 1 },
+        {
+            set() {
+                return false;
+            },
+            getOwnPropertyDescriptor(target, key) {
+                ++descriptorLookups;
+                return Reflect.getOwnPropertyDescriptor(target, key);
+            },
+        }
+    );
+
+    with (proxy) {
+        expect(() => {
+            "use strict";
+            x = 2;
+        }).toThrow(TypeError);
+    }
+    expect(descriptorLookups).toBe(0);
+});
+
 test("syntax error in strict mode", () => {
     expect("'use strict'; with (foo) {}").not.toEval();
 });
@@ -57,6 +110,19 @@ test("with object changes can shadow an outer binding", () => {
     }
 
     expect(seen).toEqual(["outer", "object"]);
+});
+
+let globalValue = 1;
+test("a closure created inside with can shadow a global binding", () => {
+    const object = { globalValue: 2 };
+    let increment;
+    with (object) {
+        increment = () => ++globalValue;
+    }
+
+    expect(increment()).toBe(3);
+    expect(object.globalValue).toBe(3);
+    expect(globalValue).toBe(1);
 });
 
 test("assignment keeps the resolved with binding through RHS side effects", () => {
@@ -186,4 +252,50 @@ test("a call of a function named async gets the object of the with statement as 
     expect(async()).toBeUndefined();
     const arrow = async () => 1;
     expect(arrow()).toBeInstanceOf(Promise);
+});
+
+test("a var in a with statement resolves its name before its initializer runs", () => {
+    function parameter(x) {
+        const object = {};
+        with (object) {
+            var x = ((object.x = 7), 1);
+        }
+        return [x, object.x];
+    }
+    expect(parameter(3)).toEqual([1, 7]);
+
+    function removedProperty(x) {
+        const object = { x: 5 };
+        with (object) {
+            var x = (delete object.x, 1);
+        }
+        return [x, object.x];
+    }
+    expect(removedProperty(3)).toEqual([3, 1]);
+
+    function catchParameter() {
+        const object = {};
+        try {
+            throw 3;
+        } catch (x) {
+            with (object) {
+                var x = ((object.x = 7), 1);
+            }
+            return [x, object.x];
+        }
+    }
+    expect(catchParameter()).toEqual([1, 7]);
+
+    const catchParameterOfProgram = (0, eval)(`
+        try {
+            throw 3;
+        } catch (xOfProgram) {
+            const object = {};
+            with (object) {
+                var xOfProgram = ((object.xOfProgram = 7), 1);
+            }
+            [xOfProgram, object.xOfProgram];
+        }
+    `);
+    expect(catchParameterOfProgram).toEqual([1, 7]);
 });

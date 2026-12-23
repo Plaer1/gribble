@@ -454,8 +454,7 @@ pub extern "C" fn rust_syntax_is_universal(syntax: &SyntaxNode) -> bool {
     matches!(syntax, SyntaxNode::Universal)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_syntax_value_is_list(syntax: &SyntaxNode, value: &StyleValueData) -> bool {
+pub(crate) fn syntax_value_is_list(syntax: &SyntaxNode, value: &StyleValueData) -> bool {
     match syntax {
         SyntaxNode::Multiplier { .. } => true,
         SyntaxNode::Alternatives(alternatives) => {
@@ -542,7 +541,7 @@ mod tests {
             declared_namespaces: None,
             document_url: ak::Span::default(),
             document_base_url: ak::Span::default(),
-            length_resolution_context: None,
+            viewport_size: None,
             random_function_index: Some(random_function_index),
         }
     }
@@ -624,10 +623,7 @@ mod tests {
         let random_function_index = RandomFunctionIndex::default();
         let context = context(&random_function_index);
         let source = utf16("1.00px");
-        let values = consume_a_list_of_component_values(
-            crate::css::css_tokenizer::tokenize_for_parser_without_source(b"1.00px").into_vec(),
-        )
-        .unwrap();
+        let values = crate::css::parser::value_parser::component_values_from_source(b"1.00px").unwrap();
         let Some(StyleValueData::Unresolved(unresolved_payload)) =
             parse_with_syntax_component_values(&context, &values, &SyntaxNode::Universal, Some(&source))
         else {

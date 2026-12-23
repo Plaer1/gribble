@@ -16,7 +16,6 @@
 
 namespace Web {
 
-static constexpr auto empty_resource_pack_json = R"({"version":1,"resources":[]})"sv;
 static constexpr size_t maximum_content_blocker_resource_pack_size = 16 * MiB;
 
 static bool resolve_registrable_domain_with_liburl(u8 const* host_bytes, size_t host_length, size_t* start, size_t* end)
@@ -99,6 +98,17 @@ ContentBlocker::StagedPolicy& ContentBlocker::StagedPolicy::operator=(StagedPoli
 ContentBlocker::StagedPolicy::~StagedPolicy()
 {
     ContentBlocking::FFI::rust_content_blocker_free(engine);
+}
+
+ErrorOr<ByteBuffer> ContentBlocker::StagedPolicy::serialize_matcher() const
+{
+    if (!engine || debug_attribution)
+        return ByteBuffer {};
+    auto matcher = ContentBlocking::FFI::rust_content_blocker_serialize_matcher(engine);
+    if (!matcher.data)
+        return Error::from_string_literal("Unable to serialize content blocker matcher");
+    ScopeGuard free_matcher = [&] { ContentBlocking::FFI::rust_content_blocker_free_string(matcher.data, matcher.length); };
+    return ByteBuffer::copy(matcher.data, matcher.length);
 }
 
 void* ContentBlocker::StagedPolicy::take_engine()
@@ -267,22 +277,66 @@ ErrorOr<void> ContentBlocker::set_patterns(ReadonlySpan<String> patterns)
 
 ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
 {
+    return set_compiled_rules(Core::ImmutableBytes::adopt(TRY(compile_rules(rules_bytes))));
+}
+
+ErrorOr<ByteBuffer> ContentBlocker::compile_rules(ReadonlyBytes rules_bytes)
+{
     // OPTIMIZATION: Building an engine costs the same tokenizing and flatbuffer work whether or not there are any
     //               rules to put in it, and every caller already treats a missing engine as "nothing is blocked".
-    //               Drop the engine instead of rebuilding an empty one.
-    if (rules_bytes.is_empty()) {
-        MutexLocker locker(m_mutex);
-        if (!m_engine.load() && m_dynamic_rules.rule_count() == 0 && !m_debug_attribution_enabled.load())
-            return {};
-    }
+    //               Empty compiled rules stand for no engine.
+    if (rules_bytes.is_empty())
+        return ByteBuffer {};
 
-    ByteBuffer resource_pack;
+    auto compiled_rules = ContentBlocking::FFI::rust_content_blocker_compile(rules_bytes);
+    if (!compiled_rules.data)
+        return Error::from_string_literal("Failed to compile content blocker rules");
+    ScopeGuard free_compiled_rules = [&] {
+        ContentBlocking::FFI::rust_content_blocker_free_string(compiled_rules.data, compiled_rules.length);
+    };
+    return ByteBuffer::copy(compiled_rules.data, compiled_rules.length);
+}
+
+ErrorOr<void> ContentBlocker::set_compiled_rules(Core::ImmutableBytes compiled_rules)
+{
+    bool has_cosmetic_rules = !compiled_rules.is_empty() && compiled_rules.bytes()[0] != 0;
+    void* engine = nullptr;
+    if (!compiled_rules.is_empty()) {
+        // The engine keeps the compiled rules alive for as long as it reads them.
+        auto* context = new Core::ImmutableBytes(move(compiled_rules));
+        auto bytes = context->bytes();
+        engine = ContentBlocking::FFI::rust_content_blocker_create(bytes.data(), bytes.size(), context, [](void* context) {
+            delete static_cast<Core::ImmutableBytes*>(context);
+        });
+        if (!engine)
+            return Error::from_string_literal("Failed to create content blocker");
+    }
+    StagedPolicy staged;
+    staged.is_prepared = true;
+    staged.engine = engine;
+    staged.has_cosmetic_rules = has_cosmetic_rules;
     {
         MutexLocker locker(m_mutex);
-        resource_pack = TRY(ByteBuffer::copy(m_resource_pack.bytes()));
+        staged.resource_pack = TRY(ByteBuffer::copy(m_resource_pack.bytes()));
     }
-    auto pack_bytes = resource_pack.is_empty() ? empty_resource_pack_json.bytes() : resource_pack.bytes();
-    return set_policy_from_bytes(rules_bytes, pack_bytes, {}, false);
+    if (engine && !staged.resource_pack.is_empty() && !ContentBlocking::FFI::rust_content_blocker_replace_resource_pack(engine, staged.resource_pack.bytes()))
+        return Error::from_string_literal("Failed to attach content blocker resource pack");
+    (void)install_prepared_policy(move(staged));
+    return {};
+}
+
+ContentBlocker::Result ContentBlocker::check_request(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
+{
+    if (!has_rules() || url.scheme() == "data"sv)
+        return {};
+    auto decision = query(url, source_url, resource_type, method);
+    Result result;
+    result.blocked = decision.valid && decision.should_block;
+    if (decision.valid && decision.has_rewrite_action)
+        result.rewritten_url = URL::Parser::basic_parse(decision.rewritten_url.bytes_as_string_view());
+    if (result.blocked && decision.has_redirect_action)
+        result.redirect = URL::Parser::basic_parse(decision.redirect_data_url.bytes_as_string_view());
+    return result;
 }
 
 ErrorOr<void> ContentBlocker::set_resource_pack_from_bytes(ReadonlyBytes resource_pack)
@@ -317,7 +371,7 @@ ErrorOr<void> ContentBlocker::set_rules_and_resource_pack_from_bytes(ReadonlyByt
     return set_policy_from_bytes(rules_bytes, resource_pack, {}, false);
 }
 
-ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::stage_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask, bool is_source_bundle)
+ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::stage_policy_from_bytes(ReadonlyBytes rules_bytes, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask, bool is_source_bundle, Core::ImmutableBytes shared_matcher)
 {
     if (active_tag_mask & ~WebView::all_content_blocker_social_embed_tags_mask)
         return Error::from_string_literal("Unknown social embed tag bit");
@@ -346,9 +400,20 @@ ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::stage_policy_from_bytes(Re
     } else {
         has_cosmetic_rules = rules_contain_cosmetic_rules(rules_bytes);
     }
-    auto* engine = is_source_bundle
-        ? ContentBlocking::FFI::rust_content_blocker_create_from_source_bundle_with_resource_pack_debug_and_tags(rules_bytes, resource_pack, debug_attribution, active_tag_mask)
-        : ContentBlocking::FFI::rust_content_blocker_create_with_resource_pack_debug_and_tags(rules_bytes, resource_pack, debug_attribution, active_tag_mask);
+    void* engine = nullptr;
+    if (!shared_matcher.is_empty() && is_source_bundle && !debug_attribution) {
+        auto* context = new Core::ImmutableBytes(move(shared_matcher));
+        auto bytes = context->bytes();
+        engine = ContentBlocking::FFI::rust_content_blocker_create_with_shared_matcher(rules_bytes, resource_pack, active_tag_mask, bytes.data(), bytes.size(), context, [](void* context) {
+            delete static_cast<Core::ImmutableBytes*>(context);
+        });
+    }
+    // A failed mapping or incompatible cached matcher must not disable blocking.
+    if (!engine) {
+        engine = is_source_bundle
+            ? ContentBlocking::FFI::rust_content_blocker_create_from_source_bundle_with_resource_pack_debug_and_tags(rules_bytes, resource_pack, debug_attribution, active_tag_mask)
+            : ContentBlocking::FFI::rust_content_blocker_create_with_resource_pack_debug_and_tags(rules_bytes, resource_pack, debug_attribution, active_tag_mask);
+    }
     if (!engine)
         return Error::from_string_literal("Failed to create content blocker or validate resource pack");
 
@@ -376,11 +441,11 @@ ErrorOr<void> ContentBlocker::validate_policy_from_bytes(ReadonlyBytes rules_byt
     return {};
 }
 
-ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::prepare_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask)
+ErrorOr<ContentBlocker::StagedPolicy> ContentBlocker::prepare_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask, Core::ImmutableBytes shared_matcher)
 {
     // Ensure the native domain resolver is installed even for a first-use worker job.
     (void)the();
-    return stage_policy_from_bytes(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, true);
+    return stage_policy_from_bytes(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, true, move(shared_matcher));
 }
 
 ErrorOr<void> ContentBlocker::validate_policy_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask) const
@@ -420,9 +485,9 @@ ErrorOr<void> ContentBlocker::set_policy_from_bytes(ReadonlyBytes rules_bytes, R
     return {};
 }
 
-ErrorOr<void> ContentBlocker::set_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask)
+ErrorOr<void> ContentBlocker::set_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rule_bytes, bool debug_attribution, u8 active_tag_mask, Core::ImmutableBytes shared_matcher)
 {
-    auto staged_policy = TRY(prepare_policy_from_source_bundle(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask));
+    auto staged_policy = TRY(prepare_policy_from_source_bundle(source_bundle, resource_pack, dynamic_rule_bytes, debug_attribution, active_tag_mask, move(shared_matcher)));
     auto retired_policy = install_prepared_policy(move(staged_policy));
     return {};
 }

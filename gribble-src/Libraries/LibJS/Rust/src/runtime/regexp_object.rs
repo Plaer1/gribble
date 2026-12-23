@@ -4,12 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::ops::Deref;
 use std::rc::Rc;
 
 use ak::Utf16String;
 use ak::unicode_utils::{decode_utf16_surrogate_pair, is_utf16_high_surrogate, is_utf16_low_surrogate};
+use liballocator::Vector;
 use libgc_api::Trace;
 
 use crate::gc::class::{Finalize, GcCell, define_cell};
@@ -19,6 +20,7 @@ use crate::layout::member::NullableMember;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::ordinary_create_from_constructor_of;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_regex::{EcmaScriptCompileFlags, EcmaScriptRegex};
 use crate::runtime::error::ErrorKind;
@@ -127,6 +129,14 @@ pub fn compile_flags_for(flag_bits: RegExpFlags) -> EcmaScriptCompileFlags {
     }
 }
 
+/// Clones the value of `cell` without borrowing it, by taking it out and putting it back.
+fn clone_cell<T: Clone>(cell: &Cell<Option<T>>) -> Option<T> {
+    let value = cell.take();
+    let clone = value.clone();
+    cell.set(value);
+    clone
+}
+
 const LINE_SEPARATOR: u16 = 0x2028;
 const PARAGRAPH_SEPARATOR: u16 = 0x2029;
 
@@ -137,10 +147,12 @@ pub struct RegExpObject {
     /// OPTIMIZATION: The named property of most RegExp objects is "lastIndex".
     #[gc(untraced = "the object traces its inline named storage")]
     inline_named_storage: [Cell<Value>; 1],
+    // NB: The strings and the compiled pattern live in Cells (one word each, where a RefCell takes two): they are only
+    //     ever read by cloning and written by replacing, never borrowed across a call.
     #[gc(untraced)]
-    pattern: RefCell<Utf16String>,
+    pattern: Cell<Option<Utf16String>>, // Always Some.
     #[gc(untraced)]
-    flags: RefCell<Utf16String>,
+    flags: Cell<Option<Utf16String>>, // Always Some.
     #[gc(untraced)]
     flag_bits: Cell<RegExpFlags>,
     #[gc(untraced)]
@@ -149,10 +161,10 @@ pub struct RegExpObject {
     realm: NullableMember<Realm>, // [[Realm]]
     /// The compiled pattern, which RegExp objects with the same pattern and flags share through the regex cache.
     #[gc(untraced)]
-    cached_regex: RefCell<Option<Rc<EcmaScriptRegex>>>,
+    cached_regex: Cell<Option<Rc<EcmaScriptRegex>>>,
 }
 
-const _: () = assert!(size_of::<RegExpObject>() == 96);
+const _: () = assert!(size_of::<RegExpObject>() == 72);
 const _: () = assert!(core::mem::offset_of!(RegExpObject, inline_named_storage) == size_of::<Object>());
 
 static REGEXP_OBJECT_METHODS: ObjectMethods = ObjectMethods {
@@ -209,11 +221,11 @@ impl RegExpObject {
                 MayInterfereWithIndexedPropertyAccess::No,
             )),
             inline_named_storage: [const { Cell::new(Value::UNDEFINED) }; 1],
-            pattern: RefCell::new(pattern),
-            flags: RefCell::new(flags),
+            pattern: Cell::new(Some(pattern)),
+            flags: Cell::new(Some(flags)),
             flag_bits: Cell::new(flag_bits),
             legacy_features_enabled: Cell::new(false),
-            cached_regex: RefCell::new(None),
+            cached_regex: Cell::new(None),
             realm: NullableMember::null(),
         });
         regexp_object.initialize_direct(NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, Value::from_i32(0));
@@ -236,11 +248,11 @@ impl RegExpObject {
                 MayInterfereWithIndexedPropertyAccess::No,
             )),
             inline_named_storage: [const { Cell::new(Value::UNDEFINED) }; 1],
-            pattern: RefCell::new(pattern),
-            flags: RefCell::new(flags),
+            pattern: Cell::new(Some(pattern)),
+            flags: Cell::new(Some(flags)),
             flag_bits: Cell::new(flag_bits),
             legacy_features_enabled: Cell::new(false),
-            cached_regex: RefCell::new(None),
+            cached_regex: Cell::new(None),
             realm: NullableMember::null(),
         }
     }
@@ -248,18 +260,18 @@ impl RegExpObject {
     fn initialize(object: &Object, vm: &Vm, _realm: Gc<Realm>) {
         object.define_direct_property(
             vm,
-            &vm.names.lastIndex,
+            &NAMES.lastIndex,
             Value::from_i32(0),
             PropertyAttributes::new(Attribute::WRITABLE),
         );
     }
 
     pub fn pattern(&self) -> Utf16String {
-        self.pattern.borrow().clone()
+        clone_cell(&self.pattern).expect("a RegExp object always has a pattern")
     }
 
     pub fn flags(&self) -> Utf16String {
-        self.flags.borrow().clone()
+        clone_cell(&self.flags).expect("a RegExp object always has flags")
     }
 
     pub fn flag_bits(&self) -> RegExpFlags {
@@ -285,7 +297,7 @@ impl RegExpObject {
     }
 
     pub fn cached_regex(&self) -> Option<Rc<EcmaScriptRegex>> {
-        self.cached_regex.borrow().clone()
+        clone_cell(&self.cached_regex)
     }
 
     pub fn set_cached_regex(&self, regex: Option<Rc<EcmaScriptRegex>>) {
@@ -318,6 +330,25 @@ impl RegExpObject {
             flags_value.to_utf16_string(vm)?
         };
 
+        // 5-21.
+        if let Err(error) = self.take_pattern_and_flags(pattern, flags) {
+            return error.throw(vm);
+        }
+
+        // 22. Perform ? Set(obj, "lastIndex", +0𝔽, true).
+        self.base
+            .set(vm, &NAMES.lastIndex, Value::from_i32(0), ShouldThrowExceptions::Yes)?;
+
+        // 23. Return obj.
+        Ok(self
+            .as_gc()
+            .downcast::<RegExpObject>()
+            .expect("a RegExp object is a RegExpObject"))
+    }
+
+    /// Steps 5 to 21 of RegExpInitialize(obj, pattern, flags), which take the string P of the pattern and the string F of
+    /// the flags, and run no code. The SyntaxError they throw is not made yet.
+    fn take_pattern_and_flags(&self, pattern: Utf16String, flags: Utf16String) -> Result<(), RegExpSyntaxError> {
         // 5. If F contains any code unit other than "d", "g", "i", "m", "s", "u", "v", or "y", or if F contains any code unit more than once, throw a SyntaxError exception.
         // 6. If F contains "i", let i be true; else let i be false.
         // 7. If F contains "m", let m be true; else let m be false.
@@ -326,7 +357,7 @@ impl RegExpObject {
         // 10. If F contains "v", let v be true; else let v be false.
         let flag_bits = match validate_flags(Utf16View::of_string(&flags)) {
             Ok(flag_bits) => flag_bits,
-            Err(message) => return vm.throw_completion_with_utf16_message(ErrorKind::SyntaxError, message),
+            Err(message) => return Err(RegExpSyntaxError::Flags(message)),
         };
         let unicode = flag_bits.has(RegExpFlags::UNICODE);
         let unicode_sets = flag_bits.has(RegExpFlags::UNICODE_SETS);
@@ -335,13 +366,11 @@ impl RegExpObject {
 
         // Normalize non-ASCII code units to ASCII escapes before compiling the pattern.
         if !Utf16View::of_string(&pattern).is_empty() {
-            let mut pattern_code_units = Vec::new();
+            let mut pattern_code_units = Vector::new();
             Utf16View::of_string(&pattern).append_to(&mut pattern_code_units);
             match parse_regex_pattern(&pattern_code_units, unicode, unicode_sets) {
                 Ok(result) => parsed_pattern = result,
-                Err(error) => {
-                    return vm.throw_completion(ErrorKind::SyntaxError, ErrorType::RegExpCompileError, &[&error.error]);
-                }
+                Err(error) => return Err(RegExpSyntaxError::Pattern(error.error)),
             }
         }
 
@@ -354,9 +383,7 @@ impl RegExpObject {
 
         let compiled = match EcmaScriptRegex::compile(Utf16View::Utf16(&parsed_pattern), compile_flags) {
             Ok(compiled) => compiled,
-            Err(error) => {
-                return vm.throw_completion(ErrorKind::SyntaxError, ErrorType::RegExpCompileError, &[&error]);
-            }
+            Err(error) => return Err(RegExpSyntaxError::Pattern(error)),
         };
 
         // Pattern and flag coercion can reenter and populate this cache.
@@ -369,26 +396,42 @@ impl RegExpObject {
         });
 
         // 16. Set obj.[[OriginalSource]] to P.
-        drop(self.pattern.replace(pattern));
+        drop(self.pattern.replace(Some(pattern)));
 
         // 17. Set obj.[[OriginalFlags]] to F.
         self.flag_bits.set(to_flag_bits(Utf16View::of_string(&flags)));
-        drop(self.flags.replace(flags));
+        drop(self.flags.replace(Some(flags)));
 
         // 18. Let capturingGroupsCount be CountLeftCapturingParensWithin(parseResult).
         // 19. Let rer be the RegExp Record { [[IgnoreCase]]: i, [[Multiline]]: m, [[DotAll]]: s, [[Unicode]]: u, [[CapturingGroupsCount]]: capturingGroupsCount }.
         // 20. Set obj.[[RegExpRecord]] to rer.
         // 21. Set obj.[[RegExpMatcher]] to CompilePattern of parseResult with argument rer.
+        Ok(())
+    }
+
+    /// RegExpInitialize(obj, P, F) of an object that RegExpAlloc has just made, and the strings P and F, which runs no
+    /// code: obj, or None where it throws a SyntaxError, which is not made then.
+    pub(crate) fn initialize_new_object(
+        &self,
+        vm: &Vm,
+        pattern: Utf16String,
+        flags: Utf16String,
+    ) -> Option<Gc<RegExpObject>> {
+        // 5-21.
+        self.take_pattern_and_flags(pattern, flags).ok()?;
 
         // 22. Perform ? Set(obj, "lastIndex", +0𝔽, true).
+        // NB: RegExpAlloc has made lastIndex a writable data property.
         self.base
-            .set(vm, &vm.names.lastIndex, Value::from_i32(0), ShouldThrowExceptions::Yes)?;
+            .set(vm, &NAMES.lastIndex, Value::from_i32(0), ShouldThrowExceptions::Yes)
+            .must();
 
         // 23. Return obj.
-        Ok(self
-            .as_gc()
-            .downcast::<RegExpObject>()
-            .expect("a RegExp object is a RegExpObject"))
+        Some(
+            self.as_gc()
+                .downcast::<RegExpObject>()
+                .expect("a RegExp object is a RegExpObject"),
+        )
     }
 
     // 22.2.6.13.1 EscapeRegExpPattern ( P, F ), https://tc39.es/ecma262/#sec-escaperegexppattern
@@ -465,6 +508,25 @@ impl RegExpObject {
     }
 }
 
+/// The SyntaxError that RegExpInitialize throws for a pattern and flags, before it is made.
+pub(crate) enum RegExpSyntaxError {
+    /// Flags that are no valid combination of flag characters, with the message of the error.
+    Flags(Utf16String),
+    /// A pattern that is no valid regular expression with the flags, with the reason.
+    Pattern(String),
+}
+
+impl RegExpSyntaxError {
+    fn throw<T>(self, vm: &Vm) -> ThrowCompletionOr<T> {
+        match self {
+            Self::Flags(message) => vm.throw_completion_with_utf16_message(ErrorKind::SyntaxError, message),
+            Self::Pattern(reason) => {
+                vm.throw_completion(ErrorKind::SyntaxError, ErrorType::RegExpCompileError, &[&reason])
+            }
+        }
+    }
+}
+
 // 22.2.3.1 RegExpCreate ( P, F ), https://tc39.es/ecma262/#sec-regexpcreate
 pub fn regexp_create(vm: &Vm, pattern: Value, flags: Value) -> ThrowCompletionOr<Gc<RegExpObject>> {
     let realm = vm.current_realm().expect("RegExpCreate runs in a realm");
@@ -474,6 +536,18 @@ pub fn regexp_create(vm: &Vm, pattern: Value, flags: Value) -> ThrowCompletionOr
 
     // 2. Return ? RegExpInitialize(obj, P, F).
     regexp_object.regexp_initialize(vm, pattern, flags)
+}
+
+/// RegExpCreate(P, F) of the strings P and F, which runs no code, or None where it throws a SyntaxError, which is not
+/// made then.
+pub(crate) fn regexp_create_of_strings(vm: &Vm, pattern: Utf16String, flags: Utf16String) -> Option<Gc<RegExpObject>> {
+    let realm = vm.current_realm().expect("RegExpCreate runs in a realm");
+
+    // 1. Let obj be ! RegExpAlloc(%RegExp%).
+    let regexp_object = regexp_alloc(vm, realm, realm.intrinsics().regexp_constructor(vm).upcast()).must();
+
+    // 2. Return ? RegExpInitialize(obj, P, F).
+    regexp_object.initialize_new_object(vm, pattern, flags)
 }
 
 // 22.2.3.2 RegExpAlloc ( newTarget ), https://tc39.es/ecma262/#sec-regexpalloc
@@ -518,7 +592,7 @@ pub fn regexp_alloc(vm: &Vm, realm: Gc<Realm>, new_target: Gc<FunctionObject>) -
         ..Default::default()
     };
     regexp_object
-        .define_property_or_throw(vm, &vm.names.lastIndex, &mut descriptor)
+        .define_property_or_throw(vm, &NAMES.lastIndex, &mut descriptor)
         .must();
 
     // 7. Return obj.

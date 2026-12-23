@@ -17,6 +17,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
+#include <LibCore/ImmutableBytes.h>
 #include <LibFetch/Export.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibURL/URL.h>
@@ -72,6 +73,13 @@ public:
     // Status of the accepted combined procedural snapshot; no per-list attribution is available.
     bool procedural_cosmetic_snapshot_incomplete() const;
 
+    struct Result {
+        bool blocked { false };
+        Optional<URL::URL> rewritten_url;
+        Optional<URL::URL> redirect;
+    };
+
+    Result check_request(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method) const;
     bool is_filtered(URL::URL const&) const;
     bool is_filtered(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method = {}) const;
     bool is_filtered(URL::URL const&, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode, StringView method = {}) const;
@@ -89,7 +97,7 @@ public:
     // Replaces the static engine, redirect-resource pack, and dynamic rules as one snapshot.
     // Invalid input preserves the currently published snapshot and generation.
     ErrorOr<void> set_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0);
-    ErrorOr<void> set_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0);
+    ErrorOr<void> set_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0, Core::ImmutableBytes shared_matcher = {});
     struct FETCH_API StagedPolicy {
         AK_MAKE_NONCOPYABLE(StagedPolicy);
 
@@ -97,6 +105,7 @@ public:
         StagedPolicy(StagedPolicy&&);
         StagedPolicy& operator=(StagedPolicy&&);
         ~StagedPolicy();
+        ErrorOr<ByteBuffer> serialize_matcher() const;
 
     private:
         friend class ContentBlocker;
@@ -115,7 +124,7 @@ public:
 
     // Preparing borrows the inputs only for this call. The returned snapshot owns its data
     // and may be transferred to the publishing thread. Check revision and session first.
-    static ErrorOr<StagedPolicy> prepare_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0);
+    static ErrorOr<StagedPolicy> prepare_policy_from_source_bundle(ReadonlyBytes source_bundle, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution = false, u8 active_tag_mask = 0, Core::ImmutableBytes shared_matcher = {});
     // The returned snapshot owns retired state. Destroy it after leaving the publishing lock.
     [[nodiscard]] StagedPolicy install_prepared_policy(StagedPolicy&&);
 
@@ -140,6 +149,11 @@ public:
     // Whether the text is one well-formed cosmetic filter line (for rules created by the element picker).
     static bool is_valid_cosmetic_filter(StringView);
 
+    // Compiling the rules is the expensive step. The browser process does it once, and every process that uses the rules
+    // then reads the same compiled rules in place.
+    static ErrorOr<ByteBuffer> compile_rules(ReadonlyBytes);
+    ErrorOr<void> set_compiled_rules(Core::ImmutableBytes);
+
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&) const;
     Utf16String cosmetic_style_sheet_for_url(URL::URL const&, ReadonlySpan<Utf16FlyString> classes, ReadonlySpan<Utf16FlyString> ids, bool ignore_generic = false) const;
     bool has_generic_cosmetic_selectors_for_url(URL::URL const&, ReadonlySpan<Utf16FlyString> classes, ReadonlySpan<Utf16FlyString> ids) const;
@@ -150,7 +164,7 @@ public:
     static StringView web_request_type_from_fetch_metadata(Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode);
 
 private:
-    static ErrorOr<StagedPolicy> stage_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution, u8 active_tag_mask, bool is_source_bundle);
+    static ErrorOr<StagedPolicy> stage_policy_from_bytes(ReadonlyBytes rules, ReadonlyBytes resource_pack, ReadonlyBytes dynamic_rules, bool debug_attribution, u8 active_tag_mask, bool is_source_bundle, Core::ImmutableBytes shared_matcher = {});
 
     ContentBlocker();
     ~ContentBlocker();

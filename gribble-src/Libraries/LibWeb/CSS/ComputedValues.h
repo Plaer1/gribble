@@ -17,23 +17,20 @@
 #include <LibGfx/FontCascadeList.h>
 #include <LibGfx/InterpolationColorSpace.h>
 #include <LibGfx/ScalingMode.h>
-#include <LibWeb/CSS/Angle.h>
 #include <LibWeb/CSS/CountersSet.h>
 #include <LibWeb/CSS/Display.h>
 #include <LibWeb/CSS/EasingFunction.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/InstalledStyle.h>
-#include <LibWeb/CSS/PercentageOr.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/CSS/StyleRecordID.h>
 #include <LibWeb/CSS/StyleStructRef.h>
-#include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
+#include <LibWeb/CSS/TransformFunctions.h>
 #include <LibWeb/CSS/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/StyleEngineRustFFI.h>
@@ -49,21 +46,9 @@ namespace Web::CSS {
 
 class AnimatedProperties;
 
-class ComputedStyleWorkingSet;
 class ComputedStyleRecordView;
 class StyleComputer;
 class StyleScope;
-
-// https://drafts.csswg.org/css-contain-2/#containment-types
-struct Containment {
-    bool size_containment : 1 { false };
-    bool inline_size_containment : 1 { false };
-    bool layout_containment : 1 { false };
-    bool style_containment : 1 { false };
-    bool paint_containment : 1 { false };
-
-    bool operator==(Containment const&) const = default;
-};
 
 struct ContainerType {
     bool is_size_container : 1 { false };
@@ -290,11 +275,6 @@ public:
 
     RefPtr<StyleValue const> computed_style_value(PropertyID, WithAnimationsApplied = WithAnimationsApplied::Yes) const;
 
-    // The stored Rust style value that IS the property's computed value, for the properties that
-    // keep one; null for every other property, and for a stored value that is currently absent.
-    // Callers can serialize straight from the returned handle without minting a wrapper.
-    RustStyleValueHandle const* stored_style_value_handle(PropertyID) const;
-
     // The style record this style is a view of, or is copied from, where it has one.
     StyleRecordRef const& record() const { return m_record; }
 
@@ -337,7 +317,6 @@ public:
     Float float_() const { return float_from_reset_bits(m_noninherited.reset_bits); }
     ContentVisibility content_visibility() const { return static_cast<ContentVisibility>(m_noninherited.misc_layout->content_visibility); }
     ReadonlySpan<ComputedValuesFFI::ComputedCursor> cursor() const { return m_inherited.ui->cursor_span(); }
-    NonnullRefPtr<StyleValue const> computed_content() const { return m_noninherited.content_data->computed_content_value(); }
     bool content_is_normal() const { return m_noninherited.content_data->content_is_normal(); }
     Display display() const { return display_from_ffi_display(m_noninherited.box->display); }
     Display display_before_box_type_transformation() const { return display_from_ffi_display(m_noninherited.box->display_before_box_type_transformation); }
@@ -383,9 +362,7 @@ public:
 
     Gfx::FontCascadeList const& font_list() const { return m_inherited.font->font_list_value(); }
     CSSPixels font_size() const { return m_inherited.font->font_size; }
-    double font_size_for_lengths() const { return m_inherited.font->font_size_for_lengths(); }
     double font_weight() const { return m_inherited.font->font_weight; }
-    CSSPixels line_height() const { return m_inherited.font->line_height_used_value(); }
 
     int math_depth() const { return m_inherited.font->math_depth; }
 
@@ -416,13 +393,6 @@ private:
         default:
             return nullptr;
         }
-    }
-
-    static LengthPercentageOrAuto length_percentage_or_auto(ComputedValuesFFI::ComputedLengthPercentageOrAuto const& value)
-    {
-        if (value.is_auto)
-            return LengthPercentageOrAuto::make_auto();
-        return LengthPercentage::view(value.value);
     }
 
     static size_t property_bitmap_index(PropertyID property_id)
@@ -479,8 +449,6 @@ public:
 
         WEB_API Gfx::FontCascadeList const& font_list_value() const;
         FontStyleKeyword font_style_keyword() const;
-        CSSPixels line_height_used_value() const { return CSSPixels::from_raw(ComputedValuesFFI::rust_font_values_line_height_used_raw(this)); }
-        double font_size_for_lengths() const { return ComputedValuesFFI::rust_font_values_font_size_for_lengths(this); }
     };
 
 private:
@@ -535,7 +503,7 @@ public:
     struct MaskValues : ComputedValuesFFI::MaskValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MaskValues);
 
-        // The mask layer the first mask-image names by URL, if it does.
+        Optional<URL> mask_source_url() const;
         // https://drafts.fxtf.org/css-masking/#the-clip-path
         // TODO: Support basic shapes and geometry boxes.
         Optional<URL> clip_path_value() const;
@@ -554,7 +522,6 @@ public:
     struct ContentValues : ComputedValuesFFI::ContentValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::ContentValues);
 
-        NonnullRefPtr<StyleValue const> computed_content_value() const;
         bool content_is_normal() const;
     };
 
@@ -594,6 +561,7 @@ public:
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MiscInteractionValues);
 
         Optional<Utf16FlyString> view_transition_name_value() const;
+        bool view_transition_name_is_match_element() const;
         ScrollSnapStrictness scroll_snap_strictness_value() const { return static_cast<ScrollSnapStrictness>(scroll_snap_strictness); }
     };
 

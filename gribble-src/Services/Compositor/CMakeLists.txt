@@ -2,12 +2,10 @@ set(SOURCES
     AnimatedImage.cpp
     BackingStoreFactory.cpp
     BitmapExport.cpp
-    Canvas2DCommandPlayer.cpp
     CanvasHost.cpp
     ColorSpaceSkia.cpp
     CompositorState.cpp
     ContextRasterTargets.cpp
-    DisplayListPlayerSkia.cpp
     DisplayListPlayerSVG.cpp
     DisplayListRasterCache.cpp
     DrawnResources.cpp
@@ -21,9 +19,10 @@ set(SOURCES
     PresentableSurface.cpp
     RenderClockConnection.cpp
     SkiaBackendContext.cpp
+    SkiaPainter.cpp
     SkiaUtils.cpp
-    VideoFrameHolds.cpp
     VideoFrameSkia.cpp
+    VideoFrameView.cpp
     VSyncScheduler.cpp
 )
 
@@ -39,7 +38,7 @@ set(GENERATED_SOURCES
 )
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core FEATURES allocator FFI_HEADER CompositorCoreRustFFI.h)
-target_link_libraries(compositor_core INTERFACE LibGfx)
+target_link_libraries(compositor_core INTERFACE LibCore LibGfx LibMediaCodecs)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(compositor_core INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
@@ -76,11 +75,7 @@ if(NOT IOS)
 endif()
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
-target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMedia LibCompositing compositor_core ${ANGLE_TARGETS} skia)
-
-if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
-    target_link_options(compositorservice INTERFACE LINKER:--allow-multiple-definition)
-endif()
+target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
 
 if (HAS_FONTCONFIG)
     target_link_libraries(compositorservice PRIVATE Fontconfig::Fontconfig)
@@ -102,7 +97,7 @@ if (HAS_DIRECTX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$")
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp)
+    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp SkiaDirect3DMemoryAllocator.cpp)
 endif()
 
 if (HAS_VULKAN)
@@ -120,14 +115,14 @@ if (HAS_DIRECTX)
 endif()
 
 if (APPLE AND NOT IOS)
-    target_sources(compositorservice PRIVATE MainDispatchQueue.mm VideoFrameSkia.mm MetalFx.mm)
+    target_sources(compositorservice PRIVATE VideoFrameSkia.mm MetalFx.mm)
     target_link_libraries(compositorservice PRIVATE "-weak_framework MetalFX" "-framework Metal")
     target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
 endif()
 
 if (WIN32)
     target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
-    ladybird_windows_bin(Compositor CONSOLE)
+    ladybird_windows_bin(Compositor CONSOLE MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird-gpu.manifest")
 endif()
 
 if(NOT IOS)

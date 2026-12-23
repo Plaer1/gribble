@@ -8,6 +8,7 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/BrowsingSession.h>
@@ -15,9 +16,11 @@
 #include <LibWebView/Omnibox.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/SessionIds.h>
+#include <LibWebView/TabIndicators.h>
 
 #include <QPointer>
 #include <QString>
+#include <QTextLayout>
 #include <UI/Qt/NativeTextEditingLineEdit.h>
 
 class QAction;
@@ -68,9 +71,13 @@ public:
     void set_zoom_action(QAction*);
     void set_translate_action(QAction*);
     QWidget& translate_button() const;
-    // Shows, while the page uses the user's location or microphone, a chip that says so.
-    void set_location_in_use(bool);
-    void set_microphone_in_use(bool);
+    // Shows, while the page uses something of the user's, such as their location or microphone, a chip that says so.
+    void set_in_use(WebView::TabIndicator, bool);
+    // Changes what the chip says, for what the page uses that can be one thing or another, such as a screen or a window.
+    void describe_in_use(WebView::TabIndicator, QString const& text, QString const& tool_tip);
+    QWidget& in_use_chip(WebView::TabIndicator) const;
+    // The chip looks pressed while the given menu, which it opened, is open.
+    void follow_in_use_menu(WebView::TabIndicator, QWidget& menu);
     // The moon and shield stay in the field; these only report whether Force dark / blocking is on now.
     void set_site_skin_active(bool active, bool light = false);
     void set_adblock_active(bool);
@@ -80,7 +87,6 @@ public:
     SiteCustomizationsButton& scripts_styles_button() const;
 
 
-    void set_camera_in_use(bool);
 
     Optional<URL::URL const&> url() const { return m_url; }
     void set_url(Optional<URL::URL>);
@@ -98,6 +104,8 @@ public:
     void submit_query(String);
     void park_editing_session();
     bool has_parked_editing_session() const { return m_parked_editing_session.has_value(); }
+    void copy_selected_text();
+    void cut_selected_text();
     // Shows the focus ring of a focused field at once, rather than fading it in, as the focus moves to it from another
     // tab's field, whose ring was showing.
     void show_focus_ring_at_once();
@@ -110,6 +118,8 @@ public:
     // Asks for the page's translation menu, shown when the translate button is clicked.
     Function<void()> on_translate_requested;
     Function<void()> on_zoom_requested;
+    // Asks for the menu that stops what the page shares, shown when the chip that says so is clicked.
+    Function<void()> on_display_sharing_menu_requested;
     QWidget& trailing_action_button() const;
     QWidget& site_settings_button() const;
     Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>)> on_navigation;
@@ -128,8 +138,12 @@ private:
     virtual void contextMenuEvent(QContextMenuEvent* event) override;
     virtual void focusInEvent(QFocusEvent* event) override;
     virtual void focusOutEvent(QFocusEvent* event) override;
+    virtual void inputMethodEvent(QInputMethodEvent* event) override;
     virtual void keyPressEvent(QKeyEvent* event) override;
-    virtual void native_text_editing_command_will_execute(Web::TextEditingCommand const&) override;
+    virtual void apply_text_editing_command(Web::TextEditingCommand const&) override;
+    virtual void mousePressEvent(QMouseEvent* event) override;
+    virtual void mouseDoubleClickEvent(QMouseEvent* event) override;
+    virtual void mouseMoveEvent(QMouseEvent* event) override;
     virtual void mouseReleaseEvent(QMouseEvent* event) override;
     virtual void resizeEvent(QResizeEvent* event) override;
     virtual QSize sizeHint() const override;
@@ -139,9 +153,10 @@ private:
     virtual void search_engine_settings_changed() override;
 
     void show_full_url_preserving_display_selection(qreal click_x);
-    int serialized_url_position_for_display_position(int) const;
+    int editing_url_position_for_display_position(int) const;
     void update_text_margins();
     void fit_in_use_chips();
+    InUseChip& in_use_chip_for(WebView::TabIndicator) const;
     int in_use_chips_width_beyond_icons() const;
     int trailing_text_margin() const;
     void update_trailing_item_positions();
@@ -163,7 +178,11 @@ private:
     void slide_site_settings_knobs(qreal travel);
     void update_completion_title();
     void highlight_location();
+    Optional<URL::URL> url_shown_for_editing() const;
+    Optional<QString> selected_url_to_copy() const;
+    void text_was_edited();
     QString serialized_url() const;
+    QString editing_url() const;
     QString display_url() const;
     void set_text_and_restart_editing(QString const& text);
 
@@ -189,12 +208,10 @@ private:
     QAction* m_translate_action { nullptr };
     QGraphicsOpacityEffect* m_translate_opacity { nullptr };
     QVariantAnimation* m_translate_pulse { nullptr };
-    InUseChip* m_location_in_use_chip { nullptr };
-    InUseChip* m_microphone_in_use_chip { nullptr };
     InUseChip* m_site_skin_chip { nullptr };
     InUseChip* m_adblock_chip { nullptr };
     SiteCustomizationsButton* m_scripts_styles_button { nullptr };
-    InUseChip* m_camera_in_use_chip { nullptr };
+    Vector<InUseChip*> m_in_use_chips;
     QLabel* m_completion_title { nullptr };
     // The editing icon on the button, unless it has to be set afresh.
     Optional<WebView::Omnibox::EditingIcon::Kind> m_editing_icon_kind;
@@ -205,7 +222,16 @@ private:
     Optional<URL::URL> m_url;
     bool m_url_is_hidden { false };
     bool m_shows_host_only { false };
+    bool m_is_composing { false };
+    bool m_is_highlighting_location { false };
     bool m_is_editing_location { false };
+
+    struct WordDrag {
+        int start;
+        int end;
+        QTextLayout layout;
+    };
+    Optional<WordDrag> m_word_drag;
 
     struct ParkedEditingSession {
         int cursor_position { 0 };

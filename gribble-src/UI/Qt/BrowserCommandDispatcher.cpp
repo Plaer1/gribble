@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/JsonArray.h>
 #include <AK/StdLibExtras.h>
 #include <UI/Qt/BrowserCommandDispatcher.h>
 
@@ -745,7 +746,40 @@ bool BrowserCommandDispatcher::dispatch_impl(Tab& tab, StringView command_id, Br
         if (!url.scheme().is_one_of("http"sv, "https"sv, "file"sv, "ftp"sv))
             return false;
         if (command_id == "COMMAND_DOWNLOAD_HOVERED_LINK"sv || command_id == "COMMAND_SAVE_HOVERED_LINK_AS"sv) {
-            tab.view().download_url(url, command_id == "COMMAND_SAVE_HOVERED_LINK_AS"sv ? RemoteView::PromptForPath::Yes : RemoteView::PromptForPath::No);
+            // A hover URL alone carries no verified document or local-file grant.
+            // Keep the picker and quick path within the Hub's managed URL policy.
+            if (!url.scheme().is_one_of("http"sv, "https"sv) || !url.host().has_value() || url.includes_credentials())
+                return false;
+            JsonObject candidate;
+            candidate.set("kind"sv, "link"_string);
+            candidate.set("url"sv, url.serialize());
+            candidate.set("sourceUrl"sv, tab.view().url().serialize());
+            auto view_id = tab.view().view_id();
+            auto filename = String::from_byte_string(url.basename());
+            if (command_id == "COMMAND_DOWNLOAD_HOVERED_LINK"sv
+                && !filename.is_error() && !filename.value().is_empty() && !filename.value().contains('/') && !filename.value().contains('\\')) {
+                JsonObject request;
+                request.set("viewId"sv, view_id);
+                request.set("operation"sv, "getPreferences"_string);
+                auto preferences = RemoteDownloadCenter::the().request(request);
+                if (preferences.is_object()) {
+                    if (auto saved = preferences.as_object().get_object("preferences"sv); saved.has_value()) {
+                        auto item = candidate;
+                        item.set("relativePath"sv, filename.release_value());
+                        JsonArray items;
+                        items.must_append(move(item));
+                        request.set("operation"sv, "enqueue"_string);
+                        request.set("directory"sv, saved->get_string("directory"sv).value_or(String {}));
+                        request.set("items"sv, move(items));
+                        request.set("conflict"sv, "uniquify"_string);
+                        request.set("startPaused"sv, false);
+                        auto result = RemoteDownloadCenter::the().request(request);
+                        if (result.is_object() && result.as_object().get_integer<u64>("acceptedCount"sv).value_or(0) == 1)
+                            return true;
+                    }
+                }
+            }
+            DownloadPickerDialog::open_for_candidate(*window, view_id, tab.view().is_private(), move(candidate));
             return true;
         }
         if (command_id == "COMMAND_OPEN_HOVERED_LINK_IN_NEW_WINDOW"sv) {

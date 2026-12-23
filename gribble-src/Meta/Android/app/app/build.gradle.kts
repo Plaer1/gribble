@@ -157,7 +157,7 @@ val webBuild by tasks.registering(Exec::class) {
         desktop.resolve("UI/Qt/Theme.cpp"),
         desktop.resolve("Libraries/LibWeb/ContentBlocking/CosmeticScripts.cpp"), desktop.resolve("Libraries/LibWebView/Settings.cpp"),
         desktop.resolve("Base/res/ladybird/about-pages"), desktop.resolve("Base/res/ladybird/dark-appearance"), desktop.resolve("Base/res/ladybird/content-blocking"),
-        desktop.resolve("Libraries/LibFetch/ContentBlocker/Rust/vendor/adblock-0.13.3/src/url_parser/public_suffix_list.dat"))
+        desktop.resolve("Libraries/LibFetch/Rust/vendor/adblock-0.14.0/src/url_parser/public_suffix_list.dat"))
     outputs.dir(webAssets)
     commandLine("node", "build.mjs", webAssets.get().asFile.absolutePath)
 }

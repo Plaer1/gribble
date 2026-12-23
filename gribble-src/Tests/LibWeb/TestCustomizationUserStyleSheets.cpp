@@ -12,7 +12,7 @@
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/CSS/CSSStyleProperties.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleScope.h>
@@ -95,8 +95,7 @@ struct TestDocument {
 static void install_font_plugin()
 {
     static bool installed = [] {
-        static Platform::FontPlugin font_plugin(false);
-        Platform::FontPlugin::install(font_plugin);
+        Platform::FontPlugin::install(false);
         return true;
     }();
     VERIFY(installed);
@@ -113,19 +112,34 @@ static TestDocument create_document()
     page->set_top_level_traversable(traversable);
     auto document = GC::Ref { *traversable->active_document() };
     if (!document->body())
-        MUST(document->populate_with_html_head_and_body());
+        document->populate_with_html_head_and_body();
     HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
     return { client, page, traversable, document };
 }
 
 }
 
+// Read through the same CSSOM bindings as page JavaScript after the CSSOM moved to Rust.
+static Utf16String resolved_value(DOM::Element& target, Utf16String const& property)
+{
+    auto& document = target.document();
+    target.set_attribute_value("data-read-property"_utf16_fly_string, property);
+    auto script = HTML::ClassicScript::create(ByteString { "read-user-style.js"sv },
+        R"((() => { const el = document.querySelector('[data-read-property]'); el.setAttribute('data-read-result', getComputedStyle(el).getPropertyValue(el.getAttribute('data-read-property'))); })())"_utf16,
+        document.relevant_settings_object(), document.base_url());
+    VERIFY(script->run());
+    auto value = target.get_attribute("data-read-result"_utf16_fly_string).release_value();
+    target.remove_attribute("data-read-property"_utf16_fly_string);
+    target.remove_attribute("data-read-result"_utf16_fly_string);
+    return value;
+}
+
 static Vector<CSS::StyleSheetState*> collect_non_author_stylesheets(DOM::Document& document)
 {
     Vector<CSS::StyleSheetState*> sheets;
     CSS::record_non_author_stylesheets(document);
-    for (auto const& entry : document.style_computer().non_author_style_sheets())
-        sheets.append(entry.sheet.ptr());
+    for (auto origin : { CSS::CascadeOrigin::UserAgent, CSS::CascadeOrigin::User })
+        document.style_scope().for_each_stylesheet(origin, [&](auto& sheet) { sheets.append(&sheet); });
     return sheets;
 }
 
@@ -177,8 +191,10 @@ TEST_CASE(customization_sheets_are_attached_to_the_user_origin_in_stable_order)
     auto later_sheet = non_author_sheets[original_user_sheet_index + 2];
     EXPECT_EQ(earlier_sheet->native_rules().size(), 1u);
     EXPECT_EQ(later_sheet->native_rules().size(), 1u);
-    EXPECT(!document->style_scope().style_sheets().contains([&](auto const& sheet) { return sheet.ptr() == earlier_sheet; }));
-    EXPECT(!document->style_scope().style_sheets().contains([&](auto const& sheet) { return sheet.ptr() == later_sheet; }));
+    document->style_scope().for_each_css_style_sheet([&](CSS::StyleSheetState& sheet) {
+        EXPECT(&sheet != earlier_sheet);
+        EXPECT(&sheet != later_sheet);
+    });
 
     auto after_recording = collect_non_author_stylesheets(*document);
     EXPECT(!document->content_blocker_style_sheet().is_empty());
@@ -230,7 +246,7 @@ TEST_CASE(native_appearance_stylesheet_has_an_independent_user_origin_lifecycle)
 TEST_CASE(native_appearance_style_limit_counts_utf8_bytes_for_supplementary_characters)
 {
     auto fixture = create_document();
-    auto& scope = fixture.document->style_scope();
+    auto scope = fixture.document->style_scope();
     auto at_limit = Utf16String::repeated(0x1f600, 65536);
     EXPECT(!scope.set_native_appearance_user_style_sheet(at_limit.utf16_view()).is_error());
     auto over_limit = Utf16String::repeated(0x1f600, 65537);
@@ -431,8 +447,7 @@ TEST_CASE(customization_user_origin_cascades_replacement_and_removal)
 
     auto computed_color = [&] {
         document.update_style();
-        auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-        return resolved->get_property_value("color"_utf16_fly_string);
+        return resolved_value(*target, "color"_utf16);
     };
     EXPECT_EQ(computed_color(), "rgb(0, 0, 255)"_utf16);
 
@@ -494,8 +509,7 @@ TEST_CASE(metadata_usercss_variables_are_substituted_before_stylesheet_construct
     };
     apply_user_styles_to_document(document, styles);
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), "rgb(12, 34, 56)"_utf16);
+    EXPECT_EQ(resolved_value(*target, "color"_utf16), "rgb(12, 34, 56)"_utf16);
 }
 
 TEST_CASE(validated_png_image_binding_passes_ast_then_final_resource_gate)
@@ -511,8 +525,7 @@ TEST_CASE(validated_png_image_binding_passes_ast_then_final_resource_gate)
     auto styles = MUST(Customization::parse_user_style_set(encoded));
     apply_user_styles_to_document(document, styles);
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT(resolved->get_property_value("background-image"_utf16_fly_string).contains("data:image/png"_utf16_fly_string));
+    EXPECT(resolved_value(*target, "background-image"_utf16).contains("data:image/png"_utf16_fly_string));
 
     auto external = Vector<Customization::UserStyleRecord> {
         {
@@ -582,11 +595,10 @@ TEST_CASE(document_png_budget_rejects_whole_installation_without_phantom_charge)
 
     apply_user_styles_to_document(document, styles);
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
-    EXPECT(resolved->get_property_value("background-image"_utf16_fly_string).contains("data:image/png"_utf16_fly_string));
-    EXPECT(resolved->get_property_value("--over-budget-marker"_utf16_fly_string).is_empty());
-    EXPECT(resolved->get_property_value("--partial-installation-marker"_utf16_fly_string).is_empty());
+    EXPECT_EQ(resolved_value(*target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
+    EXPECT(resolved_value(*target, "background-image"_utf16).contains("data:image/png"_utf16_fly_string));
+    EXPECT(resolved_value(*target, "--over-budget-marker"_utf16).is_empty());
+    EXPECT(resolved_value(*target, "--partial-installation-marker"_utf16).is_empty());
     EXPECT_EQ(collect_non_author_stylesheets(document).size(), baseline_count + 2);
 }
 
@@ -616,9 +628,8 @@ TEST_CASE(document_png_budget_counts_only_matching_sections_and_resets_per_docum
     auto prepared = MUST(Customization::PreparedUserStyleSet::create(move(styles)));
     prepared->apply_to_document(*first_fixture.document);
     first_fixture.document->update_style();
-    auto first_resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *first_target });
-    EXPECT_EQ(first_resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
-    EXPECT(first_resolved->get_property_value("background-image"_utf16_fly_string).contains("data:image/png"_utf16_fly_string));
+    EXPECT_EQ(resolved_value(*first_target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
+    EXPECT(resolved_value(*first_target, "background-image"_utf16).contains("data:image/png"_utf16_fly_string));
 
     auto second_fixture = create_document();
     second_fixture.document->set_url(URL::Parser::basic_parse("https://other.test/page"sv).release_value());
@@ -627,9 +638,8 @@ TEST_CASE(document_png_budget_counts_only_matching_sections_and_resets_per_docum
     MUST(second_fixture.document->body()->append_child(second_target));
     prepared->apply_to_document(*second_fixture.document);
     second_fixture.document->update_style();
-    auto second_resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *second_target });
-    EXPECT_EQ(second_resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
-    EXPECT(second_resolved->get_property_value("background-image"_utf16_fly_string).contains("data:image/png"_utf16_fly_string));
+    EXPECT_EQ(resolved_value(*second_target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
+    EXPECT(resolved_value(*second_target, "background-image"_utf16).contains("data:image/png"_utf16_fly_string));
 }
 
 TEST_CASE(document_png_budget_winner_uses_style_cascade_order_not_snapshot_order)
@@ -661,10 +671,9 @@ TEST_CASE(document_png_budget_winner_uses_style_cascade_order_not_snapshot_order
     };
     apply_user_styles_to_document(document, reversed_records);
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
-    EXPECT_EQ(resolved->get_property_value("--first-style"_utf16_fly_string), "admitted"_utf16);
-    EXPECT(resolved->get_property_value("--second-style"_utf16_fly_string).is_empty());
+    EXPECT_EQ(resolved_value(*target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
+    EXPECT_EQ(resolved_value(*target, "--first-style"_utf16), "admitted"_utf16);
+    EXPECT(resolved_value(*target, "--second-style"_utf16).is_empty());
 }
 
 TEST_CASE(usercss_variable_ast_handles_nested_escaped_string_and_comment_cases)
@@ -690,9 +699,8 @@ TEST_CASE(usercss_variable_ast_handles_nested_escaped_string_and_comment_cases)
     };
     apply_user_styles_to_document(document, styles);
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
-    EXPECT_EQ(resolved->get_property_value("border-top-color"_utf16_fly_string), "rgb(1, 2, 3)"_utf16);
+    EXPECT_EQ(resolved_value(*target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
+    EXPECT_EQ(resolved_value(*target, "border-top-color"_utf16), "rgb(1, 2, 3)"_utf16);
 }
 
 TEST_CASE(page_custom_properties_are_never_used_as_usercss_variable_bindings)
@@ -757,8 +765,7 @@ TEST_CASE(cyclic_usercss_variable_bindings_do_not_suppress_valid_styles)
     apply_user_styles_to_document(document, styles);
 
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
+    EXPECT_EQ(resolved_value(*target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
     EXPECT_EQ(collect_non_author_stylesheets(document).size(), baseline_count + 1);
 }
 
@@ -790,8 +797,7 @@ TEST_CASE(invalid_user_style_is_skipped_without_suppressing_valid_styles)
 
     apply_user_styles_to_document(document, styles);
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
+    EXPECT_EQ(resolved_value(*target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
 
     auto sheets = collect_non_author_stylesheets(document);
     EXPECT_EQ(sheets.size(), baseline_count + 1);
@@ -839,6 +845,5 @@ TEST_CASE(global_user_style_snapshot_failure_preserves_previous_set)
 
     EXPECT_EQ(collect_non_author_stylesheets(document).last(), previous_sheet);
     document.update_style();
-    auto resolved = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { *target });
-    EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), "rgb(0, 128, 0)"_utf16);
+    EXPECT_EQ(resolved_value(*target, "color"_utf16), "rgb(0, 128, 0)"_utf16);
 }

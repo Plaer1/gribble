@@ -12,18 +12,14 @@ use ak::Utf16StringUnits;
 
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::units_slice;
 use crate::editing::algorithms::ascii;
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Whether the autocomplete attribute of `element` wears the autofill anchor mantle, rather than the autofill
 /// expectation mantle.
@@ -125,7 +121,7 @@ fn determine_a_field_category(field: Utf16StringUnits<'_>) -> Option<Category> {
     // 2. Return the value of the cell in the second column of that row.
     TABLE
         .iter()
-        .find(|(token, _)| equals_ignoring_case(field, token))
+        .find(|(token, _)| field.eq_ignore_ascii_case(token))
         .map(|&(_, category)| category)
 }
 
@@ -134,7 +130,7 @@ fn canonicalized<'a>(token: Utf16StringUnits<'_>, strings: &[&'a str]) -> Option
     strings
         .iter()
         .copied()
-        .find(|string| equals_ignoring_case(token, string))
+        .find(|string| token.eq_ignore_ascii_case(string))
 }
 
 /// What the autofill processing model gives an element that the rest of LibWeb reads.
@@ -164,7 +160,7 @@ fn autofill_processing_model(main_thread: &MainThread<'_>, element: NodeRef) -> 
     let html_element = as_element(main_thread, element);
 
     // 1. If the element has no autocomplete attribute, then jump to the step labeled default.
-    let Some(autocomplete) = attribute(html_element, "autocomplete") else {
+    let Some(autocomplete) = attribute(html_element, ak::fly_string_raw!("autocomplete")) else {
         return AutofillDetails::default();
     };
 
@@ -238,7 +234,7 @@ fn autofill_processing_model(main_thread: &MainThread<'_>, element: NodeRef) -> 
 
     // 15. If category is Credential and the indexth token in tokens is an ASCII case-insensitive match for "webauthn",
     //     then run the substeps that follow:
-    if category == Category::Credential && equals_ignoring_case(tokens[index], "webauthn") {
+    if category == Category::Credential && tokens[index].eq_ignore_ascii_case("webauthn") {
         // 1. Set credential type to "webauthn".
         credential_type_is_webauthn = true;
 
@@ -328,7 +324,7 @@ fn autofill_processing_model(main_thread: &MainThread<'_>, element: NodeRef) -> 
     // 21. If the first eight characters of the indexth token in tokens are not an ASCII case-insensitive match for the
     //     string "section-", then jump to the step labeled default.
     let token = tokens[index];
-    if token.len() < 8 || !equals_ignoring_case(units_slice(token, 0, 8), "section-") {
+    if token.len() < 8 || !units_slice(token, 0, 8).eq_ignore_ascii_case("section-") {
         return AutofillDetails::default();
     }
 
@@ -351,13 +347,6 @@ pub(crate) fn autocomplete(main_thread: &MainThread<'_>, element: NodeRef) -> ak
 /// Whether the non-autofill credential type of `element`, an input, select or textarea element, is "webauthn". Runs no
 /// script.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#non-autofill-credential-type
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_autocomplete_credential_type_is_webauthn(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
-    autofill_processing_model(&main_thread, element).credential_type_is_webauthn
+pub(crate) fn credential_type_is_webauthn(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    autofill_processing_model(main_thread, element).credential_type_is_webauthn
 }

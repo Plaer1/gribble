@@ -100,8 +100,10 @@ static Vector<String> const& standard_files()
         auto directory = Core::Resource::load_from_uri("resource://ladybird/about-pages/newtab/emoji-assets/twemoji"sv);
         if (!directory.is_error() && directory.value()->is_directory()) {
             for (auto& child : directory.value()->children()) {
-                if (child.bytes_as_string_view().ends_with(".svg"sv))
-                    files.append(move(child));
+                if (child.view().ends_with(".svg"sv)) {
+                    if (auto filename = String::from_byte_string(child); !filename.is_error())
+                        files.append(filename.release_value());
+                }
             }
         }
         return files;

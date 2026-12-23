@@ -17,7 +17,6 @@
 #include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
@@ -101,8 +100,7 @@ static bool wait_until(Core::EventLoop& loop, Predicate&& predicate)
 TEST_CASE(isolated_timer_strings_functions_and_detachment)
 {
     Core::EventLoop loop;
-    Web::Platform::FontPlugin font_plugin(false);
-    Web::Platform::FontPlugin::install(font_plugin);
+    Web::Platform::FontPlugin::install(false);
     auto internals_were_exposed = Web::HTML::Window::is_internals_object_exposed();
     Web::HTML::Window::set_internals_object_exposed(true);
     auto reset_internals_exposure = ScopeGuard([&] { Web::HTML::Window::set_internals_object_exposed(internals_were_exposed); });
@@ -220,8 +218,7 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
             ++count->value;
             world->detach();
         }));
-    auto detach_listener = Web::DOM::IDLEventListener::create(*detach_callback);
-    document->add_event_listener("timer-detach-world"_utf16_fly_string, detach_listener, {});
+    document->add_event_listener("timer-detach-world"_utf16_fly_string, *detach_callback, {});
     auto self_detach_interval = self_detaching_world->run("let detachIntervalCount = 0; setInterval(() => { ++detachIntervalCount; document.documentElement.setAttribute('data-self-detach-count', String(detachIntervalCount)); document.dispatchEvent(new Event('timer-detach-world')); }, 10);"_utf16);
     VERIFY(!self_detach_interval.is_error());
     VERIFY(self_detach_interval.value());
@@ -250,7 +247,7 @@ TEST_CASE(isolated_timer_strings_functions_and_detachment)
             ++count->value;
             world->detach();
         }));
-    document->add_event_listener("timer-detach-callback"_utf16_fly_string, Web::DOM::IDLEventListener::create(detach_callback_world), {});
+    document->add_event_listener("timer-detach-callback"_utf16_fly_string, *detach_callback_world, {});
     VERIFY(MUST(callback_world->run(R"(
         unsafeWindow.intervalCallback = function () {
             document.documentElement.setAttribute('data-callback-world', String(this === window));

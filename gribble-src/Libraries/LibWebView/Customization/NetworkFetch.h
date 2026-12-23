@@ -73,6 +73,7 @@ private:
     Progress m_on_progress;
     ResponseHeaders m_on_response_headers;
     Completion m_on_complete;
+    RefPtr<BrowsingSession> m_session;
     RefPtr<Requests::Request> m_request;
     NetworkFetchResult m_result;
     Optional<u64> m_total;

@@ -16,6 +16,10 @@ The easiest way to run tests is to use the `ladybird.py` script. The LibWeb test
 just the LibWeb tests with `Meta/ladybird.py test LibWeb`. The second way is to invoke the `test-web` test runner
 directly with `Meta/ladybird.py run test-web`.
 
+A plain `test-web` run skips the tests in `Text/input/WebExtensions/`, since the extensions they load affect every
+other test in the same run. Run those on their own with
+`Meta/ladybird.py run test-web --run-extension-tests --results-dir test-dumps/extension-results`.
+
 A third way is to invoke `ctest` directly. The simplest method is to use the `Release` preset from `CMakePresets.json`:
 
 ```sh
@@ -51,8 +55,10 @@ ctest --output-on-failure
 ### C++ unit tests
 
 Ordinary unit tests share one executable per library. Each original test source runs in a separate
-process so its setup function and process-wide state remain isolated. Dedicated runners such as
-`test-js` and `test-web`, custom event-loop runners, and incompatible Rust panic fixtures remain separate.
+process so its setup function and process-wide state remain isolated. As many of these processes run
+at once as there are cores, or as `--jobs` says, and the output of each is printed as a whole.
+Dedicated runners such as `test-js` and `test-web`, custom event-loop runners, and incompatible Rust
+panic fixtures remain separate.
 
 LibTest executables accept `--list`, an optional case-name pattern, and `--suite` to select a suite
 by its source file name without the extension:

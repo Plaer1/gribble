@@ -93,6 +93,14 @@ fn values(this: &CppInterface) -> UADataValues {
     values
 }
 
+pub(crate) fn mobile(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(values(this).mobile.unwrap_or(false))
+}
+
+pub(crate) fn platform(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(values(this).platform.unwrap_or_default())
+}
+
 pub(crate) fn brands(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<NavigatorUABrandVersion>> {
     Ok(values(this).brands.unwrap())
 }

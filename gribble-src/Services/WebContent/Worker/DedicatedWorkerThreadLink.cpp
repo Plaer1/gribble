@@ -5,21 +5,24 @@
  */
 
 #include <LibCore/EventLoop.h>
+#include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/HTML/Scripting/ScriptAbortHandle.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/WebLocks/AbstractOperations.h>
+#include <LibWeb/WebRTC/TransformedAudioSink.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
 #include <WebContent/Worker/DedicatedWorkerThreadLink.h>
 
 namespace WebWorker {
 
-NonnullRefPtr<DedicatedWorkerThreadLink> DedicatedWorkerThreadLink::create(Web::HTML::WorkerAgentOwnerToken owner_token)
+NonnullRefPtr<DedicatedWorkerThreadLink> DedicatedWorkerThreadLink::create(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id)
 {
-    return adopt_ref(*new DedicatedWorkerThreadLink(owner_token));
+    return adopt_ref(*new DedicatedWorkerThreadLink(owner_token, display_tick_context_id));
 }
 
-DedicatedWorkerThreadLink::DedicatedWorkerThreadLink(Web::HTML::WorkerAgentOwnerToken owner_token)
+DedicatedWorkerThreadLink::DedicatedWorkerThreadLink(Web::HTML::WorkerAgentOwnerToken owner_token, Optional<Web::CompositorContextId> display_tick_context_id)
     : m_owner_token(owner_token)
+    , m_display_tick_context_id(display_tick_context_id)
     , m_owner_event_loop(Core::EventLoop::current_weak())
 {
 }
@@ -43,6 +46,16 @@ void DedicatedWorkerThreadLink::attach_worker_connection(ConnectionFromClient& c
 void DedicatedWorkerThreadLink::detach_worker_connection()
 {
     m_worker_connection = nullptr;
+    if (m_display_tick_context_id.has_value())
+        Web::Compositor::RenderClock::the().stop_waiting_for_display_tick(*this);
+}
+
+bool DedicatedWorkerThreadLink::wait_for_display_tick()
+{
+    if (!m_display_tick_context_id.has_value() || !m_worker_connection)
+        return false;
+    Web::Compositor::RenderClock::the().wait_for_display_tick(*m_display_tick_context_id, *this);
+    return true;
 }
 
 Function<void()> DedicatedWorkerThreadLink::run_on_attached_worker_connection(WorkerConnectionTask task)
@@ -144,6 +157,40 @@ void DedicatedWorkerThreadLink::rtc_transform_encoded_frame(u64 transform_id, We
 {
     post_to_worker([transform_id, frame = move(frame)](ConnectionFromClient& connection) mutable {
         connection.rtc_transform_encoded_frame(transform_id, move(frame));
+    });
+}
+
+void DedicatedWorkerThreadLink::rtc_transform_give_audio_to(u64 transform_id, NonnullRefPtr<Web::WebRTC::TransformedAudioSink> sink)
+{
+    post_to_worker([transform_id, sink = move(sink)](ConnectionFromClient& connection) {
+        connection.rtc_transform_give_audio_to(transform_id, sink);
+    });
+}
+
+void DedicatedWorkerThreadLink::did_write_rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame frame)
+{
+    if (!m_worker_connection)
+        return;
+    if (auto sink = m_worker_connection->audio_sink_of_rtc_transform(transform_id)) {
+        sink->take_transformed_frame(transform_id, frame);
+        return;
+    }
+    post_to_owner([owner_token = m_owner_token, transform_id, frame = move(frame)]() mutable {
+        Web::HTML::WorkerAgentParent::did_write_rtc_transform_encoded_frame(owner_token, transform_id, move(frame));
+    });
+}
+
+void DedicatedWorkerThreadLink::display_ticked()
+{
+    post_to_worker([](ConnectionFromClient& connection) {
+        connection.display_ticked();
+    });
+}
+
+void DedicatedWorkerThreadLink::display_tick_was_refused()
+{
+    post_to_worker([](ConnectionFromClient& connection) {
+        connection.display_tick_was_refused();
     });
 }
 

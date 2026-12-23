@@ -14,30 +14,6 @@ use crate::css::style::reaction_application::{HostElement, HostStyleReactionAppl
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_fly_string_unref(_raw: usize) {}
 #[unsafe(no_mangle)]
-extern "C" fn web_css_font_face_snapshot_reference(_snapshot: *const c_void) {}
-#[unsafe(no_mangle)]
-extern "C" fn web_css_font_cascade_memo_reference(_memo: *const c_void) {}
-#[unsafe(no_mangle)]
-extern "C" fn web_css_font_face_snapshot_unreference(_snapshot: *const c_void) {}
-#[unsafe(no_mangle)]
-extern "C" fn web_css_font_cascade_memo_unreference(_memo: *const c_void) {}
-#[unsafe(no_mangle)]
-extern "C" fn web_css_resolve_font(
-    _memo: *const c_void,
-    _snapshot: *const c_void,
-    _request: crate::css::style::bridge::FfiFontResolutionRequest,
-) -> crate::css::style::bridge::FfiResolvedFont {
-    crate::css::style::bridge::FfiResolvedFont::default()
-}
-#[unsafe(no_mangle)]
-extern "C" fn web_css_resolve_font_for_fork(
-    _memo: *const c_void,
-    _snapshot: *const c_void,
-    _request: crate::css::style::bridge::FfiFontResolutionRequest,
-) -> crate::css::style::bridge::FfiResolvedFont {
-    crate::css::style::bridge::FfiResolvedFont::default()
-}
-#[unsafe(no_mangle)]
 extern "C" fn web_css_style_reaction_element(
     _application: *mut HostStyleReactionApplication,
     _node: u32,
@@ -119,6 +95,14 @@ unsafe extern "C" fn ladybird_utf16_fly_string_from_utf16(data: *const u16, leng
     }
     const _: () = assert!(size_of::<Header>() == 24);
     let units = unsafe { ak::slice_from_raw_parts(data, length) };
+    // NB: A short string or a static string is the same word here as in a browser process, so that a name made here
+    //     equals the constant of that name.
+    if units.iter().all(|&unit| unit < 0x80) {
+        let ascii: String = units.iter().map(|&unit| char::from(unit as u8)).collect();
+        if let Some(raw) = ak::utf16_constant_fly_string_raw(&ascii) {
+            return raw;
+        }
+    }
     // NB: The table looks a name up without a copy of it, as the table of the engine does, so that a measurement of
     //     the parser does not count an allocation for each name.
     type Table = hashbrown::HashMap<Box<[u16]>, Box<[u64]>, foldhash::fast::FixedState>;
@@ -155,10 +139,6 @@ unsafe extern "C" fn ladybird_utf16_fly_string_from_utf16(data: *const u16, leng
     }
 }
 #[unsafe(no_mangle)]
-extern "C" fn ladybird_gfx_font_ref(_raw: *const std::ffi::c_void) {}
-#[unsafe(no_mangle)]
-extern "C" fn ladybird_gfx_font_unref(_raw: *const std::ffi::c_void) {}
-#[unsafe(no_mangle)]
 unsafe extern "C" fn ladybird_gfx_decoded_image_frame_retain(
     frame: *const std::ffi::c_void,
     out_snapshot: *mut libgfx_rust::image_frame::FfiImageFrameSnapshot,
@@ -174,20 +154,6 @@ unsafe extern "C" fn ladybird_gfx_decoded_image_frame_retain(
 }
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_gfx_decoded_image_frame_release(_frame: *mut std::ffi::c_void) {}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ladybird_gfx_font_snapshot(
-    font: *const std::ffi::c_void,
-    out_snapshot: *mut libgfx_rust::font::FfiFontSnapshot,
-) {
-    // Test fonts are dangling pointers; their address stands in for the id.
-    unsafe {
-        *out_snapshot = libgfx_rust::font::FfiFontSnapshot {
-            id: font as usize as u64,
-            ..Default::default()
-        }
-    };
-}
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn unicode_rust_idna_to_ascii(
     domain: *const u8,

@@ -67,10 +67,6 @@ void RequestClient::die()
 
     m_websockets.clear();
 
-    auto host_lookups = move(m_host_lookups);
-    for (auto& [id, on_resolved] : host_lookups)
-        on_resolved({});
-
     for (auto& [id, websocket] : websockets) {
         auto ready_state = websocket->ready_state();
         websocket->detach_from_client({});
@@ -88,16 +84,9 @@ void RequestClient::die()
             request_server_died_callback();
         });
     }
-
-    if (!m_known_hsts_host_lookups.is_empty()) {
-        Core::deferred_invoke([known_hsts_host_lookups = move(m_known_hsts_host_lookups)]() mutable {
-            for (auto& [id, on_answer] : known_hsts_host_lookups)
-                on_answer(true);
-        });
-    }
 }
 
-RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL const& url, HTTP::Cookie::SameSiteContext same_site_context, Optional<HTTP::HeaderList const&> request_headers, ReadonlyBytes request_body, HTTP::CacheMode cache_mode, HTTP::Cookie::IncludeCredentials include_credentials, TransferLease transfer_lease, Optional<u32> address_selection_hint, CacheMissNotification cache_miss_notification, u64 originating_page_id, Optional<HTTP::NetworkIsolationKey> network_isolation_key, StringView web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id, u64 web_request_chain_id)
+RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL const& url, HTTP::Cookie::SameSiteContext same_site_context, Optional<HTTP::HeaderList const&> request_headers, ReadonlyBytes request_body, HTTP::CacheMode cache_mode, HTTP::Cookie::IncludeCredentials include_credentials, TransferLease transfer_lease, Optional<u32> address_selection_hint, CacheMissNotification cache_miss_notification, u64 originating_page_id, Optional<HTTP::NetworkIsolationKey> network_isolation_key, StringView web_request_type, Optional<URL::URL> web_request_document_url, Optional<u64> web_request_document_namespace_id, Optional<u64> web_request_document_local_id, u64 web_request_chain_id, bool allows_http_authentication, Optional<u64> authentication_entry_id)
 {
     auto request_id = m_next_request_id++;
     auto headers = request_headers.map([](auto const& headers) { return headers.headers().span(); }).value_or({});
@@ -105,7 +94,7 @@ RefPtr<Request> RequestClient::start_request(ByteString const& method, URL::URL 
     auto transfer_lease_key = transfer_lease == TransferLease::Yes
         ? Optional<RequestTransferLeaseKey> { { m_request_server_client_id, request_id } }
         : Optional<RequestTransferLeaseKey> {};
-    IPCProxy::async_start_request(request_id, method, url, headers, request_body, cache_mode, move(network_isolation_key), include_credentials, transfer_lease_key.has_value(), address_selection_hint, cache_miss_notification == CacheMissNotification::Yes, originating_page_id, same_site_context, web_request_type, move(web_request_document_url), web_request_document_namespace_id, web_request_document_local_id, web_request_chain_id);
+    IPCProxy::async_start_request(request_id, method, url, headers, request_body, cache_mode, move(network_isolation_key), include_credentials, transfer_lease_key.has_value(), address_selection_hint, cache_miss_notification == CacheMissNotification::Yes, originating_page_id, same_site_context, web_request_type, move(web_request_document_url), web_request_document_namespace_id, web_request_document_local_id, web_request_chain_id, allows_http_authentication, authentication_entry_id);
     auto request = Request::create_from_id({}, *this, request_id, move(transfer_lease_key));
     m_requests.set(request_id, request);
     return request;
@@ -271,35 +260,69 @@ void RequestClient::ensure_connection(URL::URL const& url, RequestServer::CacheL
     async_ensure_connection(request_id, url, cache_level);
 }
 
-void RequestClient::resolve_host(ByteString const& host, Function<void(Vector<ByteString>)> on_resolved)
+void RequestClient::resolve_host(ByteString const& host, HostCacheUse cache_use, Function<void(Vector<ByteString>, ByteString)> on_resolved)
 {
-    auto lookup_id = m_next_host_lookup_id++;
-    m_host_lookups.set(lookup_id, move(on_resolved));
-    async_resolve_host(lookup_id, host);
+    async_resolve_host(host, cache_use == HostCacheUse::Only, cache_use == HostCacheUse::Bypass, [on_resolved = move(on_resolved)](auto reply) {
+        if (reply.is_error())
+            on_resolved({}, {});
+        else
+            on_resolved(reply.value().take_addresses(), reply.value().take_canonical_name());
+    });
 }
 
-void RequestClient::host_resolved(u64 lookup_id, Vector<ByteString> addresses)
+void RequestClient::probe_host(ByteString const& host, Function<void(Vector<ByteString>, ByteString)> on_resolved)
 {
-    if (auto on_resolved = m_host_lookups.take(lookup_id); on_resolved.has_value())
-        (*on_resolved)(move(addresses));
+    async_probe_host(host, [on_resolved = move(on_resolved)](auto reply) {
+        if (reply.is_error())
+            on_resolved({}, {});
+        else
+            on_resolved(reply.value().take_addresses(), reply.value().take_canonical_name());
+    });
 }
 
 void RequestClient::look_up_known_hsts_host(String const& host, Function<void(bool is_known)> on_answer)
 {
-    if (!is_open()) {
-        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer(true); });
-        return;
-    }
-
-    auto lookup_id = m_next_known_hsts_host_lookup_id++;
-    m_known_hsts_host_lookups.set(lookup_id, move(on_answer));
-    async_look_up_known_hsts_host(lookup_id, host);
+    async_look_up_known_hsts_host(host, [on_answer = move(on_answer)](IPC::ReplyOr<bool> reply) mutable {
+        // Report the loss of the server before answering the lookup.
+        if (reply.is_error())
+            Core::deferred_invoke([on_answer = move(on_answer)] { on_answer(true); });
+        else
+            on_answer(reply.value());
+    });
 }
 
-void RequestClient::looked_up_known_hsts_host(u64 lookup_id, bool is_known)
+void RequestClient::look_up_authentication_entry(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer)
 {
-    if (auto on_answer = m_known_hsts_host_lookups.take(lookup_id); on_answer.has_value())
-        (*on_answer)(is_known);
+    async_look_up_authentication_entry(url, network_isolation_key, realm, [on_answer = move(on_answer)](IPC::ReplyOr<Optional<u64>> reply) {
+        on_answer(reply.is_error() ? Optional<u64> {} : reply.value());
+    });
+}
+
+Function<void()> RequestClient::prompt_for_credentials(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete)
+{
+    auto prompt_id = m_next_prompt_for_credentials_id++;
+    struct Prompt : RefCounted<Prompt> {
+        Function<void(Optional<u64>)> complete;
+    };
+    auto prompt = make_ref_counted<Prompt>();
+    prompt->complete = move(on_complete);
+    async_prompt_for_credentials(prompt_id, page_id, url, network_isolation_key, realm, [prompt](IPC::ReplyOr<Optional<u64>> reply) {
+        if (auto complete = move(prompt->complete))
+            complete(reply.is_error() ? Optional<u64> {} : reply.value());
+    });
+    return [weak_this = make_weak_ptr<RequestClient>(), prompt_id, prompt] {
+        if (!prompt->complete)
+            return;
+        prompt->complete = nullptr;
+        if (auto self = weak_this.strong_ref(); self && self->is_open())
+            self->async_close_prompt_for_credentials(prompt_id);
+    };
+}
+
+void RequestClient::store_url_credentials(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& realm)
+{
+    if (is_open())
+        async_store_url_credentials(url, network_isolation_key, realm);
 }
 
 void RequestClient::request_requires_network(u64 request_id)
@@ -377,11 +400,11 @@ void RequestClient::request_finished(u64 request_id, u64 total_size, RequestTimi
     }
 }
 
-void RequestClient::headers_became_available(u64 request_id, URL::URL server_request_url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version)
+void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vector<HTTP::Header> response_headers, Optional<u32> status_code, Optional<String> reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension)
 {
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
     if (request)
-        request->did_receive_headers({}, move(server_request_url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version));
+        request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version), redirected_by_extension);
     else if (is_unknown_request_id(request_id, m_next_request_id))
         warnln("Received headers for non-existent request {}", request_id);
 }

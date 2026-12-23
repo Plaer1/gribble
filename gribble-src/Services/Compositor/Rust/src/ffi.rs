@@ -8,7 +8,8 @@
 //! loop only.
 
 use crate::core::messages::{MessagesFromControl, MessagesFromPresentation, MessagesFromWebContent};
-use crate::core::presenting::{GpuBackend, PresentationCapabilities};
+use crate::core::presenting::PresentationCapabilities;
+use crate::core::video_sinks::VideoSinks;
 use crate::core::{CompositorCore, ContextOwnerCheckResult};
 use crate::host::{
     ClientWorkQueueHost, FfiClientWorkQueueHost, FfiCompositorCoreHost, Host, PresentationId, WebContentClientId,
@@ -16,14 +17,15 @@ use crate::host::{
 use crate::prepared_web_content::PreparedWebContentMessage;
 use crate::raster_host::{FfiRasterHost, RasterHost};
 use crate::surfaces::painting_surface::PaintingSurface;
-use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId};
+use ak::time::MonotonicTime;
+use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::ipc_types::{
     Compositing_ContextVisibility as ContextVisibility, compositor_control_server, compositor_presentation_server,
     compositor_web_content_server, render_clock_server,
 };
-use libcompositing_rust::time::MonotonicTime;
-use libgfx_rust::{IntPoint, IntRect, IntSize};
+use libgfx_rust::{FloatRect, IntPoint, IntRect, IntSize};
 use libipc_rust::cpp_connection::{FfiReceivedMessageBytes, RawAttachment, RawMessage};
+use libipc_rust::transport_handle_ffi::{FfiTransportHandle, transport_from_ffi};
 use std::rc::Rc;
 
 fn time(nanoseconds: i64) -> MonotonicTime {
@@ -40,18 +42,25 @@ pub unsafe extern "C" fn compositor_core_create(
     raster_host: FfiRasterHost,
     work_queue_host: FfiClientWorkQueueHost,
     scrollbars_always_shown: bool,
-    gpu: GpuBackend,
+    has_gpu: bool,
 ) -> *mut CompositorCore {
+    let video_sinks = Rc::new(VideoSinks::default());
     // SAFETY: The caller keeps the hosts alive for as long as the core, and their entry points out of the core.
-    let (host, raster_host) = unsafe { (Rc::new(Host::new(host)), RasterHost::new(raster_host)) };
+    let (host, raster_host) = unsafe {
+        (
+            Rc::new(Host::new(host)),
+            RasterHost::new(raster_host, video_sinks.clone()),
+        )
+    };
     // SAFETY: The caller relinquishes one reference to the thread-safe wake object.
     let work_queue_host = unsafe { ClientWorkQueueHost::new(work_queue_host) };
     Box::into_raw(Box::new(CompositorCore::new(
         work_queue_host,
         host,
         raster_host,
+        video_sinks,
         scrollbars_always_shown,
-        gpu,
+        has_gpu,
     )))
 }
 
@@ -137,8 +146,6 @@ pub extern "C" fn compositor_core_root_presentation(
 pub struct FfiPresentationCapabilities {
     pub synthesizes_scroll_momentum: bool,
     pub scrolls_elastically: bool,
-    pub has_gpu_presentation_adapter: bool,
-    pub gpu_presentation_adapter_luid: u64,
 }
 
 #[unsafe(no_mangle)]
@@ -155,10 +162,6 @@ pub extern "C" fn compositor_core_register_presentation(
             scrollbar_track_press_jumps: false,
             scrollbars_always_shown: false,
             reduces_motion: false,
-            gpu_presentation_adapter_luid: capabilities
-                .has_gpu_presentation_adapter
-                .then_some(capabilities.gpu_presentation_adapter_luid),
-            cannot_present_gpu_images: false,
         },
     );
 }
@@ -223,29 +226,6 @@ pub extern "C" fn compositor_core_context_content_changed(
     now_nanoseconds: i64,
 ) {
     core.context_content_changed(CompositorContextId(context_id), time(now_nanoseconds));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_canvas_content_changed(
-    core: &CompositorCore,
-    web_content_client_id: u64,
-    canvas_id: u64,
-    now_nanoseconds: i64,
-) {
-    core.canvas_content_changed(
-        WebContentClientId(web_content_client_id),
-        canvas_id,
-        time(now_nanoseconds),
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_canvas_was_destroyed(
-    core: &CompositorCore,
-    web_content_client_id: u64,
-    canvas_id: u64,
-) {
-    core.canvas_was_destroyed(WebContentClientId(web_content_client_id), CanvasId(canvas_id));
 }
 
 /// Paints a screenshot of the context into the surface, answering false for a context with nothing to paint yet.
@@ -376,7 +356,7 @@ pub unsafe extern "C" fn compositor_core_commit_web_content_message(
     let now = time(now_nanoseconds);
     let mut stub = MessagesFromWebContent { core, client_id, now };
     // SAFETY: The caller provides the callbacks for the original message's outcome.
-    unsafe { outcome.hand_to(|_, _| stub.commit_prepared_message(prepared)) };
+    unsafe { outcome.hand_to(|_, _, _| stub.commit_prepared_message(prepared)) };
     core.finish_message(now);
 }
 
@@ -399,7 +379,9 @@ pub unsafe extern "C" fn compositor_core_handle_web_content_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| compositor_web_content_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            compositor_web_content_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -424,7 +406,9 @@ pub unsafe extern "C" fn compositor_core_handle_render_clock_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| render_clock_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            render_clock_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -448,7 +432,9 @@ pub unsafe extern "C" fn compositor_core_handle_presentation_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| compositor_presentation_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            compositor_presentation_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -470,7 +456,9 @@ pub unsafe extern "C" fn compositor_core_handle_control_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| compositor_control_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            compositor_control_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -505,8 +493,82 @@ pub extern "C" fn compositor_core_forget_web_content_client(core: &CompositorCor
     core.client_work_queues.forget_client(client);
     core.display_list_chunk_stores.forget_client(client);
     core.canvas_2d_contexts().forget_client(client);
+    core.canvas_captures.borrow_mut().forget_client(client);
     core.webgl_contexts().forget_client(client);
+    core.forget_placeholder_canvases_of_client(client);
+    core.raster().canvas_surfaces().forget_client(client);
     core.forget_canvases_of_client(client);
+    core.forget_snapshots_of_client(client);
+    core.forget_video_sinks_of_client(client);
+}
+
+/// Takes over the presentation-client end of the video presentation channel of the client.
+///
+/// # Safety
+///
+/// `core` must be the core from `compositor_core_create`, and the caller hands over the transport handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_core_connect_video_presentation(
+    core: *const CompositorCore,
+    web_content_client_id: u64,
+    transport: FfiTransportHandle,
+) {
+    // SAFETY: The caller hands over the transport handle.
+    let transport = match unsafe { transport_from_ffi(transport) } {
+        Ok(transport) => transport,
+        Err(error) => {
+            ak::dbgln!("Compositor: Could not take up a video presentation channel: {}", error);
+            return;
+        }
+    };
+    let client = WebContentClientId(web_content_client_id);
+    let effect_receiver = Box::new(move |effect| {
+        // SAFETY: The core owns the channel, which hands over its effects on turns of the event loop of its own, and
+        // none once the core is gone.
+        let core = unsafe { &*core };
+        core.apply_video_presentation_effect(client, effect, MonotonicTime::now());
+    });
+    // SAFETY: The caller passes the core, which is alive.
+    unsafe { &*core }.connect_video_presentation(client, transport, effect_receiver);
+}
+
+/// Has the video sinks that a screenshot of the context draws catch up to their clocks, and answers whether all of
+/// them have. The caller numbers its screenshots, and tells of the end of each.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_catch_up_video_sinks_for_screenshot(
+    core: &CompositorCore,
+    screenshot_id: u64,
+    context_id: u64,
+    now_nanoseconds: i64,
+) -> bool {
+    core.catch_up_video_sinks_for_screenshot(screenshot_id, CompositorContextId(context_id), time(now_nanoseconds))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_forget_video_sinks_caught_up_for_screenshot(
+    core: &CompositorCore,
+    screenshot_id: u64,
+) {
+    core.forget_video_sinks_caught_up_for_screenshot(screenshot_id);
+}
+
+/// The rect of the drag image that the client shows over the outermost context that the context is nested in, and its
+/// snapshot, with one reference that the caller takes over. Answers null where the client shows none there.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_drag_image_for_testing(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    context_id: u64,
+    rect: &mut FloatRect,
+) -> *const PaintingSurface {
+    let Some((image_rect, snapshot)) = core.drag_image_for_testing(
+        WebContentClientId(web_content_client_id),
+        CompositorContextId(context_id),
+    ) else {
+        return std::ptr::null();
+    };
+    *rect = image_rect;
+    PaintingSurface::into_ffi(snapshot)
 }
 
 #[unsafe(no_mangle)]

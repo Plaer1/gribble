@@ -9,6 +9,7 @@
 use super::super::Address;
 use super::super::Architecture;
 use super::super::AsmError;
+use super::super::AtomicOperation;
 use super::super::Condition;
 use super::super::DoubleCondition;
 use super::super::Fpr;
@@ -18,7 +19,6 @@ use super::super::GprSet;
 use super::super::JumpPatch;
 use super::super::Label;
 use super::super::MachineFrame;
-use super::super::NegativeZero;
 use super::super::PortableMacroAssembler;
 use super::super::Width;
 use super::super::Width::W32;
@@ -28,6 +28,7 @@ use super::super::relocation::CellEncoding;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
 use super::super::relocation::RelocationKind;
+use super::super::stack_probes::needs_stack_probes;
 use super::*;
 use ak::ZoneMap;
 use ak::ZoneVec;
@@ -71,6 +72,15 @@ fn encodings(registers: impl Iterator<Item = u8>) -> ([u8; 32], usize) {
     (encodings, count)
 }
 
+/// The size of an atomic access of `size` bytes (1, 2 or 4).
+fn atomic_size(size: u32) -> AtomicSize {
+    match size {
+        1 => AtomicSize::Byte,
+        2 => AtomicSize::Half,
+        _ => AtomicSize::Word,
+    }
+}
+
 fn condition_code(condition: Condition) -> Cond {
     match condition {
         Condition::Equal | Condition::Zero => Cond::Eq,
@@ -83,8 +93,6 @@ fn condition_code(condition: Condition) -> Cond {
         Condition::BelowOrEqual => Cond::Ls,
         Condition::Above => Cond::Hi,
         Condition::AboveOrEqual => Cond::Hs,
-        Condition::Overflow => Cond::Vs,
-        Condition::NoOverflow => Cond::Vc,
         Condition::Negative => Cond::Mi,
         Condition::PositiveOrZero => Cond::Pl,
     }
@@ -225,6 +233,17 @@ impl MacroAssembler<'_> {
             VALUE_SCRATCH
         };
         self.load_store(op, source.0, address);
+    }
+
+    /// Moves the stack pointer, which is at an address that was touched, down by `size`, touching the pages on the way
+    /// (see `crate::asm::stack_probes`).
+    fn take_stack(&mut self, size: i32) {
+        if needs_stack_probes(size) {
+            self.arithmetic_imm(ArithmeticOp::Sub, W64, VALUE_SCRATCH, SP, i64::from(size));
+            self.assembler.move_stack_pointer_down_to(VALUE_SCRATCH, Some(size));
+        } else if size != 0 {
+            self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(size));
+        }
     }
 
     /// `dst = lhs +/- imm`. Either register may be SP.
@@ -670,10 +689,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.load_store(MemOp::LdrW, dst.0, address);
     }
 
-    fn load32_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.load_store(MemOp::Ldrsw, dst.0, address);
-    }
-
     fn load64(&mut self, dst: Gpr, address: &Address) {
         self.load_store(MemOp::LdrX, dst.0, address);
     }
@@ -818,10 +833,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.logical_imm(LogicalOp::And, W32, dst, lhs, u64::from(imm));
     }
 
-    fn and64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr) {
-        self.assembler.and(W64, dst, lhs, rhs, Shift::Lsl, 0);
-    }
-
     fn and64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u64) {
         self.logical_imm(LogicalOp::And, W64, dst, lhs, imm);
     }
@@ -875,16 +886,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst, src);
     }
 
-    fn neg64(&mut self, dst: Gpr, src: Gpr) {
-        self.assembler.neg(W64, dst, src);
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.clz(W32, dst, src);
     }
 
-    fn not32(&mut self, dst: Gpr, src: Gpr) {
-        self.assembler.mvn(W32, dst, src);
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W32, dst, src);
     }
 
-    fn not64(&mut self, dst: Gpr, src: Gpr) {
-        self.assembler.mvn(W64, dst, src);
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W64, dst, src);
     }
 
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
@@ -911,10 +922,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.shift_imm(Shift::Lsr, W32, dst, src, amount);
     }
 
-    fn shr64(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.assembler.lsr(W64, dst, src, amount);
-    }
-
     fn shr64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
         self.shift_imm(Shift::Lsr, W64, dst, src, amount);
     }
@@ -925,14 +932,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn sar32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
         self.shift_imm(Shift::Asr, W32, dst, src, amount);
-    }
-
-    fn sar64(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.assembler.asr(W64, dst, src, amount);
-    }
-
-    fn sar64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
-        self.shift_imm(Shift::Asr, W64, dst, src, amount);
     }
 
     fn branch_add32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
@@ -962,21 +961,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.mov(W32, dst, VALUE_SCRATCH);
     }
 
-    fn branch_neg32_overflow(&mut self, dst: Gpr, src: Gpr, overflow: Label) {
-        self.assembler.negs(W32, dst, src);
-        self.assembler.b_cond(Cond::Vs, overflow);
-    }
-
-    fn branch_add64_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
-        self.assembler.adds(W64, dst, lhs, rhs, Shift::Lsl, 0);
-        self.assembler.b_cond(Cond::Vs, overflow);
-    }
-
-    fn branch_sub64_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
-        self.assembler.subs(W64, dst, lhs, rhs, Shift::Lsl, 0);
-        self.assembler.b_cond(Cond::Vs, overflow);
-    }
-
     fn branch32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, target: Label) {
         self.assembler.cmp(W32, lhs, rhs);
         self.assembler.b_cond(condition_code(condition), target);
@@ -1002,6 +986,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label) {
         self.branch_compare_imm(W64, condition, lhs, imm, target);
+    }
+
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, _temp: Gpr, target: Label) {
+        // CMP can shift its right operand. Equality is symmetric, so put the constant on the left.
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.mov_imm(W32, VALUE_SCRATCH, u64::from(imm));
+        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, 48);
+        self.assembler.b_cond(condition_code(condition), target);
     }
 
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label) {
@@ -1036,9 +1028,21 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.b_cond(condition_code(condition), target);
     }
 
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label) {
+        debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
+        self.load8(ADDRESS_SCRATCH, address);
+        self.branch32_imm(condition, ADDRESS_SCRATCH, 0, target);
+    }
+
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label) {
         self.load_store(MemOp::Ldrh, ADDRESS_SCRATCH.0, address);
         self.compare_imm(W32, ADDRESS_SCRATCH, i64::from(imm));
+        self.assembler.b_cond(condition_code(condition), target);
+    }
+
+    fn branch32_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label) {
+        self.load_store(MemOp::LdrW, ADDRESS_SCRATCH.0, address);
+        self.assembler.cmp(W32, ADDRESS_SCRATCH, rhs);
         self.assembler.b_cond(condition_code(condition), target);
     }
 
@@ -1082,12 +1086,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.cset(W32, dst, condition_code(condition));
     }
 
-    fn select64(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, dst: Gpr, if_true: Gpr, if_false: Gpr) {
-        self.assembler.cmp(W64, lhs, rhs);
-        self.assembler
-            .csel(W64, dst, if_true, if_false, condition_code(condition));
-    }
-
     fn select32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, dst: Gpr, if_true: Gpr, if_false: Gpr) {
         self.assembler.cmp(W32, lhs, rhs);
         self.assembler
@@ -1096,11 +1094,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn jump(&mut self, target: Label) {
         self.assembler.b(target);
-    }
-
-    fn jump_absolute(&mut self, address: u64) {
-        self.mov_imm(W64, ADDRESS_SCRATCH, address);
-        self.assembler.br(ADDRESS_SCRATCH);
     }
 
     fn call(&mut self, target: Label) {
@@ -1146,6 +1139,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.fmov_to_gpr(dst, src);
     }
 
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr) {
+        self.assembler.fmov_single_from_gpr(dst, src);
+        self.assembler.fcvt_double_from_single(dst, dst);
+    }
+
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr) {
+        self.assembler.fcvt_single_from_double(FP_SCRATCH, src);
+        self.assembler.fmov_single_to_gpr(dst, FP_SCRATCH);
+    }
+
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
         self.assembler.fadd(dst, lhs, rhs);
     }
@@ -1182,6 +1185,21 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.frintp(dst, src);
     }
 
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler
+            .float_unary(FloatUnary::RoundTowardZero, FloatSize::Double, dst, src);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.fcvt_single_from_double(dst, src);
+        self.assembler.fcvt_double_from_single(dst, dst);
+    }
+
+    fn round_double_to_half(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.fcvt_half_from_double(dst, src);
+        self.assembler.fcvt_double_from_half(dst, dst);
+    }
+
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {
         self.assembler.fneg(dst, src);
     }
@@ -1198,20 +1216,18 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.scvtf(W64, dst, src);
     }
 
-    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label, negative_zero: NegativeZero) {
+    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label) {
         // fcvtzs saturates and turns NaN into 0, so converting back and
         // comparing catches every inexact case ("ne" includes unordered).
         self.assembler.fcvtzs(W32, dst, src);
         self.assembler.scvtf(W32, FP_SCRATCH, dst);
         self.assembler.fcmp(FP_SCRATCH, src);
         self.assembler.b_cond(Cond::Ne, fail);
-        if negative_zero == NegativeZero::Fail {
-            let done = self.assembler.new_label();
-            self.assembler.cbnz(W32, dst, done);
-            self.assembler.fmov_to_gpr(VALUE_SCRATCH, src);
-            self.assembler.tbnz(VALUE_SCRATCH, 63, fail);
-            self.assembler.bind(done);
-        }
+        let done = self.assembler.new_label();
+        self.assembler.cbnz(W32, dst, done);
+        self.assembler.fmov_to_gpr(VALUE_SCRATCH, src);
+        self.assembler.tbnz(VALUE_SCRATCH, 63, fail);
+        self.assembler.bind(done);
     }
 
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr) {
@@ -1254,9 +1270,8 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         let (fprs, fpr_count) = encodings(frame.saved_fprs.iter().map(|register| register.0));
         self.push_registers(&gprs[..gpr_count], false);
         self.push_registers(&fprs[..fpr_count], true);
-        if frame.locals_size != 0 {
-            self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(frame.locals_size));
-        }
+        // NB: The pushes touched the stack down to where the locals start.
+        self.take_stack(frame.locals_size as i32);
     }
 
     fn emit_epilogue(&mut self, frame: &MachineFrame) {
@@ -1268,5 +1283,96 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.pop_registers(&fprs[..fpr_count], true);
         self.pop_registers(&gprs[..gpr_count], false);
         self.assembler.ldp(FP, LR, PairOperand::PostIndex(SP, 16));
+    }
+
+    fn atomic_load32(&mut self, size: u32, dst: Gpr, address: &Address) {
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        self.assembler.load_acquire(atomic_size(size), dst, ADDRESS_SCRATCH);
+    }
+
+    fn atomic_store32(&mut self, size: u32, address: &Address, src: Gpr) {
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        self.assembler.store_release(atomic_size(size), src, ADDRESS_SCRATCH);
+    }
+
+    // NB: The exclusive loops below take ARMv8.0 instructions, which every AArch64 processor has. The acquire load
+    //     and release store make each sequentially consistent with the acquire loads and release stores above.
+
+    fn atomic_rmw32(&mut self, op: AtomicOperation, size: u32, old: Gpr, address: &Address, operand: Gpr, temp: Gpr) {
+        debug_assert!(old != operand && old != temp);
+        let size = atomic_size(size);
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        // NB: No veneer pool may go between the exclusive load and store, which take three instructions at most with
+        //     the operation between them.
+        self.assembler.reserve_room(4 * 4);
+        let retry = self.assembler.new_label();
+        self.assembler.bind(retry);
+        self.assembler.load_exclusive_acquire(size, old, ADDRESS_SCRATCH);
+        let new = match op {
+            AtomicOperation::Add => {
+                self.assembler.add(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Sub => {
+                self.assembler.sub(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::And => {
+                self.assembler.and(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Or => {
+                self.assembler.orr(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Xor => {
+                self.assembler.eor(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Exchange => operand,
+        };
+        self.assembler.store_exclusive_release(size, temp, new, ADDRESS_SCRATCH);
+        self.assembler.cbnz(W32, temp, retry);
+    }
+
+    fn atomic_compare_exchange32(
+        &mut self,
+        size: u32,
+        old: Gpr,
+        address: &Address,
+        expected: Gpr,
+        replacement: Gpr,
+        temp: Gpr,
+    ) {
+        debug_assert!(old != expected && old != replacement && old != temp);
+        let size = atomic_size(size);
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        // NB: No veneer pool may go between the exclusive load and store, which take four instructions with the
+        //     comparison between them, and the forward branch grows a pool by one veneer.
+        self.assembler.reserve_room(6 * 4);
+        let (retry, done) = (self.assembler.new_label(), self.assembler.new_label());
+        self.assembler.bind(retry);
+        self.assembler.load_exclusive_acquire(size, old, ADDRESS_SCRATCH);
+        // NB: Only the low bytes of `expected` are compared.
+        match size {
+            AtomicSize::Byte => self.assembler.subs_extended(W32, XZR, old, expected, Extend::Uxtb, 0),
+            AtomicSize::Half => self.assembler.subs_extended(W32, XZR, old, expected, Extend::Uxth, 0),
+            _ => self.assembler.cmp(W32, old, expected),
+        }
+        self.assembler.b_cond(Cond::Ne, done);
+        self.assembler
+            .store_exclusive_release(size, temp, replacement, ADDRESS_SCRATCH);
+        self.assembler.cbnz(W32, temp, retry);
+        self.assembler.bind(done);
+    }
+
+    fn spin_loop_hint(&mut self) {
+        self.assembler.isb_sy();
+    }
+
+    fn allocate_stack(&mut self, bytes: i64) {
+        // NB: The prologue may have moved the stack pointer without touching where it ended up.
+        self.assembler.touch_stack_pointer();
+        self.take_stack(i32::try_from(bytes).expect("stack allocations are smaller than 2 GiB"));
     }
 }

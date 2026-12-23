@@ -1,0 +1,77 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Function.h>
+#include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/StringView.h>
+#include <AK/Time.h>
+#include <AK/Vector.h>
+#include <LibIPC/Reply.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebView/Export.h>
+#include <LibWebView/Forward.h>
+
+namespace WebView {
+
+// A page of the history, as the UI tells the Hub of it for extensions.
+struct ExtensionHistoryPage {
+    String url;
+    Optional<String> title;
+    i64 visit_count { 0 };
+    UnixDateTime last_visit_time;
+};
+
+// What the Hub asks the UI to find in the history for history.search(): at most max_results pages whose URL or title
+// contain each word of the text, last visited in the range, both ends included, the most recently visited first.
+struct ExtensionHistorySearch {
+    String text;
+    UnixDateTime visited_since;
+    UnixDateTime visited_until;
+    u32 max_results { 0 };
+};
+
+}
+
+// The Hub's side of the history and bookmarks APIs of extensions, which read what the UI keeps. The UI keeps the history
+// of the session that is not private, and records no visit of a private session, so extensions see nothing of private
+// sessions here.
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks
+namespace WebView::ExtensionPlaces {
+
+void handle_request(Extension const&, ExtensionAPIReply reply, StringView namespace_name, StringView function_name, StringView arguments_json);
+
+struct UI {
+    Function<void(ExtensionHistorySearch const&, Function<void(IPC::ReplyOr<Vector<ExtensionHistoryPage>>)>)> search_history;
+    Function<void(Function<void(IPC::ReplyOr<String>)>)> read_bookmarks;
+    Function<void(Function<void(IPC::ReplyOr<String>)>)> read_closed_tabs;
+    Function<void(Optional<u64> closed_tab_id, Function<void(Optional<String> error, u64 tab_id)>)> restore_closed_tab;
+};
+
+WEBVIEW_API void set_ui(UI);
+
+// The tabs that were closed outside private windows changed, which fires sessions.onChanged.
+WEBVIEW_API void closed_tabs_changed();
+
+// The UI recorded a visit of the page, which fires history.onVisited.
+WEBVIEW_API void history_page_visited(ExtensionHistoryPage const&);
+// The most URLs of removed pages that the UI tells of at once. For more, it tells that all history was removed, which
+// tells extensions to forget more than was removed, never less.
+static constexpr size_t max_removed_history_urls = 100'000;
+// The UI removed the pages with the URLs from the history, or all of it, which fires history.onVisitRemoved.
+WEBVIEW_API void history_pages_removed(bool all_history, Vector<String> const& urls);
+
+// Plays the part of the UI for tests, which have none, with a history of its own that only tests reach. With
+// "history-visit", it records a visit of the page of the JSON {url, title, time}, as the UI records the visits of
+// pages; with "history-remove", it removes the page with the URL of the JSON {url}; with "bookmarks-set", the
+// bookmarks become the items of the JSON; with "sessions-close", it records a closed tab of the JSON {extension, url,
+// time} for the extension with that ID, which it cannot reopen. It answers with an empty string, or an error.
+String play_ui_for_testing(StringView action, StringView json);
+
+}

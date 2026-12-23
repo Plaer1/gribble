@@ -31,7 +31,13 @@
 #include <core/SkPath.h>
 #include <core/SkSamplingOptions.h>
 
-class SkCanvas;
+class GrDirectContext;
+
+namespace skhdr {
+
+class Metadata;
+
+}
 
 namespace Gfx {
 
@@ -149,9 +155,6 @@ constexpr SkSamplingOptions to_skia_sampling_options(ScalingMode scaling_mode)
 }
 
 SkMatrix to_skia_matrix(AffineTransform const&);
-// Draws `source_rect` of the image of a tile over `target_rect`. A filter reads past the source rect, into the border
-// the tile holds of what lies beside it.
-void draw_tile_image_rect(SkCanvas&, SkImage const&, SkRect const& source_rect, SkRect const& target_rect, bool filtered, SkPaint const&);
 SkPath to_skia_path(PathData const&);
 SkPath skia_path_from_serialized_bytes(ReadonlyBytes);
 // Builds the SkImageFilter tree a serialized filter graph describes; `image_frame` supplies the
@@ -164,6 +167,9 @@ sk_sp<SkBlender> to_skia_blender(Gfx::CompositingAndBlendingOperator compositing
 // must keep `bitmap` alive for as long as the SkImage (or anything derived from it) is in use.
 // Returns null for sRGB, which Skia assumes for an image without a color space.
 sk_sp<SkColorSpace> to_skia_color_space(ColorSpace const&);
+
+sk_sp<SkImage> tone_mapped_video_frame(skhdr::Metadata const&, sk_sp<SkImage>, GrDirectContext*);
+sk_sp<SkImage> tone_mapped_image(ColorSpace const&, sk_sp<SkImage>, GrDirectContext*);
 
 sk_sp<SkImage> sk_image_from_bitmap(Bitmap const& bitmap, ColorSpace const& color_space);
 sk_sp<SkImage> sk_image_from_decoded_image_frame(DecodedImageFrame const&);

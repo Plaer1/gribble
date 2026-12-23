@@ -36,6 +36,9 @@ set(INTERNAL_RESOURCES
     WebCompat.json
 )
 list(TRANSFORM INTERNAL_RESOURCES PREPEND "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/")
+if (NOTO_EMOJI_FONT)
+    list(APPEND INTERNAL_RESOURCES "${NOTO_EMOJI_FONT}")
+endif()
 
 file(GLOB COMIC_CLANK_RESOURCES CONFIGURE_DEPENDS "${LADYBIRD_SOURCE_DIR}/Base/res/ladybird/comic-clank/*")
 
@@ -249,6 +252,7 @@ set(UI_CATALOGS
 set(ABOUT_PAGES
     localization.js
     about.html
+    blocking.html
     bookmarks.html
     certificate.html
     browser-background.js

@@ -5,7 +5,6 @@
  */
 
 use crate::css::css_enums::{flex_direction, positioning};
-use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
@@ -93,7 +92,7 @@ fn describe_dom_node(
     } else if node.style_node == 0 {
         None
     } else {
-        hooks::node_for_style_node(main_thread, document, node.style_node)
+        crate::css::style::style_nodes::node_for_style_node(document, node.style_node)
     };
     // A row whose node has been removed no longer names one, and the dump says so.
     let Some(dom_node) = dom_node else {
@@ -497,6 +496,7 @@ fn push_box_suffix(
         arena.node_style_if_live(slot),
         crate::layout::node_facts::node_is_flex_or_grid_container(parent_style),
         || parent_style.map(|style| style.writing_mode()),
+        || arena.uses_math_layout(slot),
     )
     .and_then(formatting_context_name)
     {

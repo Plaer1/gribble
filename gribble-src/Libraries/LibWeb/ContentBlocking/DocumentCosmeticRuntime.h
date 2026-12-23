@@ -16,10 +16,6 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
-namespace Web::HTML {
-class HTMLScriptElement;
-}
-
 namespace Web::Customization {
 
 class ScriptWorld;
@@ -40,7 +36,7 @@ public:
     // Called once per document by the HTML parser before it tokenizes, so scriptlets precede author scripts.
     static void start_for_document(DOM::Document&);
     // Applies the admitted literal remove-node-text subset before an inline script's source is captured.
-    static void filter_inline_script_before_execution(HTML::HTMLScriptElement&, Utf16View prepared_source);
+    static bool filter_inline_script_before_execution(DOM::Element&, Utf16View prepared_source);
 
     enum class PickerMode : u8 {
         // Saves a site-scoped cosmetic rule for a chosen element through the callback.

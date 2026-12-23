@@ -53,8 +53,8 @@ public:
     ErrorOr<IPC::MessageBuffer> encode() const override
     {
         IPC::MessageBuffer buffer;
-        u32 id = static_cast<u32>(m_id);
-        TRY(buffer.append_data(reinterpret_cast<u8 const*>(&id), sizeof(id)));
+        IPC::Encoder encoder { buffer };
+        TRY(encoder.encode(IPC::MessageHeader { m_magic, m_id }));
         return buffer;
     }
 
@@ -119,10 +119,10 @@ public:
 protected:
     OwnPtr<IPC::Message> try_parse_message(IPC::ReceivedMessageBytes const& received_bytes, Queue<IPC::Attachment>&) override
     {
-        auto bytes = received_bytes.bytes();
-        if (bytes.size() != sizeof(u32))
+        auto header = IPC::MessageHeader::read(received_bytes.bytes());
+        if (!header.has_value())
             return nullptr;
-        return make<TestMessage>(static_cast<int>(AK::ByteReader::load32(bytes.data())));
+        return make<TestMessage>(header->message_id);
     }
 
 private:
@@ -450,6 +450,53 @@ TEST_CASE(cancelled_thread_does_not_take_a_late_response)
     TRY_OR_FAIL(thread->join());
 }
 
+TEST_CASE(a_wait_without_a_canceller_is_not_registered)
+{
+    auto thread = Threading::Thread::construct("Uncancellable"sv, [] -> intptr_t {
+        auto start = IPC::SyncRequestCanceller::begin_wait_on_this_thread(nullptr, [](void*) { VERIFY_NOT_REACHED(); });
+        EXPECT_EQ(start, IPC::SyncRequestCanceller::WaitStart::NoCancellerInstalled);
+        return 0;
+    });
+    thread->start();
+    TRY_OR_FAIL(thread->join());
+}
+
+TEST_CASE(canceller_interrupts_a_registered_wait_from_another_thread)
+{
+    // A canceller stays on its thread until that thread ends.
+    auto thread = Threading::Thread::construct("Cancelled"sv, [] -> intptr_t {
+        auto canceller = IPC::SyncRequestCanceller::create();
+        canceller->install_on_this_thread();
+
+        Atomic<size_t> interrupt_count { 0 };
+        auto interrupt = [](void* context) {
+            (*static_cast<Atomic<size_t>*>(context))++;
+        };
+
+        // A wait that is over is not interrupted.
+        EXPECT_EQ(IPC::SyncRequestCanceller::begin_wait_on_this_thread(&interrupt_count, interrupt), IPC::SyncRequestCanceller::WaitStart::MayWait);
+        IPC::SyncRequestCanceller::end_wait_on_this_thread();
+
+        EXPECT_EQ(IPC::SyncRequestCanceller::begin_wait_on_this_thread(&interrupt_count, interrupt), IPC::SyncRequestCanceller::WaitStart::MayWait);
+        auto cancelling_thread = Threading::Thread::construct("Canceller"sv, [canceller] -> intptr_t {
+            canceller->cancel();
+            return 0;
+        });
+        cancelling_thread->start();
+        MUST(cancelling_thread->join());
+        EXPECT_EQ(interrupt_count.load(), 1u);
+        IPC::SyncRequestCanceller::end_wait_on_this_thread();
+
+        // The canceller stays cancelled, so no later wait is registered, and none is interrupted.
+        EXPECT_EQ(IPC::SyncRequestCanceller::begin_wait_on_this_thread(&interrupt_count, interrupt), IPC::SyncRequestCanceller::WaitStart::AlreadyCancelled);
+        canceller->cancel();
+        EXPECT_EQ(interrupt_count.load(), 1u);
+        return 0;
+    });
+    thread->start();
+    TRY_OR_FAIL(thread->join());
+}
+
 TEST_CASE(async_posts_from_many_threads_all_arrive)
 {
     Core::EventLoop loop;
@@ -605,7 +652,7 @@ TEST_CASE(sync_request_to_a_closed_peer_that_owns_this_process_shuts_down)
 
     // Whether the post itself fails is up to the transport. If it doesn't, then the wait for the response finds the
     // peer gone.
-    if (!connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }).is_error())
+    if (!connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }, TARGET_MESSAGE_ID).is_error())
         EXPECT(!connection->call_wait_for_specific_endpoint_message_impl(TEST_MAGIC, TARGET_MESSAGE_ID));
 
     EXPECT(connection->die_count() > 0);
@@ -663,7 +710,7 @@ TEST_CASE(sync_request_to_a_closed_peer_dies_from_the_event_loop)
     }
     connection->wait_for_transport_to_become_readable();
 
-    EXPECT(connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }).is_error());
+    EXPECT(connection->post_sync_request(TestMessage { TARGET_MESSAGE_ID }, TARGET_MESSAGE_ID).is_error());
     EXPECT_EQ(connection->die_count(), 0u);
     EXPECT_EQ(connection->lost_peer_during_sync_request_count(), 0u);
 

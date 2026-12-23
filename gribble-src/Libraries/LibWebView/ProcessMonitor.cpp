@@ -21,6 +21,14 @@ ProcessMonitor::ProcessMonitor(Function<void(pid_t, Optional<int> exit_status)> 
 {
 #if !defined(AK_OS_WINDOWS)
     m_signal_handle = Core::EventLoop::register_signal(SIGCHLD, [this](int) {
+        handle_exited_processes();
+    });
+#endif
+}
+
+#if !defined(AK_OS_WINDOWS)
+void ProcessMonitor::handle_exited_processes()
+{
 #    if defined(AK_OS_LINUX)
         drain_waitable_statuses();
 #    else
@@ -39,9 +47,8 @@ ProcessMonitor::ProcessMonitor(Function<void(pid_t, Optional<int> exit_status)> 
             result = Core::System::waitpid(-1, WNOHANG);
         }
 #    endif
-    });
-#endif
 }
+#endif
 
 ProcessMonitor::~ProcessMonitor()
 {
@@ -53,9 +60,11 @@ ProcessMonitor::~ProcessMonitor()
 #endif
 }
 
-void ProcessMonitor::add_process(Core::Process const& process)
+ErrorOr<void> ProcessMonitor::add_process(Core::Process const& process)
 {
-    (void)watch_process(process, MonitoredProcessKind::Managed);
+    if (!watch_process(process, MonitoredProcessKind::Managed))
+        return Error::from_string_literal("Could not register child process");
+    return {};
 }
 
 bool ProcessMonitor::add_auxiliary_process(Core::Process const& process)
@@ -76,7 +85,6 @@ bool ProcessMonitor::watch_process(Core::Process const& process, MonitoredProces
         m_on_process_exit(pid, exit_code);
     });
     if (result.is_error()) {
-        warnln("Could not watch process {} for its exit: {}", pid, result.error());
         m_monitored_processes.remove(pid);
         return false;
     }

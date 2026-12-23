@@ -27,10 +27,14 @@ function openDatabase() {
     });
 }
 
+// The timers of a background page do not wait for the wake-ups of a hidden page, which are an hour apart here.
+internals.setHiddenDocumentTimerWakeUpInterval(60 * 60 * 1000);
+
 const report = (async () => ({
     url: location.href,
     closed: window.closed,
     timer: await new Promise(resolve => setTimeout(() => resolve("fired"), 0)),
+    delayedTimer: await new Promise(resolve => setTimeout(() => resolve("fired"), 10)),
     fetch: await describe(
         fetch("/private.txt")
             .then(response => response.text())
@@ -97,6 +101,9 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case "installed":
             sendResponse(installed);
             return;
+        case "started":
+            sendResponse(started);
+            return;
         case "colorSchemeChange":
             colorSchemeChanges = colorSchemeChanges.then(() => changeColorScheme().then(sendResponse));
             return true;
@@ -148,6 +155,10 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // The details of runtime.onInstalled, which fires once the background page loaded.
 let installed = null;
 browser.runtime.onInstalled.addListener(details => (installed = details));
+
+// Whether runtime.onStartup fired, which it does not for an extension that the browser tells of its install.
+let started = false;
+browser.runtime.onStartup.addListener(() => (started = true));
 
 // The background page echoes what comes over the ports named "echo:", and closes such a port when it gets "bye". It
 // closes every other port at once, as it does not use them.

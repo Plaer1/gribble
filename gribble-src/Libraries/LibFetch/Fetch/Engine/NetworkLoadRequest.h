@@ -50,6 +50,10 @@ public:
     HTTP::Cookie::IncludeCredentials include_credentials() const { return m_include_credentials; }
     void set_include_credentials(HTTP::Cookie::IncludeCredentials include_credentials) { m_include_credentials = include_credentials; }
 
+    // Whether a 401 response to the request may be answered with credentials, by the rules of Fetch.
+    bool allows_http_authentication() const { return m_allows_http_authentication; }
+    void set_allows_http_authentication(bool allows_http_authentication) { m_allows_http_authentication = allows_http_authentication; }
+
     Optional<Fetch::Infrastructure::Request::InitiatorType> const& initiator_type() const { return m_initiator_type; }
     void set_initiator_type(Optional<Fetch::Infrastructure::Request::InitiatorType> initiator_type) { m_initiator_type = move(initiator_type); }
 
@@ -82,6 +86,8 @@ public:
 
     Optional<Loader::BrowserNavigationCorrelation> const& browser_navigation_correlation() const { return m_browser_navigation_correlation; }
     void set_browser_navigation_correlation(Optional<Loader::BrowserNavigationCorrelation> correlation) { m_browser_navigation_correlation = move(correlation); }
+    Optional<u64> authentication_entry_id() const { return m_authentication_entry_id; }
+    void set_authentication_entry_id(Optional<u64> entry_id) { m_authentication_entry_id = entry_id; }
 
     Optional<URL::URL> const& source_url() const { return m_source_url; }
     void set_source_url(URL::URL source_url) { m_source_url = move(source_url); }
@@ -113,6 +119,10 @@ public:
     Optional<HTML::CrossProcessId> const& client_document_id() const { return m_client_document_id; }
     void set_client_document_id(Optional<HTML::CrossProcessId> document_id) { m_client_document_id = document_id; }
 
+    // Whether the request has the origin of its URL, which its client does not have.
+    bool has_origin_of_url_unlike_client() const { return m_has_origin_of_url_unlike_client; }
+    void set_has_origin_of_url_unlike_client(bool value) { m_has_origin_of_url_unlike_client = value; }
+
     Optional<PageId> originating_page_id() const { return m_originating_page_id; }
     void set_originating_page_id(Optional<PageId> page_id) { m_originating_page_id = page_id; }
 
@@ -127,6 +137,7 @@ private:
     Optional<PageId> m_originating_page_id;
     HTTP::CacheMode m_cache_mode { HTTP::CacheMode::Default };
     HTTP::Cookie::IncludeCredentials m_include_credentials { HTTP::Cookie::IncludeCredentials::Yes };
+    bool m_allows_http_authentication { false };
     Optional<Fetch::Infrastructure::Request::InitiatorType> m_initiator_type;
     Optional<Fetch::Infrastructure::Request::Destination> m_destination;
     Fetch::Infrastructure::Request::Mode m_request_mode { Fetch::Infrastructure::Request::Mode::NoCORS };
@@ -145,8 +156,10 @@ private:
     bool m_reload_navigation { false };
     Optional<HTTP::Cookie::SameSiteStatus> m_reloaded_document_same_site_status;
     Optional<HTTP::NetworkIsolationKey> m_network_isolation_key;
+    Optional<u64> m_authentication_entry_id;
     Optional<HTML::CrossProcessId> m_client_document_id;
     Optional<Loader::BrowserNavigationCorrelation> m_browser_navigation_correlation;
+    bool m_has_origin_of_url_unlike_client { false };
 };
 
 }

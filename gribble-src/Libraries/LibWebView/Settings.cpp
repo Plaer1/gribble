@@ -27,6 +27,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
+#include <LibUnicode/IDNA.h>
 #include <LibUnicode/Locale.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebCommon/Appearance/PageAppearance.h>
@@ -410,11 +411,13 @@ static constexpr size_t MAX_STARTUP_URL_BYTES = 4096;
 static constexpr size_t MAX_BROWSER_FONT_FAMILY_BYTES = 128;
 static constexpr auto GESTURE_SETTINGS_KEY = "gestures"sv;
 static constexpr auto MOUSE_SETTINGS_KEY = "mouse"sv;
+static constexpr auto HORIZONTAL_TAB_MIN_WIDTH_PRESET_KEY = "horizontalTabSize"sv;
 static constexpr auto VERTICAL_TABS_ENABLED_KEY = "verticalTabsEnabled"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_KEY = "verticalTabsExpanded"sv;
 static constexpr auto OPEN_SETTINGS_IN_NEW_WINDOW_KEY = "openSettingsInNewWindow"sv;
 static constexpr auto VERTICAL_TABS_EXPAND_ON_HOVER_KEY = "verticalTabsExpandOnHover"sv;
 static constexpr auto VERTICAL_TABS_POSITION_KEY = "verticalTabsPosition"sv;
+static constexpr auto EXTENSION_SIDE_PANEL_WIDTH_KEY = "extensionSidePanelWidth"sv;
 static constexpr auto VERTICAL_TABS_EXPANDED_WIDTH_KEY = "verticalTabsExpandedWidth"sv;
 static constexpr auto EVERYTHING_IN_SIDEBAR_KEY = "everythingInSidebar"sv;
 static constexpr auto TAB_STACK_PRESENTATION_KEY = "tabStackPresentation"sv;
@@ -492,6 +495,7 @@ static ErrorOr<void> write_settings_json_atomically(ByteString const& path, Json
     remove_temporary.disarm();
     return {};
 }
+static constexpr auto KEEP_SPARE_WEB_CONTENT_PROCESS_KEY = "keepSpareWebContentProcess"sv;
 
 static constexpr auto BROWSING_BEHAVIOR_KEY = "browsingBehavior"sv;
 static constexpr auto ENABLE_AUTOSCROLL_KEY = "enableAutoscroll"sv;
@@ -801,6 +805,14 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
     },
     {
+        .id = ConfigVariableID::AllowUnsignedExtensions,
+        .name = "extensions.allow_unsigned"sv,
+        .title = "Allow unsigned extensions"sv,
+        .description = "You’ll need to confirm each installation. Turning this off disables unsigned extensions."sv,
+        .default_value = false,
+        .array_element_type = {},
+    },
+    {
         .id = ConfigVariableID::OfferToTrustSelfSignedCertificates,
         .name = "security.certificates.offer_to_trust_self_signed"sv,
         .title = "Offer to trust self-signed certificates"sv,
@@ -817,6 +829,16 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
         .depends_on = ConfigVariableID::OfferToTrustSelfSignedCertificates,
     },
+#if defined(AK_OS_MACOS)
+    {
+        .id = ConfigVariableID::IgnorePointerInBackgroundWindows,
+        .name = "ui.window.ignore_pointer_in_background_windows"sv,
+        .title = "Ignore the pointer in background windows"sv,
+        .description = "Stops background windows showing changes to hovered elements when the cursor moves, and prevents clicks that bring the window forward from activating anything. Disable this to allow interaction with windows in the background."sv,
+        .default_value = true,
+        .array_element_type = {},
+    },
+#endif
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     {
         .id = ConfigVariableID::UpdateCheckInterval,
@@ -938,6 +960,30 @@ static constexpr Optional<ColorTheme> color_theme_from_string(StringView theme)
         return ColorTheme::name;
     ENUMERATE_COLOR_THEMES(__ENUMERATE_COLOR_THEME)
 #undef __ENUMERATE_COLOR_THEME
+    return {};
+}
+
+static constexpr StringView horizontal_tab_min_width_preset_to_string(HorizontalTabMinWidthPreset preset)
+{
+    switch (preset) {
+    case HorizontalTabMinWidthPreset::Small:
+        return "small"sv;
+    case HorizontalTabMinWidthPreset::Medium:
+        return "medium"sv;
+    case HorizontalTabMinWidthPreset::Large:
+        return "large"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static constexpr Optional<HorizontalTabMinWidthPreset> horizontal_tab_min_width_preset_from_string(StringView name)
+{
+    if (name == "small"sv)
+        return HorizontalTabMinWidthPreset::Small;
+    if (name == "medium"sv)
+        return HorizontalTabMinWidthPreset::Medium;
+    if (name == "large"sv)
+        return HorizontalTabMinWidthPreset::Large;
     return {};
 }
 
@@ -1226,7 +1272,8 @@ static JsonObject copy_unknown_settings_members(JsonObject const& object, IsKnow
 
 static bool is_known_appearance_key(StringView key)
 {
-    return key.is_one_of(SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
+    return key.is_one_of(SHOW_ALL_TABS_BUTTON_KEY, SHOW_SIDEBAR_BUTTON_KEY, SHOW_HOME_BUTTON_KEY, ALWAYS_SHOW_SCROLLBARS_KEY,
+        "videoFrameGeneration"sv, VIDEO_UPSCALING_KEY, CANVAS_UPSCALING_KEY, SHOW_MENU_BAR_KEY, SHOW_BOOKMARKS_BAR_KEY, INTERFACE_THEME_KEY, WEBSITE_COLOR_SCHEME_KEY,
         COLOR_THEME_KEY, REDUCED_EMOJIS_KEY, BOOKMARKS_BAR_ONLY_ON_NEW_TAB_KEY, UI_DENSITY_KEY, COMPACT_TAB_TITLES_KEY, BROWSER_FONT_FAMILY_KEY, BROWSER_FONT_SIZE_KEY, CHROME_ROUNDNESS_KEY, SPECIFY_EDGE_HARDNESS_KEY, MAC_WINDOW_CONTROL_STYLE_KEY, MAC_WINDOW_CONTROLS_ON_LEFT_KEY, LOW_MOTION_KEY, BRAND_BAND_BELOW_TABS_KEY, SHOW_STATUS_BAR_KEY, NEW_TAB_BACKGROUND_KEY);
 }
 
@@ -1237,7 +1284,8 @@ static bool is_known_customization_site_key(StringView key)
 
 static bool is_known_tab_settings_key(StringView key)
 {
-    return key.is_one_of(TAB_BAR_POSITION_KEY, TABS_ON_TOP_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, RESERVE_TAB_CLOSE_SPACE_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
+    return key.is_one_of(HORIZONTAL_TAB_MIN_WIDTH_PRESET_KEY, EXTENSION_SIDE_PANEL_WIDTH_KEY, KEEP_SPARE_WEB_CONTENT_PROCESS_KEY,
+        TAB_PROCESSES_KEY, DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY, TAB_BAR_POSITION_KEY, TABS_ON_TOP_KEY, SHOW_TAB_CLOSE_BUTTON_KEY, RESERVE_TAB_CLOSE_SPACE_KEY, TAB_CLOSE_BUTTON_POLICY_KEY,
         TAB_CLOSE_BUTTON_SIDE_KEY, TAB_OVERFLOW_MODE_KEY, ACTIVE_TAB_MINIMUM_WIDTH_KEY, COMPACT_TAB_STYLE_KEY,
         STACKING_ENABLED_KEY, STACKING_DROP_DELAY_MS_KEY, OPEN_NEW_TABS_IN_CURRENT_STACK_KEY,
         ACTIVATE_RELATED_TAB_ON_CLOSE_KEY, CLOSE_TAB_ACTIVATION_POLICY_KEY, FOCUS_PAGE_ON_NEW_TAB_KEY,
@@ -1874,8 +1922,14 @@ void Settings::load_from_json(JsonValue const& json_value)
         load_sites(CUSTOMIZATION_DISABLED_STYLE_SITES_KEY, m_customization_site_settings.disabled_style_sites);
     }
 
-    if (auto dns_settings = json.get(DNS_SETTINGS_KEY); dns_settings.has_value())
+    if (auto dns_settings = json.get(DNS_SETTINGS_KEY); dns_settings.has_value()) {
         m_dns_settings = parse_dns_settings(*dns_settings);
+        if (dns_settings->is_object()) {
+            m_dns_settings_are_automatic = !m_dns_settings.has<SystemDNS>() && dns_settings->as_object().get_bool("auto"sv).value_or(false);
+            if (auto exceptions = dns_settings->as_object().get("exceptions"sv); exceptions.has_value())
+                m_dns_exceptions = parse_dns_exceptions(*exceptions);
+        }
+    }
 
     if (auto config_variables = json.get_object(CONFIG_VARIABLES_KEY); config_variables.has_value()) {
         for (auto const& variable : config_variable_definitions()) {
@@ -2281,7 +2335,7 @@ JsonValue Settings::serialize_json() const
     settings.set(LANGUAGES_KEY, move(languages));
     settings.set(TRANSLATION_PREFERS_HIGHER_QUALITY_KEY, m_translation_prefers_higher_quality);
 
-    JsonObject appearance;
+    JsonObject appearance = m_appearance_extension_fields;
     appearance.set(SHOW_ALL_TABS_BUTTON_KEY, m_appearance.show_all_tabs_button);
     appearance.set(SHOW_SIDEBAR_BUTTON_KEY, m_appearance.show_sidebar_button);
     appearance.set(SHOW_HOME_BUTTON_KEY, m_appearance.show_home_button);
@@ -2404,6 +2458,7 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(AUDIO_POLICY_KEY, tab_audio_policy_to_string(m_tab_settings.audio_policy));
     tab_settings.set(TILING_ENABLED_KEY, m_tab_settings.tiling_enabled);
     tab_settings.set(SHOW_TITLE_BAR_ON_EACH_TILE_KEY, m_tab_settings.show_title_bar_on_each_tile);
+    tab_settings.set(HORIZONTAL_TAB_MIN_WIDTH_PRESET_KEY, horizontal_tab_min_width_preset_to_string(m_tab_settings.horizontal_tab_min_width_preset));
     tab_settings.set(VERTICAL_TABS_ENABLED_KEY, m_tab_settings.vertical_tabs_enabled);
     tab_settings.set(VERTICAL_TABS_EXPANDED_KEY, m_tab_settings.vertical_tabs_expanded);
     tab_settings.set(OPEN_SETTINGS_IN_NEW_WINDOW_KEY, m_tab_settings.open_settings_in_new_window);
@@ -2429,10 +2484,13 @@ JsonValue Settings::serialize_json() const
     for (auto const& site : m_tab_settings.hibernation_site_exclusions)
         hibernation_site_exclusions.must_append(site);
     tab_settings.set(HIBERNATION_SITE_EXCLUSIONS_KEY, move(hibernation_site_exclusions));
+    if (m_tab_settings.extension_side_panel_width.has_value())
+        tab_settings.set(EXTENSION_SIDE_PANEL_WIDTH_KEY, *m_tab_settings.extension_side_panel_width);
     tab_settings.set(EVERYTHING_IN_SIDEBAR_KEY, m_tab_settings.everything_in_sidebar);
     tab_settings.set(INLINE_ADDRESS_EDITING_KEY, m_tab_settings.inline_address_editing);
     tab_settings.set(DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY, m_tab_settings.discard_hidden_tabs_after_minutes);
     tab_settings.set(TAB_PROCESSES_KEY, tab_processes_to_string(m_tab_settings.tab_processes));
+    tab_settings.set(KEEP_SPARE_WEB_CONTENT_PROCESS_KEY, m_tab_settings.keep_spare_web_content_process);
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
 
     auto gesture_settings = MUST(Web::Interaction::encode_gesture_configuration(m_gesture_settings));
@@ -2591,8 +2649,9 @@ JsonValue Settings::serialize_json() const
     settings.set(CUSTOMIZATION_SITES_KEY, move(customization_sites));
 
 
-    // dnsSettings :: ({ mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls", forciblyEnabled: bool, dnssec: bool })
-    //                & { proxy?: { server: string, resolvesAllHostnames: bool } }
+    // dnsSettings :: ({ mode: "system" } | { mode: "custom", server: string, port: u16, type: "udp" | "tls" | "https", path?: string, auto: bool, forciblyEnabled: bool, dnssec: bool })
+    //                & { exceptions: [string], proxy?: { server: string, resolvesAllHostnames: bool } }
+    // The path is where a server of type "https" takes queries.
     JsonObject dns_settings;
     m_dns_settings.visit(
         [&](SystemDNS) {
@@ -2613,7 +2672,24 @@ JsonValue Settings::serialize_json() const
             dns_settings.set("type"sv, "udp"sv);
             dns_settings.set("dnssec"sv, dns.validate_dnssec_locally);
             dns_settings.set("forciblyEnabled"sv, m_dns_override_by_command_line);
+        },
+        [&](DNSOverHTTPS const& doh) {
+            dns_settings.set("mode"sv, "custom"sv);
+            dns_settings.set("server"sv, doh.server_address.view());
+            dns_settings.set("port"sv, doh.port);
+            dns_settings.set("type"sv, "https"sv);
+            dns_settings.set("path"sv, doh.path.view());
+            dns_settings.set("dnssec"sv, doh.validate_dnssec_locally);
+            dns_settings.set("forciblyEnabled"sv, m_dns_override_by_command_line);
         });
+
+    if (!m_dns_settings.has<SystemDNS>())
+        dns_settings.set("auto"sv, m_dns_settings_are_automatic);
+
+    JsonArray dns_exceptions;
+    for (auto const& domain : m_dns_exceptions)
+        dns_exceptions.must_append(domain);
+    dns_settings.set("exceptions"sv, move(dns_exceptions));
 
     // Proxy-side resolution bypasses our DNS server and DNSSEC settings.
     // Settings exist without an application in tests, which have no proxies to speak of.
@@ -3279,6 +3355,10 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
     auto previous = fallback;
     TabSettings tab_settings = move(fallback);
 
+    if (auto preset_name = settings.as_object().get_string(HORIZONTAL_TAB_MIN_WIDTH_PRESET_KEY); preset_name.has_value()) {
+        if (auto preset = horizontal_tab_min_width_preset_from_string(*preset_name); preset.has_value())
+            tab_settings.horizontal_tab_min_width_preset = *preset;
+    }
     if (auto vertical_tabs_enabled = settings.as_object().get_bool(VERTICAL_TABS_ENABLED_KEY); vertical_tabs_enabled.has_value())
         tab_settings.vertical_tabs_enabled = *vertical_tabs_enabled;
     if (auto vertical_tabs_expanded = settings.as_object().get_bool(VERTICAL_TABS_EXPANDED_KEY); vertical_tabs_expanded.has_value())
@@ -3319,6 +3399,7 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
                 tab_settings.hibernation_site_exclusions.set(canonical_site.release_value());
         }
     }
+    tab_settings.extension_side_panel_width = settings.as_object().get_integer<u16>(EXTENSION_SIDE_PANEL_WIDTH_KEY);
     if (auto everything_in_sidebar = settings.as_object().get_bool(EVERYTHING_IN_SIDEBAR_KEY); everything_in_sidebar.has_value())
         tab_settings.everything_in_sidebar = *everything_in_sidebar;
     if (auto inline_address_editing = settings.as_object().get_bool(INLINE_ADDRESS_EDITING_KEY); inline_address_editing.has_value())
@@ -3329,6 +3410,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
         if (auto parsed_tab_processes = tab_processes_from_string(*tab_processes); parsed_tab_processes.has_value())
             tab_settings.tab_processes = *parsed_tab_processes;
     }
+    if (auto keep_spare_web_content_process = settings.as_object().get_bool(KEEP_SPARE_WEB_CONTENT_PROCESS_KEY); keep_spare_web_content_process.has_value())
+        tab_settings.keep_spare_web_content_process = *keep_spare_web_content_process;
 
     if (auto tabs_on_top = settings.as_object().get_bool(TABS_ON_TOP_KEY); tabs_on_top.has_value())
         tab_settings.tabs_on_top = *tabs_on_top;
@@ -3439,6 +3522,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings, TabSettings 
 
 void Settings::set_tab_settings(TabSettings tab_settings)
 {
+    normalize_tab_settings(tab_settings, m_tab_settings);
+
     // A collapsed sidebar leaves the toolbar across the top of the window, so switching to everything in the sidebar
     // opens the sidebar to show the choice. It can be collapsed again afterwards.
     auto everything_in_sidebar = [](TabSettings const& settings) {
@@ -4205,6 +4290,9 @@ DNSSettings Settings::parse_dns_settings(JsonValue const& dns_settings)
                     return DNSOverTLS { .server_address = server->to_byte_string(), .port = *port, .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
                 if (*type == "udp"sv)
                     return DNSOverUDP { .server_address = server->to_byte_string(), .port = *port, .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
+                // RFC 8484, 4.1. The HTTP Request: the server takes queries at the path of its URI.
+                if (auto path = dns_settings_object.get_string("path"sv); *type == "https"sv && path.has_value() && path->starts_with('/'))
+                    return DNSOverHTTPS { .server_address = server->to_byte_string(), .port = *port, .path = path->to_byte_string(), .validate_dnssec_locally = validate_dnssec_locally.value_or(false) };
             }
         }
     }
@@ -4531,9 +4619,56 @@ ErrorOr<void> Settings::set_dynamic_content_blocking_rules(String rules)
     return {};
 }
 
-void Settings::set_dns_settings(DNSSettings const& dns_settings, bool override_by_command_line)
+Vector<String> Settings::parse_dns_exceptions(JsonValue const& exceptions)
+{
+    Vector<String> domains;
+    if (!exceptions.is_array())
+        return domains;
+
+    exceptions.as_array().for_each([&](JsonValue const& exception) {
+        if (!exception.is_string())
+            return;
+
+        // "*.example.com", ".example.com" and "example.com." all mean example.com and the names within it.
+        auto domain = exception.as_string().bytes_as_string_view().trim_whitespace();
+        if (domain.starts_with("*."sv))
+            domain = domain.substring_view(2);
+        domain = domain.trim("."sv);
+
+        // A name in another script is looked up by its ASCII form, which is what the resolver compares these to.
+        // NB: Names that hosts have without being hostnames, such as ones with an underscore, are as good here.
+        auto ascii_domain = Unicode::IDNA::to_ascii(Utf8View { domain }, { .check_hyphens = Unicode::IDNA::CheckHyphens::No, .verify_dns_length = Unicode::IDNA::VerifyDnsLength::No });
+        if (ascii_domain.is_error())
+            return;
+        // NB: Some full stops, such as U+3002, only become ones here.
+        domain = ascii_domain.value().bytes_as_string_view().trim("."sv);
+
+        auto is_domain = !domain.is_empty() && all_of(domain, [](char c) { return is_ascii_alphanumeric(c) || c == '-' || c == '_' || c == '.'; }) && !domain.contains(".."sv);
+        if (!is_domain)
+            return;
+
+        auto lowercase_domain = domain.to_ascii_lowercase_string();
+        if (!domains.contains_slow(lowercase_domain))
+            domains.append(move(lowercase_domain));
+    });
+    return domains;
+}
+
+void Settings::set_dns_exceptions(Vector<String> exceptions)
+{
+    if (m_dns_exceptions == exceptions)
+        return;
+    m_dns_exceptions = move(exceptions);
+    persist_settings();
+
+    for (auto& observer : m_observers)
+        observer.dns_settings_changed();
+}
+
+void Settings::set_dns_settings(DNSSettings const& dns_settings, bool override_by_command_line, bool is_automatic)
 {
     m_dns_settings = dns_settings;
+    m_dns_settings_are_automatic = is_automatic && !dns_settings.has<SystemDNS>();
     m_dns_override_by_command_line = override_by_command_line;
 
     if (!override_by_command_line)

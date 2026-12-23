@@ -1,0 +1,7 @@
+#include <LibIPC/TransportHandle.h>
+
+endpoint MediaServerControl
+{
+    connect_new_client() => (Optional<IPC::TransportHandle> handle, int client_id)
+    connect_video_presentation_channel(int client_id, IPC::TransportHandle handle) =|
+}

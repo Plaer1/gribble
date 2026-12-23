@@ -8,7 +8,9 @@
 #include <AK/StringView.h>
 #include <AK/Vector.h>
 #include <Compositor/DisplayListPlayerSVG.h>
+#include <Compositor/DisplayListRasterCache.h>
 #include <Compositor/DrawnResources.h>
+#include <Compositor/SkiaBackendContext.h>
 #include <Compositor/PaintingSurface.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Color.h>
@@ -20,6 +22,42 @@
 #include <math.h>
 
 namespace {
+
+using namespace Compositing::RustFFI;
+
+struct TestResources {
+    Compositor::DrawnFonts fonts;
+    Compositor::DrawnImageFrames image_frames;
+    Compositor::DisplayListRasterCache cache;
+    Compositor::DisplayListPainterResources resources { nullptr, fonts, cache, &image_frames };
+};
+
+FfiPaint solid(Gfx::Color color)
+{
+    FfiPaint paint {};
+    paint.source_kind = PaintSourceKind::Color;
+    paint.color = color;
+    paint.opacity = 1;
+    paint.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal;
+    return paint;
+}
+
+void fill_rect_primitive(FfiRasterPainter& painter, Gfx::FloatRect rect, Gfx::Color color, float radius = 0)
+{
+    FfiShape shape {};
+    if (radius > 0) {
+        shape.kind = ShapeKind::RoundedRect;
+        shape.rounded_rect.rect = rect;
+        for (auto& corner : shape.rounded_rect.corner_radii)
+            corner = { radius, radius };
+    } else {
+        shape.kind = ShapeKind::Rect;
+        shape.rect = rect;
+    }
+    auto paint = solid(color);
+    painter.fill(painter.context, &shape, &paint);
+}
+
 
 template<typename T>
 void append_value(AllocatingMemoryStream& stream, T value)
@@ -48,21 +86,12 @@ size_t count_occurrences(StringView haystack, StringView needle)
 
 Compositing::ReplayLayer make_filter_layer(ReadonlyBytes filter_bytes)
 {
-    return Compositing::ReplayLayer {
-        .opacity = 1.0f,
-        .blend_mode = Gfx::CompositingAndBlendingOperator::Normal,
-        .can_draw_directly_for_lcd_text = false,
-        .filter_bytes = filter_bytes.data(),
-        .filter_bytes_size = filter_bytes.size(),
-        .backdrop_filter_bytes = nullptr,
-        .backdrop_filter_bytes_size = 0,
-        .backdrop_region = {},
-        .backdrop_corner_radii = {},
-        .backdrop_base_color = Gfx::Color::Transparent,
-        .backdrop_blur_edge = {},
-        .filter_cache_key = 0,
-        .content_bounds = {},
-    };
+    Compositing::ReplayLayer layer {};
+    layer.opacity = 1;
+    layer.blend_mode = Gfx::CompositingAndBlendingOperator::Normal;
+    layer.filter_bytes = filter_bytes.data();
+    layer.filter_bytes_size = filter_bytes.size();
+    return layer;
 }
 
 }
@@ -70,28 +99,12 @@ Compositing::ReplayLayer make_filter_layer(ReadonlyBytes filter_bytes)
 TEST_CASE(basic_shapes_and_capture_rect_transform)
 {
     Compositor::DisplayListPlayerSVG player({ 40, 20, 400, 200 }, 2.0);
-    Compositor::DrawnFonts fonts;
-    Compositor::DrawnImageFrames image_frames;
+    TestResources fixture;
 
-    auto painter = player.begin_painting(fonts, &image_frames, nullptr, {});
-    Compositing::RustFFI::ResolvedFillRect fill_rect {
-        .rect = { 50, 30, 100, 60 },
-        .color = Gfx::Color(0xef, 0x44, 0x44, 0xff),
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal,
-    };
-    painter.fill_rect(painter.context, &fill_rect);
+    auto painter = player.begin_painting(fixture.resources);
+    fill_rect_primitive(painter, { 50, 30, 100, 60 }, Gfx::Color(0xef, 0x44, 0x44, 0xff));
 
-    Compositing::RustFFI::ResolvedFillRectWithRoundedCorners rounded {
-        .rect = { 160, 40, 80, 50 },
-        .color = Gfx::Color(0x22, 0xc5, 0x5e, 0x80),
-        .corner_radii = {
-            .top_left = { 8, 8 },
-            .top_right = { 8, 8 },
-            .bottom_right = { 8, 8 },
-            .bottom_left = { 8, 8 },
-        },
-    };
-    painter.fill_rect_with_rounded_corners(painter.context, &rounded);
+    fill_rect_primitive(painter, { 160, 40, 80, 50 }, Gfx::Color(0x22, 0xc5, 0x5e, 0x80), 8);
     player.end_painting();
 
     auto bytes = MUST(player.finish_svg());
@@ -108,8 +121,7 @@ TEST_CASE(basic_shapes_and_capture_rect_transform)
 TEST_CASE(defs_deduplication_and_user_space_filter_bounds)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 300, 200 }, 1.0);
-    Compositor::DrawnFonts fonts;
-    Compositor::DrawnImageFrames image_frames;
+    TestResources fixture;
 
     // Serialize a single Gaussian blur filter node.
     AllocatingMemoryStream blur_stream;
@@ -124,19 +136,15 @@ TEST_CASE(defs_deduplication_and_user_space_filter_bounds)
         .rect = { 10.0f, 10.0f, 120.0f, 80.0f },
         .corner_radii = {},
         .mode = Compositing::ClipMode::Intersect,
+        .anti_aliased = true,
     };
     auto filter_layer = make_filter_layer(blur_bytes.bytes());
-    Compositing::RustFFI::ResolvedFillRect rect {
-        .rect = { 10, 10, 100, 2 }, // thin element that would clip under objectBoundingBox
-        .color = Gfx::Color(0x3b, 0x82, 0xf6, 0xff),
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal,
-    };
-
-    auto painter = player.begin_painting(fonts, &image_frames, nullptr, {});
+    auto painter = player.begin_painting(fixture.resources);
+    auto rect = [&] { fill_rect_primitive(painter, { 10, 10, 100, 2 }, Gfx::Color(0x3b, 0x82, 0xf6, 0xff)); };
     for (int i = 0; i < 2; ++i) {
         painter.push_clip(painter.context, &clip);
         painter.push_layer(painter.context, &filter_layer);
-        painter.fill_rect(painter.context, &rect);
+        rect();
         painter.pop(painter.context);
         painter.pop(painter.context);
     }
@@ -156,8 +164,7 @@ TEST_CASE(defs_deduplication_and_user_space_filter_bounds)
 TEST_CASE(filter_writer_compose_and_porter_duff_composite)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 200, 200 }, 1.0);
-    Compositor::DrawnFonts fonts;
-    Compositor::DrawnImageFrames image_frames;
+    TestResources fixture;
 
     // Compose(outer = Blend(SourceIn, bg = default, fg = Flood), inner = Blur(2, 2))
     AllocatingMemoryStream stream;
@@ -186,21 +193,17 @@ TEST_CASE(filter_writer_compose_and_porter_duff_composite)
     append_value(xor_stream, Gfx::CompositingAndBlendingOperator::Xor);
     auto xor_bytes = take_bytes(xor_stream);
 
-    auto painter = player.begin_painting(fonts, &image_frames, nullptr, {});
+    auto painter = player.begin_painting(fixture.resources);
     auto layer1 = make_filter_layer(filter_bytes.bytes());
     auto layer2 = make_filter_layer(xor_bytes.bytes());
-    Compositing::RustFFI::ResolvedFillRect rect {
-        .rect = { 0, 0, 50, 50 },
-        .color = Gfx::Color::NamedColor::Blue,
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal,
-    };
+    auto rect = [&] { fill_rect_primitive(painter, { 0, 0, 50, 50 }, Gfx::Color::NamedColor::Blue); };
 
     painter.push_layer(painter.context, &layer1);
-    painter.fill_rect(painter.context, &rect);
+    rect();
     painter.pop(painter.context);
 
     painter.push_layer(painter.context, &layer2);
-    painter.fill_rect(painter.context, &rect);
+    rect();
     painter.pop(painter.context);
     player.end_painting();
 
@@ -225,8 +228,7 @@ TEST_CASE(filter_writer_compose_and_porter_duff_composite)
 TEST_CASE(security_filter_recursion_depth_and_invalid_merge_count)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 100, 100 }, 1.0);
-    Compositor::DrawnFonts fonts;
-    Compositor::DrawnImageFrames image_frames;
+    TestResources fixture;
 
     // 1. Filter graph nested 100 levels deep (exceeds MAXIMUM_FILTER_RECURSION_DEPTH = 64).
     AllocatingMemoryStream deep_stream;
@@ -245,21 +247,17 @@ TEST_CASE(security_filter_recursion_depth_and_invalid_merge_count)
     append_value(merge_stream, 0xFFFFFFFFu);
     auto merge_bytes = take_bytes(merge_stream);
 
-    auto painter = player.begin_painting(fonts, &image_frames, nullptr, {});
+    auto painter = player.begin_painting(fixture.resources);
     auto deep_layer = make_filter_layer(deep_bytes.bytes());
     auto merge_layer = make_filter_layer(merge_bytes.bytes());
-    Compositing::RustFFI::ResolvedFillRect rect {
-        .rect = { 0, 0, 20, 20 },
-        .color = Gfx::Color::NamedColor::Green,
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal,
-    };
+    auto rect = [&] { fill_rect_primitive(painter, { 0, 0, 20, 20 }, Gfx::Color::NamedColor::Green); };
 
     painter.push_layer(painter.context, &deep_layer);
-    painter.fill_rect(painter.context, &rect);
+    rect();
     painter.pop(painter.context);
 
     painter.push_layer(painter.context, &merge_layer);
-    painter.fill_rect(painter.context, &rect);
+    rect();
     painter.pop(painter.context);
     player.end_painting();
 
@@ -274,8 +272,7 @@ TEST_CASE(security_filter_recursion_depth_and_invalid_merge_count)
 TEST_CASE(security_invalid_resource_ids_do_not_crash)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 100, 100 }, 1.0);
-    Compositor::DrawnFonts empty_fonts;
-    Compositor::DrawnImageFrames empty_image_frames;
+    TestResources fixture;
 
     // 1. Filter referencing an unknown image_id.
     AllocatingMemoryStream img_filter_stream;
@@ -297,28 +294,16 @@ TEST_CASE(security_invalid_resource_ids_do_not_crash)
         .position = { 5.0f, 15.0f },
         .glyph_id = 42,
     };
-    Compositing::DrawGlyphRun glyph_run {
-        .stroke_width = 0.0f,
-        .font_id = Compositing::FontResourceId { 999999 },
-        .glyphs = { .offset = 0, .size = sizeof(glyph) },
-        .rect = { 0, 0, 50, 20 },
-        .glyph_bounding_rect = { 0, 0, 50, 20 },
-        .translation = { 0.0f, 0.0f },
-        .scale = 1.0f,
-        .color = Gfx::Color::NamedColor::Black,
-        .orientation = Gfx::GlyphRunOrientation::Horizontal,
-        .font_smoothing = 0,
-    };
+    GlyphRunDraw glyph_run {};
+    glyph_run.font_id = Compositing::FontResourceId { 999999 };
+    glyph_run.glyphs = { &glyph, 1 };
+    glyph_run.scale = glyph_run.horizontal_scale = 1.f;
+    auto paint = solid(Gfx::Color::Black);
 
-    auto painter = player.begin_painting(empty_fonts, &empty_image_frames, nullptr, {});
+    auto painter = player.begin_painting(fixture.resources);
     auto img_layer = make_filter_layer(img_filter_bytes.bytes());
     painter.push_layer(painter.context, &img_layer);
-    painter.play_command(
-        painter.context,
-        Compositing::DisplayListCommandType::DrawGlyphRun,
-        reinterpret_cast<u8 const*>(&glyph_run),
-        reinterpret_cast<u8 const*>(&glyph),
-        sizeof(glyph));
+    painter.draw_glyph_run(painter.context, &glyph_run, &paint);
     painter.pop(painter.context);
     player.end_painting();
 
@@ -331,10 +316,10 @@ TEST_CASE(security_invalid_resource_ids_do_not_crash)
 TEST_CASE(security_non_finite_dpr_is_sanitized)
 {
     double bad_dprs[] = { NAN, INFINITY, -INFINITY, 0.0, -2.0, 100.0 };
-    Compositor::DrawnFonts fonts;
+    TestResources fixture;
     for (double dpr : bad_dprs) {
         Compositor::DisplayListPlayerSVG player({ 0, 0, 200, 100 }, dpr);
-        (void)player.begin_painting(fonts, nullptr, nullptr, {});
+        (void)player.begin_painting(fixture.resources);
         player.end_painting();
 
         auto bytes = MUST(player.finish_svg());
@@ -348,7 +333,7 @@ TEST_CASE(security_non_finite_dpr_is_sanitized)
 TEST_CASE(security_output_size_budget_fails_cleanly)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 1000, 1000 }, 1.0);
-    Compositor::DrawnFonts fonts;
+    TestResources fixture;
 
     // Build a 100,000-vertex clip polygon (~1.4 MiB per unique clipPath) and push it 60 times
     // (> 64 MiB total) so the output budget triggers and finish_svg() fails cleanly.
@@ -357,9 +342,9 @@ TEST_CASE(security_output_size_budget_fails_cleanly)
     for (size_t i = 0; i < 100000; ++i)
         vertices.unchecked_append({ 100.25f + static_cast<float>(i % 800), 100.75f + static_cast<float>((i / 800) % 800), 0.0f });
 
-    auto painter = player.begin_painting(fonts, nullptr, nullptr, {});
+    auto painter = player.begin_painting(fixture.resources);
     for (int i = 0; i < 60; ++i) {
-        vertices[0].set_x(0.25f + static_cast<float>(i));
+        vertices[0].x = 0.25f + static_cast<float>(i);
         painter.push_device_space_plane_clip(painter.context, vertices.data(), vertices.size());
         painter.pop(painter.context);
     }
@@ -372,30 +357,27 @@ TEST_CASE(security_output_size_budget_fails_cleanly)
 TEST_CASE(redundant_clip_and_empty_group_elision)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 400, 300 }, 1.0);
-    Compositor::DrawnFonts fonts;
+    TestResources fixture;
 
-    auto painter = player.begin_painting(fonts, nullptr, nullptr, {});
+    auto painter = player.begin_painting(fixture.resources);
 
     // Full-capture-rect clip should be elided completely (no <clipPath>, no <g>).
     Compositing::ReplayClip full_clip {
         .rect = { 0.0f, 0.0f, 400.0f, 300.0f },
         .corner_radii = {},
         .mode = Compositing::ClipMode::Intersect,
+        .anti_aliased = true,
     };
     painter.push_clip(painter.context, &full_clip);
 
-    Compositing::RustFFI::ResolvedFillRect rect {
-        .rect = { 10, 20, 50, 40 },
-        .color = Gfx::Color(0x11, 0x22, 0x33, 0xff),
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal,
-    };
-    painter.fill_rect(painter.context, &rect);
+    fill_rect_primitive(painter, { 10, 20, 50, 40 }, Gfx::Color(0x11, 0x22, 0x33, 0xff));
 
     // Sub-clip with nothing drawn inside should have its empty <g> trimmed.
     Compositing::ReplayClip empty_sub_clip {
         .rect = { 50.0f, 50.0f, 20.0f, 20.0f },
         .corner_radii = {},
         .mode = Compositing::ClipMode::Intersect,
+        .anti_aliased = true,
     };
     painter.push_clip(painter.context, &empty_sub_clip);
     painter.pop(painter.context);
@@ -415,9 +397,9 @@ TEST_CASE(opaque_large_bitmap_uses_jpeg_and_transparent_or_small_uses_png)
 {
     auto render_bitmap_to_svg = [](Gfx::Bitmap& bitmap) -> ByteBuffer {
         Compositor::DisplayListPlayerSVG player({ 0, 0, 400, 400 }, 1.0);
-        Compositor::DrawnFonts fonts;
+        TestResources fixture;
         auto surface = Gfx::PaintingSurface::wrap_bitmap(bitmap);
-        auto painter = player.begin_painting(fonts, nullptr, nullptr, {});
+        auto painter = player.begin_painting(fixture.resources);
         Compositing::RustFFI::SurfaceDraw draw {
             .surface = surface.ptr(),
             .source_rect = bitmap.rect(),
@@ -460,7 +442,7 @@ TEST_CASE(opaque_large_bitmap_uses_jpeg_and_transparent_or_small_uses_png)
 TEST_CASE(non_srgb_gradient_samples_intermediate_stops)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 200, 200 }, 1.0);
-    Compositor::DrawnFonts fonts;
+    TestResources fixture;
 
     struct Payload {
         alignas(8) Gfx::Color colors[2];
@@ -470,33 +452,26 @@ TEST_CASE(non_srgb_gradient_samples_intermediate_stops)
         .positions = { 0.0f, 1.0f },
     };
 
-    Compositing::PaintLinearGradient oklch_grad {
-        .gradient_rect = { 0, 0, 200, 100 },
-        .gradient_angle = 90.0f,
-        .color_stops = {
-            .colors = { .offset = offsetof(Payload, colors), .size = sizeof(payload.colors) },
-            .positions = { .offset = offsetof(Payload, positions), .size = sizeof(payload.positions) },
-            .repeating = false,
-        },
-        .first_stop_position = 0.0f,
-        .repeat_length = 1.0f,
-        .interpolation_method = {
-            .type = Gfx::GradientInterpolationMethod::Type::Polar,
-            .rectangular_color_space = Gfx::RectangularColorSpace::Srgb,
-            .polar_color_space = Gfx::PolarColorSpace::Oklch,
-            .hue_interpolation_method = Gfx::HueInterpolationMethod::Longer,
-        },
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Multiply,
-        .isolated_backdrop_color = Gfx::Color(128, 128, 128),
+    auto painter = player.begin_painting(fixture.resources);
+    FfiShape shape {};
+    shape.kind = ShapeKind::Rect;
+    shape.rect = { 0, 0, 200, 100 };
+    auto paint = solid(Gfx::Color::Black);
+    paint.source_kind = PaintSourceKind::Gradient;
+    paint.gradient.kind = GradientKind::Linear;
+    paint.gradient.end_point = { 200, 0 };
+    paint.gradient.colors = payload.colors;
+    paint.gradient.positions = payload.positions;
+    paint.gradient.interpolates_with_method = true;
+    paint.gradient.interpolation_method = {
+        .type = Gfx::GradientInterpolationMethod::Type::Polar,
+        .rectangular_color_space = Gfx::RectangularColorSpace::Srgb,
+        .polar_color_space = Gfx::PolarColorSpace::Oklch,
+        .hue_interpolation_method = Gfx::HueInterpolationMethod::Longer,
     };
-
-    auto painter = player.begin_painting(fonts, nullptr, nullptr, {});
-    painter.play_command(
-        painter.context,
-        Compositing::DisplayListCommandType::PaintLinearGradient,
-        reinterpret_cast<u8 const*>(&oklch_grad),
-        reinterpret_cast<u8 const*>(&payload),
-        sizeof(payload));
+    paint.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Multiply;
+    paint.isolated_backdrop_color = Gfx::Color(128, 128, 128);
+    painter.fill(painter.context, &shape, &paint);
     player.end_painting();
 
     auto bytes = MUST(player.finish_svg());
@@ -512,33 +487,18 @@ TEST_CASE(non_srgb_gradient_samples_intermediate_stops)
 TEST_CASE(perspective_3d_projects_rect_vector_and_rasterizes_rounded_rect)
 {
     Compositor::DisplayListPlayerSVG player({ 0, 0, 400, 300 }, 1.0);
-    Compositor::DrawnFonts fonts;
+    TestResources fixture;
 
     // Perspective matrix with non-zero m[3, 0].
     auto perspective = Gfx::FloatMatrix4x4::identity();
     perspective[3, 0] = 0.002f;
 
-    auto painter = player.begin_painting(fonts, nullptr, nullptr, {});
+    auto painter = player.begin_painting(fixture.resources);
     painter.set_matrix(painter.context, &perspective);
 
-    Compositing::RustFFI::ResolvedFillRect plain_rect {
-        .rect = { 20, 20, 100, 80 },
-        .color = Gfx::Color(0xef, 0x44, 0x44, 0xff),
-        .compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::Normal,
-    };
-    painter.fill_rect(painter.context, &plain_rect);
+    fill_rect_primitive(painter, { 20, 20, 100, 80 }, Gfx::Color(0xef, 0x44, 0x44, 0xff));
 
-    Compositing::RustFFI::ResolvedFillRectWithRoundedCorners rounded_rect {
-        .rect = { 150, 20, 100, 80 },
-        .color = Gfx::Color(0x22, 0xc5, 0x5e, 0xff),
-        .corner_radii = {
-            .top_left = { 12, 12 },
-            .top_right = { 12, 12 },
-            .bottom_right = { 12, 12 },
-            .bottom_left = { 12, 12 },
-        },
-    };
-    painter.fill_rect_with_rounded_corners(painter.context, &rounded_rect);
+    fill_rect_primitive(painter, { 150, 20, 100, 80 }, Gfx::Color(0x22, 0xc5, 0x5e, 0xff), 12);
     player.end_painting();
 
     auto bytes = MUST(player.finish_svg());
@@ -551,4 +511,40 @@ TEST_CASE(perspective_3d_projects_rect_vector_and_rasterizes_rounded_rect)
     // Rounded rect under perspective is rasterized cleanly via Skia's projective matrix.
     EXPECT(svg.contains("<image "sv));
     EXPECT(svg.contains("href=\"data:image/"sv));
+}
+
+TEST_CASE(masked_raster_reuses_vector_fragment)
+{
+    TestResources fixture;
+    Compositor::DisplayListPlayerSVG player({ 0, 0, 100, 100 }, 1.0);
+    auto painter = player.begin_painting(fixture.resources);
+    CanvasAtStart start { Gfx::FloatMatrix4x4::identity(), { 0, 0, 10, 10 }, false };
+    auto* raster = painter.make_raster(painter.context, { 10, 10 }, &start, [](void*, FfiRasterPainter* child) {
+        fill_rect_primitive(*child, { 0, 0, 10, 10 }, Gfx::Color::Red);
+    }, nullptr);
+    VERIFY(raster);
+    auto layer = make_filter_layer({});
+    layer.is_masked = true;
+    painter.push_layer(painter.context, &layer);
+    RasterDraw draw { { 0, 0, 10, 10 }, { 10, 10, 40, 40 }, false, false };
+    painter.draw_raster(painter.context, raster, &draw);
+    draw.destination_rect.set_x(50);
+    painter.draw_raster(painter.context, raster, &draw);
+    painter.release_raster(raster);
+
+    auto mask = make_filter_layer({});
+    mask.blend_mode = Gfx::CompositingAndBlendingOperator::DestinationIn;
+    mask.color_filter = Compositing::LayerColorFilter::LuminanceToAlpha;
+    painter.push_layer(painter.context, &mask);
+    fill_rect_primitive(painter, { 0, 0, 80, 80 }, Gfx::Color::White);
+    painter.pop(painter.context);
+    painter.pop(painter.context);
+    player.end_painting();
+
+    auto bytes = MUST(player.finish_svg());
+    StringView svg { bytes.bytes() };
+    EXPECT_EQ(count_occurrences(svg, "<g id=\"tile"sv), 1u);
+    EXPECT_EQ(count_occurrences(svg, "<use href=\"#tile"sv), 2u);
+    EXPECT(svg.contains("mask-type:luminance"sv));
+    EXPECT(svg.contains("<g mask=\"url(#mask"sv));
 }

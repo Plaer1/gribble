@@ -17,13 +17,23 @@ use super::FprSet;
 use super::Gpr;
 use super::GprSet;
 use super::Label;
-use super::NegativeZero;
 use super::relocation::CellConstant;
 use super::relocation::CompressedCell;
 use super::relocation::EmbeddedCells;
 use super::relocation::RelocationKind;
 use ak::Column;
 use ak::Zone;
+
+/// The read-modify-writes of `PortableMacroAssembler::atomic_rmw32()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicOperation {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Exchange,
+}
 
 /// The stack frame a JIT function sets up in its prologue.
 ///
@@ -174,7 +184,6 @@ pub trait PortableMacroAssembler: Sized {
     fn load16(&mut self, dst: Gpr, address: &Address);
     fn load16_sign_extend(&mut self, dst: Gpr, address: &Address);
     fn load32(&mut self, dst: Gpr, address: &Address);
-    fn load32_sign_extend(&mut self, dst: Gpr, address: &Address);
     fn load64(&mut self, dst: Gpr, address: &Address);
     fn store8(&mut self, address: &Address, src: Gpr);
     fn store16(&mut self, address: &Address, src: Gpr);
@@ -216,7 +225,6 @@ pub trait PortableMacroAssembler: Sized {
     fn sub64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: i64);
     fn and32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn and32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
-    fn and64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn and64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u64);
     fn or32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn or32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
@@ -230,9 +238,9 @@ pub trait PortableMacroAssembler: Sized {
     fn mul32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
     fn mul64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn neg32(&mut self, dst: Gpr, src: Gpr);
-    fn neg64(&mut self, dst: Gpr, src: Gpr);
-    fn not32(&mut self, dst: Gpr, src: Gpr);
-    fn not64(&mut self, dst: Gpr, src: Gpr);
+    /// The number of leading zero bits of the low 32 bits of `src`, 32 for
+    /// zero.
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr);
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn shl32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
     fn shl64(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
@@ -240,13 +248,14 @@ pub trait PortableMacroAssembler: Sized {
     /// Logical (unsigned) right shift.
     fn shr32(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn shr32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
-    fn shr64(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn shr64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
     /// Arithmetic (signed) right shift.
     fn sar32(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn sar32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
-    fn sar64(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
-    fn sar64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
+    /// Reverses the order of the 4 low bytes of `src`, zero-extending.
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr);
+    /// Reverses the order of the 8 bytes of `src`.
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr);
 
     // Arithmetic that branches to `overflow` on signed overflow.
     fn branch_add32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
@@ -254,9 +263,6 @@ pub trait PortableMacroAssembler: Sized {
     fn branch_sub32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
     fn branch_sub32_imm_overflow(&mut self, dst: Gpr, lhs: Gpr, imm: i32, overflow: Label);
     fn branch_mul32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
-    fn branch_neg32_overflow(&mut self, dst: Gpr, src: Gpr, overflow: Label);
-    fn branch_add64_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
-    fn branch_sub64_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
 
     // Compares, tests and branches.
     fn branch32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, target: Label);
@@ -266,6 +272,13 @@ pub trait PortableMacroAssembler: Sized {
     /// at `limit` (unsigned).
     fn branch_if_stack_pointer_below(&mut self, limit: &Address, target: Label);
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label);
+    /// Compares the high 16 bits of the value with an immediate for equality or
+    /// inequality. May clobber `temp`, which can be the value register.
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label) {
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.shr64_imm(temp, value, 48);
+        self.branch32_imm(condition, temp, i32::from(imm), target);
+    }
     /// Compares `lhs` with `cell`, which the code holds where `finish()` lists it.
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label);
     /// Compares the 32-bit value at `address` with `imm`.
@@ -282,8 +295,12 @@ pub trait PortableMacroAssembler: Sized {
     /// Compares `lhs` with `compressed`, the compressed pointer of a cell, which the code holds where `finish()` lists
     /// it.
     fn branch32_cell(&mut self, condition: Condition, lhs: Gpr, compressed: CompressedCell, target: Label);
+    /// Branches if the byte at `address` is zero or nonzero.
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label);
     /// Compares the 16-bit value at `address`, zero-extended, with `imm`.
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label);
+    /// Compares the 32-bit value at `address` with `rhs`.
+    fn branch32_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label);
     /// Compares the 64-bit value at `address` with `rhs`.
     fn branch64_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label);
     /// Compares the 64-bit value at `address` with `imm`.
@@ -297,16 +314,12 @@ pub trait PortableMacroAssembler: Sized {
     fn compare32_imm_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, imm: i32);
     fn compare64_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn compare64_imm_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, imm: i64);
-    /// `dst = (lhs condition rhs) ? if_true : if_false`, comparing 64 bits.
-    fn select64(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, dst: Gpr, if_true: Gpr, if_false: Gpr);
     /// `dst = (lhs condition rhs) ? if_true : if_false`, comparing and
     /// selecting 32 bits.
     fn select32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, dst: Gpr, if_true: Gpr, if_false: Gpr);
 
     // Control flow.
     fn jump(&mut self, target: Label);
-    /// Tail jump to an absolute address (through a scratch register).
-    fn jump_absolute(&mut self, address: u64);
     fn call(&mut self, target: Label);
     fn call_register(&mut self, target: Gpr);
     /// Calls an absolute address (through a scratch register).
@@ -333,6 +346,12 @@ pub trait PortableMacroAssembler: Sized {
     fn move_gpr_to_double(&mut self, dst: Fpr, src: Gpr);
     /// Bit-casts a double register into a GPR.
     fn move_double_to_gpr(&mut self, dst: Gpr, src: Fpr);
+    /// Widens the float whose bits are the low 32 bits of `src` to a
+    /// double.
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr);
+    /// Rounds `src` to the nearest float, ties to even, and moves the bits of
+    /// that float into `dst`, zero-extending.
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr);
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr);
     fn sub_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr);
     fn mul_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr);
@@ -346,19 +365,51 @@ pub trait PortableMacroAssembler: Sized {
     fn floor_double(&mut self, dst: Fpr, src: Fpr);
     /// The smallest integral double not below `src`.
     fn ceil_double(&mut self, dst: Fpr, src: Fpr);
+    /// The integral part of `src`: the integral double nearest it toward zero.
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr);
+    /// `src` rounded to the nearest float, ties to even, as a double.
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr);
+    /// `src` rounded to the nearest half (IEEE 754 binary16), ties to even,
+    /// as a double: infinity above the largest finite half.
+    fn round_double_to_half(&mut self, dst: Fpr, src: Fpr);
     fn neg_double(&mut self, dst: Fpr, src: Fpr);
     fn abs_double(&mut self, dst: Fpr, src: Fpr);
     fn convert_int32_to_double(&mut self, dst: Fpr, src: Gpr);
     fn convert_int64_to_double(&mut self, dst: Fpr, src: Gpr);
     /// Converts `src` to an int32 if it is exactly representable as one, and
-    /// branches to `fail` otherwise (fractions, NaN, out of range, and -0 when
-    /// `negative_zero` is `Fail`).
-    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label, negative_zero: NegativeZero);
+    /// branches to `fail` otherwise (fractions, NaN, out of range, and -0).
+    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label);
     /// Truncates toward zero. The result for NaN and out of range inputs is
     /// unspecified.
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr);
     fn branch_double(&mut self, condition: DoubleCondition, lhs: Fpr, rhs: Fpr, target: Label);
     fn compare_double_set(&mut self, condition: DoubleCondition, dst: Gpr, lhs: Fpr, rhs: Fpr);
+
+    // Atomics, of naturally aligned locations of `size` bytes (1, 2 or 4), sequentially consistent with each other on
+    // every target. They compute `address` into a scratch register, and give values back zero-extended.
+
+    /// Loads the value at `address`.
+    fn atomic_load32(&mut self, size: u32, dst: Gpr, address: &Address);
+    /// Stores the low `size` bytes of `src` at `address`.
+    fn atomic_store32(&mut self, size: u32, address: &Address, src: Gpr);
+    /// Replaces the value at `address` by itself `op` the low `size` bytes of `operand` (by those bytes for
+    /// `AtomicOperation::Exchange`), and gives the old value in `old`. `temp` may be part of `address` and is
+    /// clobbered; `old` differs from every other register.
+    fn atomic_rmw32(&mut self, op: AtomicOperation, size: u32, old: Gpr, address: &Address, operand: Gpr, temp: Gpr);
+    /// Stores the low `size` bytes of `replacement` at `address` if that holds the low `size` bytes of `expected`, and
+    /// gives the old value in `old` either way. `temp` and `old` as for `atomic_rmw32()`.
+    fn atomic_compare_exchange32(
+        &mut self,
+        size: u32,
+        old: Gpr,
+        address: &Address,
+        expected: Gpr,
+        replacement: Gpr,
+        temp: Gpr,
+    );
+    /// Tells the processor that the code spins in a loop waiting for another thread, with the instruction
+    /// `core::hint::spin_loop()` uses.
+    fn spin_loop_hint(&mut self);
 
     // Frames.
     /// Computes the frame for saving `saved_gprs`/`saved_fprs` (the stack
@@ -369,9 +420,7 @@ pub trait PortableMacroAssembler: Sized {
     fn emit_prologue(&mut self, frame: &MachineFrame);
     /// Tears down `frame` and restores saved registers. Does not return.
     fn emit_epilogue(&mut self, frame: &MachineFrame);
-    /// Moves the stack pointer down by `bytes`, for code that writes to the new stack from its lowest address up. On
-    /// Windows, which commits a thread's stack as code touches its guard pages, this touches the pages on the way.
-    fn allocate_stack(&mut self, bytes: i64) {
-        self.sub64_imm(Self::STACK_POINTER, Self::STACK_POINTER, bytes);
-    }
+    /// Moves the stack pointer down by `bytes`, for code that writes to the new stack from its lowest address up. It
+    /// touches the pages on the way (see `crate::asm::stack_probes`).
+    fn allocate_stack(&mut self, bytes: i64);
 }

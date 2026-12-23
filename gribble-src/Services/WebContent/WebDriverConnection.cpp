@@ -30,7 +30,6 @@
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibIPC/Transport.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -44,7 +43,6 @@
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -80,6 +78,7 @@
 #include <LibWeb/WebDriver/Properties.h>
 #include <LibWeb/WebDriver/Screenshot.h>
 #include <LibWeb/WebDriver/UserPrompt.h>
+#include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/WebDriver/Screenshot.h>
 #include <WebContent/PageClient.h>
@@ -144,19 +143,14 @@ static Gfx::IntRect compute_window_rect(Web::Page const& page)
 static void scroll_element_into_view(Web::DOM::Element& element)
 {
     // 1. Let options be the following ScrollIntoViewOptions:
-    Web::DOM::Element::ScrollIntoViewOptions options {};
     // "behavior"
     //     "instant"
-    options.behavior = Web::DOM::Element::ScrollBehavior::Instant;
     // Logical scroll position "block"
     //     "end"
-    options.block = Web::DOM::Element::ScrollLogicalPosition::End;
     // Logical scroll position "inline"
     //     "nearest"
-    options.inline_ = Web::DOM::Element::ScrollLogicalPosition::Nearest;
-
     // 2. Run Function.[[Call]](scrollIntoView, options) with element as the this value.
-    element.scroll_into_view(options, nullptr);
+    Web::DOM::scroll_element_into_view(element, Web::Bindings::ScrollBehavior::Instant, Web::Bindings::ScrollLogicalPosition::End, Web::Bindings::ScrollLogicalPosition::Nearest);
 }
 
 // https://w3c.github.io/webdriver/#dfn-container
@@ -230,12 +224,6 @@ NonnullRefPtr<WebDriverConnection> WebDriverConnection::create(PageClient& page_
 WebDriverConnection::WebDriverConnection(PageClient& page_client)
     : m_page_client(page_client)
 {
-    page_client.page().set_window_rect_observer(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr()), [](auto& connection, Web::DevicePixelRect rect, u64 request_id) {
-        if (!connection)
-            return;
-        if (connection->m_pending_window_rect_requests.remove(request_id) && connection->m_pending_window_rect_requests.is_empty())
-            connection->driver_execution_complete(serialize_rect(rect.to_type<int>()));
-    }));
     page_client.page().set_is_webdriver_active(true);
 }
 
@@ -244,16 +232,18 @@ void WebDriverConnection::driver_execution_complete(Web::WebDriver::Response res
     if (!m_current_command_id.has_value())
         return;
 
-    m_pending_window_rect_requests.clear();
+    m_pending_window_rect_requests = 0;
 
-    auto command_id = m_current_command_id.release_value();
-    m_page_client->webdriver_command_complete(command_id, move(response));
+    m_current_command_id.clear();
+    auto on_complete = exchange(m_on_command_complete, nullptr);
+    on_complete->function()(move(response));
 }
 
-void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id)
+void WebDriverConnection::run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId> screenshot_request_id, GC::Ref<GC::Function<void(Web::WebDriver::Response)>> on_complete)
 {
     VERIFY(!m_current_command_id.has_value());
     m_current_command_id = command_id;
+    m_on_command_complete = on_complete;
 
     auto& page = m_page_client->page();
     GC::Ptr<Web::HTML::Navigable> navigable = navigable_id.has_value() ? page.navigable_with_id(*navigable_id) : GC::Ptr { page.top_level_traversable() };
@@ -439,6 +429,7 @@ void WebDriverConnection::set_session_config(Web::WebDriver::PageLoadStrategy pa
 void WebDriverConnection::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_page_client);
+    visitor.visit(m_on_command_complete);
     visitor.visit(m_current_browsing_context);
     visitor.visit(m_element_locator);
     visitor.visit(m_action_executor);
@@ -802,18 +793,16 @@ Web::WebDriver::Response WebDriverConnection::set_window_rect(JsonValue payload)
             if (width.has_value() && height.has_value()) {
                 // a. Set the width, in CSS pixels, of the operating system window containing the current top-level browsing context, including any browser chrome and externally drawn window decorations to a value that is as close as possible to width.
                 // b. Set the height, in CSS pixels, of the operating system window containing the current top-level browsing context, including any browser chrome and externally drawn window decorations to a value that is as close as possible to height.
-                auto request_id = connection->register_window_rect_request();
-                page.client().page_did_request_resize_window({ *width, *height }, request_id);
+                page.client().page_did_request_resize_window({ *width, *height }, connection->window_rect_completion());
             }
 
             // 12. If x and y are not null:
             if (x.has_value() && y.has_value()) {
                 // a. Run the implementation-specific steps to set the position of the operating system level window containing the current top-level browsing context to the position given by the x and y coordinates.
-                auto request_id = connection->register_window_rect_request();
-                page.client().page_did_request_reposition_window({ *x, *y }, request_id);
+                page.client().page_did_request_reposition_window({ *x, *y }, connection->window_rect_completion());
             }
 
-            if (connection->m_pending_window_rect_requests.is_empty())
+            if (connection->m_pending_window_rect_requests == 0)
                 connection->driver_execution_complete(serialize_rect(compute_window_rect(page)));
         }));
     }));
@@ -2588,11 +2577,15 @@ Web::WebDriver::Response WebDriverConnection::take_screenshot(Optional<Compositi
         auto window = document->window();
 
         // 2. When the user agent is next to run the animation frame callbacks:
-        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), GC::captures(connection, document, request_id), [](auto& connection, auto& document, auto& request_id, double) {
+        window->add_animation_frame_steps(GC::create_function(GC::Heap::the(), GC::captures(connection, request_id), [](auto& connection, auto& request_id, double) {
             if (!connection)
                 return;
             // a. Let root rect be session's current top-level browsing context's document element's rectangle.
-            auto root_rect = connection->calculate_absolute_rect_of_element(*document->document_element());
+            // AD-HOC: Other engines take a screenshot of the whole viewport, which the tests of this command expect. The
+            //         document element's rectangle can be narrower than the viewport or start inside it, as it does in a
+            //         document whose principal writing mode is vertical, and would crop the screenshot to it. An empty
+            //         rectangle at the origin of the viewport makes the steps below paint all of the viewport.
+            Gfx::IntRect root_rect;
 
             // b. Let screenshot result be the result of trying to call draw a bounding box from the framebuffer, given root rect as an argument.
             Web::WebDriver::draw_bounding_box_from_the_framebuffer(*connection->current_top_level_browsing_context(), root_rect, request_id, [connection](auto region_or_error) mutable {
@@ -2640,7 +2633,7 @@ Web::WebDriver::Response WebDriverConnection::take_element_screenshot(String ele
         scroll_element_into_view(element);
 
         // 5. When the user agent is next to run the animation frame callbacks:
-        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), GC::captures(connection, element, request_id), [](auto& connection, auto& element, auto& request_id, double) {
+        window->add_animation_frame_steps(GC::create_function(GC::Heap::the(), GC::captures(connection, element, request_id), [](auto& connection, auto& element, auto& request_id, double) {
             if (!connection)
                 return;
             // a. Let element rect be element's rectangle.
@@ -2874,15 +2867,18 @@ void WebDriverConnection::maximize_the_window()
     // To maximize the window, given an operating system level window with an associated top-level browsing context, run
     // the implementation-specific steps to transition the operating system level window into the maximized window state.
     // Return when the window has completed the transition, or within an implementation-defined timeout.
-    auto request_id = register_window_rect_request();
-    current_top_level_browsing_context()->page().client().page_did_request_maximize_window(request_id);
+    current_top_level_browsing_context()->page().client().page_did_request_maximize_window(window_rect_completion());
 }
 
-u64 WebDriverConnection::register_window_rect_request()
+Function<void()> WebDriverConnection::window_rect_completion()
 {
-    auto request_id = m_next_window_rect_request_id++;
-    m_pending_window_rect_requests.set(request_id);
-    return request_id;
+    ++m_pending_window_rect_requests;
+    return [connection = make_weak_ptr(), command_id = m_current_command_id] {
+        if (!connection || command_id != connection->m_current_command_id)
+            return;
+        if (--connection->m_pending_window_rect_requests == 0)
+            connection->driver_execution_complete(serialize_rect(compute_window_rect(connection->m_page_client->page())));
+    };
 }
 
 // https://w3c.github.io/webdriver/#dfn-iconify-the-window
@@ -2952,9 +2948,7 @@ public:
         GC::Ref<GC::Timer> timer)
         : m_browsing_context(browsing_context)
         , m_location_strategy(location_strategy)
-        , m_selector(location_strategy == Web::WebDriver::LocationStrategy::TagName
-                  ? Variant<String, Utf16FlyString> { Utf16FlyString::from_utf8(selector) }
-                  : Variant<String, Utf16FlyString> { move(selector) })
+        , m_selector(move(selector))
         , m_get_start_node(get_start_node)
         , m_on_complete(on_complete)
         , m_timer(timer)
@@ -3028,7 +3022,7 @@ private:
     GC::Ref<Web::HTML::BrowsingContext const> m_browsing_context;
 
     Web::WebDriver::LocationStrategy m_location_strategy;
-    Variant<String, Utf16FlyString> m_selector;
+    String m_selector;
 
     WebDriverConnection::GetStartNode m_get_start_node;
     WebDriverConnection::OnFindComplete m_on_complete;

@@ -9,8 +9,8 @@
 
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::overlays::{OverlayLabel, OverlayLabelShaper};
+use ak::time::Duration;
 use libcompositing_rust::scrolling::CompositorContextId;
-use libcompositing_rust::time::Duration;
 use libgfx_rust::IntRect;
 use libipc_rust::cpp_connection::RawAttachment;
 use libipc_rust::wire::EndpointMessage;
@@ -81,6 +81,7 @@ pub enum ContextTimer {
     SurplusStoreRetirement,
     HiddenStoreRetirement,
     HiddenLastStoreRetirement,
+    HiddenTilePurge,
     HiddenTileDrop,
     SpareTileEviction,
     TileRasterScratchSurfaceRelease,
@@ -97,7 +98,11 @@ pub enum Timer {
     SynchronizedResizeHold,
     /// Lets go of what remote layers stopped showing once the window server can no longer be reading it.
     ReleaseContentWindowServerLetGoOf,
+    /// Has the remote layer show nothing where the context it was given to show has not presented a frame yet.
+    RemoteLayerAwaitsFrame(u64),
     CanvasesComeToRest,
+    CanvasFrameIsDueForCapture,
+    UnpaintedVideoSinksAreDueForUpdate,
 }
 
 // The host knows a timer by a number of its own, which stays the same for as long as the timer exists.
@@ -197,6 +202,8 @@ pub struct FfiCompositorCoreHost {
         *mut c_void,
         unsafe extern "C" fn(*mut c_void, *const FfiOverlayLabel<'_>),
     ),
+    /// Has the host look, on a later turn, for screenshots that no longer wait for the video sinks they draw.
+    pub video_sinks_may_have_caught_up: unsafe extern "C" fn(*mut c_void),
 }
 
 type PostEncodedMessage = unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>);
@@ -289,7 +296,7 @@ impl Host {
             }
         };
         // SAFETY: The host outlives this.
-        unsafe { (self.ffi.set_timer)(self.ffi.host, number, delay.nanoseconds()) };
+        unsafe { (self.ffi.set_timer)(self.ffi.host, number, delay.to_nanoseconds()) };
     }
 
     pub fn unschedule(&self, timer: Timer) {
@@ -329,6 +336,11 @@ impl Host {
 
     pub fn timer_of_number(&self, number: u64) -> Option<Timer> {
         self.timer_numbers.borrow().timer_of_number.get(&number).copied()
+    }
+
+    pub fn video_sinks_may_have_caught_up(&self) {
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.video_sinks_may_have_caught_up)(self.ffi.host) };
     }
 
     pub fn overlay_label_shaper(&self, context_id: CompositorContextId) -> ContextOverlayLabelShaper<'_> {

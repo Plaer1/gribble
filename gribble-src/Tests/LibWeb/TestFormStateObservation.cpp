@@ -85,8 +85,7 @@ struct Fixture {
 static Fixture make_fixture()
 {
     static bool font_installed = [] {
-        static Platform::FontPlugin plugin(false);
-        Platform::FontPlugin::install(plugin);
+        Platform::FontPlugin::install(false);
         return true;
     }();
     VERIFY(font_installed);
@@ -98,7 +97,7 @@ static Fixture make_fixture()
     page->set_top_level_traversable(traversable);
     auto document = GC::Ref { *traversable->active_document() };
     if (!document->body())
-        MUST(document->populate_with_html_head_and_body());
+        document->populate_with_html_head_and_body();
     HTML::clean_up_after_running_script(bootstrap.relevant_settings_object());
     return { client, page, traversable, document };
 }

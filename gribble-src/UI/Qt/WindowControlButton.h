@@ -60,6 +60,10 @@ struct WindowControlButtons {
     WindowControlButton* close { nullptr };
 };
 
+#if defined(AK_OS_LINUX)
+void read_portal_button_layout();
+#endif
+
 bool window_controls_on_left();
 void activate_window_zoom(QWidget&);
 void set_window_control_button_order(QWidget&, bool on_left);

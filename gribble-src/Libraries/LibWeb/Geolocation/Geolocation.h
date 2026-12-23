@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Variant.h>
-#include <LibWeb/Bindings/Geolocation.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Geolocation/GeolocationCoordinates.h>
@@ -21,9 +20,6 @@ using EmulatedPositionData = Variant<Empty, GC::Ref<GeolocationCoordinates>, Geo
 // https://w3c.github.io/geolocation/#geolocation_interface
 class Geolocation : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(Geolocation, geolocation)
-
-public:
-    [[nodiscard]] static GC::Ref<Geolocation> create(HTML::Window&);
 };
 
 }

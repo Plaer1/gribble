@@ -11,7 +11,9 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::call_function_object;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::native_function::{NativeFunction, raw_native};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
@@ -20,6 +22,10 @@ use crate::runtime::promise_capability::{new_promise_capability, try_or_reject};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+
+/// %AsyncIteratorPrototype%[@@asyncIterator], which JIT code computes inline: it returns its `this` value.
+pub(crate) static SYMBOL_ASYNC_ITERATOR_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(AsyncIteratorPrototype::symbol_async_iterator);
 
 /// %AsyncIteratorPrototype%.
 #[repr(C)]
@@ -52,7 +58,7 @@ impl AsyncIteratorPrototype {
             vm,
             realm,
             &PropertyKey::from(vm.well_known_symbols().async_iterator),
-            raw_native!(AsyncIteratorPrototype::symbol_async_iterator),
+            SYMBOL_ASYNC_ITERATOR_FUNCTION,
             0,
             attr,
             None,
@@ -81,7 +87,7 @@ impl AsyncIteratorPrototype {
 
         // 3. Let return be Completion(GetMethod(obj, "return")).
         // 4. IfAbruptRejectPromise(return, promiseCapability).
-        let return_method = try_or_reject!(vm, promise_capability, object.get_method(vm, &vm.names.return_));
+        let return_method = try_or_reject!(vm, promise_capability, object.get_method(vm, &NAMES.return_));
 
         match return_method {
             // 5. If return is undefined, then

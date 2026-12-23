@@ -5,6 +5,7 @@
  */
 
 #include <AK/StringBuilder.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibHTTP/Header.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
@@ -168,12 +169,12 @@ TEST_CASE(browser_navigation_request_builder_honors_hint_omission_and_untrusted_
 TEST_CASE(browser_navigation_request_builder_derives_hints_from_final_wire_user_agent)
 {
     auto loader = make_loader_config();
-    loader.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 Ladybird/120.3.0"_string;
+    loader.user_agent = "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 " BROWSER_NAME "/120.3.0"_string;
     auto request = MUST(create_browser_navigation_request(parse_url("https://example.com/"sv), loader, same_site_top_level_get(), true));
     EXPECT_EQ(request.headers.size(), 11uz);
     expect_header(request, 2, "Upgrade-Insecure-Requests"sv, "1"sv);
-    expect_header(request, 7, "User-Agent"sv, "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 Ladybird/120.3.0"sv);
-    expect_header(request, 8, "Sec-CH-UA"sv, "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Ladybird\";v=\"120\""sv);
+    expect_header(request, 7, "User-Agent"sv, "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36 " BROWSER_NAME "/120.3.0"sv);
+    expect_header(request, 8, "Sec-CH-UA"sv, "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"" BROWSER_NAME "\";v=\"120\""sv);
     expect_header(request, 9, "Sec-CH-UA-Mobile"sv, "?0"sv);
     expect_header(request, 10, "Sec-CH-UA-Platform"sv, "\"Linux\""sv);
 }

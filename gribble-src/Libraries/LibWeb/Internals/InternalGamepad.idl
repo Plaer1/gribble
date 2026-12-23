@@ -1,4 +1,4 @@
-[Exposed=Nobody, RustBindings]
+[Exposed=Nobody]
 interface InternalGamepad {
     readonly attribute sequence<long> buttons;
     readonly attribute sequence<long> axes;
@@ -7,8 +7,8 @@ interface InternalGamepad {
     undefined setButton(long button, boolean down);
     undefined setAxis(long axis, short value);
 
-    [ImplementedIn=Rust] any getReceivedRumbleEffects();
-    [ImplementedIn=Rust] any getReceivedRumbleTriggerEffects();
+    any getReceivedRumbleEffects();
+    any getReceivedRumbleTriggerEffects();
 
     undefined disconnect();
 };

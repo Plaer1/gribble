@@ -28,13 +28,13 @@ dictionary UALowEntropyJSON {
 };
 
 // https://wicg.github.io/ua-client-hints/#navigatoruadata
-[Exposed=(Window,Worker), SecureContext, RustBindings]
+[Exposed=(Window,Worker), SecureContext]
 interface NavigatorUAData {
-    [ImplementedIn=Rust] readonly attribute FrozenArray<NavigatorUABrandVersion> brands;
+    readonly attribute FrozenArray<NavigatorUABrandVersion> brands;
     readonly attribute boolean mobile;
     readonly attribute DOMString platform;
-    [ImplementedIn=Rust] Promise<UADataValues> getHighEntropyValues(sequence<DOMString> hints);
-    [ImplementedIn=Rust] UALowEntropyJSON toJSON();
+    Promise<UADataValues> getHighEntropyValues(sequence<DOMString> hints);
+    UALowEntropyJSON toJSON();
 };
 
 // https://wicg.github.io/ua-client-hints/#navigatorua

@@ -37,7 +37,6 @@
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WorkerEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WorkerLocation.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
@@ -472,7 +471,6 @@ public:
         m_global_scope->owner_set().append(outside.global.get<Web::HTML::SerializedWorkerGlobalScope>());
 
         m_settings = Web::HTML::WorkerEnvironmentSettingsObject::setup(page, move(execution_context), outside, Web::HighResolutionTime::unsafe_shared_current_time(), url.origin(), Web::HTML::EnvironmentId::generate());
-        m_global_scope->set_location(Web::HTML::WorkerLocation::create(*m_global_scope));
         m_settings->execution_ready = true;
     }
 
@@ -527,6 +525,7 @@ public:
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<StartRecordingEngine>(started, NonnullRefPtr { *agent.fetch_executor }));
@@ -615,7 +614,7 @@ static void set_up_process()
     if (exchange(is_set_up, true))
         return;
     Web::Platform::EventLoopPlugin::install(*new Web::Platform::EventLoopPlugin);
-    Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(false));
+    Web::Platform::FontPlugin::install(false);
 }
 
 // Each command an executor posts holds the executor until the command has run or been dropped. So do the agent and

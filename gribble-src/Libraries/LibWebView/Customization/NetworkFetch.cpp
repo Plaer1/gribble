@@ -79,7 +79,8 @@ ErrorOr<NonnullRefPtr<NetworkFetch>> NetworkFetch::start(Request request, Progre
         return Error::from_string_literal("Credential-bearing URLs are not fetched");
 
     auto fetch = adopt_ref(*new NetworkFetch(request.url, request.body_limit, move(on_progress), move(on_complete), move(on_response_headers)));
-    auto client = TRY(Application::request_server_client(request.is_private));
+    fetch->m_session = Application::session_for_new_view(request.is_private);
+    auto client = TRY(Application::request_server_client(*fetch->m_session));
 
     if (!request.headers->contains("User-Agent"sv))
         request.headers->set({ "User-Agent"sv, Web::default_user_agent });

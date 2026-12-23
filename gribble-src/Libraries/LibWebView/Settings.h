@@ -270,7 +270,14 @@ enum class TabUnreadIndicatorStyle : u8 {
     Underline,
 };
 
+enum class HorizontalTabMinWidthPreset : u8 {
+    Small,
+    Medium,
+    Large,
+};
+
 struct TabSettings {
+    HorizontalTabMinWidthPreset horizontal_tab_min_width_preset { HorizontalTabMinWidthPreset::Small };
     // Canonical placement. The legacy vertical fields below are maintained as aliases for existing consumers.
     TabBarPosition tab_bar_position { TabBarPosition::Top };
     // Keep the navigation/address row above tabs by default; this option restores the older tabs-first layout.
@@ -361,10 +368,13 @@ struct TabSettings {
     // These are user preferences, not browsing history, and are never modified by private windows.
     OrderedHashTable<String> hibernation_site_exclusions;
 
+    Optional<u16> extension_side_panel_width;
     // A tab that was hidden for this many minutes is discarded, unless it does something the user would notice. Zero
     // means that tabs are kept however long they are hidden.
     u32 discard_hidden_tabs_after_minutes { 120 };
     TabProcesses tab_processes { TabProcesses::PerOrigin };
+    // A WebContent process is launched ahead of time, so the next new tab opens faster. The waiting process uses memory.
+    bool keep_spare_web_content_process { false };
 };
 
 enum class StartupMode : u8 {
@@ -504,8 +514,12 @@ enum class ConfigVariableID : u8 {
     SplitDownloadsWithoutValidators,
     RestartStalledConnections,
     DisableHighDynamicRangeSurfaces,
+    AllowUnsignedExtensions,
     OfferToTrustSelfSignedCertificates,
     OfferToTrustInvalidCertificates,
+#if defined(AK_OS_MACOS)
+    IgnorePointerInBackgroundWindows,
+#endif
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     UpdateCheckInterval,
 #endif
@@ -608,6 +622,8 @@ struct WEBVIEW_API SettingsData {
     String m_dynamic_content_blocking_rules;
 
     DNSSettings m_dns_settings { SystemDNS() };
+    bool m_dns_settings_are_automatic { false };
+    Vector<String> m_dns_exceptions;
 
     Array<JsonValue, static_cast<size_t>(ConfigVariableID::Count)> m_config_variables {};
 };
@@ -811,7 +827,14 @@ public:
 
     static DNSSettings parse_dns_settings(JsonValue const&);
     DNSSettings const& dns_settings() const { return m_dns_settings; }
-    void set_dns_settings(DNSSettings const&, bool override_by_command_line = false);
+    // is_automatic: the settings page shows the server under the "Auto" type, which found or was given its transport.
+    void set_dns_settings(DNSSettings const&, bool override_by_command_line = false, bool is_automatic = false);
+    bool dns_settings_are_automatic() const { return m_dns_settings_are_automatic; }
+
+    // Domains whose names are looked up with the system resolver instead of a custom DNS server.
+    static Vector<String> parse_dns_exceptions(JsonValue const&);
+    Vector<String> const& dns_exceptions() const { return m_dns_exceptions; }
+    void set_dns_exceptions(Vector<String>);
 
     JsonValue const& config_variable(ConfigVariableID) const;
     bool config_variable_as_bool(ConfigVariableID) const;

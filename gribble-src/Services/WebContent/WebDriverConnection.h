@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include <AK/HashTable.h>
+#include <AK/Function.h>
 #include <AK/RefCounted.h>
 #include <AK/String.h>
 #include <AK/Weakable.h>
@@ -40,7 +40,7 @@ public:
 
     void page_did_open_dialog(Badge<PageClient>);
 
-    void run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId>);
+    void run_command(u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String const& name, JsonValue payload, Vector<String> arguments, Optional<Compositing::ScreenshotRequestId>, GC::Ref<GC::Function<void(Web::WebDriver::Response)>> on_complete);
     void set_session_config(Web::WebDriver::PageLoadStrategy, bool strict_file_interactability, JsonValue const& timeouts);
 
 private:
@@ -119,7 +119,7 @@ private:
     void iconify_the_window(GC::Ref<GC::Function<void()>>);
     void restore_the_window(GC::Ref<GC::Function<void()>>);
     void wait_for_visibility_state(GC::Ref<GC::Function<void()>>, Web::HTML::VisibilityState);
-    u64 register_window_rect_request();
+    Function<void()> window_rect_completion();
 
     using OnNavigationComplete = GC::Ref<GC::Function<void(Web::WebDriver::Response)>>;
     Web::WebDriver::Response wait_for_navigation();
@@ -144,6 +144,7 @@ private:
     GC::Ref<PageClient> m_page_client;
 
     Optional<u64> m_current_command_id;
+    GC::Ptr<GC::Function<void(Web::WebDriver::Response)>> m_on_command_complete;
 
     // https://w3c.github.io/webdriver/#dfn-page-load-strategy
     Web::WebDriver::PageLoadStrategy m_page_load_strategy { Web::WebDriver::PageLoadStrategy::Normal };
@@ -158,8 +159,7 @@ private:
     // NB: The UI process holds the session's browsing contexts, and names the current one with every command.
     GC::Ptr<Web::HTML::BrowsingContext> m_current_browsing_context;
 
-    HashTable<u64> m_pending_window_rect_requests;
-    u64 m_next_window_rect_request_id { 1 };
+    size_t m_pending_window_rect_requests { 0 };
 
     size_t m_script_execution_id_counter { 0 };
     Optional<size_t> m_current_script_execution_id;

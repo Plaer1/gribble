@@ -233,6 +233,10 @@ TEST_CASE(usercss_uso_preprocessing_resolves_snippets_selects_colors_and_cycles)
     EXPECT(cooked.contains(".case-sensitive { content: \"/*[[Rule]]*/\"; }"sv));
     EXPECT(cooked.contains(".typed { opacity: 0.5; padding-left: 14px; content: \"1\"; }"sv));
 
+    Vector<UserCSSVariableOverride> translucent_color { { "accent"_string, "#000aff22"_string } };
+    auto recolored = MUST(preprocess_usercss_uso(source, translucent_color));
+    EXPECT(recolored.contains(".alpha { color: #000aff80; }"sv));
+
     auto ambiguous_rgb_alpha_source = MUST(MUST(String::from_utf8(source)).replace(".rgb-fallback { color: /*[[faded-rgb]]*/; }"sv, ".rgb-fallback { color: /*[[faded-rgb]]*/80; }"sv, ReplaceMode::FirstOnly));
     EXPECT(preprocess_usercss_uso(ambiguous_rgb_alpha_source).is_error());
     Vector<UserCSSVariableOverride> invalid_color { { "accent"_string, "not-a-color"_string } };

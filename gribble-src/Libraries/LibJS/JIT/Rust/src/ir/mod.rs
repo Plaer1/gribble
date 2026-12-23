@@ -27,8 +27,11 @@ pub use info::OpInfo;
 
 pub use dump::dump;
 pub use dump::node_text;
+pub use libjs_abi::Builtin;
+pub use libjs_abi::SuspendKind;
 
 use ak::Zone;
+use ak::ZoneMap;
 use ak::ZoneVec;
 
 use crate::bytecode::OpCode;
@@ -36,7 +39,26 @@ use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::code::ResumeMode;
 use crate::snapshot::CellId;
+use crate::snapshot::DirectGetter;
 use crate::snapshot::Intrinsic;
+
+/// What a generic `Call` (an `Op::Generic` or `Op::CallSlowPath` node) may
+/// assume of its callee, as the graph builder read it from the call's
+/// feedback and prepared for it. The code generator knows the callee only
+/// from this, never from the feedback: an inlined builtin's call of its
+/// callback has the feedback of the builtin's call site, not its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenericCall {
+    /// The single native function that the call makes (or the construct
+    /// constructs) in a native frame, with `Function.prototype.call` where
+    /// every call went through it (see
+    /// `CallFeedbackSnapshot::native_call_of_generic_call()`). The code embeds
+    /// their cells and has room for the frame.
+    pub native: Option<(crate::snapshot::NativeCallTarget, Option<CellId>)>,
+    /// The single callee, if it is a builtin that forwards the call, which
+    /// the code makes itself. The code embeds the function.
+    pub intrinsic: Option<(CellId, Intrinsic)>,
+}
 use crate::snapshot::NativeCallTarget;
 use crate::snapshot::SampleSlot;
 
@@ -87,7 +109,6 @@ impl FrameStateId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameField {
     LexicalEnvironment,
-    VariableEnvironment,
     PrivateEnvironment,
     Realm,
     Executable,
@@ -95,9 +116,8 @@ pub enum FrameField {
 }
 
 impl FrameField {
-    pub const ALL: [FrameField; 6] = [
+    pub const ALL: [FrameField; 5] = [
         FrameField::LexicalEnvironment,
-        FrameField::VariableEnvironment,
         FrameField::PrivateEnvironment,
         FrameField::Realm,
         FrameField::Executable,
@@ -107,10 +127,7 @@ impl FrameField {
     /// Whether instructions of the frame's function can change the field:
     /// the environments change, the realm and the executable do not.
     pub fn is_environment(self) -> bool {
-        matches!(
-            self,
-            FrameField::LexicalEnvironment | FrameField::VariableEnvironment | FrameField::PrivateEnvironment
-        )
+        matches!(self, FrameField::LexicalEnvironment | FrameField::PrivateEnvironment)
     }
 }
 
@@ -139,6 +156,10 @@ pub enum BranchCondition {
     MagicalLength,
     /// The input is the `Repr::Pointer` of an object: is it extensible?
     Extensible,
+    /// The input is the `Repr::Pointer` of an object: is its
+    /// [[IsExtensible]] the ordinary one, which returns whether it is
+    /// extensible, and runs no code?
+    OrdinaryIsExtensible,
     /// The input is the `Repr::Pointer` of an object: does it have the
     /// `[[IsHTMLDDA]]` internal slot (`document.all`)?
     HtmlDdaObject,
@@ -152,13 +173,17 @@ pub enum BranchCondition {
     /// The input is the `Repr::Pointer` of an object: is it an array
     /// iterator over values, like `%Array.prototype.values%` makes?
     ArrayIterator,
-    /// The input is the `Repr::Pointer` of an object: is it the generator
-    /// object of a generator or of an async function (and no async
-    /// generator)?
-    GeneratorObject,
     /// The input is the `Repr::Pointer` of an object: is it a Proxy exotic
     /// object?
     ProxyObject,
+    /// The input is a tagged value: is it a Date object, like `Op::CheckDate`
+    /// checks?
+    Date,
+    /// The input is the `Repr::Pointer` of an object: is it a DataView?
+    DataView,
+    /// The input is the `Repr::Pointer` of an object: is it a typed array, of
+    /// any kind, like `Op::CheckTypedArray` checks?
+    TypedArray,
     /// The input is the `Repr::Pointer` of an object: is it an array whose
     /// prototype is the realm's `%Array.prototype%`, and do that and
     /// `%Object.prototype%` have no indexed properties and nothing that may
@@ -201,20 +226,9 @@ pub enum BranchCondition {
     /// rope or substring whose characters are elsewhere (see
     /// `Op::LoadStringCodeUnit`)?
     ResolvedString,
-    /// The input is a tagged value: is it the function object of builtin
-    /// function `id` (`Builtin` in the runtime), of any realm?
-    Builtin(u8),
-    /// Input 0 is a declarative environment (a `Repr::Pointer`): is its
-    /// binding `index` mutable? Bindings keep their mutability.
-    BindingMutable { index: u32 },
-    /// Input 0 is an environment (a `Repr::Pointer`): is the binding its
-    /// shape has next, after the ones it has, the binding `name` (an
-    /// identifier of the executable, see `ExecutableSnapshot::identifiers`)
-    /// with `flags`, which `Op::AppendEnvironmentBinding` can append, because it
-    /// is a declarative environment (no module environment) whose shape
-    /// gives every binding a different name, and its binding values have
-    /// room for it?
-    NextBindingOfShape { name: u64, flags: u8 },
+    /// The input is a tagged value: is it the function object of the builtin
+    /// function, of any realm?
+    Builtin(Builtin),
     /// Input 0 is an object, input 1 the address of the property iterator cache of a for-in
     /// loop over it (`ObjectPropertyIteratorCacheData`): are the keys the
     /// cache holds still those of the object, because it has the shape (and
@@ -234,20 +248,6 @@ pub enum TypeofKind {
     Boolean,
     Bigint,
     Function,
-}
-
-/// Which bytecode a `Suspend` suspends the frame for, which tells the code
-/// resuming it what the returned value is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuspendKind {
-    /// A generator's `Yield`.
-    Yield,
-    /// A generator's `YieldIteratorResult`, whose value is an iterator
-    /// result already.
-    YieldIteratorResult,
-    /// An `Await` of an async function or async generator, whose value is
-    /// the awaited one.
-    Await,
 }
 
 /// Which function of an accessor property an access calls.
@@ -292,12 +292,55 @@ impl TypedArrayElement {
         TypedArrayElement::Float64,
     ];
 
+    /// How many bytes an element takes.
+    pub fn size(self) -> u8 {
+        match self {
+            TypedArrayElement::Uint8 | TypedArrayElement::Uint8Clamped | TypedArrayElement::Int8 => 1,
+            TypedArrayElement::Uint16 | TypedArrayElement::Int16 => 2,
+            TypedArrayElement::Int32 | TypedArrayElement::Uint32 | TypedArrayElement::Float32 => 4,
+            TypedArrayElement::Float64 => 8,
+        }
+    }
+
+    /// Whether the elements are floats, which loads and stores of typed
+    /// arrays and DataViews take as a `Repr::Float64`, and not integers,
+    /// which they take as a `Repr::Int32` of their bits.
+    pub fn is_float(self) -> bool {
+        matches!(self, TypedArrayElement::Float32 | TypedArrayElement::Float64)
+    }
+
     /// Whether the elements are integers that fit in an int32.
     pub fn is_int32(self) -> bool {
         !matches!(
             self,
             TypedArrayElement::Uint32 | TypedArrayElement::Float32 | TypedArrayElement::Float64
         )
+    }
+}
+
+/// What an `AtomicsAccess` does to its element, as the function of `Atomics`
+/// of the same name does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AtomicsOperation {
+    Load,
+    Store,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompareExchange,
+}
+
+impl AtomicsOperation {
+    /// How many operands the operation takes after the index.
+    pub fn operand_count(self) -> usize {
+        match self {
+            AtomicsOperation::Load => 0,
+            AtomicsOperation::CompareExchange => 2,
+            _ => 1,
+        }
     }
 }
 
@@ -408,6 +451,22 @@ pub enum Comparison {
 }
 
 impl Comparison {
+    /// The result of comparing two int32 constants.
+    pub fn compare_int32(self, lhs: i32, rhs: i32) -> bool {
+        match self {
+            Comparison::LessThan => lhs < rhs,
+            Comparison::LessThanEquals => lhs <= rhs,
+            Comparison::GreaterThan => lhs > rhs,
+            Comparison::GreaterThanEquals => lhs >= rhs,
+            Comparison::StrictlyEquals | Comparison::LooselyEquals => lhs == rhs,
+            Comparison::StrictlyInequals | Comparison::LooselyInequals => lhs != rhs,
+            Comparison::Below => lhs.cast_unsigned() < rhs.cast_unsigned(),
+            Comparison::BelowOrEqual => lhs.cast_unsigned() <= rhs.cast_unsigned(),
+            Comparison::Above => lhs.cast_unsigned() > rhs.cast_unsigned(),
+            Comparison::AboveOrEqual => lhs.cast_unsigned() >= rhs.cast_unsigned(),
+        }
+    }
+
     /// The comparison of the bits of two int32 values, read as unsigned
     /// integers, that compares them like this one compares the integers.
     pub fn unsigned(self) -> Self {
@@ -484,9 +543,9 @@ macro_rules! define_ops {
 define_ops! {
     /// What a node does.
     ///
-    /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`,
+    /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`, `CheckObjectOrNull`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
-    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
+    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
     /// `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`,
     /// `CheckPropertyAbsenceCacheable`), and a
@@ -526,12 +585,11 @@ define_ops! {
         /// The suspension of the `Yield`, `YieldIteratorResult` and `Await`
         /// bytecodes, right before the `Return` of the yielded or awaited value:
         /// records in the frame where its generator or async function resumes
-        /// (`continuation`, or nowhere once it completes) and what the value is
-        /// (`kind`). The `StoreSlot`s before it put every slot live at the
-        /// continuation in frame memory, from where the runtime resumes the
-        /// frame.
+        /// (`continuation`) and what the value is (`kind`). The `StoreSlot`s
+        /// before it put every slot live at the continuation in frame memory,
+        /// from where the runtime resumes the frame.
         Suspend {
-            continuation: Option<u32>,
+            continuation: u32,
             kind: SuspendKind,
         },
         /// The environment the environment at the `Repr::Pointer` input 0 is in
@@ -544,15 +602,16 @@ define_ops! {
         LoadEnvironmentBinding {
             index: u32,
         },
+        /// A static immutable binding whose initialization dominates this read. Only the binding
+        /// itself is invariant: the object it holds may still change.
+        LoadImmutableEnvironmentBinding {
+            index: u32,
+        },
         /// Stores input 1 into binding `index` of the declarative environment
         /// at the `Repr::Pointer` input 0.
         StoreEnvironmentBinding {
             index: u32,
         },
-        /// Appends the binding the shape of the declarative environment at the
-        /// `Repr::Pointer` input 0 has next to its bindings, uninitialized,
-        /// where a branch on `BranchCondition::NextBindingOfShape` found room.
-        AppendEnvironmentBinding,
         /// The tagged cell value of the cell at the `Repr::Pointer` input 0,
         /// which is no object: an environment, as bytecode registers hold it.
         BoxCell,
@@ -560,6 +619,8 @@ define_ops! {
         /// the frame's lexical environment. The node's value is its address, as
         /// a `Repr::Pointer` like `LoadFrameField` gives it.
         SetLexicalEnvironment,
+        /// CreateVariableEnvironment also installs the same record as the variable environment.
+        SetLexicalAndVariableEnvironment,
         /// The `LeavePrivateEnvironment` bytecode.
         LeavePrivateEnvironment,
         /// What `EnterWithOwnEnvironments` does besides `InitializeFrame`: a frame of a function keeps the function's
@@ -602,6 +663,9 @@ define_ops! {
             /// and its offset there.
             executable: u32,
             pc: u32,
+            /// For a `Call` or `CallConstruct`: what it may assume of its callee, the graph's
+            /// `generic_calls[call]`.
+            call: Option<u32>,
         },
         /// The `Call` instruction at `pc` of `executable`, like `Generic`, but
         /// calling its call feedback's `DirectCallTarget` directly: JIT code
@@ -627,29 +691,30 @@ define_ops! {
         /// its operands from the frame and writes the result there, like a
         /// `Generic` node.
         ///
-        /// The callee it calls is its call feedback's `DirectCallTarget`, or
-        /// with `target`, the graph's `direct_call_targets[target]`, a function
-        /// the code holds as a constant.
+        /// The callee it calls is the graph's `direct_call_targets[target]`.
         CallDirect {
             executable: u32,
             pc: u32,
             inlined_frame_bytes: u32,
             stores_operands: bool,
-            target: Option<u32>,
+            target: u32,
         },
         /// The `Call` instruction at `pc` of `executable`, like `Generic`, but
-        /// calling its call feedback's `NativeCallTarget` directly, in the
+        /// calling the graph's `native_call_targets[target]` directly, in the
         /// lightweight frame the interpreter's `Call` fast path builds for raw
         /// native functions. Other callees go through the `Generic` slow path.
         /// `inlined_frame_bytes`, `stores_operands` and the inputs are like
-        /// `CallDirect`'s, but always with the `this` value.
+        /// `CallDirect`'s, but with the `this` value.
         ///
-        /// With `through_call`, the callee is the call feedback's
-        /// `Function.prototype.call`, which forwards the call to its `this`
-        /// value: the node calls the forwarded call's `NativeCallTarget`
-        /// instead, with argument 0 (or undefined) as the `this` value and
-        /// the other arguments. Checks before the node exit unless the callee
-        /// is `Function.prototype.call` and its `this` value the target. It
+        /// For a `CallConstruct` instruction, the node constructs its call
+        /// feedback's `NativeCallTarget`, whose entry constructs it, in that
+        /// frame without a `this` value, and the inputs have none.
+        ///
+        /// With `through_call`, the callee is `Function.prototype.call`, which
+        /// forwards the call to its `this` value, the target: the node calls
+        /// it with argument 0 (or undefined) as the `this` value and the other
+        /// arguments. Checks before the node exit unless the callee is
+        /// `Function.prototype.call` and its `this` value the target. It
         /// always has inputs, and never stores operands.
         CallNative {
             executable: u32,
@@ -657,6 +722,7 @@ define_ops! {
             inlined_frame_bytes: u32,
             stores_operands: bool,
             through_call: bool,
+            target: u32,
         },
         /// The `GetById` or `GetLength` (for the getter) or `PutById` (for the
         /// setter) at `pc` of `executable`, whose checks established that the
@@ -737,8 +803,16 @@ define_ops! {
         TaggedEquals {
             equal: bool,
         },
+        /// SameValue of the tagged inputs as a boolean. Identical bits suffice even for NaN.
+        SameValue,
+        /// Strict equality of the tagged inputs, or inequality if not `equal`,
+        /// as a `Repr::Bool`, through the runtime.
+        StrictlyEquals {
+            equal: bool,
+        },
         /// Exits with `ExitKind::BadElements` unless input 0 is an object with
-        /// elements of `kind`. For `ElementsKind::Holey`, packed ones qualify too.
+        /// elements of `kind`. An array without indexed storage qualifies
+        /// as packed with zero capacity. For `ElementsKind::Holey`, packed ones qualify too.
         CheckElements {
             kind: ElementsKind,
         },
@@ -748,6 +822,9 @@ define_ops! {
         /// Exits with `ExitKind::BadType` unless input 0 is an object with
         /// the magical length property of an array.
         CheckArray,
+        /// Exits with `ExitKind::BadType` unless input 0 is a Date object,
+        /// one with a `[[DateValue]]` internal slot, of any realm.
+        CheckDate,
         /// Exits with `ExitKind::BadShape` unless the object in input 0 has no
         /// other properties than those of its shape, for the names a
         /// `GetMissingProperty` cache entry can be for, like the interpreter
@@ -772,6 +849,25 @@ define_ops! {
         /// invalid: accesses must first check the index against
         /// `LoadTypedArrayLength`, which is zero without cached storage.
         LoadTypedArrayDataOffset,
+        /// Like `LoadTypedArrayLength`, and also the length of a typed array
+        /// of a fixed-length SharedArrayBuffer in a shared store, whose data
+        /// is not cached, so that only the atomic accesses of compiled code
+        /// reach it (see `AtomicsAccess`).
+        LoadAtomicTypedArrayLength,
+        /// Like `LoadTypedArrayDataOffset`, and also the offset of the data of
+        /// a typed array of a fixed-length SharedArrayBuffer in a shared store:
+        /// that of the store, which never moves, plus the typed array's byte
+        /// offset. Accesses check the index against
+        /// `LoadAtomicTypedArrayLength` first.
+        LoadAtomicTypedArrayDataOffset,
+        /// The `TypedArrayBase::Kind` of the typed array at the
+        /// `Repr::Pointer` input 0, as a `Repr::Int32`, which never changes.
+        LoadTypedArrayKind,
+        /// The `[[DateValue]]` of the Date object at the `Repr::Pointer` input
+        /// 0, the address of what a `CheckDate` or a branch on
+        /// `BranchCondition::Date` checked, as a `Repr::Float64`: a time
+        /// value, or NaN for an invalid date.
+        LoadDateValue,
         /// The address of the elements of a typed array whose storage offset is
         /// the `Repr::Pointer` input 0: the primitive storage cage base plus the
         /// offset masked into the cage, as a `Repr::Pointer`. Whatever the
@@ -812,6 +908,48 @@ define_ops! {
         StoreElementAt {
             kind: ElementsKind,
         },
+        /// The value of `element` in the bytes of a DataView from input 1, a
+        /// `Repr::Int32` byte index that must be below the view's
+        /// `LoadTypedArrayLength` (its byte length), back to `element.size()`
+        /// bytes before it, in little-endian byte order where the
+        /// `Repr::Int32` input 2 is not zero and in big-endian order where it
+        /// is: a `Repr::Float64` of floats, and a `Repr::Int32` of the bits of
+        /// integers, sign-extended for signed ones. Bounds checks refine the
+        /// index of the last byte, so the load depends on them. Input 0 is the
+        /// view's `TypedArrayDataAddress`, and the last input the
+        /// `Repr::Pointer` address of the view, like for `LoadElementAt`. It
+        /// reads the elements of the buffer, which typed arrays may share.
+        LoadDataViewValue {
+            element: TypedArrayElement,
+        },
+        /// Stores input 2, a `Repr::Float64` for floats and a `Repr::Int32`
+        /// of the bits of integers otherwise, as an `element` in the bytes of
+        /// a DataView, in the byte order of input 3. The other inputs are
+        /// those of `LoadDataViewValue`. It writes the elements of the buffer.
+        StoreDataViewValue {
+            element: TypedArrayElement,
+        },
+        /// `op` on the `element` (an integer type) at index input 1, a
+        /// `Repr::Int32` below the typed array's `LoadAtomicTypedArrayLength`,
+        /// sequentially consistent with every other atomic access: input 0 is
+        /// the typed array's `TypedArrayDataAddress` (of a
+        /// `LoadAtomicTypedArrayDataOffset`), then come the `Repr::Int32`
+        /// operands of `op` (the value of a store or a read-modify-write, the
+        /// expected and the replacement value of a compare-exchange), of which
+        /// the low bytes count, and the last input is the `Repr::Pointer`
+        /// address of the typed array, like for `LoadElementAt`. Its value
+        /// (but for stores) is the old element as a `Repr::Int32`: the bits of
+        /// a Uint32, and the others sign- or zero-extended. It reads the
+        /// elements of buffers and writes `Locations::SYNCHRONIZED`, even a
+        /// load: another thread may have written the elements and changed the
+        /// time zone by the time it synchronizes with that thread.
+        AtomicsAccess {
+            op: AtomicsOperation,
+            element: TypedArrayElement,
+        },
+        /// The hint of `Atomics.pause()` that the code spins in a loop waiting
+        /// for another thread. It lets time pass, which `HOST_TIME` stands for.
+        SpinLoopHint,
         /// The tagged input 0, which is known to be no hole (the empty value
         /// `LoadElementAt` finds there) from here on. Exits with
         /// `ExitKind::OutOfBounds` where it is one.
@@ -882,15 +1020,12 @@ define_ops! {
             sample_slot: SampleSlot,
             legacy_caller: bool,
         },
-        /// A new lexical environment of the compiled function's
-        /// `CreateLexicalEnvironment` with environment shape cache `shape_cache`
-        /// and `capacity` bindings, from its template (see
+        /// A new declarative environment with `layout`, from its template (see
         /// `LexicalEnvironmentTemplateSnapshot`), with the environment (a cell
         /// value) in input 0 as its parent. Like `AllocateObject`, the node only
         /// allocates.
         AllocateEnvironment {
-            shape_cache: u32,
-            capacity: u32,
+            layout: u32,
         },
         /// `Array.prototype.slice.call(arguments, start)` with the running
         /// frame's arguments object, which was never created, and the start in
@@ -901,8 +1036,13 @@ define_ops! {
         /// object, a symbol, a boolean, undefined or null: a value strictly
         /// equal to exactly the values with the same bits.
         CheckIdentityComparable,
+        /// Exits if the two tagged values have the same bits. Loop invariant code
+        /// motion uses this to keep a store from changing a hoisted load.
+        CheckNoAlias,
         /// Exits unless input 0 is an object.
         CheckObject,
+        /// Exits unless input 0 is an object or null.
+        CheckObjectOrNull,
         /// Exits with `ExitKind::BadCallTarget` unless input 0 is an ECMAScript
         /// function object with the `SharedFunctionInstanceData` `shared_data`:
         /// a closure of the function the code inlines.
@@ -999,6 +1139,13 @@ define_ops! {
         LoadAccessorFunction {
             offset: u32,
             part: AccessorPart,
+        },
+        /// Checks the receiver class and reads its field. Input 0 is the receiver's CellAddress.
+        /// A tagged result is always an object or null. Scalar loads produce unboxed values.
+        /// Exits before the access if the native getter needs to run.
+        LoadDirectGetter {
+            getter: CellId,
+            descriptor: &'static DirectGetter,
         },
         /// Loads the named property at `offset` of the object in input 0. Exits
         /// if the property holds an accessor, unless checks before it ensure
@@ -1112,6 +1259,9 @@ define_ops! {
             executable: u32,
             pc: u32,
             saves_registers: bool,
+            /// For a `Call` or `CallConstruct`: what it may assume of its callee, the graph's
+            /// `generic_calls[call]`.
+            call: Option<u32>,
         },
         // Numbers and strings.
         /// The `Repr::Int32` of the tagged input 0, which must be an int32: a
@@ -1121,6 +1271,9 @@ define_ops! {
         /// The absolute value of the `Repr::Int32` input 0, which must not be
         /// `i32::MIN`, as a `Repr::Int32`.
         Int32Abs,
+        /// The number of leading zero bits of the `Repr::Int32` input 0, 32
+        /// for zero, as a `Repr::Int32`: `Math.clz32` of its bits.
+        Int32CountLeadingZeros,
         /// The smaller and the larger of the `Repr::Int32` inputs 0 and 1, as a
         /// `Repr::Int32`.
         Int32Min,
@@ -1153,10 +1306,11 @@ define_ops! {
         /// `Repr::Float64`: NaN if either is NaN, and -0 below +0.
         Float64Min,
         Float64Max,
-        /// `Math.<function>` of the `Repr::Float64` inputs (two for Pow, one for
-        /// the others), as a `Repr::Float64`, through the runtime's function of
-        /// doubles for it (see `RuntimeInfo::float64_functions`), which only
-        /// computes.
+        /// `Math.<function>` of the `Repr::Float64` inputs (as many as
+        /// `Float64Function::argument_count()` says), as a `Repr::Float64`,
+        /// through the runtime's function of doubles for it (see
+        /// `RuntimeInfo::float64_functions`), which only computes. `Random`
+        /// and `DateNow` take no number (see `Float64Function`).
         CallFloat64Function {
             function: Float64Function,
         },
@@ -1195,10 +1349,15 @@ define_ops! {
         /// The VM's string of the code unit input 0, a `Repr::Int32` below 128
         /// (see `RuntimeInfo::fast_paths.single_ascii_character_strings`).
         SingleCharacterString,
-        /// Whether the strings 0 and 1 are equal, as a tagged boolean, or the
-        /// empty value where only the slow path can tell: for strings with the
-        /// same length whose characters are not in a word of their own.
-        StringsEqual,
+        /// Equality of the strings 0 and 1, or inequality if not `equal`, as a
+        /// `Repr::Bool`. May compare their contents through the runtime.
+        StringsEqual {
+            equal: bool,
+        },
+        /// `StringsEqual` for string 0 and value 1, which need not be a string.
+        StringEqualsValue {
+            equal: bool,
+        },
         /// The concatenation of the strings 0 and 1, or the empty value where
         /// only the slow path makes it. An empty string concatenates to the
         /// other one; a rope string is allocated inline, or by the runtime where
@@ -1240,6 +1399,13 @@ define_ops! {
         /// element. The node's value is the new number of elements, as a
         /// `Repr::Int32`.
         AppendElement,
+        /// Takes the last element of the object at the `Repr::Pointer` input 0,
+        /// whose packed elements number one more than the `Repr::Int32` input 1,
+        /// which is below their capacity: stores the empty value in its place
+        /// and counts the elements as input 1, like the runtime does where it
+        /// keeps the elements (see `Object::truncate_indexed_elements()`). The
+        /// node's value is the element, as a tagged value.
+        PopElement,
         /// `Array.prototype.push` of the tagged input 1 to the array input 0, of
         /// a kind `CheckAppendableArray` accepts, through
         /// `RuntimeInfo::array_push`, which grows its elements. It saves the
@@ -1278,17 +1444,9 @@ define_ops! {
         /// Sets the `[[IteratedArrayLike]]` of the array iterator at the
         /// `Repr::Pointer` input 0 to `undefined`, which makes it done.
         FinishArrayIterator,
-        /// The type of the completion the generator object at the
-        /// `Repr::Pointer` input 0 resumed with, as the `Repr::Int32` that
-        /// `GetCompletionFields` writes.
-        LoadGeneratorCompletionType,
-        /// The value of the completion the generator object at the
-        /// `Repr::Pointer` input 0 resumed with, as a tagged value.
-        LoadGeneratorCompletionValue,
 
         // For-in loops.
-        /// The number of keys of the property iterator cache at input 0, as a
-        /// `Repr::Int32` (at most `i32::MAX`).
+        /// The unsigned number of keys of the property iterator cache at input 0, as a `Repr::Int32`.
         LoadPropertyIteratorKeyCount,
         /// The key at the `Repr::Int32` index input 1, below their number, of
         /// the property iterator cache at input 0.
@@ -1315,11 +1473,17 @@ define_ops! {
         /// the executable's property key table, or `u32::MAX` if the access
         /// has none there: megamorphic caches with one also look in the VM's
         /// keyed property lookup cache, which the runtime fills for them.
+        /// For a direct getter the probe checks the actual accessor and receiver class,
+        /// then reads the field.
         ProbePropertyCache {
             executable: u32,
             cache: u32,
             property: u32,
+            direct_getters: &'z [(CellId, &'static DirectGetter)],
         },
+        /// The object returned by a host object's indexed getter (tagged receiver, int32 index), or
+        /// the empty sentinel on a miss. An out-of-bounds index may name an inherited property.
+        ProbeDirectIndexedGetter,
         /// The value of the own data property (or, for a missing property,
         /// `undefined`) that the string or symbol input 1 names on the object in
         /// input 0, where keyed property lookup cache `cache` of executable
@@ -1335,14 +1499,15 @@ define_ops! {
         /// Stores input 1 into the writable own data property of the object in
         /// input 0 (or adds it) that an entry of property lookup cache `cache`
         /// of executable `executable` has for the object's shape, like the
-        /// interpreter's `PutById` handler, as a `Repr::Bool` telling whether it
-        /// did. Other values than objects are not stored to. `property` is the
-        /// index of the property's name in the executable's property key table,
-        /// or `u32::MAX` for puts of another kind than a normal one:
-        /// megamorphic caches with one also look in the VM's keyed store cache,
-        /// which the runtime fills for them.
+        /// interpreter's handler of the `PutById` or `DefineField` instruction
+        /// at `pc`, as a `Repr::Bool` telling whether it did. Other values than
+        /// objects are not stored to. `property` is the index of the property's
+        /// name in the executable's property key table, or `u32::MAX` for
+        /// anything but normal puts: megamorphic caches with one also look in
+        /// the VM's keyed store cache, which the runtime fills for them.
         ProbePropertyStore {
             executable: u32,
+            pc: u32,
             cache: u32,
             property: u32,
         },
@@ -1352,6 +1517,15 @@ define_ops! {
         /// VM's keyed store cache has it, as a `Repr::Bool` telling whether it
         /// did.
         ProbeKeyedStore {
+            executable: u32,
+            cache: u32,
+        },
+        /// Adds a property holding input 2 to the object in input 0 where
+        /// property lookup cache `cache` of executable `executable` has the
+        /// addition for its shape and the constructor in input 1, like the
+        /// interpreter's handler of `DefineField` does, as a `Repr::Bool`
+        /// telling whether it did.
+        ProbeFieldDefinition {
             executable: u32,
             cache: u32,
         },
@@ -1389,8 +1563,11 @@ define_ops! {
     }
 }
 
-/// What `Op::Float64Unary` computes. Floor, Ceil and Round are those of
-/// `Math`: Round rounds halves up, and zeros keep the sign of the input.
+/// What `Op::Float64Unary` computes. Floor, Ceil, Round, Trunc, Sign, Fround
+/// and F16round are those of `Math`: Round rounds halves up, zeros keep the
+/// sign of the input, Sign is -1 or 1 but for NaN and the zeros, which are
+/// their own sign, Fround rounds to the nearest float, and F16round to the
+/// nearest half, ties to even.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Float64UnaryOp {
     Abs,
@@ -1398,6 +1575,10 @@ pub enum Float64UnaryOp {
     Floor,
     Ceil,
     Round,
+    Trunc,
+    Sign,
+    Fround,
+    F16round,
     Sqrt,
 }
 
@@ -1409,13 +1590,17 @@ impl Float64UnaryOp {
             Float64UnaryOp::Floor => "Floor",
             Float64UnaryOp::Ceil => "Ceil",
             Float64UnaryOp::Round => "Round",
+            Float64UnaryOp::Trunc => "Trunc",
+            Float64UnaryOp::Sign => "Sign",
+            Float64UnaryOp::Fround => "Fround",
+            Float64UnaryOp::F16round => "F16round",
             Float64UnaryOp::Sqrt => "Sqrt",
         }
     }
 }
 
 /// What `Op::CallFloat64Function` computes: the `Math` function of that
-/// name, of numbers.
+/// name, of numbers, or the result of a `Date` builtin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Float64Function {
     Exp,
@@ -1424,10 +1609,102 @@ pub enum Float64Function {
     Cos,
     Tan,
     Pow,
+    Acos,
+    Acosh,
+    Asin,
+    Asinh,
+    Atan,
+    Atanh,
+    Atan2,
+    /// `Math.hypot` of two, three or four numbers.
+    Hypot2,
+    Hypot3,
+    Hypot4,
+    Cbrt,
+    Cosh,
+    Expm1,
+    Log1p,
+    Log10,
+    Log2,
+    Sinh,
+    Tanh,
     /// `Math.random`, which takes no number and draws a new one each time,
     /// from the generator of the realm of the `Math.random` function whose
     /// address is in input 0.
     Random,
+    /// `Date.now()`, which takes no number and reads the system clock.
+    DateNow,
+    /// A getter of `Date.prototype` of the time value of a Date object.
+    DateGetter(DateGetter),
+    /// TimeClip of a number: the time value `new Date(number)` and
+    /// `Date.prototype.setTime` make of it.
+    TimeClip,
+}
+
+/// The getters of `Date.prototype` that compute a number from the time value
+/// of a Date object, with the same function as the builtin does. The local
+/// ones (all but the UTC ones) depend on the system time zone too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DateGetter {
+    Date,
+    Day,
+    FullYear,
+    /// `getYear` of Annex B: the local year minus 1900.
+    Year,
+    Hours,
+    Milliseconds,
+    Minutes,
+    Month,
+    Seconds,
+    TimezoneOffset,
+    UtcDate,
+    UtcDay,
+    UtcFullYear,
+    UtcHours,
+    UtcMilliseconds,
+    UtcMinutes,
+    UtcMonth,
+    UtcSeconds,
+}
+
+impl DateGetter {
+    pub fn name(self) -> &'static str {
+        match self {
+            DateGetter::Date => "DateGetDate",
+            DateGetter::Day => "DateGetDay",
+            DateGetter::FullYear => "DateGetFullYear",
+            DateGetter::Year => "DateGetYear",
+            DateGetter::Hours => "DateGetHours",
+            DateGetter::Milliseconds => "DateGetMilliseconds",
+            DateGetter::Minutes => "DateGetMinutes",
+            DateGetter::Month => "DateGetMonth",
+            DateGetter::Seconds => "DateGetSeconds",
+            DateGetter::TimezoneOffset => "DateGetTimezoneOffset",
+            DateGetter::UtcDate => "DateGetUTCDate",
+            DateGetter::UtcDay => "DateGetUTCDay",
+            DateGetter::UtcFullYear => "DateGetUTCFullYear",
+            DateGetter::UtcHours => "DateGetUTCHours",
+            DateGetter::UtcMilliseconds => "DateGetUTCMilliseconds",
+            DateGetter::UtcMinutes => "DateGetUTCMinutes",
+            DateGetter::UtcMonth => "DateGetUTCMonth",
+            DateGetter::UtcSeconds => "DateGetUTCSeconds",
+        }
+    }
+
+    /// Whether the result depends on the system time zone.
+    pub fn is_local(self) -> bool {
+        !matches!(
+            self,
+            DateGetter::UtcDate
+                | DateGetter::UtcDay
+                | DateGetter::UtcFullYear
+                | DateGetter::UtcHours
+                | DateGetter::UtcMilliseconds
+                | DateGetter::UtcMinutes
+                | DateGetter::UtcMonth
+                | DateGetter::UtcSeconds
+        )
+    }
 }
 
 impl Float64Function {
@@ -1439,15 +1716,38 @@ impl Float64Function {
             Float64Function::Cos => "Cos",
             Float64Function::Tan => "Tan",
             Float64Function::Pow => "Pow",
+            Float64Function::Acos => "Acos",
+            Float64Function::Acosh => "Acosh",
+            Float64Function::Asin => "Asin",
+            Float64Function::Asinh => "Asinh",
+            Float64Function::Atan => "Atan",
+            Float64Function::Atanh => "Atanh",
+            Float64Function::Atan2 => "Atan2",
+            Float64Function::Hypot2 => "Hypot2",
+            Float64Function::Hypot3 => "Hypot3",
+            Float64Function::Hypot4 => "Hypot4",
+            Float64Function::Cbrt => "Cbrt",
+            Float64Function::Cosh => "Cosh",
+            Float64Function::Expm1 => "Expm1",
+            Float64Function::Log1p => "Log1p",
+            Float64Function::Log10 => "Log10",
+            Float64Function::Log2 => "Log2",
+            Float64Function::Sinh => "Sinh",
+            Float64Function::Tanh => "Tanh",
             Float64Function::Random => "Random",
+            Float64Function::DateNow => "DateNow",
+            Float64Function::DateGetter(getter) => getter.name(),
+            Float64Function::TimeClip => "TimeClip",
         }
     }
 
     /// How many numbers the function takes.
     pub fn argument_count(self) -> usize {
         match self {
-            Float64Function::Pow => 2,
-            Float64Function::Random => 0,
+            Float64Function::Pow | Float64Function::Atan2 | Float64Function::Hypot2 => 2,
+            Float64Function::Hypot3 => 3,
+            Float64Function::Hypot4 => 4,
+            Float64Function::Random | Float64Function::DateNow => 0,
             _ => 1,
         }
     }
@@ -1455,6 +1755,7 @@ impl Float64Function {
 
 impl<'z> Op<'z> {
     /// The blocks a control node can continue at.
+    #[inline]
     pub fn successors(&self) -> Successors<'z> {
         let inline = |blocks: &[BlockId]| {
             let mut inline = [BlockId(0); 3];
@@ -1480,6 +1781,7 @@ impl<'z> Op<'z> {
     }
 
     /// Calls `visit` with each block a control node can continue at, in the order of `successors()`.
+    #[inline]
     pub fn for_each_successor(&self, mut visit: impl FnMut(BlockId)) {
         match self {
             Op::Jump { target } => visit(*target),
@@ -1585,19 +1887,25 @@ pub struct Node<'z> {
     pub repr: Option<Repr>,
     /// The interpreter state to rebuild if this node exits.
     pub frame_state: Option<FrameStateId>,
-    /// The bytecode offset of the instruction this node was built for.
-    pub pc: u32,
 }
 
 impl<'z> Node<'z> {
+    /// Whether this node can only produce an object or null.
+    pub fn is_object_or_null(&self) -> bool {
+        match self.op {
+            Op::CheckObject | Op::CheckObjectOrNull | Op::Constant(value::NULL) => true,
+            Op::LoadDirectGetter { descriptor, .. } => descriptor.field.kind.is_wrapper(),
+            _ => false,
+        }
+    }
+
     /// A node without a frame state.
-    pub fn new(op: Op<'z>, inputs: ZoneVec<'z, NodeId>, repr: Option<Repr>, pc: u32) -> Self {
+    pub fn new(op: Op<'z>, inputs: ZoneVec<'z, NodeId>, repr: Option<Repr>) -> Self {
         Self {
             op,
             inputs,
             repr,
             frame_state: None,
-            pc,
         }
     }
 }
@@ -1642,7 +1950,7 @@ impl<'z> Block<'z> {
     }
 
     /// The block's nodes, in order: its phis, its body and its control node.
-    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub fn nodes(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         self.phis.iter().chain(&self.body).chain(&self.control).copied()
     }
 }
@@ -1688,9 +1996,14 @@ pub struct Graph<'z> {
     pub zone: &'z Zone,
     /// Every node the graph ever had: passes remove nodes from blocks, never from here.
     pub nodes: ZoneVec<'z, Node<'z>>,
+    /// The constant node of each value and representation. Like the nodes themselves,
+    /// these stay in the graph from the builder through all the passes.
+    pub(crate) constants: ZoneMap<'z, (u64, Repr), NodeId>,
     /// Only escape analysis adds virtual objects. Until then frame state walks need no second
     /// pass to find their properties.
     pub has_virtual_objects: bool,
+    /// Whether a constant standing in for an arguments object has been added to the graph.
+    pub has_virtual_arguments: bool,
     /// Blocks in linear order. Block 0 is the entry, and every block comes
     /// after all its predecessors except those reaching it over a loop back
     /// edge, and cold ones once the passes moved cold blocks last.
@@ -1706,11 +2019,18 @@ pub struct Graph<'z> {
     /// The shapes from the snapshot that were stable, which check
     /// elimination may make the code depend on.
     pub stable_shapes: ZoneVec<'z, CellId>,
+    /// The bits of a value that say where its cell is, and what they are relative to (see `cell_address_of()`).
+    pub heap_region_offset_mask: u64,
+    pub heap_region_base: u64,
     /// Immutable properties of embedded typed arrays. Their fixed lengths
     /// require a valid cached storage offset before each access.
     pub typed_array_constants: ZoneVec<'z, (u64, crate::snapshot::TypedArraySnapshot)>,
-    /// The targets of `Op::CallDirect` nodes that call function constants.
+    /// The targets of `Op::CallDirect` nodes.
     pub direct_call_targets: ZoneVec<'z, crate::snapshot::DirectCallTarget>,
+    /// The targets of `Op::CallNative` nodes.
+    pub native_call_targets: ZoneVec<'z, crate::snapshot::NativeCallTarget>,
+    /// What generic calls may assume of their callees (see `GenericCall`).
+    pub generic_calls: ZoneVec<'z, GenericCall>,
     /// The most bytes of interpreter stack that materializing the frames of
     /// inlined calls, and the frames of direct and native calls on top of
     /// them, take at once. Compiled code checks at entry that they fit.
@@ -1762,14 +2082,20 @@ impl<'z> Graph<'z> {
         Self {
             zone,
             nodes: ZoneVec::new_in(zone),
+            constants: ZoneMap::new_in(zone),
             has_virtual_objects: false,
+            has_virtual_arguments: false,
             blocks: ZoneVec::new_in(zone),
             frame_states: ZoneVec::new_in(zone),
             embedded_cells: ZoneVec::new_in(zone),
             dependencies: ZoneVec::new_in(zone),
             stable_shapes: ZoneVec::new_in(zone),
+            heap_region_offset_mask: 0,
+            heap_region_base: 0,
             typed_array_constants: ZoneVec::new_in(zone),
             direct_call_targets: ZoneVec::new_in(zone),
+            native_call_targets: ZoneVec::new_in(zone),
+            generic_calls: ZoneVec::new_in(zone),
             materialized_frame_bytes: 0,
             osr_entries: ZoneVec::new_in(zone),
             osr_loop_back_edges: ZoneVec::new_in(zone),
@@ -1792,14 +2118,20 @@ impl<'z> Graph<'z> {
         let Graph {
             zone: _,
             nodes,
+            constants,
             has_virtual_objects,
+            has_virtual_arguments,
             blocks,
             frame_states,
             embedded_cells,
             dependencies,
             stable_shapes,
+            heap_region_offset_mask,
+            heap_region_base,
             typed_array_constants,
             direct_call_targets,
+            native_call_targets,
+            generic_calls,
             materialized_frame_bytes,
             osr_entries,
             osr_loop_back_edges,
@@ -1817,14 +2149,15 @@ impl<'z> Graph<'z> {
         unwritten.union_with(unwritten_slots);
         Graph {
             zone,
+            constants: ZoneMap::from_iter_in(constants.iter().map(|(&key, &id)| (key, id)), zone),
             has_virtual_objects: *has_virtual_objects,
+            has_virtual_arguments: *has_virtual_arguments,
             nodes: ZoneVec::from_iter_in(
                 nodes.iter().map(|node| Node {
                     op: node.op.clone(),
                     inputs: list(&node.inputs),
                     repr: node.repr,
                     frame_state: node.frame_state,
-                    pc: node.pc,
                 }),
                 zone,
             ),
@@ -1857,8 +2190,12 @@ impl<'z> Graph<'z> {
             embedded_cells: ZoneVec::from_slice_in(embedded_cells, zone),
             dependencies: ZoneVec::from_slice_in(dependencies, zone),
             stable_shapes: ZoneVec::from_slice_in(stable_shapes, zone),
+            heap_region_offset_mask: *heap_region_offset_mask,
+            heap_region_base: *heap_region_base,
             typed_array_constants: ZoneVec::from_slice_in(typed_array_constants, zone),
             direct_call_targets: ZoneVec::from_slice_in(direct_call_targets, zone),
+            native_call_targets: ZoneVec::from_slice_in(native_call_targets, zone),
+            generic_calls: ZoneVec::from_slice_in(generic_calls, zone),
             materialized_frame_bytes: *materialized_frame_bytes,
             osr_entries: ZoneVec::from_slice_in(osr_entries, zone),
             osr_loop_back_edges: ZoneVec::from_slice_in(osr_loop_back_edges, zone),
@@ -1889,9 +2226,27 @@ impl<'z> Graph<'z> {
     }
 
     /// Adds a node with `inputs` and no frame state.
-    pub fn add(&mut self, op: Op<'z>, inputs: &[NodeId], repr: Option<Repr>, pc: u32) -> NodeId {
+    pub fn add(&mut self, op: Op<'z>, inputs: &[NodeId], repr: Option<Repr>) -> NodeId {
         let inputs = self.list(inputs);
-        self.add_node(Node::new(op, inputs, repr, pc))
+        self.add_node(Node::new(op, inputs, repr))
+    }
+
+    /// The tagged constant node with `bits`, adding it if it is new.
+    pub fn constant(&mut self, bits: u64) -> NodeId {
+        self.typed_constant(bits, Repr::Tagged)
+    }
+
+    /// The constant node with `bits` in representation `repr`, adding it if it is new.
+    pub fn typed_constant(&mut self, bits: u64, repr: Repr) -> NodeId {
+        if let Some(&node) = self.constants.get(&(bits, repr)) {
+            return node;
+        }
+        self.add(Op::Constant(bits), &[], Some(repr))
+    }
+
+    /// The address of the cell that the value with `bits` holds.
+    pub fn cell_address_of(&self, bits: u64) -> u64 {
+        self.heap_region_base + (bits & self.heap_region_offset_mask)
     }
 
     /// Records that the code relies on `dependency`, which makes the
@@ -1948,17 +2303,6 @@ impl<'z> Graph<'z> {
         core::iter::successors(Some(id), |id| self.frame_state(*id).parent)
     }
 
-    /// The values `node` uses: its inputs, then the values of its frame
-    /// state.
-    pub fn used_values<'a>(&'a self, node: NodeId, work: &'a Zone) -> impl Iterator<Item = NodeId> + 'a {
-        let data = self.node(node);
-        data.inputs.iter().copied().chain(
-            data.frame_state
-                .into_iter()
-                .flat_map(move |id| self.frame_state_values(id, work).map(|(_, value)| value)),
-        )
-    }
-
     /// The values that code `node` runs may read through the legacy
     /// `arguments` of the frames of its frame state chain for which
     /// `frames` holds.
@@ -2004,16 +2348,13 @@ impl<'z> Graph<'z> {
         id: FrameStateId,
         work: &'a Zone,
     ) -> impl Iterator<Item = (u32, NodeId)> + 'a {
-        self.chain_values(id).chain(
-            core::iter::once_with(move || self.virtual_objects(id, work))
-                .flatten()
-                .flat_map(|object| {
-                    self.node(object)
-                        .inputs
-                        .iter()
-                        .map(|property| (VIRTUAL_OBJECT_PROPERTY, *property))
-                }),
-        )
+        self.chain_values(id)
+            .chain(self.virtual_objects(id, work).into_iter().flat_map(|object| {
+                self.node(object)
+                    .inputs
+                    .iter()
+                    .map(|property| (VIRTUAL_OBJECT_PROPERTY, *property))
+            }))
     }
 
     /// The virtual objects the values of a frame state chain refer to,
@@ -2052,22 +2393,32 @@ impl<'z> Graph<'z> {
     }
 
     /// The control node ending `block`, which every block has once built.
+    #[inline]
     pub fn control_id(&self, block: BlockId) -> NodeId {
         self.block(block).control.expect("finished blocks have a control node")
     }
 
+    #[inline]
     pub fn control(&self, block: BlockId) -> &Node<'z> {
         self.node(self.control_id(block))
     }
 
+    #[inline]
     pub fn successors(&self, block: BlockId) -> Successors<'z> {
         self.control(block).op.successors()
     }
 
     pub fn add_node(&mut self, node: Node<'z>) -> NodeId {
         let id = NodeId::from_index(self.nodes.len());
-        if matches!(node.op, Op::VirtualObject { .. }) {
-            self.has_virtual_objects = true;
+        match node.op {
+            Op::VirtualObject { .. } => self.has_virtual_objects = true,
+            Op::Constant(bits) => {
+                self.has_virtual_arguments |= value::virtual_arguments_kind(bits).is_some();
+                if let Some(repr) = node.repr {
+                    self.constants.insert((bits, repr), id);
+                }
+            }
+            _ => {}
         }
         self.nodes.push(node);
         id
@@ -2101,6 +2452,41 @@ impl<'z> Graph<'z> {
             .map_successors(zone, |successor| if successor == from { to } else { successor });
     }
 
+    /// Update the edges of the retained blocks and the OSR entries to refer to the new block numbers.
+    fn remap_block_references(&mut self, retained: impl Iterator<Item = usize>, new_index: &[Option<BlockId>]) {
+        let new_id = |block: BlockId| new_index[block.index()].expect("reordering keeps every referenced block");
+        let zone = self.zone;
+        for index in retained {
+            let block = &mut self.blocks[index];
+            for predecessor in &mut block.predecessors {
+                *predecessor = new_id(*predecessor);
+            }
+            if let Some(control) = block.control {
+                self.nodes[control.index()].op.map_successors(zone, new_id);
+            }
+        }
+        for (_, block) in &mut self.osr_entries {
+            *block = new_id(*block);
+        }
+    }
+
+    /// Drops the blocks `keep` rejects without changing the order of the rest.
+    /// No retained block may refer to a dropped block.
+    pub fn retain_blocks(&mut self, keep: impl Fn(BlockId) -> bool, work: &Zone) {
+        let mut new_index = ZoneVec::with_capacity_in(self.blocks.len(), work);
+        let mut next = 0;
+        self.blocks.retain(|_| {
+            let retained = keep(BlockId::from_index(new_index.len()));
+            new_index.push(retained.then(|| {
+                let id = BlockId::from_index(next);
+                next += 1;
+                id
+            }));
+            retained
+        });
+        self.remap_block_references(0..self.blocks.len(), &new_index);
+    }
+
     /// Reorders the blocks so that `order[i]` becomes block `i`. Blocks not
     /// in `order` are dropped; nothing may refer to them.
     pub fn reorder_blocks(&mut self, order: &[BlockId], work: &Zone) {
@@ -2112,29 +2498,18 @@ impl<'z> Graph<'z> {
             assert!(new_index[block.index()].is_none(), "blocks appear once in the order");
             new_index[block.index()] = Some(BlockId::from_index(index));
         }
-        let new_id = |block: BlockId| new_index[block.index()].expect("reordering keeps every referenced block");
-        let zone = self.zone;
-        for block in order {
-            let block = &mut self.blocks[block.index()];
-            for predecessor in &mut block.predecessors {
-                *predecessor = new_id(*predecessor);
-            }
-            if let Some(control) = block.control {
-                self.nodes[control.index()].op.map_successors(zone, new_id);
-            }
-        }
-        for (_, block) in &mut self.osr_entries {
-            *block = new_id(*block);
-        }
-        // Move each retained block to its destination, carrying the displaced
-        // block's destination with it. Dropped blocks end up past the new end.
+        self.remap_block_references(order.iter().map(|block| block.index()), &new_index);
+        // Carry only the displaced block through each cycle. The last
+        // move closes the cycle or displaces a dropped block.
         for index in 0..self.blocks.len() {
-            while let Some(target) = new_index[index] {
-                if target.index() == index {
-                    break;
-                }
-                self.blocks.swap(index, target.index());
-                new_index.swap(index, target.index());
+            if new_index[index].is_none_or(|target| target.index() == index) {
+                continue;
+            }
+            let mut current = index;
+            let mut block = core::mem::replace(&mut self.blocks[index], Block::new_in(self.zone));
+            while let Some(target) = new_index[current].take() {
+                current = target.index();
+                core::mem::swap(&mut self.blocks[current], &mut block);
             }
         }
         self.blocks.truncate(order.len());
@@ -2164,6 +2539,7 @@ impl<'z> Graph<'z> {
 
     /// The value `id` refines, through any number of refinements (see
     /// `Op::refined_input()`), or `id` itself.
+    #[inline]
     pub fn unrefined(&self, mut id: NodeId) -> NodeId {
         while let Some(index) = self.node(id).op.refined_input() {
             id = self.node(id).inputs[index];
@@ -2242,6 +2618,34 @@ mod tests {
     }
 
     #[test]
+    fn retaining_blocks_renumbers_edges_and_osr_entries_in_place() {
+        let mut graph = Graph::default();
+        for index in 0..6 {
+            graph.add_block(Block {
+                bytecode_start: Some(index),
+                ..Block::default()
+            });
+        }
+        let control = graph.add(Op::Jump { target: BlockId(4) }, &[], None);
+        graph.blocks[2].control = Some(control);
+        graph.blocks[4].predecessors.push(BlockId(2));
+        graph.osr_entries.push((2, BlockId(2)));
+
+        let storage = graph.blocks.as_ptr();
+        graph.retain_blocks(|id| id.0.is_multiple_of(2), crate::test_zone());
+
+        assert_eq!(graph.blocks.as_ptr(), storage);
+        assert_eq!(graph.blocks.len(), 3);
+        for (index, block) in graph.blocks.iter().enumerate() {
+            assert_eq!(block.bytecode_start, Some(index as u32 * 2));
+        }
+        assert_eq!(graph.blocks[1].control, Some(control));
+        assert_eq!(graph.blocks[2].predecessors, [BlockId(1)]);
+        assert!(matches!(graph.node(control).op, Op::Jump { target: BlockId(2) }));
+        assert_eq!(graph.osr_entries, [(2, BlockId(1))]);
+    }
+
+    #[test]
     fn reordering_moves_blocks_and_remaps_edges_and_entries() {
         for order in [[2, 0, 3], [3, 2, 0], [0, 3, 2]] {
             let mut graph = Graph::default();
@@ -2251,7 +2655,7 @@ mod tests {
                     ..Block::default()
                 });
             }
-            let control = graph.add(Op::Jump { target: BlockId(2) }, &[], None, 0);
+            let control = graph.add(Op::Jump { target: BlockId(2) }, &[], None);
             graph.blocks[0].control = Some(control);
             graph.blocks[2].predecessors.push(BlockId(0));
             graph.osr_entries.push((10, BlockId(3)));
@@ -2271,9 +2675,38 @@ mod tests {
     }
 
     #[test]
+    fn constants_are_shared_by_bits_and_representation_even_in_a_copy() {
+        let mut graph = Graph::default();
+        let zero = graph.add(Op::Constant(0), &[], Some(Repr::Int32));
+        let tagged = graph.constant(0);
+        assert_ne!(tagged, zero);
+        assert_eq!(graph.typed_constant(0, Repr::Int32), zero);
+        assert_eq!(graph.constant(0), tagged);
+
+        let mut copy = graph.clone_in(crate::test_zone());
+        assert_eq!(copy.typed_constant(0, Repr::Int32), zero);
+        assert_eq!(copy.constant(0), tagged);
+        copy.constant(1);
+        assert_eq!(copy.nodes.len(), 3);
+        assert_eq!(graph.nodes.len(), 2);
+    }
+
+    #[test]
+    fn graphs_remember_virtual_arguments_constants() {
+        for bits in [value::VIRTUAL_MAPPED_ARGUMENTS, value::VIRTUAL_UNMAPPED_ARGUMENTS] {
+            let mut graph = Graph::default();
+            graph.add(Op::Constant(value::EMPTY), &[], Some(Repr::Tagged));
+            assert!(!graph.has_virtual_arguments);
+            graph.add(Op::Constant(bits), &[], Some(Repr::Tagged));
+            assert!(graph.has_virtual_arguments);
+            assert!(graph.clone_in(crate::test_zone()).has_virtual_arguments);
+        }
+    }
+
+    #[test]
     fn frame_state_values_keep_caller_and_nested_object_order() {
         let mut graph = Graph::default();
-        let value = graph.add(Op::Constant(value::UNDEFINED), &[], Some(Repr::Tagged), 0);
+        let value = graph.add(Op::Constant(value::UNDEFINED), &[], Some(Repr::Tagged));
         let inner = graph.add(
             Op::VirtualObject {
                 kind: VirtualObjectKind::Object {
@@ -2283,7 +2716,6 @@ mod tests {
             },
             &[value],
             Some(Repr::Tagged),
-            0,
         );
         let outer = graph.add(
             Op::VirtualObject {
@@ -2294,7 +2726,6 @@ mod tests {
             },
             &[inner, value],
             Some(Repr::Tagged),
-            0,
         );
         let parent = state(&mut graph, vec![(0, value), (1, inner)], None);
         let current = state(&mut graph, vec![(0, outer), (1, inner)], Some(parent));

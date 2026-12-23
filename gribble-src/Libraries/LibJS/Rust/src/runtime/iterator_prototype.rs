@@ -17,8 +17,10 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -36,6 +38,7 @@ use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::this_object;
 use crate::runtime::realm::Realm;
+use crate::runtime::regexp_constructor::is_raw_native_function_running;
 use crate::runtime::value::same_value_zero;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
@@ -67,7 +70,16 @@ fn return_undefined() -> HelperIterationResult {
     HelperIterationResult::new(Value::UNDEFINED, true)
 }
 
+/// %Iterator.prototype%[@@iterator], which is_symbol_iterator_function() looks for, and which JIT code computes inline:
+/// it returns its `this` value.
+pub(crate) static SYMBOL_ITERATOR_FUNCTION: RawNativeFunctionPointer = raw_native!(IteratorPrototype::symbol_iterator);
+
 impl IteratorPrototype {
+    /// Whether `value` is %Iterator.prototype%[@@iterator] of some realm.
+    pub fn is_symbol_iterator_function(vm: &Vm, value: Value) -> bool {
+        value.is_function() && is_raw_native_function_running(vm, value.as_function(), SYMBOL_ITERATOR_FUNCTION)
+    }
+
     // 27.1.3.3 Properties of the Iterator Prototype Object, https://tc39.es/ecma262/#sec-%iteratorprototype%-object
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<IteratorPrototype> {
         realm.create_prototype_object(vm, |_| IteratorPrototype {
@@ -82,14 +94,14 @@ impl IteratorPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define = |property_key: &PropertyKey, function, length| {
             object.define_native_function(vm, realm, property_key, function, length, attr, None);
         };
         define(
             &PropertyKey::from(vm.well_known_symbols().iterator),
-            raw_native!(IteratorPrototype::symbol_iterator),
+            SYMBOL_ITERATOR_FUNCTION,
             0,
         );
         define(&names.chunks, raw_native!(IteratorPrototype::chunks), 1);
@@ -208,7 +220,7 @@ impl IteratorPrototype {
             vm,
             vm.this_value(),
             realm.intrinsics().iterator_prototype(vm),
-            &vm.names.constructor,
+            &NAMES.constructor,
             vm.argument(0),
         )?;
 
@@ -1064,7 +1076,7 @@ impl IteratorPrototype {
         let object = vm.this_value();
 
         // 2. Let return be ? GetMethod(obj, "return").
-        let return_method = object.get_method(vm, &vm.names.return_)?;
+        let return_method = object.get_method(vm, &NAMES.return_)?;
 
         // 3. If return is not undefined, then
         if let Some(return_method) = return_method {
@@ -1089,7 +1101,7 @@ impl IteratorPrototype {
         // 1. Return "Iterator".
         Ok(Value::from_string(PrimitiveString::create_from_fly_string(
             vm,
-            vm.names.Iterator.as_string(),
+            NAMES.Iterator.as_string(),
         )))
     }
 

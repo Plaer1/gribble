@@ -14,7 +14,7 @@ pub struct IntPoint {
     pub y: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode, liballocator::Element)]
 #[repr(C)]
 pub struct FloatPoint {
     pub x: f32,
@@ -420,5 +420,13 @@ pub fn enclosing_int_rect(rect: FloatRect) -> IntRect {
     let y = rect.y.floor();
     let right = rect.right().ceil();
     let bottom = rect.bottom().ceil();
+    IntRect::new(x as i32, y as i32, (right - x) as i32, (bottom - y) as i32)
+}
+
+pub fn enclosed_int_rect(rect: FloatRect) -> IntRect {
+    let x = rect.x.ceil();
+    let y = rect.y.ceil();
+    let right = rect.right().floor();
+    let bottom = rect.bottom().floor();
     IntRect::new(x as i32, y as i32, (right - x) as i32, (bottom - y) as i32)
 }

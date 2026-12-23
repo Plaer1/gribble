@@ -292,6 +292,18 @@ class HTTPTestServer {
         }
         return `${this.baseURL}${echoPath}`;
     }
+    // Runs the function while this test holds the named lock, which other tests that take it wait for. Tests that
+    // change state of the whole browser take one, so that their copies that run at the same time see none of it.
+    async withLock(name, f) {
+        const lock = await fetch(`${this.baseURL}/lock/${encodeURIComponent(name)}`);
+        if (!lock.ok) throw new Error("Error taking lock: " + lock.statusText);
+        const token = await lock.text();
+        try {
+            return await f();
+        } finally {
+            await fetch(`${this.baseURL}/unlock/${encodeURIComponent(name)}?token=${encodeURIComponent(token)}`);
+        }
+    }
     recordedRequestHeadersURL(echoURL) {
         return `${this.baseURL}/recorded-request-headers${new URL(echoURL).pathname}`;
     }
@@ -320,8 +332,13 @@ class HTTPTestServer {
     }
 }
 
-const __httpTestServer = (function () {
-    if (globalThis.internals && globalThis.internals.getEchoServerPort) {
+let __httpTestServer = null;
+
+function httpTestServer() {
+    if (!globalThis.internals?.getEchoServerPort) {
+        throw new Error("window.internals must be exposed to use HTTPTestServer");
+    }
+    if (!__httpTestServer) {
         const echoServerPort = internals.getEchoServerPort();
         const httpsEchoServerPort = internals.getHttpsEchoServerPort();
         const isLoadedFromEchoServer =
@@ -330,16 +347,10 @@ const __httpTestServer = (function () {
 
         // Tests loaded through the echo server should create echo URLs on their current origin,
         // so same-origin iframe/fetch checks keep working with unique localhost hostnames.
-        const baseURL = isLoadedFromEchoServer ? location.origin : `http://localhost:${echoServerPort}`;
-        return new HTTPTestServer(baseURL);
-    }
-
-    return null;
-})();
-
-function httpTestServer() {
-    if (!__httpTestServer) {
-        throw new Error("window.internals must be exposed to use HTTPTestServer");
+        const baseURL = isLoadedFromEchoServer
+            ? location.origin
+            : `http://${internals.getEchoServerHostname()}:${echoServerPort}`;
+        __httpTestServer = new HTTPTestServer(baseURL);
     }
     return __httpTestServer;
 }

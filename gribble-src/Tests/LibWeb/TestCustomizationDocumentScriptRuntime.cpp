@@ -19,7 +19,6 @@
 #include <LibWeb/DOM/Comment.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
@@ -99,11 +98,10 @@ GC_DEFINE_ALLOCATOR(TestPageClient);
 
 static void ensure_font_plugin_installed()
 {
-    static Web::Platform::FontPlugin font_plugin { false };
     static bool font_plugin_installed = false;
     if (font_plugin_installed)
         return;
-    Web::Platform::FontPlugin::install(font_plugin);
+    Web::Platform::FontPlugin::install(false);
     font_plugin_installed = true;
 }
 
@@ -209,13 +207,12 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     s_reentrant_test_client = client.ptr();
     auto reset_reentrant_client = ScopeGuard([&] { s_reentrant_test_client = nullptr; });
     auto callback = make_reentrant_listener(*document);
-    auto listener = Web::DOM::IDLEventListener::create(*callback);
-    document->add_event_listener("runtime-reentrant"_utf16_fly_string, listener, {});
+    document->add_event_listener("runtime-reentrant"_utf16_fly_string, *callback, {});
 
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document,
         "<!doctype html><script>window.authorSawRuntimeGlobal = typeof privateRuntimeMarker !== 'undefined'; window.authorSawStartOrder = ''; for (let i = 0; i < document.childNodes.length; ++i) { const node = document.childNodes[i]; if (node.nodeType === 8) window.authorSawStartOrder += node.data; } if (window.authorSawRuntimeGlobal || window.authorSawStartOrder !== 'ABC') throw new Error('document-start scheduler ordering/isolation failed');</script>"sv,
         Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
-    parser->run_until_completion();
+    parser->run();
 
     VERIFY(client->m_runtime);
     // Keep a second page with the same installation/incarnation alive. Revocation for the first
@@ -228,7 +225,7 @@ TEST_CASE(document_scheduler_runs_ordered_start_before_author_and_advances_stage
     second_document->remove_all_children();
     second_document->set_url(URL::Parser::basic_parse("https://runtime.example/second"sv).release_value());
     auto second_parser = Web::HTML::HTMLParser::create_from_byte_string(*second_document, "<!doctype html><p>second page</p>"sv, Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
-    second_parser->run_until_completion();
+    second_parser->run();
     VERIFY(second_client->m_runtime);
 
     EXPECT(client->m_nested_end_rejected);
@@ -336,7 +333,7 @@ TEST_CASE(document_script_activity_records_success_and_url_nonmatch)
     client->m_descriptors.append(move(unmatched));
 
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document, "<!doctype html><p>activity</p>"sv, Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
-    parser->run_until_completion();
+    parser->run();
     VERIFY(client->m_runtime);
     EXPECT(has_comment(*document, "MATCHED"sv));
     EXPECT(!has_comment(*document, "UNMATCHED"sv));

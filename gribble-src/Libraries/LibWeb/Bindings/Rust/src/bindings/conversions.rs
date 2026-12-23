@@ -34,8 +34,7 @@ use crate::bindings::world::StoredPromise;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::window_proxy::{WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_object_if_created};
 
-/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed. It is one word, which
-/// the C++ steps of a [RustBindings] member read as the AK::Utf16String in a sequence of them.
+/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
 #[repr(transparent)]
 #[derive(Clone, Eq, PartialEq, Trace)]
 pub(crate) struct UsvString(Utf16String);
@@ -1253,7 +1252,9 @@ pub(crate) fn dictionary_member(
     };
 
     // 3. Otherwise, let jsMemberValue be ? Get(V, key).
-    let value = object.get(vm, key)?;
+    // OPTIMIZATION: Dictionaries often arrive with the same shape and omit most optional
+    // members. The VM can cache missing properties as well as own and inherited lookups.
+    let value = object.get_with_keyed_cache(vm, key)?;
     Ok((!value.is_undefined()).then_some(value))
 }
 
@@ -1385,17 +1386,17 @@ impl ToJs for Gc<FunctionObject> {
 
 impl ToJs for Utf16String {
     fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
-        Ok(Value::from_string(PrimitiveString::create(cx.vm(), self)))
+        Ok(Value::from_string(PrimitiveString::try_create(cx.vm(), self)?))
     }
 }
 
 /// An interned string, converted through the VM's cache of JS strings for interned strings.
 impl ToJs for Utf16FlyString {
     fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
-        Ok(Value::from_string(PrimitiveString::create_from_fly_string(
+        Ok(Value::from_string(PrimitiveString::try_create_from_fly_string(
             cx.vm(),
             &self,
-        )))
+        )?))
     }
 }
 
@@ -1449,6 +1450,7 @@ impl<T: Interface> ToJs for Ref<T> {
 }
 
 /// (DOMString or sequence<DOMString>), which more than one interface's IDL names without a typedef.
+#[derive(Clone)]
 pub(crate) enum DOMStringOrDOMStringSequence {
     DOMString(Utf16String),
     Sequence(Vec<Utf16String>),

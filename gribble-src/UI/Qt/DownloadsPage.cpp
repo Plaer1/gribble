@@ -56,7 +56,7 @@ static JsonObject serialize_download(String const& job_id, FileDownloader::Downl
     serialized.set("totalSize"sv, download.total_size.has_value() ? JsonValue { *download.total_size } : JsonValue {});
     serialized.set("error"sv, download.error.value_or(String {}));
     serialized.set("canResume"sv, download.can_resume);
-    serialized.set("connectionCount"sv, download.connection_count);
+    serialized.set("canRetry"sv, download.can_retry);
     serialized.set("isWaitingToRetry"sv, download.is_waiting_to_retry);
     serialized.set("bytesPerSecond"sv, download.bytes_per_second.has_value() ? JsonValue { *download.bytes_per_second } : JsonValue {});
 
@@ -64,7 +64,10 @@ static JsonObject serialize_download(String const& job_id, FileDownloader::Downl
     serialized.set("secondsRemaining"sv, time_remaining.has_value() ? JsonValue { time_remaining->to_seconds() } : JsonValue {});
 
     JsonArray segments;
+    u64 unfinished_segments = 0;
     for (auto const& segment : RemoteDownloads::the().segment_progress(download.id)) {
+        if (segment.next_offset <= segment.end_offset)
+            ++unfinished_segments;
         JsonObject serialized_segment;
         serialized_segment.set("start"sv, segment.start_offset);
         serialized_segment.set("end"sv, segment.end_offset);
@@ -72,6 +75,7 @@ static JsonObject serialize_download(String const& job_id, FileDownloader::Downl
 
         segments.must_append(move(serialized_segment));
     }
+    serialized.set("unfinishedSegments"sv, unfinished_segments);
     serialized.set("segments"sv, move(segments));
 
     return serialized;
@@ -134,7 +138,7 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
         auto ids = data.as_object().get_array("ids"sv);
         if (!action.has_value() || !ids.has_value() || ids->is_empty() || !consume_user_activation())
             return;
-        if (*action == "pause"sv || *action == "resume"sv || *action == "forceStart"sv || *action == "retry"sv || *action == "cancel"sv)
+        if (*action == "pause"sv || *action == "resume"sv || *action == "forceStart"sv || *action == "retry"sv || *action == "cancel"sv || *action == "remove"sv)
             queue_action(*action, *ids);
         return;
     }
@@ -172,6 +176,8 @@ void DownloadsPage::received_message(String const& name, JsonValue const& data)
     else if (name == "retryDownload"sv)
         action = "retry"sv;
     else
+        return;
+    if (!consume_user_activation())
         return;
     JsonArray ids;
     ids.must_append(*id);
@@ -279,6 +285,7 @@ bool DownloadsPage::load_downloads()
         else if (state == "complete"sv)
             state = "completed"_string;
         row.set("status"sv, state);
+        row.set("canRetry"sv, job.get_bool("canRetry"sv).value_or(false));
         row.set("downloadedSize"sv, job.get_integer<u64>("downloadedSize"sv).value_or(0));
         row.set("totalSize"sv, job.get("totalSize"sv).value_or(JsonValue {}));
         serialized_downloads.must_append(move(row));

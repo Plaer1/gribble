@@ -506,10 +506,8 @@ struct UsoExpansionContext {
                 auto color = Gfx::Color::from_string(color_value.bytes_as_string_view());
                 if (!color.has_value())
                     return invalid_variables("USO alpha suffix requires a supported color"sv);
-                StringBuilder color_with_alpha;
-                color_with_alpha.append(color->to_string_without_alpha());
-                color_with_alpha.append(input.substring_view(suffix_start, 2));
-                replacement = TRY(color_with_alpha.to_string());
+                // USO replaces the original alpha and needs literal hex even when CSS serializes the color as rgb().
+                replacement = TRY(String::formatted("#{:02x}{:02x}{:02x}{}", color->red(), color->green(), color->blue(), input.substring_view(suffix_start, 2)));
                 suffix_start += 2;
             } else {
                 replacement = TRY(expand_variable(*variable_index));

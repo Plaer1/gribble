@@ -8,7 +8,6 @@
 //! own by the ID of the tree's context.
 
 use super::frameworks::{CGAffineTransform, CGColorCreateSRGB, CGPoint, CGRect, CfRetained};
-use super::objc::Id;
 use super::path::{outline_of_path, outline_of_rect_with_rounded_corners};
 use super::quartz_core::{
     Context, Layer, MAX_X_MAX_Y_CORNER, MAX_X_MIN_Y_CORNER, MIN_X_MAX_Y_CORNER, MIN_X_MIN_Y_CORNER,
@@ -24,6 +23,7 @@ use crate::window_server::{
     Backdrop, Frame, Group, MediaToShow, PlacedContent, RemoteLayer, SublayerContent, VideoFrameAlpha,
     VideoFrameForWindowServer, rect_fitting_frame,
 };
+use ladybird_objc::Id;
 use libcompositing_rust::display_list::window_server_placement::{RoundedCorners, WindowServerPlacement};
 use libcompositing_rust::ipc_types::{Compositing_RemoteLayerHostHandle, Compositing_RemoteLayerHostKind};
 use libgfx_rust::{AffineTransform, Color, CornerRadii, FloatRect, IntRect, IntSize, ScalingMode, WindingRule};
@@ -333,6 +333,19 @@ impl RemoteLayer for CoreAnimationRemoteLayer {
             return;
         }
         commit_layer_changes(|| state.lay_out_frame(fit_within));
+    }
+
+    fn show_nothing(&self) {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        commit_layer_changes(|| {
+            let content_layer = &state.natives.content_layer;
+            if content_layer.has_contents() {
+                content_layer.set_contents(std::ptr::null());
+            }
+            state.sublayers.stop_showing_all(&mut state.natives);
+        });
+        state.painted_size = IntSize::default();
     }
 
     fn release_content_window_server_let_go_of(&self) -> Option<Duration> {
@@ -894,7 +907,6 @@ fn update_path_clip_mask(native: &mut Sublayer, placement: &WindowServerPlacemen
 #[cfg(test)]
 mod tests {
     use super::super::frameworks::{CFDictionaryRef, CFStringRef, IOSurfaceRef};
-    use super::super::objc::{sel, send};
     use super::*;
     use crate::cpp_object::FfiCppObject;
     use crate::surfaces::painting_surface::testing::surface_for_testing;
@@ -902,6 +914,7 @@ mod tests {
         FfiWindowServerSurface, PresentableSurface, WindowServerSurfaceKind, compositor_presentable_surface_create,
     };
     use crate::window_server::FrameSublayer;
+    use ladybird_objc::{sel, send};
     use std::ffi::c_void;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -941,7 +954,7 @@ mod tests {
     fn presentable_surface_with_rows(width: i32, colors_of_rows: &[[u8; 4]]) -> Rc<PresentableSurface> {
         const BGRA: f64 = 0x4247_5241 as f64;
         let height = colors_of_rows.len();
-        // SAFETY: The keys are constants of IOSurface.
+        // SAFETY: The keys are constants of IOSurface, and the numbers live until the dictionary has retained them.
         let properties = unsafe {
             CfRetained::dictionary(&[
                 (kIOSurfaceWidth, CfRetained::number(f64::from(width)).as_ptr()),

@@ -6,8 +6,7 @@
 #include <AK/OwnPtr.h>
 #include <Compositor/RtxVideoUpscaler.h>
 #include <Compositor/SkiaBackendContext.h>
-#include <LibMediaCodecs/VideoFrame.h>
-#include <LibMediaCodecs/VideoSurface.h>
+#include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
 
 #include <Compositor/RtxVideoUpscalerDirect3D.h>
 
@@ -21,6 +20,7 @@
 namespace Compositor {
 
 struct CachedRtxVideo {
+    u64 sender_id { 0 };
     u64 frame_id { 0 };
     Gfx::IntSize size;
     sk_sp<SkImage> image;
@@ -44,28 +44,28 @@ void clear_rtx_video_upscaler()
     s_rtx_video.clear();
 }
 
-sk_sp<SkImage> try_upscale_rtx_video(Media::VideoFrame const& frame, Gfx::SkiaBackendContext& context, Gfx::IntSize output_size)
+sk_sp<SkImage> try_upscale_rtx_video(VideoFrameView const& frame, Gfx::SkiaBackendContext& context, Gfx::IntSize output_size)
 {
     auto* sk_context = context.sk_context();
     if (!sk_context || sk_context->abandoned() || sk_context->backend() != GrBackendApi::kDirect3D)
         return nullptr;
 
-    auto input = frame.surface();
-    auto const& color = frame.cicp();
-    if (!input || frame.alpha_type().has_value() || frame.bit_depth() != 8
+    auto const& input = frame.pixels;
+    auto const& color = cicp_of(frame);
+    if (!pixels_are_in_surface(input) || !input.shared_texture || input.shared_texture_bit_depth != 8 || alpha_type_of(frame).has_value() || frame.bit_depth != 8
         || color.color_primaries() != Media::ColorPrimaries::BT709 || color.matrix_coefficients() != Media::MatrixCoefficients::BT709
         || color.transfer_characteristics() != Media::TransferCharacteristics::BT709
         || !Media::video_full_range_flag_valid(color.video_full_range_flag()))
         return nullptr;
 
-    auto input_size = input->size();
+    Gfx::IntSize input_size { input.surface_width, input.surface_height };
     constexpr int maximum_dimension = 4096;
     constexpr i64 maximum_pixels = 3840 * 2160;
     if (input_size.is_empty() || output_size.is_empty() || output_size.width() > maximum_dimension || output_size.height() > maximum_dimension
         || static_cast<i64>(output_size.width()) * output_size.height() > maximum_pixels
         || output_size.width() < input_size.width() || output_size.height() < input_size.height()
         || output_size == input_size
-        || input_size.width() != static_cast<int>(frame.width()) || input_size.height() != static_cast<int>(frame.height()))
+        || input_size.width() != static_cast<int>(frame.width) || input_size.height() != static_cast<int>(frame.height))
         return nullptr;
 
     auto& direct3d = context.direct3d_context();
@@ -78,7 +78,7 @@ sk_sp<SkImage> try_upscale_rtx_video(Media::VideoFrame const& frame, Gfx::SkiaBa
         return nullptr;
 
     for (auto const& cached : s_rtx_video->frames) {
-        if (cached.frame_id == frame.id() && cached.size == output_size)
+        if (cached.sender_id == frame.sender_id && cached.frame_id == frame.id && cached.size == output_size)
             return cached.image;
     }
 
@@ -86,7 +86,7 @@ sk_sp<SkImage> try_upscale_rtx_video(Media::VideoFrame const& frame, Gfx::SkiaBa
     if (now_ms < s_rtx_video->next_attempt_ms)
         return nullptr;
 
-    auto output = s_rtx_video->upscaler.upscale(*direct3d.queue(), input->shared_texture_handle().native(),
+    auto output = s_rtx_video->upscaler.upscale(*direct3d.queue(), static_cast<HANDLE>(input.shared_texture),
         input_size.width(), input_size.height(), output_size.width(), output_size.height(),
         color.video_full_range_flag() == Media::VideoFullRangeFlag::Full);
 
@@ -94,7 +94,7 @@ sk_sp<SkImage> try_upscale_rtx_video(Media::VideoFrame const& frame, Gfx::SkiaBa
     // back promptly even if the page repaints the same decoded frame repeatedly.
     auto& cached = s_rtx_video->frames[s_rtx_video->next_frame];
     s_rtx_video->next_frame = (s_rtx_video->next_frame + 1) % s_rtx_video->frames.size();
-    cached = { frame.id(), output_size, nullptr };
+    cached = { frame.sender_id, frame.id, output_size, nullptr };
     if (!output) {
         s_rtx_video->next_attempt_ms = now_ms + 1000;
         return nullptr;

@@ -10,8 +10,9 @@
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/HibernationJournal.h>
+#include <Hub/HubCalls.h>
+#include <Hub/HubRustFFI.h>
 #include <Hub/Proxies.h>
-#include <LibCore/ArgsParser.h>
 #include <LibCore/EventLoop.h>
 #include <LibFileSystem/FileSystem.h>
 #include <AK/JsonArray.h>
@@ -26,6 +27,8 @@
 #include <LibWebView/Identity/Service.h>
 #include <LibWebView/Customization/Manager.h>
 #include <LibWebView/Customization/Runtime.h>
+#include <LibWebView/ExtensionSidebar.h>
+#include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
@@ -33,13 +36,14 @@
 
 namespace Hub {
 
-Application::Application(ApplicationHost* host)
-    : m_host(host)
+Application::Application()
+    : m_browser(FFI::hub_create_browser())
 {
 }
 
 Application::~Application()
 {
+    close_all_extension_sidebars();
     close_all_extension_popups();
     if (m_hibernation_coordinator)
         m_hibernation_coordinator->shutdown();
@@ -52,6 +56,7 @@ Application::~Application()
         if (auto session = state.session.strong_ref())
             session->on_destroy = {};
     }
+    FFI::hub_destroy_browser(m_browser);
 }
 
 ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
@@ -104,12 +109,12 @@ bool Application::is_expected_hibernation_process_exit(WebView::ChildIdentity ch
 
 View* Application::find_view(u64 view_id)
 {
-    return m_views.get(view_id).value_or(nullptr);
+    return FFI::hub_owned_view(m_browser, view_id);
 }
 
 View const* Application::find_view(u64 view_id) const
 {
-    return m_views.get(view_id).value_or(nullptr);
+    return FFI::hub_owned_view(m_browser, view_id);
 }
 
 HibernationCoordinator& Application::hibernation_coordinator()
@@ -341,24 +346,13 @@ IdentityMenuApplyResult Application::apply_tab_identity(u64 view_id, u64 expecte
 
 void Application::create_platform_arguments(Core::ArgsParser& args_parser)
 {
-    args_parser.add_option(m_encoded_ui_info, "What the UI tells the Hub to start with", "ui-info", 0, "hex");
-    args_parser.add_option(m_ui_mach_server_name, "Mach server to get the connection to the UI from", "ui-mach-server", 0, "name");
-    // NB: main() reads this itself, before the arguments are parsed.
-    args_parser.add_option(m_ui_pid, "Process of the UI, which the Hub ends with", "ui-pid", 0, "pid");
-}
-
-Optional<pid_t> Application::ui_process_id() const
-{
-    auto pid = m_ui_pid.to_number<pid_t>();
-    if (!pid.has_value() || *pid <= 0)
-        return {};
-    return pid;
+    m_ui_arguments.add_options(args_parser);
 }
 
 Hub::UIInfo const* Application::ui_info() const
 {
-    if (!m_ui_info.has_value() && !m_encoded_ui_info.is_empty()) {
-        auto bytes = decode_hex(m_encoded_ui_info);
+    if (!m_ui_info.has_value() && !m_ui_arguments.encoded_info.is_empty()) {
+        auto bytes = decode_hex(m_ui_arguments.encoded_info);
         if (bytes.is_error())
             return nullptr;
         FixedMemoryStream stream { bytes.value().bytes() };
@@ -412,21 +406,19 @@ void Application::set_ui_info(Hub::UIInfo info)
 
 View& Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable& traversable)
 {
-    // A view attached to an existing traversable opens no new renderer.
-    auto* view = create_view_with_session_state(move(initial_state), traversable);
+    // Only opening a page can fail, and a view of an existing traversable opens none.
+    auto* view = create_view(move(initial_state), &traversable);
     VERIFY(view);
     return *view;
 }
 
 View* Application::create_view_for_new_tab(View::InitialState initial_state)
 {
-    return create_view_with_session_state(move(initial_state), {});
+    return create_view(move(initial_state), nullptr);
 }
 
-View* Application::create_view_with_session_state(View::InitialState initial_state, Optional<WebView::CanonicalTraversable&> traversable)
+View* Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable* traversable)
 {
-    bool candidate_wake = false;
-    Optional<WebView::BrowsingSession&> wake_session;
     if (initial_state.logical_tab_identity.has_value() != initial_state.logical_window_id.has_value()
         || (initial_state.requires_logical_tab_identity_binding && initial_state.logical_tab_identity.has_value())
         || (initial_state.logical_window_id.has_value() && *initial_state.logical_window_id <= 0)
@@ -453,27 +445,44 @@ View* Application::create_view_with_session_state(View::InitialState initial_sta
                     initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::FailedClosed;
                     initial_state.restore_failure_message = "This tab's saved recovery state is damaged or does not match its native identity."_string;
                 } else if (candidate.value().has_value()) {
-                    candidate_wake = true;
-                    wake_session = *session;
+                    initial_state.tab_restore_disposition = WebView::TabRestoreDisposition::HubCandidateWake;
                 }
             }
         }
     }
 
-    auto view = make<View>(move(initial_state));
-    auto& view_reference = *view;
-    m_views.set(view->view_id(), move(view));
+    auto* view = new View(move(initial_state));
+    FFI::NativeView native {
+        .object = view,
+        .destroy = [](View* view) { delete view; },
+        .is_tab = view->is_tab(),
+        .is_private = view->is_private() == WebView::IsPrivate::Yes,
+    };
+    if (!FFI::hub_register_view(m_browser, view->view_id(), native, traversable))
+        return nullptr;
+    return view;
+}
 
+bool FFI::hub_initialize_view(View* view, WebView::CanonicalTraversable* traversable)
+{
+    if (traversable)
+        return Application::the().initialize_registered_view(*view, *traversable);
+    return Application::the().initialize_registered_view(*view, {});
+}
+
+bool Application::initialize_registered_view(View& view_reference, Optional<WebView::CanonicalTraversable&> traversable)
+{
+    bool candidate_wake = view_reference.tab_restore_disposition() == WebView::TabRestoreDisposition::HubCandidateWake;
     Optional<u64> wake_nonce;
     bool candidate_wake_failed_before_operation = false;
     auto candidate_wake_identity = candidate_wake ? view_reference.logical_tab_identity() : Optional<WebView::LogicalTabIdentity> {};
     auto candidate_wake_window_id = candidate_wake ? view_reference.logical_window_id() : Optional<WebView::SessionWindowId> {};
-    if (candidate_wake && wake_session.has_value()) {
+    if (candidate_wake) {
         if (!candidate_wake_identity.has_value() || !candidate_wake_identity->is_valid() || !candidate_wake_window_id.has_value()) {
             view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
                 "This tab could not be attached to its native session identity."_string);
         } else {
-            auto prepared = hibernation_coordinator().prepare_wake(*wake_session, *candidate_wake_identity, *candidate_wake_window_id, view_reference.view_id());
+            auto prepared = hibernation_coordinator().prepare_wake(view_reference.session(), *candidate_wake_identity, *candidate_wake_window_id, view_reference.view_id());
             if (prepared.is_error() || !prepared.value().has_value()) {
                 view_reference.set_tab_restore_disposition(WebView::TabRestoreDisposition::FailedClosed,
                     "This tab's saved recovery state could not be restored safely; it was not loaded as an ordinary tab."_string);
@@ -493,8 +502,7 @@ View* Application::create_view_with_session_state(View::InitialState initial_sta
             if (auto cleanup = hibernation_coordinator().abort_wake_bootstrap(view_reference.view_id(), *wake_nonce); cleanup.is_error())
                 warnln("Unable to release the saved tab wake request: {}", cleanup.error());
         }
-        m_views.remove(view_reference.view_id());
-        return nullptr;
+        return false;
     }
     if (candidate_wake_failed_before_operation
         && view_reference.logical_tab_identity() == candidate_wake_identity
@@ -519,7 +527,7 @@ View* Application::create_view_with_session_state(View::InitialState initial_sta
             }
         }
     }
-    return &view_reference;
+    return true;
 }
 
 ErrorOr<NonnullRefPtr<HibernationJournal>> Application::hibernation_journal_for_session(WebView::BrowsingSession& session)
@@ -561,25 +569,25 @@ bool Application::logical_tab_identity_is_bound(WebView::LogicalTabIdentity cons
     if (!identity.is_valid())
         return false;
 
-    for (auto const& [view_id, view] : m_views) {
-        if (except_view_id.has_value() && view_id == *except_view_id)
-            continue;
-        if (&view->session() != &session)
-            continue;
-        if (view->logical_tab_identity().has_value() && *view->logical_tab_identity() == identity)
-            return true;
-    }
-    return false;
+    bool bound = false;
+    WebView::ViewImplementation::for_each_view([&](auto& view) {
+        if (except_view_id != view.view_id() && &view.session() == &session && view.logical_tab_identity() == identity) {
+            bound = true;
+            return IterationDecision::Break;
+        }
+        return IterationDecision::Continue;
+    });
+    return bound;
 }
 
 bool Application::bind_view_logical_tab_identity(u64 view_id, WebView::LogicalTabIdentity const& identity, WebView::SessionWindowId window_id)
 {
     if (!identity.is_valid() || window_id <= 0)
         return false;
-    auto view_it = m_views.find(view_id);
-    if (view_it == m_views.end())
+    auto* found = find_view(view_id);
+    if (!found)
         return false;
-    auto& view = *view_it->value;
+    auto& view = *found;
     if (logical_tab_identity_is_bound(identity, view.session(), view_id))
         return false;
 
@@ -606,10 +614,10 @@ bool Application::update_view_logical_tab_window(u64 view_id, WebView::LogicalTa
 {
     if (!identity.is_valid() || expected_window_id <= 0 || new_window_id <= 0)
         return false;
-    auto view_it = m_views.find(view_id);
-    if (view_it == m_views.end())
+    auto* found = find_view(view_id);
+    if (!found)
         return false;
-    return view_it->value->update_logical_tab_window(identity, expected_window_id, new_window_id);
+    return found->update_logical_tab_window(identity, expected_window_id, new_window_id);
 }
 
 bool Application::forget_logical_tab_identity(WebView::IsPrivate is_private, WebView::LogicalTabIdentity const& identity)
@@ -635,29 +643,48 @@ bool Application::forget_logical_tab_identity(WebView::IsPrivate is_private, Web
 
 void Application::notify_webdriver_window_created(String const& handle)
 {
-    // NB: WebDriver drives a window from the moment it hears of it. So, it must not hear of one before the UI has asked for
-    //     what its windows start out showing, or that would replace the page WebDriver went to.
-    if (ConnectionFromUI::the() && !m_ui_did_start) {
-        m_webdriver_windows_awaiting_ui.append(handle);
+    if (auto* ui = ConnectionFromUI::the(); ui && FFI::hub_defer_webdriver_window(&ui->service(), handle.bytes()))
         return;
-    }
     WebView::Application::notify_webdriver_window_created(handle);
 }
 
-void Application::ui_did_start()
+void Application::notify_webdriver_window_closed(String const& handle)
 {
-    m_ui_did_start = true;
-    for (auto const& handle : m_webdriver_windows_awaiting_ui)
-        WebView::Application::notify_webdriver_window_created(handle);
-    m_webdriver_windows_awaiting_ui.clear();
-    if (m_openssl_mismatch_awaiting_ui.has_value())
-        display_openssl_mismatch(m_openssl_mismatch_awaiting_ui.release_value());
-    send_extension_actions_to_ui();
+    if (auto* ui = ConnectionFromUI::the(); ui && FFI::hub_cancel_deferred_webdriver_window(&ui->service(), handle.bytes()))
+        return;
+    WebView::Application::notify_webdriver_window_closed(handle);
+}
+
+void FFI::hub_notify_webdriver_window_created(ReadonlyBytes handle)
+{
+    Application::the().WebView::Application::notify_webdriver_window_created(String::from_utf8_without_validation(handle));
+}
+
+void FFI::hub_send_extension_actions_and_shortcuts()
+{
+    Application::the().extensions_did_change();
+}
+
+Vector<String> Application::browser_shortcuts() const
+{
+    if (auto* info = ui_info())
+        return info->browser_shortcuts;
+    return {};
+}
+
+void Application::send_extension_shortcuts_to_ui()
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui || !FFI::hub_ui_ready(&ui->service()))
+        return;
+    auto shortcuts = extension_registry().shortcuts();
+    ui->send<Messages::HubClient::ExtensionShortcutsChanged>(move(shortcuts.normal), move(shortcuts.private_windows));
 }
 
 void Application::extensions_did_change()
 {
     send_extension_actions_to_ui();
+    send_extension_shortcuts_to_ui();
 }
 
 void Application::show_extension_install_prompt(WebView::ExtensionInstallPrompt const& prompt)
@@ -673,24 +700,55 @@ void Application::show_extension_install_prompt(WebView::ExtensionInstallPrompt 
             result.append({ .heading = group.heading, .lines = group.lines });
         return result;
     };
-    ui->async_extension_install_prompt({
-        .request_id = prompt.request_id,
-        .is_update = prompt.is_update,
-        .title = prompt.title,
-        .version_line = prompt.version_line,
-        .intro = prompt.intro,
-        .groups = groups_of(prompt.groups),
-        .kept_intro = prompt.kept_intro,
-        .kept_groups = groups_of(prompt.kept_groups),
-        .notice = prompt.notice,
-        .replaces_folder_copy = prompt.replaces_folder_copy,
-    });
+    FFI::async_extension_install_prompt(ui->service(), Hub::ExtensionInstallPrompt {
+                                                           .is_update = prompt.is_update,
+                                                           .title = prompt.title,
+                                                           .version_line = prompt.version_line,
+                                                           .intro = prompt.intro,
+                                                           .groups = groups_of(prompt.groups),
+                                                           .kept_intro = prompt.kept_intro,
+                                                           .kept_groups = groups_of(prompt.kept_groups),
+                                                           .notice = prompt.notice,
+                                                           .is_signed = prompt.is_signed,
+                                                           .is_reapproval = prompt.is_reapproval,
+                                                           .replaces_folder_copy = prompt.replaces_folder_copy,
+                                                       },
+        [this, request_id = prompt.request_id](auto reply) {
+            answer_extension_install(request_id, reply.value_or(false));
+        });
+}
+
+void Application::show_extension_permission_prompt(WebView::ExtensionPermissionPrompt const& prompt)
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui) {
+        WebView::Application::show_extension_permission_prompt(prompt);
+        return;
+    }
+    Vector<Hub::ExtensionPermissionGroup> groups;
+    for (auto const& group : prompt.groups)
+        groups.append({ .heading = group.heading, .lines = group.lines });
+    FFI::async_extension_permission_prompt(ui->service(), Hub::ExtensionPermissionPrompt {
+                                                              .request_id = prompt.request_id,
+                                                              .title = prompt.title,
+                                                              .intro = prompt.intro,
+                                                              .groups = move(groups),
+                                                          },
+        [this, request_id = prompt.request_id](auto reply) {
+            answer_extension_permission_prompt(request_id, reply.value_or(false));
+        });
+}
+
+void Application::close_extension_permission_prompt(u64 request_id)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::ExtensionPermissionPromptClose>(request_id);
 }
 
 void Application::show_extension_notice(String const& title, String const& text)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_extension_notice(title, text);
+        ui->send<Messages::HubClient::ExtensionNotice>(title, text);
     else
         WebView::Application::show_extension_notice(title, text);
 }
@@ -698,7 +756,7 @@ void Application::show_extension_notice(String const& title, String const& text)
 void Application::choose_extension_to_install()
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_choose_extension_to_install();
+        ui->send<Messages::HubClient::ChooseExtensionToInstall>();
 }
 
 // The icon that the toolbar button shows: the one that the extension set, as pixels that the Hub only copies, or that
@@ -729,7 +787,7 @@ Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Exten
 void Application::send_extension_actions_to_ui()
 {
     auto* ui = ConnectionFromUI::the();
-    if (!ui || !m_ui_did_start)
+    if (!ui || !FFI::hub_ui_ready(&ui->service()))
         return;
     Vector<ExtensionAction> actions;
     Vector<u64> load_serials;
@@ -739,51 +797,57 @@ void Application::send_extension_actions_to_ui()
         if (!extension->is_loaded())
             continue;
         has_loaded_extensions = true;
-        if (!extension->has_browser_action())
-            continue;
         load_serials.append(extension->load_serial());
-        auto state_of = [&](Optional<u64> tab_id) -> Optional<ExtensionActionState> {
-            auto state = extension->action_state(tab_id);
-            if (!state.has_value())
-                return {};
-            auto color_of = [](Optional<Array<u8, 4>> const& rgba) -> Optional<Gfx::Color> {
-                if (!rgba.has_value())
-                    return {};
-                return Gfx::Color((*rgba)[0], (*rgba)[1], (*rgba)[2], (*rgba)[3]);
-            };
-            return ExtensionActionState {
-                .title = move(state->title),
-                .icon = extension_action_icon(*extension, *state, action_icons),
-                .badge_text = move(state->badge_text),
-                .badge_background_color = color_of(state->badge_background_color),
-                .badge_text_color = color_of(state->badge_text_color),
-                .enabled = state->enabled,
-            };
-        };
-        auto state = state_of({});
-        if (!state.has_value())
-            continue;
-        Vector<ExtensionActionTab> tabs;
-        // NB: The UI gets the values of only the tabs that windows show, and those of another tab once one shows it.
-        for (auto tab_id : extension->action_tabs()) {
-            auto view = WebView::ViewImplementation::find_view_by_id(tab_id);
-            if (!view.has_value() || !view->is_current_tab_of_window())
+        for (bool sidebar : { false, true }) {
+            if (sidebar ? !extension->has_sidebar() : !extension->has_browser_action())
                 continue;
-            if (auto tab_state = state_of(tab_id); tab_state.has_value())
-                tabs.append({ .tab_id = tab_id, .state = tab_state.release_value() });
+            auto state_of = [&](Optional<u64> tab_id) -> Optional<ExtensionActionState> {
+                auto state = extension->toolbar_state(tab_id, sidebar);
+                if (!state.has_value())
+                    return {};
+                auto color_of = [](Optional<Array<u8, 4>> const& rgba) -> Optional<Gfx::Color> {
+                    if (!rgba.has_value())
+                        return {};
+                    return Gfx::Color((*rgba)[0], (*rgba)[1], (*rgba)[2], (*rgba)[3]);
+                };
+                return ExtensionActionState {
+                    .title = move(state->title),
+                    .icon = sidebar && !state->icon_serial ? m_extension_sidebar_icons.icon_of(*extension, true) : extension_action_icon(*extension, *state, action_icons),
+                    .badge_text = move(state->badge_text),
+                    .badge_background_color = color_of(state->badge_background_color),
+                    .badge_text_color = color_of(state->badge_text_color),
+                    .enabled = state->enabled,
+                };
+            };
+            auto state = state_of({});
+            if (!state.has_value())
+                continue;
+            Vector<ExtensionActionTab> tabs;
+            // NB: The UI gets the values of only the tabs that windows show, and those of another tab once one shows it.
+            for (auto tab_id : sidebar || extension->opens_sidebar_on_click() ? WebView::ExtensionTabs::tab_ids_of(*extension) : extension->action_tabs()) {
+                auto view = WebView::ViewImplementation::find_view_by_id(tab_id);
+                if (!view.has_value() || !view->is_current_tab_of_window())
+                    continue;
+                if (auto tab_state = state_of(tab_id); tab_state.has_value())
+                    tabs.append({ .tab_id = tab_id, .state = tab_state.release_value() });
+            }
+            actions.append({
+                .extension_id = extension->id(),
+                .display_name = extension->name(),
+                .state = state.release_value(),
+                .tabs = move(tabs),
+                .pinned = (!sidebar || !extension->has_browser_action()) && extension_registry().is_pinned_to_toolbar(extension->id()),
+                .is_page_action = !sidebar && extension->action_namespace() == "pageAction"sv,
+                .has_options_page = extension->options_url().has_value(),
+                .is_sidebar = sidebar && extension->has_browser_action(),
+                .runs_in_private_windows = extension->may_run_in(WebView::IsPrivate::Yes),
+            });
         }
-        actions.append({
-            .extension_id = extension->id(),
-            .display_name = extension->name(),
-            .state = state.release_value(),
-            .tabs = move(tabs),
-            .pinned = extension_registry().is_pinned_to_toolbar(extension->id()),
-            .is_page_action = extension->action_namespace() == "pageAction"sv,
-        });
     }
+    m_extension_sidebar_icons.keep_only(load_serials);
     m_extension_toolbar_icons.keep_only(load_serials);
     m_extension_action_icons = move(action_icons);
-    ui->async_extension_actions_changed(move(actions), has_loaded_extensions);
+    ui->send<Messages::HubClient::ExtensionActionsChanged>(move(actions), has_loaded_extensions);
 }
 
 void Application::set_extension_pinned(StringView extension_id, bool pinned)
@@ -793,16 +857,16 @@ void Application::set_extension_pinned(StringView extension_id, bool pinned)
     send_extension_actions_to_ui();
 }
 
-void Application::set_active_view(Optional<u64> view_id)
+bool Application::ui_places_tabs_in_windows() const
 {
-    m_active_view_id = view_id;
+    return ConnectionFromUI::the() != nullptr;
 }
 
 Optional<WebView::ViewImplementation&> Application::active_web_view() const
 {
-    if (!m_active_view_id.has_value())
-        return {};
-    return WebView::ViewImplementation::find_view_by_id(*m_active_view_id);
+    if (auto* view = FFI::hub_active_view(m_browser))
+        return *view;
+    return {};
 }
 
 Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* related_view, MayBePrivate may_be_private) const
@@ -811,23 +875,22 @@ Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML
     if (!ui)
         return WebView::Application::open_blank_new_tab(activate_tab, related_view, may_be_private);
 
-    // NB: A tab opened for a page starts out like that page's view, with its privacy, whichever view is active by now.
-    View::InitialState initial_state;
-    if (related_view)
-        initial_state = static_cast<View const&>(*related_view).initial_state_for_related_view();
-    else if (auto active_view = active_web_view(); active_view.has_value())
-        initial_state = static_cast<View&>(*active_view).initial_state_for_related_view();
-    // NB: The UI puts a tab that is not private in a window that is not private, opening one if it has to.
-    if (may_be_private == MayBePrivate::No)
-        initial_state.is_private = WebView::IsPrivate::No;
-    auto* view = const_cast<Application&>(*this).create_view_for_new_tab(move(initial_state));
+    auto* view = FFI::hub_open_blank_new_tab(&ui->service(), related_view ? related_view->view_id() : 0, activate_tab == Web::HTML::ActivateTab::Yes, may_be_private == MayBePrivate::Yes);
     if (!view)
         return {};
-    Optional<u64> source_view_id;
-    if (related_view)
-        source_view_id = related_view->view_id();
-    ui->async_app_open_view_in_new_tab(view->view_id(), source_view_id, view->is_private(), activate_tab);
     return *view;
+}
+
+// The Rust endpoint encodes these values in AppOpenViewInNewTab.
+static_assert(to_underlying(WebView::IsPrivate::No) == 0 && to_underlying(WebView::IsPrivate::Yes) == 1);
+static_assert(sizeof(Web::HTML::ActivateTab) == sizeof(i32) && to_underlying(Web::HTML::ActivateTab::Yes) == 0 && to_underlying(Web::HTML::ActivateTab::No) == 1);
+
+u64 FFI::hub_create_blank_view(View const* source, bool is_private)
+{
+    auto initial_state = source ? source->initial_state_for_related_view() : View::InitialState {};
+    initial_state.is_private = is_private ? WebView::IsPrivate::Yes : WebView::IsPrivate::No;
+    auto* view = Application::the().create_view_for_new_tab(move(initial_state));
+    return view ? view->view_id() : 0;
 }
 
 // NB: Which window a tab goes to must not depend on what is active once the UI reads the message. A tab must stay in
@@ -847,7 +910,7 @@ void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTa
 {
     if (auto* ui = ConnectionFromUI::the()) {
         auto source = new_tab_source(source_view);
-        ui->async_app_open_url_in_new_tab(url, activate_tab, source.view_id, source.is_private);
+        ui->send<Messages::HubClient::AppOpenUrlInNewTab>(url, activate_tab, source.view_id, source.is_private);
     } else {
         WebView::Application::open_url_in_new_tab(url, activate_tab, source_view);
     }
@@ -862,32 +925,32 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
     }
     Vector<URL::URL> urls_to_open;
     urls_to_open.append(urls.data(), urls.size());
-    ui->async_app_open_urls_in_new_tabs(move(urls_to_open));
+    ui->send<Messages::HubClient::AppOpenUrlsInNewTabs>(move(urls_to_open));
 }
 
 void Application::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate is_private)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_open_url_in_new_window(url, is_private);
+        ui->send<Messages::HubClient::AppOpenUrlInNewWindow>(url, is_private);
 }
 
-void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* source_view) const
+void Application::open_navigation_in_new_tab(WebView::WebContentPage::NavigationFromPage navigation, Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* source_view) const
 {
     if (auto* ui = ConnectionFromUI::the()) {
-        // NB: The UI may wait to load a navigation that opens in the background.
-        if (activate_tab == Web::HTML::ActivateTab::No)
-            WebView::WebContentPage::hold_source_of_navigation(navigation);
         auto source = new_tab_source(source_view);
-        ui->async_app_open_navigation_in_new_tab(move(navigation), activate_tab, source.view_id, source.is_private);
+        ui->send<Messages::HubClient::AppOpenNavigationInNewTab>(navigation.descriptor, activate_tab, source.view_id, source.is_private);
+        WebView::WebContentPage::hold_navigation(move(navigation));
     } else {
         WebView::Application::open_navigation_in_new_tab(move(navigation), activate_tab, source_view);
     }
 }
 
-void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
+void Application::open_navigation_in_new_window(WebView::WebContentPage::NavigationFromPage navigation, WebView::IsPrivate is_private)
 {
-    if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_open_navigation_in_new_window(move(navigation), is_private);
+    if (auto* ui = ConnectionFromUI::the()) {
+        ui->send<Messages::HubClient::AppOpenNavigationInNewWindow>(navigation.descriptor, is_private);
+        WebView::WebContentPage::hold_navigation(move(navigation));
+    }
 }
 
 NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const& file) const
@@ -897,21 +960,17 @@ NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path
         return WebView::Application::ask_user_for_download_path(file);
 
     auto promise = Core::Promise<ByteString>::construct();
-    auto request_id = m_next_ui_request_id++;
-    m_pending_download_paths.set(request_id, promise);
-    ui->async_app_ask_user_for_download_path(request_id, file);
-    return promise;
-}
+    FFI::async_app_ask_user_for_download_path(ui->service(), file, [promise](auto reply) {
+        if (!reply.is_error() && reply.value().has_value())
+            promise->resolve(reply.value().release_value());
+        else
+            promise->reject(Error::from_errno(ECANCELED));
 
-void Application::did_get_download_path(u64 request_id, Optional<ByteString> path)
-{
-    auto promise = m_pending_download_paths.take(request_id);
-    if (!promise.has_value())
-        return;
-    if (path.has_value())
-        (*promise)->resolve(path.release_value());
-    else
-        (*promise)->reject(Error::from_errno(ECANCELED));
+        // Any dialog requested by the promise's handlers must reach the UI before it can quit.
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::AppDidHandleDownloadPath>();
+    });
+    return promise;
 }
 
 bool Application::is_download_destination_reserved(StringView path) const
@@ -974,7 +1033,7 @@ ErrorOr<bool> Application::enqueue_managed_download(u64 source_view_id, URL::URL
 void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_display_download_confirmation_dialog(MUST(String::from_utf8(download_name)), path.string());
+        ui->send<Messages::HubClient::AppDisplayDownloadConfirmationDialog>(MUST(String::from_utf8(download_name)), path.string());
     else
         WebView::Application::display_download_confirmation_dialog(download_name, path);
 }
@@ -982,21 +1041,15 @@ void Application::display_download_confirmation_dialog(StringView download_name,
 void Application::display_error_dialog(StringView error_message) const
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_display_error_dialog(MUST(String::from_utf8(error_message)));
+        ui->send<Messages::HubClient::AppDisplayErrorDialog>(MUST(String::from_utf8(error_message)));
     else
         WebView::Application::display_error_dialog(error_message);
 }
 
 void Application::display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const& facts)
 {
-    auto* ui = ConnectionFromUI::the();
-    if (!ui)
-        return;
-    if (!m_ui_did_start) {
-        m_openssl_mismatch_awaiting_ui = facts;
-        return;
-    }
-    ui->async_app_display_openssl_mismatch(facts.curl_version.value_or({}), facts.linked_version);
+    if (auto* ui = ConnectionFromUI::the())
+        FFI::hub_display_openssl_mismatch(&ui->service(), facts.curl_version.has_value() ? facts.curl_version->bytes() : ReadonlyBytes {}, facts.linked_version.bytes());
 }
 
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
@@ -1014,14 +1067,14 @@ void Application::display_update_check_result(WebView::UpdateCheckResult const& 
         release_notes = result.update->release_notes;
         install_method = result.update->install_method;
     }
-    ui->async_app_display_update_check_result(result.kind, move(version), move(release_notes), install_method, trigger);
+    ui->send<Messages::HubClient::AppDisplayUpdateCheckResult>(result.kind, move(version), move(release_notes), install_method, trigger);
 }
 #endif
 
 void Application::set_clipboard_text(String text, ClipboardType type)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_set_clipboard_text(move(text), type);
+        ui->send<Messages::HubClient::AppSetClipboardText>(move(text), type);
     else
         WebView::Application::set_clipboard_text(move(text), type);
 }
@@ -1029,7 +1082,7 @@ void Application::set_clipboard_text(String text, ClipboardType type)
 void Application::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_insert_clipboard_item(move(item));
+        ui->send<Messages::HubClient::AppInsertClipboardItem>(move(item));
     else
         WebView::Application::insert_clipboard_item(move(item));
 }
@@ -1041,15 +1094,9 @@ void Application::read_clipboard_text(ClipboardType type, Function<void(Utf16Str
         WebView::Application::read_clipboard_text(type, move(on_read));
         return;
     }
-    auto request_id = m_next_ui_request_id++;
-    m_pending_clipboard_text_reads.set(request_id, move(on_read));
-    ui->async_app_read_clipboard_text(request_id, type);
-}
-
-void Application::did_read_clipboard_text(u64 request_id, Utf16String text)
-{
-    if (auto on_read = m_pending_clipboard_text_reads.take(request_id); on_read.has_value())
-        (*on_read)(move(text));
+    FFI::async_app_read_clipboard_text(ui->service(), type, [on_read = move(on_read)](auto reply) {
+        on_read(reply.is_error() ? Utf16String {} : reply.release_value());
+    });
 }
 
 void Application::read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> on_read) const
@@ -1059,34 +1106,28 @@ void Application::read_clipboard_item(Function<void(Web::Clipboard::SystemClipbo
         WebView::Application::read_clipboard_item(move(on_read));
         return;
     }
-    auto request_id = m_next_ui_request_id++;
-    m_pending_clipboard_item_reads.set(request_id, move(on_read));
-    ui->async_app_read_clipboard_item(request_id);
-}
-
-void Application::did_read_clipboard_item(u64 request_id, Web::Clipboard::SystemClipboardItem item)
-{
-    if (auto on_read = m_pending_clipboard_item_reads.take(request_id); on_read.has_value())
-        (*on_read)(move(item));
+    FFI::async_app_read_clipboard_item(ui->service(), [on_read = move(on_read)](auto reply) {
+        on_read(reply.is_error() ? Web::Clipboard::SystemClipboardItem {} : reply.release_value());
+    });
 }
 
 void Application::update_tabs_display() const
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_update_tabs_display();
+        ui->send<Messages::HubClient::AppUpdateTabsDisplay>();
 }
 
 void Application::did_clear_history_since(UnixDateTime since) const
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_did_clear_history_since(since);
+        ui->send<Messages::HubClient::AppDidClearHistorySince>(since);
 }
 
 void Application::quit_for_signal()
 {
     // NB: The UI keeps the session, so it is the UI that quits. We end along with it.
     if (auto* ui = ConnectionFromUI::the()) {
-        ui->async_app_quit_for_signal();
+        ui->send<Messages::HubClient::AppQuitForSignal>();
         return;
     }
     WebView::Application::quit_for_signal();
@@ -1094,52 +1135,33 @@ void Application::quit_for_signal()
 
 void Application::destroy_view(u64 view_id)
 {
-    // NB: The popup of an extension destroys its view as it closes, and has no view before then.
+    // NB: An extension popup or sidebar destroys its own view as it closes.
     if (auto* popup = extension_popup_with_view(view_id)) {
         close_extension_popup(popup->owner_view_id());
         return;
     }
+    if (close_extension_sidebar_view(view_id))
+        return;
     if (m_hibernation_coordinator)
         m_hibernation_coordinator->view_will_be_destroyed(view_id);
-    m_views.remove(view_id);
-}
-
-void Application::destroy_all_views()
-{
-    close_all_extension_popups();
-    m_views.clear();
-}
-
-Core::EventLoop& Application::create_platform_event_loop()
-{
-    // Headless mode has no UI to show anything in.
-    if (browser_options().headless_mode.has_value())
-        detach_from_host();
-
-    if (m_host)
-        m_host->will_create_event_loop(arguments());
-    auto& event_loop = WebView::Application::create_platform_event_loop();
-    if (m_host)
-        m_host->did_create_event_loop(event_loop);
-    return event_loop;
+    FFI::hub_remove_view(m_browser, view_id);
 }
 
 NonnullOwnPtr<WebView::DefaultBrowser> Application::create_default_browser()
 {
     if (ui_info())
         return make<DefaultBrowserInUI>();
-    if (m_host) {
-        if (auto default_browser = m_host->create_default_browser())
-            return default_browser.release_nonnull();
-    }
     return WebView::Application::create_default_browser();
 }
 
 NonnullOwnPtr<WebView::CaptureAuthorizer> Application::create_capture_authorizer()
 {
     // NB: The UI tells of no authorization where the system has no say over capture devices.
-    if (auto const* info = ui_info(); info && info->microphone_authorization.has_value() && info->camera_authorization.has_value())
-        return make<CaptureAuthorizerInUI>(*info->microphone_authorization, *info->camera_authorization);
+    if (auto const* info = ui_info(); info && info->microphone_authorization.has_value() && info->camera_authorization.has_value()
+        && *info->microphone_authorization <= WebView::CaptureAuthorization::Denied && *info->camera_authorization <= WebView::CaptureAuthorization::Denied) {
+        FFI::hub_initialize_capture_authorizer(m_browser, *info->microphone_authorization, *info->camera_authorization);
+        return make<CaptureAuthorizerInUI>();
+    }
     return WebView::Application::create_capture_authorizer();
 }
 
@@ -1161,34 +1183,24 @@ void Application::on_devtools_enabled() const
 {
     WebView::Application::on_devtools_enabled();
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_did_enable_devtools(*browser_options().devtools_port);
+        ui->send<Messages::HubClient::AppDidEnableDevtools>(*bound_devtools_port());
 }
 
 void Application::on_devtools_disabled() const
 {
     WebView::Application::on_devtools_disabled();
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_did_disable_devtools();
+        ui->send<Messages::HubClient::AppDidDisableDevtools>();
 }
 
 void Application::on_compositor_gpu_painting_changed() const
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_gpu_painting_changed(compositor_gpu_painting_enabled());
-}
-
-void Application::create_platform_actions()
-{
-    if (m_host)
-        m_host->create_platform_actions();
-    else
-        WebView::Application::create_platform_actions();
+        ui->send<Messages::HubClient::AppGpuPaintingChanged>(compositor_gpu_painting_enabled());
 }
 
 Optional<String> Application::ui_font_family() const
 {
-    if (m_host)
-        return m_host->ui_font_family();
     if (auto const* info = ui_info())
         return info->ui_font_family;
     return WebView::Application::ui_font_family();
@@ -1196,8 +1208,6 @@ Optional<String> Application::ui_font_family() const
 
 Vector<String> Application::available_ui_font_families() const
 {
-    if (m_host)
-        return m_host->available_ui_font_families();
     if (auto const* info = ui_info())
         return info->available_ui_font_families;
     return WebView::Application::available_ui_font_families();
@@ -1205,8 +1215,6 @@ Vector<String> Application::available_ui_font_families() const
 
 Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
 {
-    if (m_host)
-        return m_host->interface_color_scheme();
     if (auto const* info = ui_info())
         return info->interface_color_scheme;
     return WebView::Application::interface_color_scheme();
@@ -1214,8 +1222,6 @@ Web::CSS::PreferredColorScheme Application::interface_color_scheme() const
 
 Optional<String> Application::system_font_family() const
 {
-    if (m_host)
-        return m_host->system_font_family();
     if (auto const* info = ui_info())
         return info->system_font_family;
     return WebView::Application::system_font_family();
@@ -1223,8 +1229,6 @@ Optional<String> Application::system_font_family() const
 
 bool Application::supports_picture_in_picture() const
 {
-    if (m_host)
-        return m_host->supports_picture_in_picture();
     if (auto const* info = ui_info())
         return info->supports_picture_in_picture;
     return WebView::Application::supports_picture_in_picture();
@@ -1238,11 +1242,62 @@ OwnPtr<WebView::PictureInPictureWindow> Application::create_picture_in_picture_w
     auto& owner_view = static_cast<View&>(requesting_page.view());
     auto initial_state = owner_view.initial_state_for_related_view();
     initial_state.owner_view_id = owner_view.view_id();
+    // The UI shows the view in a window of its own, which has a page host of its own.
+    initial_state.page_host_id = {};
     initial_state.is_tab = false;
     initial_state.scales_frames_to_fit = true;
     auto screen_size = owner_view.screen_size();
     auto& view = create_view(move(initial_state), traversable);
     return make<PictureInPictureWindowInUI>(view, owner_view.view_id(), video_size, WebView::PictureInPictureWindow::initial_size(video_size, screen_size));
+}
+
+class SidebarInUI final : public WebView::ExtensionSidebar {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    SidebarInUI(View& view, String id)
+        : ExtensionSidebar(move(id))
+        , m_view(view)
+    {
+    }
+
+    virtual ~SidebarInUI() override
+    {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::ExtensionSidebarClose>(m_view.view_id());
+        Application::the().destroy_view(m_view.view_id());
+    }
+
+    virtual WebView::ViewImplementation& view() override { return m_view; }
+
+    virtual void set_view_visible(bool visible) override
+    {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::ExtensionSidebarVisibility>(m_view.view_id(), visible);
+    }
+
+private:
+    View& m_view;
+};
+
+OwnPtr<WebView::ExtensionSidebar> Application::create_extension_sidebar(WebView::ViewImplementation& tab, u64 window_id, String extension_id)
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui)
+        return WebView::Application::create_extension_sidebar(tab, window_id, move(extension_id));
+
+    auto key = WebView::ExtensionTabs::window_key_of(window_id);
+    if (!key.has_value())
+        return {};
+    auto initial_state = static_cast<View&>(tab).initial_state_for_related_view();
+    initial_state.page_host_id = {};
+    initial_state.is_tab = false;
+    initial_state.extension_sidebar_window = window_id;
+    auto* view = create_view_for_new_tab(move(initial_state));
+    if (!view)
+        return {};
+    ui->send<Messages::HubClient::ExtensionSidebarOpen>(view->view_id(), *key, extension_id);
+    return make<SidebarInUI>(*view, move(extension_id));
 }
 
 OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id)
@@ -1253,10 +1308,11 @@ OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::Vie
     auto& owner = static_cast<View&>(owner_view);
     auto initial_state = owner.initial_state_for_related_view();
     initial_state.owner_view_id = owner.view_id();
+    initial_state.page_host_id = {};
     initial_state.is_tab = false;
     initial_state.is_extension_popup = true;
     auto device_pixel_ratio = initial_state.device_pixel_ratio;
-    auto* view = create_view_for_new_tab(move(initial_state));
+    auto* view = create_view(move(initial_state), create_traversable_for_extension_popup(owner_view, extension_id).ptr());
     if (!view)
         return {};
     // NB: The page is laid out at the popup's size until the UI shows it.
@@ -1268,7 +1324,7 @@ OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::Vie
 void Application::focus_page_from_notification(WebView::WebContentPage& page)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_focus_view_from_notification(page.view().view_id());
+        ui->send<Messages::HubClient::AppFocusViewFromNotification>(page.view().view_id());
 }
 
 void Application::open_url_in_new_tab_from_notification(URL::URL const& url, Web::PageId, WebView::CanonicalTraversable* canonical_traversable, WebView::IsPrivate is_private)
@@ -1279,7 +1335,7 @@ void Application::open_url_in_new_tab_from_notification(URL::URL const& url, Web
             view_id = view->view_id();
     }
     if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_open_url_in_new_tab_from_notification(url, view_id, is_private);
+        ui->send<Messages::HubClient::AppOpenUrlInNewTabFromNotification>(url, view_id, is_private);
 }
 
 void Application::resolve_external_url_handler(URL::URL const& url, WebView::ExternalURLHandlerCallback callback) const
@@ -1289,20 +1345,12 @@ void Application::resolve_external_url_handler(URL::URL const& url, WebView::Ext
         WebView::Application::resolve_external_url_handler(url, move(callback));
         return;
     }
-    auto request_id = m_next_ui_request_id++;
-    m_pending_external_url_handlers.set(request_id, move(callback));
-    ui->async_external_url_resolve_handler(request_id, url);
-}
-
-void Application::did_resolve_external_url_handler(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird)
-{
-    auto callback = m_pending_external_url_handlers.take(request_id);
-    if (!callback.has_value())
-        return;
-    if (handler_id.has_value())
-        (*callback)(adopt_ref(*new ExternalURLHandlerInUI(*handler_id, move(application_name), is_ladybird)));
-    else
-        (*callback)(nullptr);
+    FFI::async_external_url_resolve_handler(ui->service(), url, [callback = move(callback)](auto reply) {
+        if (reply.is_error() || !reply.value().handler_id().has_value())
+            return callback(nullptr);
+        auto& handler = reply.value();
+        callback(adopt_ref(*new ExternalURLHandlerInUI(*handler.handler_id(), handler.take_application_name(), handler.is_ladybird())));
+    });
 }
 
 void Application::launch_external_url(u64 handler_id, URL::URL const& url, Function<void(bool)> callback) const
@@ -1312,21 +1360,13 @@ void Application::launch_external_url(u64 handler_id, URL::URL const& url, Funct
         callback(false);
         return;
     }
-    auto request_id = m_next_ui_request_id++;
-    m_pending_external_url_launches.set(request_id, move(callback));
-    ui->async_external_url_launch(handler_id, request_id, url);
-}
-
-void Application::did_launch_external_url(u64 request_id, bool launched)
-{
-    if (auto callback = m_pending_external_url_launches.take(request_id); callback.has_value())
-        (*callback)(launched);
+    FFI::async_external_url_launch(ui->service(), handler_id, url, [callback = move(callback)](auto reply) {
+        callback(reply.value_or(false));
+    });
 }
 
 bool Application::supports_clipboard_type(WebView::Application::ClipboardType type) const
 {
-    if (m_host)
-        return m_host->supports_clipboard_type(type);
     if (auto const* info = ui_info())
         return type == ClipboardType::Text || info->supports_selection_clipboard;
     return WebView::Application::supports_clipboard_type(type);
@@ -1334,8 +1374,6 @@ bool Application::supports_clipboard_type(WebView::Application::ClipboardType ty
 
 bool Application::supports_system_menu_bar() const
 {
-    if (m_host)
-        return m_host->supports_system_menu_bar();
     if (auto const* info = ui_info())
         return info->supports_system_menu_bar;
     return WebView::Application::supports_system_menu_bar();
@@ -1343,8 +1381,6 @@ bool Application::supports_system_menu_bar() const
 
 bool Application::supports_vertical_tabs() const
 {
-    if (m_host)
-        return m_host->supports_vertical_tabs();
     if (auto const* info = ui_info())
         return info->supports_vertical_tabs;
     return WebView::Application::supports_vertical_tabs();
@@ -1352,8 +1388,6 @@ bool Application::supports_vertical_tabs() const
 
 bool Application::supports_private_browsing_windows() const
 {
-    if (m_host)
-        return m_host->supports_private_browsing_windows();
     if (auto const* info = ui_info())
         return info->supports_private_browsing_windows;
     return WebView::Application::supports_private_browsing_windows();
@@ -1361,8 +1395,6 @@ bool Application::supports_private_browsing_windows() const
 
 bool Application::supports_client_side_window_decorations() const
 {
-    if (m_host)
-        return m_host->supports_client_side_window_decorations();
     if (auto const* info = ui_info())
         return info->supports_client_side_window_decorations;
     return WebView::Application::supports_client_side_window_decorations();
@@ -1370,8 +1402,6 @@ bool Application::supports_client_side_window_decorations() const
 
 bool Application::platform_reports_scroll_momentum() const
 {
-    if (m_host)
-        return m_host->platform_reports_scroll_momentum();
     if (auto const* info = ui_info())
         return info->reports_scroll_momentum;
     return WebView::Application::platform_reports_scroll_momentum();
@@ -1379,8 +1409,6 @@ bool Application::platform_reports_scroll_momentum() const
 
 bool Application::platform_scrolls_elastically() const
 {
-    if (m_host)
-        return m_host->platform_scrolls_elastically();
     if (auto const* info = ui_info())
         return info->scrolls_elastically;
     return WebView::Application::platform_scrolls_elastically();
@@ -1388,8 +1416,6 @@ bool Application::platform_scrolls_elastically() const
 
 bool Application::platform_scrollbar_track_press_jumps() const
 {
-    if (m_host)
-        return m_host->platform_scrollbar_track_press_jumps();
     if (auto const* info = ui_info())
         return info->scrollbar_track_press_jumps;
     return WebView::Application::platform_scrollbar_track_press_jumps();
@@ -1397,8 +1423,6 @@ bool Application::platform_scrollbar_track_press_jumps() const
 
 bool Application::platform_scrollbars_always_shown() const
 {
-    if (m_host)
-        return m_host->platform_scrollbars_always_shown();
     if (auto const* info = ui_info())
         return info->scrollbars_always_shown;
     return WebView::Application::platform_scrollbars_always_shown();
@@ -1406,8 +1430,6 @@ bool Application::platform_scrollbars_always_shown() const
 
 bool Application::platform_prefers_reduced_motion() const
 {
-    if (m_host)
-        return m_host->platform_prefers_reduced_motion();
     if (auto const* info = ui_info())
         return info->prefers_reduced_motion;
     return WebView::Application::platform_prefers_reduced_motion();
@@ -1415,8 +1437,6 @@ bool Application::platform_prefers_reduced_motion() const
 
 bool Application::platform_prefers_more_contrast() const
 {
-    if (m_host)
-        return m_host->platform_prefers_more_contrast();
     if (auto const* info = ui_info())
         return info->prefers_more_contrast;
     return WebView::Application::platform_prefers_more_contrast();
@@ -1424,8 +1444,6 @@ bool Application::platform_prefers_more_contrast() const
 
 Vector<String> Application::platform_preferred_languages() const
 {
-    if (m_host)
-        return m_host->platform_preferred_languages();
     if (auto const* info = ui_info())
         return info->preferred_languages;
     return WebView::Application::platform_preferred_languages();
@@ -1433,17 +1451,20 @@ Vector<String> Application::platform_preferred_languages() const
 
 Optional<Gfx::GpuDeviceIdentity> Application::platform_presentation_gpu_device() const
 {
-    if (m_host)
-        return m_host->platform_presentation_gpu_device();
     if (auto const* info = ui_info())
         return info->presentation_gpu_device;
     return WebView::Application::platform_presentation_gpu_device();
 }
 
+Optional<Gfx::DrmRenderNode> Application::platform_presentation_render_node() const
+{
+    if (auto const* info = ui_info())
+        return info->presentation_render_node;
+    return WebView::Application::platform_presentation_render_node();
+}
+
 Vector<u64> Application::platform_presentation_drm_format_modifiers() const
 {
-    if (m_host)
-        return m_host->platform_presentation_drm_format_modifiers();
     if (auto const* info = ui_info())
         return info->presentation_drm_format_modifiers;
     return WebView::Application::platform_presentation_drm_format_modifiers();

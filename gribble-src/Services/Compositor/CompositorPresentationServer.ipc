@@ -1,21 +1,20 @@
 #include <LibCompositing/Types.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Rect.h>
+#include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
 #include <LibWebCommon/Page/InputEvent.h>
 
 endpoint CompositorPresentationServer
 {
-    [RustReceiver] handle_and_dispatch_key_event(Web::CompositorContextId context_id, Web::KeyEvent event, bool allow_keyboard_scroll) =|
+    [RustReceiver] handle_and_dispatch_key_event(Web::CompositorContextId context_id, u64 dispatch_id, Web::KeyEvent event, bool allow_keyboard_scroll) =|
     [RustReceiver] handle_and_dispatch_pinch_event(Web::CompositorContextId context_id, Web::PinchEvent event) =|
     [RustReceiver] handle_and_dispatch_mouse_event(Web::CompositorContextId context_id, Web::MouseEvent event) =|
     [RustReceiver] presented_bitmap_ready_to_paint(Web::CompositorContextId context_id, i32 bitmap_id) =|
     set_upscaling_algorithms(u8 video, u8 canvas, bool interpolate) =|
-    take_frame_snapshot(Web::CompositorContextId context_id, u64 request_id) =|
-    // Security: SVG screenshots are requested exclusively over the trusted Presentation channel (never by untrusted
-    // WebContent) so a compromised renderer cannot exfiltrate cross-origin OOPIF iframe content or forge active SVG
-    // bytes written to the user's disk.
-    take_svg_screenshot(Web::CompositorContextId context_id, u64 request_id, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page) =|
-    [RustReceiver] set_client_gpu_presentation_capability(bool supported, u64 adapter_luid) =|
+    // Only the trusted presentation may request or receive SVG data.
+    take_svg_screenshot(Web::CompositorContextId context_id, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page) => async (Optional<Core::AnonymousBuffer> svg_data)
+    take_frame_snapshot(Web::CompositorContextId context_id) => async (Optional<Gfx::ShareableBitmap> snapshot)
     [RustReceiver] set_scrollbar_track_press_jumps(bool jumps) =|
     [RustReceiver] set_scrollbars_always_shown(bool always_shown) =|
     // Whether the user's scrolls jump to their destinations rather than animating there.

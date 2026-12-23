@@ -31,6 +31,7 @@ pub mod table_backgrounds;
 pub mod table_borders;
 pub mod text;
 pub mod text_decoration;
+pub(crate) mod text_emphasis;
 
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_pixels::CssPixels;
@@ -214,6 +215,7 @@ fn paint_box_phase<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: 
         | NodeKind::SVGGraphicsBox
         | NodeKind::SVGMaskBox
         | NodeKind::SVGClipBox
+        | NodeKind::SVGMarkerBox
         | NodeKind::SVGPatternBox => paint_base(recorder, paintable, phase),
         NodeKind::SVGGeometryBox | NodeKind::SVGTextBox | NodeKind::SVGTextPathBox => {
             svg::paint_path(recorder, paintable, phase);

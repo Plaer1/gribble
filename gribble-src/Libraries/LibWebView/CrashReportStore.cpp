@@ -75,7 +75,7 @@ bool CrashReportStore::is_saved_report_name(StringView name)
         return all_of(suffix.substring_view(prefix.length(), 6), is_ascii_alphanumeric);
     };
     for (auto type : { ProcessType::Browser, ProcessType::WebContent,
-             ProcessType::RequestServer, ProcessType::ImageDecoder, ProcessType::MediaServer, ProcessType::AudioServer, ProcessType::CameraServer, ProcessType::VideoDecoderServer, ProcessType::Compositor, ProcessType::WebRTCClient }) {
+             ProcessType::RequestServer, ProcessType::ImageDecoder, ProcessType::MediaServer, ProcessType::AudioServer, ProcessType::CameraServer, ProcessType::ScreenCaptureServer, ProcessType::VideoDecoderServer, ProcessType::Compositor, ProcessType::WebRTCClient }) {
         if (has_process_name(process_name_from_type(type)))
             return true;
     }
@@ -503,7 +503,9 @@ ErrorOr<CrashReportStore::SavedReport> CrashReportStore::saved_report(ByteString
         if (auto seen_directory = TRY(open_seen_directory_if_exists(directory)); seen_directory.has_value())
             text = read_owned_file(*seen_directory, name);
     }
-    return SavedReport { name, TRY(move(text)) };
+    // NB: GCC does not destroy the copied name when TRY returns from inside the braces, so the text is taken first.
+    auto report_text = TRY(move(text));
+    return SavedReport { name, move(report_text) };
 }
 
 ErrorOr<Vector<ByteString>> CrashReportStore::pending_report_names(UnixDateTime now) const

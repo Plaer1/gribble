@@ -23,15 +23,14 @@ use crate::elastic_overscroll_controller::ElasticOverscrollController;
 use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame, PresentationId, WebContentClientId};
 use crate::input_event::is_keyboard_scroll_key;
-use crate::keyboard_scroll_controller::{
-    KeyRelease, KeyStep, KeyboardScrollController, page_step_for_scrollport_height,
-};
-use crate::overlays::{ContextOverlays, UIOverlays};
+use crate::keyboard_scroll_controller::{KeyRelease, KeyStep, KeyboardScrollController};
+use crate::overlays::{ContextOverlays, DragImage, UIOverlays};
 use crate::scroll_fling_controller::ScrollFlingController;
 use crate::scroll_snap_controller::{ScrollSnapController, SnapScrollStart, StepDecision};
 use crate::scrollbar_controller::{Drag, ScrollbarController};
 use crate::scrollers_in_use::ScrollersInUse;
 use crate::wheel_gesture_routing::{ResolvedLatch, WheelGestureIdAllocator, WheelGestureRouting};
+use ak::time::{Duration, MonotonicTime};
 use libcompositing_rust::css_pixels::CssPixels;
 use libcompositing_rust::display_list::commands::{CanvasId, EffectNodeIndex};
 use libcompositing_rust::display_list::replay::layer_filter_cache_key;
@@ -42,10 +41,9 @@ use libcompositing_rust::ipc_types::{
     Web_InputTraceRecord as InputTraceRecord, Web_InputTraceStage as InputTraceStage, compositor_web_content_client,
     render_clock_client,
 };
-use libcompositing_rust::scrolling::smooth_scroll_animation::SmoothScrollAnimation;
+use libcompositing_rust::scrolling::smooth_scroll_animation::{Sample, SmoothScrollAnimation};
 use libcompositing_rust::scrolling::wheel_gesture_identity::TouchpadGestureEnd;
 use libcompositing_rust::scrolling::*;
-use libcompositing_rust::time::{Duration, MonotonicTime};
 use libcompositing_rust::visual_context::{ClipNodeData, EffectNodeData};
 use libgfx_rust::{AffineTransform, FloatPoint, FloatSize, IntRect, IntSize, Orientation};
 use scroller_moves::{ScrollerMoveCause, VisualViewportMoveCause};
@@ -290,8 +288,21 @@ struct ActiveSmoothScrollAnimation {
     operation_id: AsyncScrollOperationID,
     animation: SmoothScrollAnimation,
     started_at: MonotonicTime,
+    last_sampled_at: MonotonicTime,
     is_user_scroll: bool,
     heads_to_end_of_scroll_range: bool,
+}
+
+impl ActiveSmoothScrollAnimation {
+    fn sample(&mut self, frame_time: MonotonicTime) -> Sample {
+        self.last_sampled_at = frame_time;
+        self.animation.sample(frame_time - self.started_at)
+    }
+
+    fn retarget_from_last_sample(&mut self, destination_offset: FloatPoint) {
+        self.animation
+            .retarget(destination_offset, self.last_sampled_at - self.started_at);
+    }
 }
 
 struct KeyScroll {
@@ -377,6 +388,15 @@ impl InputTraceRecorder {
     }
 }
 
+/// The latest drag of the pointer with the primary button held, as the mouse events from the UI tell of it.
+#[derive(Default)]
+struct PointerDrag {
+    /// The input event that pressed the button.
+    press: u64,
+    /// The latest input event that moved the pointer, and where to.
+    latest_move: Option<(u64, FloatPoint)>,
+}
+
 pub struct ContextState {
     host: Rc<Host>,
     web_content_client_id: WebContentClientId,
@@ -427,6 +447,7 @@ pub struct ContextState {
     scrollbar_paging_timer_is_armed: bool,
     pointer_in_nested_contexts: PointerInNestedContexts,
     pointer_position: Option<FloatPoint>,
+    pointer_drag: PointerDrag,
     animated_content_was_under_pointer: bool,
     reported_raster_scale_of_embedding: Option<f64>,
     scroll_fling_controller: ScrollFlingController,
@@ -535,6 +556,7 @@ impl ContextState {
             scrollbar_paging_timer_is_armed: Default::default(),
             pointer_in_nested_contexts: Default::default(),
             pointer_position: Default::default(),
+            pointer_drag: Default::default(),
             animated_content_was_under_pointer: Default::default(),
             reported_raster_scale_of_embedding: None,
             scroll_fling_controller: Default::default(),
@@ -802,6 +824,7 @@ impl ContextState {
             | ContextTimer::SurplusStoreRetirement
             | ContextTimer::HiddenStoreRetirement
             | ContextTimer::HiddenLastStoreRetirement
+            | ContextTimer::HiddenTilePurge
             | ContextTimer::HiddenTileDrop
             | ContextTimer::SpareTileEviction
             | ContextTimer::TileRasterScratchSurfaceRelease => {}
@@ -877,13 +900,13 @@ impl ContextState {
             || self.has_active_scroll_fling()
     }
 
-    pub fn dispatch_key_event_to_web_content(&self, event: &KeyEvent) {
-        assert!(self.page_id.is_some());
+    pub fn did_finish_keyboard_scroll(&self, dispatch_id: u64, accepted: bool, scroll_count: Option<u64>) {
         self.host.post_to_web_content(
             self.web_content_client_id,
-            compositor_web_content_client::messages::KeyEvent {
-                page_id: self.page_id.unwrap(),
-                event: event.clone(),
+            compositor_web_content_client::messages::DidFinishKeyboardScroll {
+                dispatch_id,
+                performed_default_action: accepted && scroll_count.is_none(),
+                user_input_scroll_count_with_nothing_to_scroll: scroll_count,
             },
         );
     }

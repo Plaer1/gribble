@@ -11,10 +11,11 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use libcore_rust::anonymous_buffer::SharedMemoryHandle;
 use libhttp_rust::cookie::parse_cookie;
 use libhttp_rust::header::Header;
 use libhttp_rust::proxy::Proxy;
-use libipc_rust::wire::{ByteString, File};
+use libipc_rust::wire::{ByteString, EndpointMessage};
 use liburl_rust::Url;
 use libwebsocket_rust::{CLOSING_HANDSHAKE_TIMEOUT, CloseStatusCode, ConnectionInfo, Event, Message, ReadyState};
 use tokio::io::Interest;
@@ -99,9 +100,7 @@ pub struct WebSocket {
     /// The server's response to the opening handshake, up to the end of its headers.
     handshake_response: RefCell<Vec<u8>>,
     cookie_context: Option<CookieContext>,
-    /// The request to store the cookies that the server's answer set, and the socket that the connection goes on with
-    /// once they are stored.
-    cookie_storage: RefCell<Option<(u64, Socket)>>,
+    cookie_storage: RefCell<Option<Socket>>,
     io_task: RefCell<Option<JoinHandle<()>>>,
     closing_handshake_timer: RefCell<Option<JoinHandle<()>>>,
     web_request: RefCell<Option<WebSocketWebRequest>>,
@@ -177,7 +176,7 @@ fn anonymous_buffer_with(bytes: &[u8]) -> std::io::Result<Core_AnonymousBuffer> 
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.address.cast::<u8>(), bytes.len()) };
     }
     Ok(Core_AnonymousBuffer {
-        shared_memory: Some((bytes.len() as u64, File(file.into()))),
+        shared_memory: Some((bytes.len() as u64, file.into())),
     })
 }
 
@@ -185,16 +184,19 @@ fn anonymous_buffer_with(bytes: &[u8]) -> std::io::Result<Core_AnonymousBuffer> 
 #[cfg(windows)]
 fn anonymous_buffer_with(bytes: &[u8]) -> std::io::Result<Core_AnonymousBuffer> {
     Ok(Core_AnonymousBuffer {
-        shared_memory: Some((bytes.len() as u64, File(libipc_rust::copy_payload_to_section(bytes)?))),
+        shared_memory: Some((
+            bytes.len() as u64,
+            std::fs::File::from(libipc_rust::copy_payload_to_section(bytes)?).into(),
+        )),
     })
 }
 
 /// Copies the first `size` bytes out of shared memory that a client sent.
-pub fn copy_from_shared_memory(file: File, size: usize) -> std::io::Result<Vec<u8>> {
+pub fn copy_from_shared_memory(shared_memory: SharedMemoryHandle, size: usize) -> std::io::Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
         let mut data = vec![0; size];
-        std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(file.0), &mut data, 0)?;
+        std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(shared_memory), &mut data, 0)?;
         Ok(data)
     }
     #[cfg(all(unix, not(target_os = "linux")))]
@@ -202,12 +204,12 @@ pub fn copy_from_shared_memory(file: File, size: usize) -> std::io::Result<Vec<u
         if size == 0 {
             return Ok(Vec::new());
         }
-        let mapping = SharedMemoryMapping::map(&std::fs::File::from(file.0), size, libc::PROT_READ)?;
+        let mapping = SharedMemoryMapping::map(&std::fs::File::from(shared_memory), size, libc::PROT_READ)?;
         // SAFETY: The mapping has `size` readable bytes until it goes away, which is after they are copied.
         Ok(unsafe { ak::slice_from_raw_parts(mapping.address.cast::<u8>().cast_const(), size) }.to_vec())
     }
     #[cfg(windows)]
-    libipc_rust::copy_payload_from_section(file.0, size)
+    libipc_rust::copy_payload_from_section(shared_memory.into(), size)
 }
 
 impl WebSocket {
@@ -413,12 +415,8 @@ impl WebSocket {
     }
 
     /// Goes on with what the webRequest listeners of extensions decided about the server's response.
-    pub fn notify_web_request_decided(&self, decision: WebRequestDecision) {
-        let response = self
-            .web_request_response
-            .borrow_mut()
-            .take_if(|(web_request_id, _, _)| *web_request_id == decision.web_request_id);
-        let Some((_, socket, handshake_response)) = response else {
+    fn notify_web_request_decided(&self, decision: WebRequestDecision) {
+        let Some((_, socket, handshake_response)) = self.web_request_response.take() else {
             return;
         };
         if let Some(web_request) = self.web_request.borrow_mut().as_mut() {
@@ -477,14 +475,18 @@ impl WebSocket {
             let response_headers = response_headers_of(&handshake_response);
             *self.web_request_response_headers.borrow_mut() = to_wire_headers(&response_headers);
             let client_id = self.performance_origin.0;
+            let this = self.this.clone();
             if let Some(web_request_id) = web_request.ask(
                 &self.server,
                 client_id,
                 WebSocketWebRequestStep::HeadersReceived,
                 &response_headers,
+                move |decision| {
+                    if let Some(websocket) = this.upgrade() {
+                        websocket.notify_web_request_decided(decision);
+                    }
+                },
             ) {
-                self.server
-                    .wait_for_websocket_web_request_decision(web_request_id, client_id, self.id);
                 *self.web_request_response.borrow_mut() = Some((web_request_id, socket, handshake_response));
                 return;
             }
@@ -503,10 +505,8 @@ impl WebSocket {
         // 17. If includeCredentials is true, then the user agent should parse and store response `Set-Cookie` headers
         //     given request and response.
         // NB: The client learns that the connection is open only once they are stored, so that it finds them there.
-        if self.ready_state() == ReadyState::Open
-            && let Some(store_request_id) = self.store_cookies_from(set_cookies)
-        {
-            *self.cookie_storage.borrow_mut() = Some((store_request_id, socket));
+        if self.ready_state() == ReadyState::Open && self.store_cookies_from(set_cookies).is_some() {
+            *self.cookie_storage.borrow_mut() = Some(socket);
             return;
         }
         self.start_io(socket);
@@ -524,9 +524,7 @@ impl WebSocket {
         *self.io_task.borrow_mut() = Some(io_task);
     }
 
-    /// Asks the UI process to store the cookies that the values of the Set-Cookie headers set. Returns the ID of the
-    /// storage request, unless there is nothing to store.
-    fn store_cookies_from(&self, set_cookies: &[Vec<u8>]) -> Option<u64> {
+    fn store_cookies_from(&self, set_cookies: &[Vec<u8>]) -> Option<()> {
         let context = self.cookie_context.as_ref()?;
         let client = self.client.upgrade()?;
         let cookies: Vec<_> = set_cookies
@@ -541,30 +539,29 @@ impl WebSocket {
             return None;
         }
 
-        let store_request_id = self.server.allocate_response_storage_request_id();
-        let is_sent = self.server.post_to_control(
-            request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
-                client_id: client.id,
-                request_id: self.id,
-                store_request_id,
-                url: context.url.clone(),
-                partition_context: context.partition_context.clone(),
-                same_site_context: context.same_site_context,
-                cookies,
-                hsts_policy: None,
-            },
-        );
-        is_sent.then_some(store_request_id)
-    }
-
-    pub fn notify_stored_cookies(&self, store_request_id: u64) {
-        let storage = self
-            .cookie_storage
-            .borrow_mut()
-            .take_if(|(id, _)| *id == store_request_id);
-        if let Some((_, socket)) = storage {
-            self.start_io(socket);
-        }
+        let this = self.this.clone();
+        self.server
+            .control
+            .call_local(
+                request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
+                    client_id: client.id,
+                    url: context.url.clone(),
+                    partition_context: context.partition_context.clone(),
+                    same_site_context: context.same_site_context,
+                    cookies,
+                    hsts_policy: None,
+                    rejected_authentication_entry_id: None,
+                    rejected_authentication_realm: None,
+                },
+                move |_| {
+                    if let Some(websocket) = this.upgrade()
+                        && let Some(socket) = websocket.cookie_storage.take()
+                    {
+                        websocket.start_io(socket);
+                    }
+                },
+            )
+            .ok()
     }
 
     /// Returns a socket for the connection, if the server accepted the opening handshake.
@@ -749,7 +746,7 @@ impl WebSocket {
 
         let client = self.client.upgrade();
         let websocket_id = self.id;
-        fn post_with(client: Option<&Rc<Client>>, message: impl libipc_rust::wire::EndpointMessage) {
+        fn post_with(client: Option<&Rc<Client>>, message: impl EndpointMessage<Endpoint = request_client::Endpoint>) {
             if let Some(client) = client {
                 client.post(message);
             }

@@ -6,12 +6,12 @@
 
 #include <LibTest/TestCase.h>
 
-#include <AK/ByteString.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
 #include <LibUnicode/CharacterTypes.h>
+#include <LibUnicode/SpoofChecks.h>
 
 TEST_CASE(forced_line_breaks_use_line_break_class)
 {
@@ -20,6 +20,14 @@ TEST_CASE(forced_line_breaks_use_line_break_class)
     EXPECT_EQ(Unicode::find_forced_line_break("a\n\u0085b"_utf16, false), 2u);
     EXPECT_EQ(Unicode::find_forced_line_break("a\n\u0085b"_utf16, true), 1u);
     EXPECT_EQ(Unicode::find_forced_line_break("a\u2029b"_utf16, false), 1u);
+    EXPECT_EQ(Unicode::find_forced_line_break(Utf16View::from_ascii("text\nmore"sv), true), 4u);
+    EXPECT_EQ(Unicode::find_forced_line_break(Utf16View::from_ascii("text\nmore"sv), false), 9u);
+
+    u8 const latin1[] { 'a', 0xe9, 0x85 };
+    EXPECT_EQ(Unicode::find_forced_line_break(Utf16View::from_latin1(latin1, false), false), 2u);
+
+    char16_t const unpaired[] { 0xd800, 'a', 0xdc00, 0x2028 };
+    EXPECT_EQ(Unicode::find_forced_line_break({ unpaired, 4 }, false), 3u);
 }
 
 TEST_CASE(general_category)
@@ -407,30 +415,6 @@ TEST_CASE(expand_range_case_insensitive)
     }));
 }
 
-TEST_CASE(likely_language_for_script_of)
-{
-    auto language = [](u32 code_point) -> ByteString {
-        auto language = Unicode::likely_language_for_script_of(code_point);
-        return language.has_value() ? language->to_byte_string() : ByteString { "(none)"sv };
-    };
-
-    EXPECT_EQ(language(0x0E01), "th"sv); // THAI CHARACTER KO KAI
-    EXPECT_EQ(language(0x0905), "hi"sv); // DEVANAGARI LETTER A
-    EXPECT_EQ(language(0x0627), "ar"sv); // ARABIC LETTER ALEF
-    EXPECT_EQ(language(0x05D0), "he"sv); // HEBREW LETTER ALEF
-    EXPECT_EQ(language(0x0430), "ru"sv); // CYRILLIC SMALL LETTER A
-    EXPECT_EQ(language(0x3042), "ja"sv); // HIRAGANA LETTER A
-    EXPECT_EQ(language(0xAC00), "ko"sv); // HANGUL SYLLABLE GA
-    EXPECT_EQ(language(0x1200), "am"sv); // ETHIOPIC SYLLABLE HA
-
-    // Many languages share Latin and Han, and common characters and combining marks have no script of their own.
-    EXPECT_EQ(language('a'), "(none)"sv);
-    EXPECT_EQ(language(0x4E2D), "(none)"sv); // CJK UNIFIED IDEOGRAPH-4E2D
-    EXPECT_EQ(language(' '), "(none)"sv);
-    EXPECT_EQ(language('1'), "(none)"sv);
-    EXPECT_EQ(language(0x0301), "(none)"sv); // COMBINING ACUTE ACCENT
-}
-
 TEST_CASE(for_each_case_folded_code_point)
 {
     constexpr u32 GREEK_SMALL_SIGMA = 0x03C3;       // σ
@@ -500,4 +484,21 @@ TEST_CASE(ranges_equal_ignoring_case)
 
     EXPECT(Unicode::ranges_equal_ignoring_case(Utf8View("K"sv), Utf8View("K"sv), true));
     EXPECT(!Unicode::ranges_equal_ignoring_case(Utf8View("K"sv), Utf8View("K"sv), false));
+}
+
+TEST_CASE(passes_identifier_spoof_checks)
+{
+    EXPECT(Unicode::passes_identifier_spoof_checks("bücher"sv));
+    EXPECT(Unicode::passes_identifier_spoof_checks("пример"sv));
+    EXPECT(Unicode::passes_identifier_spoof_checks("hello中国"sv));
+    EXPECT(Unicode::passes_identifier_spoof_checks("eコマース"sv));
+
+    EXPECT(!Unicode::passes_identifier_spoof_checks("аpple"sv));
+    EXPECT(!Unicode::passes_identifier_spoof_checks("helloமி"sv));
+    EXPECT(!Unicode::passes_identifier_spoof_checks("१2"sv));
+    EXPECT(!Unicode::passes_identifier_spoof_checks("i\u0307"sv));
+    EXPECT(!Unicode::passes_identifier_spoof_checks("aĸb"sv));
+    EXPECT(!Unicode::passes_identifier_spoof_checks("ㄒㄚ"sv));
+    EXPECT(!Unicode::passes_identifier_spoof_checks("ԛԝ"sv));
+    EXPECT(!Unicode::passes_identifier_spoof_checks("੨੩"sv));
 }

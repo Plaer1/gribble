@@ -108,19 +108,29 @@ pub const BOUND_FUNCTION_LENGTH_OFFSET: u32 = 0;
 pub const BOUND_FUNCTION_NAME_OFFSET: u32 = 1;
 
 impl BoundFunction {
+    pub(crate) const TARGET_OFFSET: usize = core::mem::offset_of!(Self, bound_target_function);
+    pub(crate) const THIS_OFFSET: usize = core::mem::offset_of!(Self, bound_this);
+    pub(crate) const ARGUMENT_COUNT_OFFSET: usize = core::mem::offset_of!(Self, bound_arguments.count);
+
     // 10.4.1.3 BoundFunctionCreate ( targetFunction, boundThis, boundArgs ), https://tc39.es/ecma262/#sec-boundfunctioncreate
     // OPTIMIZATION: Function.prototype.bind, the only caller, goes on to define "length" and "name" on the new function.
     //               When its prototype is %Function.prototype%, it is created with a premade shape that has both
     //               properties already, holding undefined until the caller writes them, which nothing can observe
     //               before then.
+    // NB: Where [[GetPrototypeOf]] of targetFunction may run other code and `may_run_code` is false, returns `None`
+    //     instead, having done nothing.
     pub fn create(
         vm: &Vm,
         realm: Gc<Realm>,
         target_function: Gc<FunctionObject>,
         bound_this: Value,
         bound_arguments: &[Value],
-    ) -> ThrowCompletionOr<(Gc<BoundFunction>, LengthAndNameSlots)> {
+        may_run_code: bool,
+    ) -> ThrowCompletionOr<Option<(Gc<BoundFunction>, LengthAndNameSlots)>> {
         // 1. Let proto be ? targetFunction.[[GetPrototypeOf]]().
+        if !may_run_code && !target_function.has_ordinary_get_prototype_of() {
+            return Ok(None);
+        }
         let prototype = target_function.internal_get_prototype_of(vm)?;
 
         let length_and_name_slots = if prototype == Some(realm.function_prototype()) {
@@ -175,7 +185,7 @@ impl BoundFunction {
         }
 
         // 10. Return obj.
-        Ok((object, length_and_name_slots))
+        Ok(Some((object, length_and_name_slots)))
     }
 
     pub fn bound_target_function(&self) -> Gc<FunctionObject> {

@@ -4,7 +4,7 @@
 #include <string_view>
 #include <string>
 
-// AK/Rust/src/slice.rs (repr C) and LibFetch/ContentBlocker/Rust/src/lib.rs.
+// AK/Rust/src/slice.rs (repr C) and LibFetch/Rust/src/content_blocker.rs.
 struct Span {
     const char* data;
     size_t size;

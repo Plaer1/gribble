@@ -48,20 +48,20 @@ static void load_emoji_image(DOM::Document& document, GC::Weak<Customization::Sc
                 return;
             }
         }
-        return WebIDL::resolve_promise_with_null(promise);
+        return web_resolve_background_emoji_bytes(promise, nullptr, 0);
     }
     if (!file.starts_with("twemoji/"sv) || !file.ends_with(".svg"sv) || file.length() <= 12 || file.length() > 96)
-        return WebIDL::resolve_promise_with_null(promise);
+        return web_resolve_background_emoji_bytes(promise, nullptr, 0);
     for (auto character : file.substring_view(8, file.length() - 12)) {
         if (!is_ascii_hex_digit(character) && character != '-')
-            return WebIDL::resolve_promise_with_null(promise);
+            return web_resolve_background_emoji_bytes(promise, nullptr, 0);
     }
     auto uri = MUST(String::formatted("{}{}", emoji_asset_root, file));
     auto url = URL::Parser::basic_parse(uri.bytes_as_string_view());
     auto resource = Core::Resource::load_from_uri(uri);
     if (!url.has_value() || resource.is_error() || !resource.value()->is_file()
         || resource.value()->data().is_empty() || resource.value()->data().size() > 256 * KiB)
-        return WebIDL::resolve_promise_with_null(promise);
+        return web_resolve_background_emoji_bytes(promise, nullptr, 0);
 
     SVG::decode_svg_image(document.page(), *url, resource.value()->data())
         ->when_resolved([root = GC::Root { promise }, world](auto& image) {
@@ -70,14 +70,14 @@ static void load_emoji_image(DOM::Document& document, GC::Weak<Customization::Sc
             HTML::TemporaryExecutionContext context(WebIDL::promise_relevant_settings_object(*root), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
             auto frame = image->default_frame({ 128, 128 });
             if (!frame.has_value())
-                return WebIDL::resolve_promise_with_null(*root);
+                return web_resolve_background_emoji_bytes(*root, nullptr, 0);
             WebIDL::resolve_promise(*root, HTML::ImageBitmap::create(move(frame)));
         })
         .when_rejected([root = GC::Root { promise }, world](Error&) {
             if (!world || world->is_detached())
                 return;
             HTML::TemporaryExecutionContext context(WebIDL::promise_relevant_settings_object(*root), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            WebIDL::resolve_promise_with_null(*root);
+            web_resolve_background_emoji_bytes(*root, nullptr, 0);
         });
 }
 
@@ -151,7 +151,7 @@ ErrorOr<GC::Ref<WebsiteBackground>> WebsiteBackground::create(DOM::Document& doc
         document.heap(), GC::captures(GC::Weak<DOM::Document> { document }, GC::Weak<Customization::ScriptWorld> { *world }),
         [](auto& document, auto& world, Utf16String file, WebIDL::Promise& promise) {
             if (!document || !document->is_fully_active() || !world || world->is_detached())
-                return WebIDL::resolve_promise_with_null(promise);
+                return web_resolve_background_emoji_bytes(promise, nullptr, 0);
             load_emoji_image(*document, world, file.to_utf8(), promise);
         });
     HTML::TemporaryExecutionContext execution_context { document.relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };

@@ -9,6 +9,7 @@
 #include <AK/Array.h>
 #include <AK/Debug.h>
 #include <AK/Format.h>
+#include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
 #include <LibGfx/VulkanContext.h>
 #include <string.h>
@@ -88,7 +89,7 @@ ErrorOr<VkPhysicalDevice> pick_physical_device(VkInstance instance, Optional<Gpu
             if (gpu_device_identity_of(device) == *preferred_device)
                 return device;
         }
-        dbgln("The preferred GPU is not a Vulkan device here, picking another one");
+        return Error::from_string_literal("No Vulkan device matches the presentation GPU");
     }
 
     VkPhysicalDevice picked_device = VK_NULL_HANDLE;
@@ -319,6 +320,7 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
         instance_result = create_instance(api_version, instance_extensions);
     }
     auto* instance = TRY(move(instance_result));
+    ArmedScopeGuard destroy_instance = [&] { vkDestroyInstance(instance, nullptr); };
     auto* physical_device = TRY(pick_physical_device(instance, preferred_device));
 
     uint32_t graphics_queue_family = 0;
@@ -339,6 +341,7 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
         device_result = create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion, device_extensions);
     }
     auto* logical_device = TRY(move(device_result));
+    destroy_instance.disarm();
     VkQueue graphics_queue;
     vkGetDeviceQueue(logical_device, graphics_queue_family, 0, &graphics_queue);
 
@@ -365,7 +368,7 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
         .instance = instance,
         .physical_device = physical_device,
         .device_identity = gpu_device_identity_of(physical_device),
-        .is_preferred_device = preferred_device.has_value() && gpu_device_identity_of(physical_device) == *preferred_device,
+        .is_preferred_device = preferred_device.has_value(),
         .logical_device = logical_device,
         .graphics_queue = graphics_queue,
         .graphics_queue_family = graphics_queue_family,

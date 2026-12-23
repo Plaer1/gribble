@@ -6,7 +6,7 @@
 
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleSheetList.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/AdoptedStyleSheets.h>
 #include <LibWeb/DOM/BindingsGlue.h>
@@ -34,7 +34,6 @@ GC::Ref<ShadowRoot> ShadowRoot::create(Document& document, Element& host, Shadow
 // NB: libweb_rust made the prefix of the shadow root, with its node document, its host and whether it is closed.
 ShadowRoot::ShadowRoot(RustMadePrefix prefix)
     : DocumentFragment(prefix)
-    , m_style_scope(*this)
 {
     // NB: libweb_rust reads a shadow root as the ShadowRootPrefix it starts with.
     static_assert(offsetof(ShadowRoot, m_shadow_root_core) == offsetof(RustFFI::ShadowRootPrefix, core));
@@ -75,61 +74,9 @@ void ShadowRoot::adopted_from(Document& old_document)
     // again in the new one. Its sheets are re-adopted through the CSSOM, which is what attaches
     // them to the new identities. Attaching a sheet names even a disconnected root, so the old
     // document's node table may still hold it.
-    old_document.style_computer().unregister_style_node(style_node_id());
-    set_style_node_id(0);
+    CSS::StyleEngineFFI::style_engine_unregister_style_node(old_document.style_computer().style_engine().host(), style_node_id().value());
+    m_core.style_node_id = 0;
     set_style_engine_tree_scope(0);
-}
-
-void ShadowRoot::set_style_node_id(CSS::StyleNodeID style_node_id)
-{
-    m_core.style_node_id = style_node_id;
-    // The layout arena keys layout tree update marks by identity alone, so one handed to this root holds none, whatever
-    // the node that held it before left behind.
-    if (auto* arena = document().layout_node_arena_if_created(); arena && style_node_id != 0)
-        Layout::RustFFI::render_state_clear_layout_tree_update_marks(arena->host(), style_node_id.value());
-}
-
-// https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement
-GC::Ptr<Element> ShadowRoot::retargeted_fullscreen_element() const
-{
-    // 1. If this is a shadow root and its host is not connected, then return null.
-    if (!host() || !host()->is_connected())
-        return nullptr;
-
-    // 2. Let candidate be the result of retargeting fullscreen element against this.
-    // NB: ShadowRoot does not have it's own top layer. But the algorithm says to get the fullscreen element from the
-    //     top layer, so it's grabbed from this' document.
-    auto* candidate = retarget(document().fullscreen_element().ptr(), const_cast<ShadowRoot*>(this));
-    if (!candidate)
-        return nullptr;
-
-    // 3. If candidate and this are in the same tree, then return candidate.
-    if (auto* retargeted_element = as<Element>(candidate); &retargeted_element->root() == &root())
-        return retargeted_element;
-
-    // 4. Return null.
-    return nullptr;
-}
-
-// https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement
-GC::Ptr<Element> ShadowRoot::retargeted_picture_in_picture_element() const
-{
-    // 1. If this is a shadow root and its host is not connected, return null and abort these steps.
-    if (!host() || !host()->is_connected())
-        return nullptr;
-
-    // 2. Let candidate be the result of retargeting Picture-in-Picture element against this.
-    // NB: Only a document has its Picture-in-Picture element set, so this retargets the one of this' document.
-    auto* candidate = as_if<Element>(retarget(document().picture_in_picture_element().ptr(), const_cast<ShadowRoot*>(this)));
-    if (!candidate)
-        return nullptr;
-
-    // 3. If candidate and this are in the same tree, return candidate and abort these steps.
-    if (&candidate->root() == &root())
-        return candidate;
-
-    // 4. Return null.
-    return nullptr;
 }
 
 GC::Ptr<Element> ShadowRoot::active_element()
@@ -137,30 +84,15 @@ GC::Ptr<Element> ShadowRoot::active_element()
     return calculate_active_element(*this);
 }
 
-CSS::StyleSheetList& ShadowRoot::style_sheets()
-{
-    if (!m_style_sheets)
-        m_style_sheets = CSS::StyleSheetList::create(m_style_scope);
-    return *m_style_sheets;
-}
-
-CSS::StyleSheetList const& ShadowRoot::style_sheets() const
-{
-    return const_cast<ShadowRoot*>(this)->style_sheets();
-}
-
 void ShadowRoot::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    m_style_scope.visit_edges(visitor);
-    visitor.visit(m_style_sheets);
     visitor.visit(m_adopted_style_sheets);
     m_anchor_name_map.visit_edges(visitor);
     for (auto const& [key, elements] : m_part_element_map) {
         for (auto const& element : elements)
             element.visit(visitor);
     }
-    visitor.visit(m_custom_element_registry);
 }
 
 GC::Ref<GC::ForeignCell> ShadowRoot::adopted_style_sheets() const
@@ -168,33 +100,6 @@ GC::Ref<GC::ForeignCell> ShadowRoot::adopted_style_sheets() const
     if (!m_adopted_style_sheets)
         m_adopted_style_sheets = create_adopted_style_sheets_list(const_cast<ShadowRoot&>(*this));
     return *m_adopted_style_sheets;
-}
-
-void ShadowRoot::for_each_css_style_sheet(Function<void(CSS::StyleSheetState&)>&& callback) const
-{
-    for (auto& style_sheet : m_style_scope.style_sheets())
-        callback(*style_sheet);
-
-    if (m_adopted_style_sheets) {
-        for_each_adopted_style_sheet(*m_adopted_style_sheets, [&](auto& style_sheet) {
-            callback(style_sheet);
-        });
-    }
-}
-
-void ShadowRoot::for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const
-{
-    for (auto& style_sheet : m_style_scope.style_sheets()) {
-        if (!style_sheet->disabled())
-            callback(*style_sheet);
-    }
-
-    if (m_adopted_style_sheets) {
-        for_each_adopted_style_sheet(*m_adopted_style_sheets, [&](auto& style_sheet) {
-            if (!style_sheet.disabled())
-                callback(style_sheet);
-        });
-    }
 }
 
 void ShadowRoot::did_start_needing_slot_assignment()
@@ -231,7 +136,10 @@ void ShadowRoot::calculate_part_element_map()
     // 1. For each descendant el within outerRoot:
     for_each_in_subtree_of_type<Element>([this](Element const& element) {
         // 1. For each name in el’s part name list, append el to outerRoot’s part element map[name].
-        for (auto const& name : element.part_names())
+        size_t part_count = 0;
+        auto const* parts = CSS::StyleEngineFFI::style_engine_element_part_names(&element, &part_count);
+        static_assert(sizeof(Utf16FlyString) == sizeof(size_t));
+        for (auto const& name : ReadonlySpan<Utf16FlyString> { reinterpret_cast<Utf16FlyString const*>(parts), part_count })
             m_part_element_map.ensure(name).set({ const_cast<Element&>(element), {} });
 
         // 2. If el is a shadow host itself then let innerRoot be its shadow root.
@@ -273,26 +181,13 @@ GC::Ptr<HTML::CustomElementRegistry> ShadowRoot::custom_element_registry() const
 
     // 2. Assert: this is a ShadowRoot node.
     // 3. Return this’s custom element registry.
-    return m_custom_element_registry;
+    return m_shadow_root_core.custom_element_registry;
 }
 
-HTML::CustomElementRegistry* RustFFI::web_dom_shadow_root_custom_element_registry(Node* shadow_root)
+// NB: What adopting a shadow root does with its adopted style sheets, see Rust/src/dom/adopt.rs.
+void RustFFI::web_dom_shadow_root_clear_adopted_style_sheets(Node* shadow_root)
 {
-    return as<ShadowRoot>(*shadow_root).custom_element_registry().ptr();
-}
-
-void RustFFI::web_dom_shadow_root_set_custom_element_registry(Node* shadow_root, HTML::CustomElementRegistry* registry)
-{
-    as<ShadowRoot>(*shadow_root).set_custom_element_registry(registry);
-}
-
-}
-
-namespace Web::Bindings {
-
-GC::Ref<CSS::StyleSheetList> style_sheets(DOM::ShadowRoot& shadow_root)
-{
-    return shadow_root.style_sheets();
+    clear_adopted_style_sheets(AdoptedStyleSheetsAccess::adopted_style_sheets(as<ShadowRoot>(*shadow_root)));
 }
 
 }

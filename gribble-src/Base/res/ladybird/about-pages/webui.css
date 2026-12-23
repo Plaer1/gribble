@@ -251,6 +251,12 @@ header h1 {
     display: none;
 }
 
+.menu-dropdown > hr {
+    margin: 6px 12px;
+    border: none;
+    border-top: 1px solid var(--edge);
+}
+
 .menu-item {
     color: inherit;
     background: none;
@@ -273,3 +279,56 @@ html[data-browser-ui-density="compact"] header { gap: 8px; margin-bottom: 10px; 
 html[data-browser-ui-density="compact"] .card-body { padding: 12px; }
 html[data-browser-ui-density="compact"] .card { margin-bottom: 10px; }
 html[data-browser-ui-density="compact"] .card-group:not(.hidden) ~ .card-group:not(.hidden) { margin-top: 10px; padding-top: 10px; }
+dialog {
+    color: var(--text);
+    background-color: var(--surface);
+    box-shadow:
+        0 0 0 1px var(--edge),
+        var(--dialog-shadow);
+
+    width: 90%;
+    max-width: 500px;
+
+    margin: auto;
+    padding: 0;
+
+    border: none;
+    border-radius: 12px;
+    outline: none;
+}
+
+dialog::backdrop {
+    background-color: rgba(0, 0, 0, 0.5);
+}
+
+dialog .dialog-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+
+    padding: 15px 20px;
+}
+
+dialog .dialog-body {
+    border-top: 1px solid var(--border-color);
+
+    display: flex;
+    flex-direction: column;
+
+    padding: 15px 20px;
+}
+
+dialog .dialog-footer {
+    display: flex;
+    justify-content: flex-end;
+
+    border-top: 1px solid var(--border-color);
+
+    padding: 15px 20px;
+    gap: 10px;
+}
+
+dialog .dialog-title {
+    font-size: 15px;
+    font-weight: 600;
+}

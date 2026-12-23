@@ -96,11 +96,10 @@ GC_DEFINE_ALLOCATOR(TestPageClient);
 
 static void ensure_font_plugin_installed()
 {
-    static Web::Platform::FontPlugin font_plugin { false };
     static bool installed = false;
     if (installed)
         return;
-    Web::Platform::FontPlugin::install(font_plugin);
+    Web::Platform::FontPlugin::install(false);
     installed = true;
 }
 
@@ -172,7 +171,7 @@ TEST_CASE(document_lifecycle_runs_start_before_author_end_before_dcl_and_idle_be
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document,
         "<script>if (typeof privateStart !== 'undefined') throw new Error('start global leaked'); let sawStart = false; for (let i = 0; i < document.childNodes.length; ++i) if (document.childNodes[i].nodeType === 8 && document.childNodes[i].data === 'S') sawStart = true; if (!sawStart) throw new Error('start did not precede author script'); document.addEventListener('DOMContentLoaded', () => { document.documentElement.dataset.dclSeen = 'yes'; document.appendChild(document.createComment('C')); }); document.appendChild(document.createComment('A'));</script>"sv,
         Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
-    parser->run_until_completion();
+    parser->run();
 
     // The style hook can reenter before the script latch is set. Its own latch must still apply
     // only the first cached snapshot to this Document.
@@ -207,7 +206,7 @@ TEST_CASE(document_write_parser_replacement_does_not_requery_or_repeat_start)
     auto parser = Web::HTML::HTMLParser::create_from_byte_string(*document,
         "<script>setTimeout(() => { document.open(); document.write(\"<script>let sawStartAgain = false; for (let i = 0; i < document.childNodes.length; ++i) if (document.childNodes[i].nodeType === 8 && document.childNodes[i].data === 'S') sawStartAgain = true; if (sawStartAgain) throw new Error('old start node survived document.open'); window.documentWriteReplacementRan = true;<\\/script>\"); document.close(); }, 0);</script>"sv,
         Web::HTML::ParserScriptingMode::Normal, "UTF-8"sv);
-    parser->run_until_completion();
+    parser->run();
 
     EXPECT(count_comment(*document, "S"sv) == 1);
     EXPECT(client->m_style_apply_requests == 1);

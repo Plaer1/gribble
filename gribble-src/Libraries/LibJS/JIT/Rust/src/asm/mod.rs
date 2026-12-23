@@ -14,10 +14,12 @@ pub mod aarch64;
 pub mod buffer;
 mod macro_assembler;
 pub mod relocation;
+pub mod stack_probes;
 pub mod x86_64;
 
 pub use buffer::AsmError;
 pub use buffer::Label;
+pub use macro_assembler::AtomicOperation;
 pub use macro_assembler::JumpPatch;
 pub use macro_assembler::MachineFrame;
 pub use macro_assembler::NoCells;
@@ -65,7 +67,7 @@ pub enum Architecture {
 pub struct Gpr(pub u8);
 
 /// A floating point / vector register, by its hardware encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Fpr(pub u8);
 
 macro_rules! register_set {
@@ -206,9 +208,6 @@ pub enum Condition {
     BelowOrEqual,
     Above,
     AboveOrEqual,
-    /// Signed overflow of the last arithmetic operation.
-    Overflow,
-    NoOverflow,
     /// The result is zero / not zero. Same flags as `Equal` / `NotEqual`.
     Zero,
     NonZero,
@@ -230,8 +229,6 @@ impl Condition {
             Condition::BelowOrEqual => Condition::Above,
             Condition::Above => Condition::BelowOrEqual,
             Condition::AboveOrEqual => Condition::Below,
-            Condition::Overflow => Condition::NoOverflow,
-            Condition::NoOverflow => Condition::Overflow,
             Condition::Zero => Condition::NonZero,
             Condition::NonZero => Condition::Zero,
             Condition::Negative => Condition::PositiveOrZero,
@@ -301,11 +298,4 @@ impl DoubleCondition {
             DoubleCondition::Unordered => unordered,
         }
     }
-}
-
-/// Whether converting a double to an int32 accepts negative zero (as 0).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NegativeZero {
-    Allow,
-    Fail,
 }

@@ -60,7 +60,16 @@ public:
     u64 owner_view_id() const { return m_owner_view_id; }
 
     void set_page_size(Gfx::IntSize);
+    void show_when_ready();
     void update_chrome_style(QPalette const&);
+
+    // The popover is open from when it is made, though it is shown only once its page is ready to be seen.
+    bool is_open() const { return !m_is_dismissed; }
+    void dismiss();
+
+    Function<void()> on_ready_to_show;
+    // The button that the popover hangs from, a click on which closes it.
+    Function<QWidget const&()> button;
 
     // The popover moves to stay at its button as its size changes.
     Function<void()> on_size_change;
@@ -88,6 +97,7 @@ private:
     PressedInputs m_delivered_presses;
     PressedInputs m_held_back_presses;
     bool m_did_show { false };
+    bool m_waiting_for_frame { false };
     bool m_is_dismissed { false };
 };
 

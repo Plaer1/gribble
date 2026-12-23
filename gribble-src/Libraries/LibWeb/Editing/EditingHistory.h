@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <LibGC/Ptr.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/Forward.h>
 
@@ -21,7 +20,7 @@ struct RustEditingHooks {
     static void set_inline_style_property(DOM::Node* element, u16 property, size_t value);
     static bool parse_a_css_color(size_t value, DOM::Node* context, u32* rgba, u8* flags);
     static bool author_style_sheet_sets_white_space(DOM::Node* element);
-    static DOM::Node* create_contextual_fragment(DOM::AbstractRange* range, size_t html);
+    static DOM::Node* create_contextual_fragment(DOM::AbstractRange* range, size_t html, bool inert);
     static DOM::RustFFI::InlineStyleRedundancyKind inline_style_without_redundant_declarations(DOM::Node* element, size_t* serialized_style);
     static bool materialized_legacy_font_color(DOM::Node* font, size_t* color);
     static bool script_edits_for_the_user(DOM::Node* document);
@@ -51,21 +50,5 @@ void did_user_edit_text_control(DOM::Node& control);
 
 // Drops the writing suggestion that shows in the document, for code outside LibWeb.
 WEB_API void dismiss_writing_suggestion(DOM::Document&);
-
-// Editing code must perform DOM mutations through the Editing proxy functions while a command is being recorded, or the
-// mutation silently escapes undo. C++ editing code that builds detached staging content itself brackets that with this
-// scope, so that its mutations are not diagnosed as unrecorded edits.
-class ProxyMutationScope {
-    AK_MAKE_NONCOPYABLE(ProxyMutationScope);
-    AK_MAKE_NONMOVABLE(ProxyMutationScope);
-
-public:
-    explicit ProxyMutationScope(DOM::Node&);
-    ~ProxyMutationScope();
-
-private:
-    GC::Ref<DOM::Document> m_document;
-    bool m_entered { false };
-};
 
 }

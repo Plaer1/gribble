@@ -74,16 +74,7 @@ BookmarkPopover::BookmarkPopover(QWidget* parent)
     layout->addWidget(m_title_label);
 
     auto add_field = [&](QString const& label_text, QWidget* field) {
-        auto* row = new QWidget(&card());
-        auto* row_layout = new QVBoxLayout(row);
-        row_layout->setContentsMargins(0, 0, 0, 0);
-        row_layout->setSpacing(5);
-        auto* label = new QLabel(label_text, row);
-        label->setObjectName("LadybirdBookmarkPopoverLabel");
-        label->setBuddy(field);
-        row_layout->addWidget(label);
-        field->setParent(row);
-        row_layout->addWidget(field);
+        auto* row = create_bookmark_field_row(&card(), label_text, field);
         layout->addWidget(row);
         return row;
     };

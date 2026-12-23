@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Function.h>
-#include <AK/HashMap.h>
 #include <Compositor/CompositorPresentationClientEndpoint.h>
 #include <Compositor/CompositorPresentationServerEndpoint.h>
 #include <LibCompositing/Types.h>
@@ -30,14 +29,7 @@ public:
     explicit CompositorPresentationClient(NonnullOwnPtr<IPC::Transport>);
 
     Function<void()> on_death;
-
-    using FrameSnapshotCallback = Function<void(Optional<Gfx::ShareableBitmap>)>;
-    using SVGScreenshotCallback = Function<void(Optional<Core::AnonymousBuffer>)>;
-    // The frame the context shows, scaled down to fit within the size given. None if it has no frame, or if the
-    // Compositor goes away first.
-    void take_frame_snapshot(Web::CompositorContextId, FrameSnapshotCallback);
-    void take_svg_screenshot(Web::CompositorContextId, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page, SVGScreenshotCallback);
-    void fail_pending_frame_snapshots();
+    void take_svg_screenshot(Web::CompositorContextId, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page, Function<void(Optional<Core::AnonymousBuffer>)>);
 
 private:
     virtual void die() override;
@@ -51,14 +43,6 @@ private:
     virtual void did_update_compositor_layers(Web::CompositorContextId, Compositing::CompositorLayersDescription) override;
     virtual void did_not_dispatch_input_event(Web::CompositorContextId, u64 event_id) override;
     virtual void did_dispatch_input_event(Web::CompositorContextId, u64 event_id, bool performed_default_action) override;
-    virtual void did_take_frame_snapshot(u64 request_id, Optional<Gfx::ShareableBitmap>) override;
-    virtual void did_take_svg_screenshot(u64 request_id, Optional<Core::AnonymousBuffer>) override;
-    virtual void did_hold_synchronized_resize_frame(u64 remote_layer_id, u64 token) override;
-    virtual void did_commit_synchronized_resize(u64 remote_layer_id, u64 token) override;
-
-    HashMap<u64, FrameSnapshotCallback> m_pending_frame_snapshots;
-    HashMap<u64, SVGScreenshotCallback> m_pending_svg_screenshots;
-    u64 m_next_frame_snapshot_request_id { 1 };
 };
 
 }

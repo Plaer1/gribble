@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Optional.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/FontSkia.h>
 #include <Compositor/PaintingSurface.h>
@@ -21,6 +22,7 @@
 #include <effects/SkRuntimeEffect.h>
 #include <gpu/ganesh/GrBackendSurface.h>
 #include <gpu/ganesh/GrDirectContext.h>
+#include <gpu/ganesh/SkImageGanesh.h>
 #include <gpu/ganesh/SkSurfaceGanesh.h>
 
 #ifdef AK_OS_MACOS
@@ -52,6 +54,35 @@ struct PaintingSurface::Impl {
     // that it was made from.
     sk_sp<SkImage> premultiplied_snapshot {};
     u32 premultiplied_snapshot_source_id { 0 };
+    bool is_drawn_outside_skia { false };
+    Optional<GrSurfaceOrigin> origin_of_wrapped_texture {};
+    sk_sp<SkImage> image_borrowing_wrapped_texture {};
+#ifdef AK_OS_MACOS
+    Optional<Core::IOSurfaceHandle> cpu_iosurface {};
+    bool iosurface_write_lock_attempted { false };
+    bool iosurface_write_locked { false };
+
+    void finish_iosurface_writes()
+    {
+        iosurface_write_lock_attempted = false;
+        if (exchange(iosurface_write_locked, false))
+            cpu_iosurface->unlock_after_writing();
+    }
+#endif
+
+    SkSurface& surface_for_writing()
+    {
+#ifdef AK_OS_MACOS
+        // A frame whose lock fails is still painted, just without the lock, rather than crashing the compositor.
+        if (cpu_iosurface.has_value() && !exchange(iosurface_write_lock_attempted, true)) {
+            iosurface_write_locked = cpu_iosurface->lock_for_writing();
+            static bool logged_lock_failure = false;
+            if (!iosurface_write_locked && !exchange(logged_lock_failure, true))
+                dbgln("Unable to lock a backing store's IOSurface for writing, painting it unlocked");
+        }
+#endif
+        return *surface;
+    }
 };
 
 static sk_sp<SkImage> image_with_colors_multiplied_by_alpha(SkImage& image, SkiaBackendContext* context)
@@ -82,6 +113,9 @@ void PaintingSurface::destroy_impl(void* impl)
     auto* surface_impl = static_cast<PaintingSurface::Impl*>(impl);
     // NB: The surface may draw into the pixels of the bitmap, so it goes first.
     surface_impl->surface = nullptr;
+#ifdef AK_OS_MACOS
+    surface_impl->finish_iosurface_writes();
+#endif
     delete surface_impl;
 }
 
@@ -164,24 +198,6 @@ static void release_d3d_texture(void* context)
     texture->unref();
 }
 
-ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<D3DSharedTexture> texture, Origin origin)
-{
-    auto size = texture->size();
-    GrD3DTextureResourceInfo info(nullptr, nullptr, D3D12_RESOURCE_STATE_COMMON, DXGI_FORMAT_R8G8B8A8_UNORM,
-        /* sampleCount */ 1, /* levelCount */ 1, /* sampleQualityLevel */ 0);
-    // NOTE: The positional resource argument of GrD3DTextureResourceInfo would adopt our reference, so attach it with retain() instead.
-    info.fResource.retain(texture->resource());
-    auto render_target = GrBackendRenderTargets::MakeD3D(size.width(), size.height(), info);
-    // Note, we're implicitly giving Skia a reference to the texture. It will eventually be released by the callback function,
-    // which is guaranteed to be invoked even if wrapping fails.
-    texture->ref();
-    sk_sp<SkSurface> surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), render_target, origin_to_sk_origin(origin),
-        kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr, release_d3d_texture, texture.ptr());
-    if (!surface)
-        return Error::from_string_literal("Failed to wrap shared Direct3D texture in a Skia surface");
-    return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
-}
-
 ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture_also_drawn_from(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<D3DSharedTexture> texture, Origin origin)
 {
     auto size = texture->size();
@@ -197,7 +213,9 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture
         /* sampleCnt */ 1, kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr, release_d3d_texture, texture.ptr());
     if (!surface)
         return Error::from_string_literal("Failed to wrap shared Direct3D texture in a Skia surface");
-    return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
+    auto impl = make<Impl>(context, surface, nullptr, true);
+    impl->origin_of_wrapped_texture = origin_to_sk_origin(origin);
+    return adopt_impl(size, move(impl));
 }
 
 ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_over_swap_chain_buffer(NonnullRefPtr<SkiaBackendContext> context, void* buffer, IntSize size)
@@ -280,6 +298,13 @@ NonnullRefPtr<PaintingSurface> PaintingSurface::wrap_bitmap(Bitmap& bitmap, Text
 }
 
 #ifdef AK_OS_MACOS
+NonnullRefPtr<PaintingSurface> PaintingSurface::wrap_iosurface_bitmap(SharedImageBuffer const& buffer, TextAntialiasing text_antialiasing)
+{
+    auto surface = wrap_bitmap(*buffer.bitmap(), text_antialiasing);
+    surface->impl().cpu_iosurface = Core::IOSurfaceHandle::from_ref(buffer.iosurface_handle().core_foundation_pointer());
+    return surface;
+}
+
 ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_shared_image_buffer(SharedImageBuffer& shared_image_buffer, NonnullRefPtr<SkiaBackendContext> context, Origin origin)
 {
     auto const& iosurface_handle = shared_image_buffer.iosurface_handle();
@@ -372,7 +397,7 @@ void PaintingSurface::write_from_bitmap(Bitmap const& bitmap, IntPoint destinati
     auto alpha_type = to_skia_alpha_type(bitmap.format(), bitmap.alpha_type());
     auto image_info = SkImageInfo::Make(bitmap.width(), bitmap.height(), color_type, alpha_type, skia_color_space_of_pixels(color_space));
     SkPixmap const pixmap(image_info, bitmap.begin(), bitmap.pitch());
-    impl().surface->writePixels(pixmap, destination_position.x(), destination_position.y());
+    impl().surface_for_writing().writePixels(pixmap, destination_position.x(), destination_position.y());
 }
 
 template<>
@@ -387,7 +412,7 @@ void PaintingSurface::copy_from_surface(PaintingSurface& source)
     //               of its own before drawing it here.
     SkPixmap source_pixels;
     if (source.size() == size() && source.impl().surface->peekPixels(&source_pixels)) {
-        impl().surface->writePixels(source_pixels, 0, 0);
+        impl().surface_for_writing().writePixels(source_pixels, 0, 0);
         return;
     }
 
@@ -420,7 +445,7 @@ IntRect PaintingSurface::rect() const
 
 SkCanvas& PaintingSurface::canvas() const
 {
-    return *impl().surface->getCanvas();
+    return *impl().surface_for_writing().getCanvas();
 }
 
 SkSurface& PaintingSurface::sk_surface() const
@@ -430,19 +455,32 @@ SkSurface& PaintingSurface::sk_surface() const
 
 void PaintingSurface::notify_content_will_change()
 {
-    impl().surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
+    auto& surface_impl = impl();
+    surface_impl.image_borrowing_wrapped_texture = nullptr;
+    surface_impl.surface->notifyContentWillChange(surface_impl.is_drawn_outside_skia ? SkSurface::kRetain_ContentChangeMode : SkSurface::kDiscard_ContentChangeMode);
+}
+
+static sk_sp<SkImage> image_borrowing_texture_of(SkSurface& surface, GrSurfaceOrigin origin)
+{
+    auto texture = SkSurfaces::GetBackendTexture(&surface, SkSurfaces::BackendHandleAccess::kFlushRead);
+    if (!texture.isValid())
+        return nullptr;
+    auto image_info = surface.imageInfo();
+    return SkImages::BorrowTextureFrom(surface.recordingContext(), texture, origin, image_info.colorType(), image_info.alphaType(), image_info.refColorSpace());
 }
 
 template<>
 sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 {
-    auto snapshot = impl().surface->makeImageSnapshot();
-    if (!impl().holds_unpremultiplied_pixels || !snapshot)
+    auto& surface_impl = impl();
+    if (surface_impl.is_drawn_outside_skia && surface_impl.origin_of_wrapped_texture.has_value() && !surface_impl.image_borrowing_wrapped_texture)
+        surface_impl.image_borrowing_wrapped_texture = image_borrowing_texture_of(*surface_impl.surface, *surface_impl.origin_of_wrapped_texture);
+    auto snapshot = surface_impl.image_borrowing_wrapped_texture ? surface_impl.image_borrowing_wrapped_texture : surface_impl.surface->makeImageSnapshot();
+    if (!surface_impl.holds_unpremultiplied_pixels || !snapshot)
         return snapshot;
 
     // OPTIMIZATION: Skia hands out the same snapshot until the content of the surface changes, so the premultiplied
     //               image made from it stays good for as long.
-    auto& surface_impl = impl();
     if (!surface_impl.premultiplied_snapshot || surface_impl.premultiplied_snapshot_source_id != snapshot->uniqueID()) {
         surface_impl.premultiplied_snapshot = image_with_colors_multiplied_by_alpha(*snapshot, surface_impl.context);
         surface_impl.premultiplied_snapshot_source_id = snapshot->uniqueID();
@@ -450,9 +488,55 @@ sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
     return surface_impl.premultiplied_snapshot;
 }
 
+bool PaintingSurface::draw_into(SkCanvas& canvas, IntRect const& source_rect, IntRect const& target_rect, bool filtered, SkPaint const& paint) const
+{
+    auto const& surface_impl = impl();
+    auto& surface = *surface_impl.surface;
+    auto src = to_skia_rect(source_rect);
+    auto dst = to_skia_rect(target_rect);
+    auto const& matrix = canvas.getTotalMatrix();
+    bool can_draw_at_offset = !filtered && source_rect.size() == target_rect.size() && matrix.isTranslate();
+
+    // Let Skia sample the surface's texture directly when possible. This avoids keeping a backup copy of a
+    // wrapped texture for a snapshot and lets Skia order the read before any subsequent writes.
+    bool can_draw_surface = surface.recordingContext()
+        && !surface_impl.is_drawn_outside_skia
+        && !surface_impl.holds_unpremultiplied_pixels
+        && canvas.recordingContext() == surface.recordingContext()
+        && canvas.getSurface() != &surface;
+    if (can_draw_surface && can_draw_at_offset && SkScalarIsInt(matrix.getTranslateX()) && SkScalarIsInt(matrix.getTranslateY())) {
+        SkAutoCanvasRestore restore { &canvas, true };
+        canvas.clipRect(dst);
+        surface.draw(&canvas, dst.x() - src.x(), dst.y() - src.y(), {}, &paint);
+        return true;
+    }
+
+    auto image = sk_image_snapshot<sk_sp<SkImage>>();
+    if (!image)
+        return false;
+    if (filtered) {
+        SkCanvas::ImageSetEntry tile(image, src, dst, 1.0f, SkCanvas::kNone_QuadAAFlags);
+        canvas.experimental_DrawEdgeAAImageSet(&tile, 1, nullptr, nullptr, SkSamplingOptions { SkFilterMode::kLinear }, &paint, SkCanvas::kFast_SrcRectConstraint);
+    } else if (can_draw_at_offset && !image->isTextureBacked()) {
+        // On the CPU, drawing the whole image clipped to the target rect lets Skia copy the pixels instead of
+        // sampling them one by one through a shader when the source rect starts inside the tile's border.
+        SkAutoCanvasRestore restore { &canvas, true };
+        canvas.clipRect(dst);
+        canvas.drawImage(image, dst.x() - src.x(), dst.y() - src.y(), {}, &paint);
+    } else {
+        canvas.drawImageRect(image, src, dst, {}, &paint, SkCanvas::kStrict_SrcRectConstraint);
+    }
+    return true;
+}
+
 void PaintingSurface::set_holds_unpremultiplied_pixels()
 {
     impl().holds_unpremultiplied_pixels = true;
+}
+
+void PaintingSurface::set_is_drawn_outside_skia()
+{
+    impl().is_drawn_outside_skia = true;
 }
 
 RefPtr<SkiaBackendContext> PaintingSurface::skia_backend_context() const
@@ -472,8 +556,29 @@ void PaintingSurface::set_on_flush(Function<void(PaintingSurface&)> on_flush)
 
 void PaintingSurface::flush()
 {
-    if (impl().on_flush)
-        impl().on_flush(*this);
+    auto& surface_impl = impl();
+#ifdef AK_OS_MACOS
+    surface_impl.finish_iosurface_writes();
+#endif
+    if (surface_impl.on_flush)
+        surface_impl.on_flush(*this);
+}
+
+void PaintingSurface::flush_and_submit()
+{
+    if (auto context = skia_backend_context())
+        context->flush_and_submit(*this);
+    flush();
+}
+
+void PaintingSurface::flush_and_submit_async(Function<void()>&& did_finish)
+{
+    auto context = skia_backend_context();
+    if (context)
+        context->flush_and_submit_async(*this, move(did_finish));
+    flush();
+    if (!context)
+        did_finish();
 }
 
 void PaintingSurface::ref() const

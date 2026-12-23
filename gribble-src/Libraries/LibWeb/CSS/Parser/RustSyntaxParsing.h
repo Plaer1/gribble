@@ -9,10 +9,8 @@
 #include <AK/Function.h>
 #include <AK/Vector.h>
 #include <LibGC/Forward.h>
-#include <LibWeb/CSS/DescriptorNameAndID.h>
 #include <LibWeb/CSS/Parser/RuleContext.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
-#include <LibWeb/CSS/RustDescriptorBlock.h>
 #include <LibWeb/CSS/RustRule.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/ValueParserRustFFI.h>

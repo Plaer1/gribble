@@ -145,6 +145,8 @@ pub mod tier_up {
 
     pub fn finish_top_level_code(_vm: &Vm, _executable: &crate::bytecode::executable::Executable) {}
 
+    pub fn install_finished_compiles(_vm: &Vm) {}
+
     pub fn wait_for_compile_jobs(_vm: &Vm) {}
 }
 
@@ -218,19 +220,26 @@ pub mod translate {
     pub fn resolve_deferred_arguments(_vm: &Vm, _frame: &ExecutionContext) {}
 }
 
-pub mod snapshot {
-    use crate::layout::cell::{CellHeader, Gc};
-    use crate::layout::function_object::EcmascriptFunctionObject;
-
-    pub fn ecmascript_function(_cell: Option<Gc<CellHeader>>) -> Option<Gc<EcmascriptFunctionObject>> {
-        unreachable!("nothing collects call feedback");
-    }
-}
-
 pub mod calls {
     use super::Vm;
+    use crate::bytecode::encoding::Operand;
     use crate::bytecode::op;
     use crate::interpreter::runtime_functions::SlowPathControl;
+    use crate::layout::cell::Gc;
+    use crate::layout::function_object::FunctionObject;
+    use crate::layout::value::Value;
+
+    pub fn call_getter_from_jit(
+        _vm: &Vm,
+        _pc: u32,
+        _return_pc: u32,
+        _dst: Operand,
+        _receiver: Value,
+        _value: Value,
+        _result: &mut Value,
+    ) -> SlowPathControl {
+        unreachable!("only JIT code calls its slow paths");
+    }
 
     pub fn get_by_id_from_jit(
         _vm: &Vm,
@@ -238,6 +247,17 @@ pub mod calls {
         _instruction: &op::GetById,
         _values: &mut op::GetByIdValues,
     ) -> Option<SlowPathControl> {
+        unreachable!("only JIT code calls its slow paths");
+    }
+
+    pub fn call_setter_from_jit(
+        _vm: &Vm,
+        _pc: u32,
+        _return_pc: u32,
+        _receiver: Value,
+        _setter: Gc<FunctionObject>,
+        _value: Value,
+    ) -> SlowPathControl {
         unreachable!("only JIT code calls its slow paths");
     }
 }

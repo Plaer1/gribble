@@ -12,11 +12,15 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::object::Object;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::property_key::PropertyKey;
+use crate::runtime::shape::Shape;
+use crate::utf16::Utf16Display;
 
 // 6.2.5.4 FromPropertyDescriptor ( Desc ), https://tc39.es/ecma262/#sec-frompropertydescriptor
 pub fn from_property_descriptor(vm: &Vm, property_descriptor: &Option<PropertyDescriptor>) -> Value {
@@ -26,38 +30,94 @@ pub fn from_property_descriptor(vm: &Vm, property_descriptor: &Option<PropertyDe
     let realm = vm
         .current_realm()
         .expect("there is a current realm to create the descriptor object in");
-    let object = Object::create(vm, realm, Some(realm.object_prototype()));
     let function_or_undefined =
         |function: Option<Gc<FunctionObject>>| function.map_or(Value::UNDEFINED, Value::from_object);
+    if let Some(object) = complete_descriptor_object(vm, property_descriptor, |is_accessor| {
+        let intrinsics = realm.intrinsics();
+        Some(match is_accessor {
+            false => intrinsics.data_property_descriptor_shape(vm),
+            true => intrinsics.accessor_property_descriptor_shape(vm),
+        })
+    }) {
+        return object;
+    }
+
+    let object = Object::create(vm, realm, Some(realm.object_prototype()));
     if let Some(value) = property_descriptor.value {
-        object.create_data_property_or_throw(vm, &vm.names.value, value).must();
+        object.create_data_property_or_throw(vm, &NAMES.value, value).must();
     }
     if let Some(writable) = property_descriptor.writable {
         object
-            .create_data_property_or_throw(vm, &vm.names.writable, Value::from_bool(writable))
+            .create_data_property_or_throw(vm, &NAMES.writable, Value::from_bool(writable))
             .must();
     }
     if let Some(get) = property_descriptor.get {
         object
-            .create_data_property_or_throw(vm, &vm.names.get, function_or_undefined(get))
+            .create_data_property_or_throw(vm, &NAMES.get, function_or_undefined(get))
             .must();
     }
     if let Some(set) = property_descriptor.set {
         object
-            .create_data_property_or_throw(vm, &vm.names.set, function_or_undefined(set))
+            .create_data_property_or_throw(vm, &NAMES.set, function_or_undefined(set))
             .must();
     }
     if let Some(enumerable) = property_descriptor.enumerable {
         object
-            .create_data_property_or_throw(vm, &vm.names.enumerable, Value::from_bool(enumerable))
+            .create_data_property_or_throw(vm, &NAMES.enumerable, Value::from_bool(enumerable))
             .must();
     }
     if let Some(configurable) = property_descriptor.configurable {
         object
-            .create_data_property_or_throw(vm, &vm.names.configurable, Value::from_bool(configurable))
+            .create_data_property_or_throw(vm, &NAMES.configurable, Value::from_bool(configurable))
             .must();
     }
     Value::from_object(object)
+}
+
+/// FromPropertyDescriptor(Desc) where Desc is undefined or complete, and the current realm has made the shape of the
+/// descriptor object; None otherwise, having made nothing. This makes no shape, so JIT code calls it without a native
+/// frame.
+pub fn from_property_descriptor_with_premade_shape(
+    vm: &Vm,
+    property_descriptor: &Option<PropertyDescriptor>,
+) -> Option<Value> {
+    let Some(property_descriptor) = property_descriptor else {
+        return Some(Value::UNDEFINED);
+    };
+    let intrinsics = vm.current_realm()?.intrinsics();
+    complete_descriptor_object(vm, property_descriptor, |is_accessor| match is_accessor {
+        false => intrinsics.data_property_descriptor_shape_if_made(),
+        true => intrinsics.accessor_property_descriptor_shape_if_made(),
+    })
+}
+
+/// OPTIMIZATION: A complete descriptor always defines the same four properties in the same order. The object gets the
+///               shape of such objects that `shape` gives for a data (false) or accessor (true) descriptor, and its
+///               four slots are filled directly. A partial descriptor, such as a proxy trap can receive, must omit
+///               absent fields, so it gets None, as does a descriptor for which `shape` gives none.
+fn complete_descriptor_object(
+    vm: &Vm,
+    descriptor: &PropertyDescriptor,
+    shape: impl FnOnce(bool) -> Option<Gc<Shape>>,
+) -> Option<Value> {
+    let function_or_undefined =
+        |function: Option<Gc<FunctionObject>>| function.map_or(Value::UNDEFINED, Value::from_object);
+    let (Some(enumerable), Some(configurable)) = (descriptor.enumerable, descriptor.configurable) else {
+        return None;
+    };
+    let (shape, first, second) = match (descriptor.value, descriptor.writable, descriptor.get, descriptor.set) {
+        (Some(value), Some(writable), None, None) => (shape(false)?, value, Value::from_bool(writable)),
+        (None, None, Some(get), Some(set)) => (shape(true)?, function_or_undefined(get), function_or_undefined(set)),
+        _ => return None,
+    };
+    let object = Object::create_with_premade_shape(vm, shape);
+    object.initialize_direct_values(&[
+        first,
+        second,
+        Value::from_bool(enumerable),
+        Value::from_bool(configurable),
+    ]);
+    Some(Value::from_object(object))
 }
 
 // 6.2.5.5 ToPropertyDescriptor ( Obj ), https://tc39.es/ecma262/#sec-topropertydescriptor
@@ -68,69 +128,90 @@ pub fn to_property_descriptor(vm: &Vm, argument: Value) -> ThrowCompletionOr<Pro
     }
 
     let object = argument.as_object();
+    property_descriptor_of_fields(
+        |property_key| object.get_if_present(vm, property_key),
+        |error_type, arguments| vm.throw_completion(ErrorKind::TypeError, error_type, arguments),
+    )
+}
 
+/// ToPropertyDescriptor(Obj) of an object whose fields are data properties of it or of its prototypes, at most three of
+/// them, or missing, where finding them runs no code (see `Object::prototype_chain_with_ordinary_lookups()`); None where
+/// the steps would run code or throw.
+pub fn to_property_descriptor_without_running_code(object: &Object) -> Option<PropertyDescriptor> {
+    // NB: Of the keys, only "length", "name" and "prototype" have lookups of their own on some objects, so the objects
+    //     that have the ordinary lookups for one field have them for all.
+    let chain = object.prototype_chain_with_ordinary_lookups::<3>(&NAMES.enumerable)?;
+    property_descriptor_of_fields(
+        |property_key| {
+            for object in chain.iter().map_while(|object| *object) {
+                match object.own_data_property(property_key) {
+                    Some(None) => continue,
+                    Some(value) => return Ok(value),
+                    None => return Err(()),
+                }
+            }
+            Ok(None)
+        },
+        |_, _| Err(()),
+    )
+    .ok()
+}
+
+/// Steps 2 to 16 of ToPropertyDescriptor, which read the fields of Obj with `get_if_present` (HasProperty, then Get of
+/// a property that is present), and fail with what `throw` makes of a TypeError.
+#[inline(always)]
+fn property_descriptor_of_fields<E>(
+    mut get_if_present: impl FnMut(&PropertyKey) -> Result<Option<Value>, E>,
+    throw: impl Fn(ErrorType, &[&dyn Utf16Display]) -> Result<PropertyDescriptor, E>,
+) -> Result<PropertyDescriptor, E> {
     // 2. Let desc be a new Property Descriptor that initially has no fields.
     let mut descriptor = PropertyDescriptor::default();
 
     // 3. Let hasEnumerable be ? HasProperty(Obj, "enumerable").
-    let has_enumerable = object.has_property(vm, &vm.names.enumerable)?;
-
     // 4. If hasEnumerable is true, then
-    if has_enumerable {
+    if let Some(enumerable) = get_if_present(&NAMES.enumerable)? {
         // a. Let enumerable be ToBoolean(? Get(Obj, "enumerable")).
-        let enumerable = object.get(vm, &vm.names.enumerable)?.to_boolean();
+        let enumerable = enumerable.to_boolean();
 
         // b. Set desc.[[Enumerable]] to enumerable.
         descriptor.enumerable = Some(enumerable);
     }
 
     // 5. Let hasConfigurable be ? HasProperty(Obj, "configurable").
-    let has_configurable = object.has_property(vm, &vm.names.configurable)?;
-
     // 6. If hasConfigurable is true, then
-    if has_configurable {
+    if let Some(configurable) = get_if_present(&NAMES.configurable)? {
         // a. Let configurable be ToBoolean(? Get(Obj, "configurable")).
-        let configurable = object.get(vm, &vm.names.configurable)?.to_boolean();
+        let configurable = configurable.to_boolean();
 
         // b. Set desc.[[Configurable]] to configurable.
         descriptor.configurable = Some(configurable);
     }
 
     // 7. Let hasValue be ? HasProperty(Obj, "value").
-    let has_value = object.has_property(vm, &vm.names.value)?;
-
     // 8. If hasValue is true, then
-    if has_value {
-        // a. Let value be ? Get(Obj, "value").
-        let value = object.get(vm, &vm.names.value)?;
-
+    // a. Let value be ? Get(Obj, "value").
+    if let Some(value) = get_if_present(&NAMES.value)? {
         // b. Set desc.[[Value]] to value.
         descriptor.value = Some(value);
     }
 
     // 9. Let hasWritable be ? HasProperty(Obj, "writable").
-    let has_writable = object.has_property(vm, &vm.names.writable)?;
-
     // 10. If hasWritable is true, then
-    if has_writable {
+    if let Some(writable) = get_if_present(&NAMES.writable)? {
         // a. Let writable be ToBoolean(? Get(Obj, "writable")).
-        let writable = object.get(vm, &vm.names.writable)?.to_boolean();
+        let writable = writable.to_boolean();
 
         // b. Set desc.[[Writable]] to writable.
         descriptor.writable = Some(writable);
     }
 
     // 11. Let hasGet be ? HasProperty(Obj, "get").
-    let has_get = object.has_property(vm, &vm.names.get)?;
-
     // 12. If hasGet is true, then
-    if has_get {
-        // a. Let getter be ? Get(Obj, "get").
-        let getter = object.get(vm, &vm.names.get)?;
-
+    // a. Let getter be ? Get(Obj, "get").
+    if let Some(getter) = get_if_present(&NAMES.get)? {
         // b. If IsCallable(getter) is false and getter is not undefined, throw a TypeError exception.
         if !getter.is_function() && !getter.is_undefined() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::AccessorBadField, &[&"get"]);
+            return throw(ErrorType::AccessorBadField, &[&"get"]);
         }
 
         // c. Set desc.[[Get]] to getter.
@@ -138,16 +219,12 @@ pub fn to_property_descriptor(vm: &Vm, argument: Value) -> ThrowCompletionOr<Pro
     }
 
     // 13. Let hasSet be ? HasProperty(Obj, "set").
-    let has_set = object.has_property(vm, &vm.names.set)?;
-
     // 14. If hasSet is true, then
-    if has_set {
-        // a. Let setter be ? Get(Obj, "set").
-        let setter = object.get(vm, &vm.names.set)?;
-
+    // a. Let setter be ? Get(Obj, "set").
+    if let Some(setter) = get_if_present(&NAMES.set)? {
         // b. If IsCallable(setter) is false and setter is not undefined, throw a TypeError exception.
         if !setter.is_function() && !setter.is_undefined() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::AccessorBadField, &[&"set"]);
+            return throw(ErrorType::AccessorBadField, &[&"set"]);
         }
 
         // c. Set desc.[[Set]] to setter.
@@ -158,7 +235,7 @@ pub fn to_property_descriptor(vm: &Vm, argument: Value) -> ThrowCompletionOr<Pro
     if descriptor.get.is_some() || descriptor.set.is_some() {
         // a. If desc has a [[Value]] field or desc has a [[Writable]] field, throw a TypeError exception.
         if descriptor.value.is_some() || descriptor.writable.is_some() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::AccessorValueOrWritable, &[]);
+            return throw(ErrorType::AccessorValueOrWritable, &[]);
         }
     }
 

@@ -12,13 +12,14 @@
 #include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibIPC/TransportHandle.h>
-#include <LibMediaClient/Client.h>
+#include <LibMediaClient/MediaServerControllerClient.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/Options.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibUserCSSCompilerClient/Client.h>
 #include <RequestServer/SiteBinding.h>
@@ -51,7 +52,7 @@ OwnPtr<typename RequestType::ResponseType> send_sync_to_helper(ClientType& clien
 
 WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(BrowsingSession&, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
 
-WEBVIEW_API ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id, IsPrivate);
+WEBVIEW_API ErrorOr<NonnullRefPtr<MediaClient::MediaServerControllerClient>> launch_media_server_process(u64 owner_child_id, IsPrivate);
 WEBVIEW_API ErrorOr<NonnullRefPtr<AudioServerControlClient>> launch_audio_server_process(u64 owner_child_id, IsPrivate);
 WEBVIEW_API ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate, Optional<Gfx::GpuDeviceIdentity> const&, Optional<Gfx::DrmRenderNode>);
 WEBVIEW_API void shut_down_video_decoder_servers();
@@ -95,6 +96,11 @@ WEBVIEW_API ErrorOr<void> ensure_camera_server_is_running(RefPtr<CameraServerCon
 // Connects a new client to a running CameraServer as a member of the given tab, or fails without launching another, so
 // that whoever launched the server can tell its replacement what it needs to know first.
 WEBVIEW_API ErrorOr<IPC::TransportHandle> connect_new_camera_server_client(CameraServerControlClient& controller, u64 tab_id);
+// Launches a ScreenCaptureServer for a renderer, listed with the renderer's process, which the owner child ID names. A
+// headless browser, and one that runs tests, gets one whose sources are synthetic.
+WEBVIEW_API ErrorOr<NonnullRefPtr<ScreenCaptureServerControlClient>> launch_screen_capture_server_process(u64 owner_child_id, IsPrivate);
+// Whether the ScreenCaptureServers that this launches have synthetic sources.
+WEBVIEW_API bool screen_capture_server_uses_synthetic_sources();
 // Launches the MediaServer for a renderer if it has none, keeping its controller connection in the given slot, and
 // connects a new client to it. The server gets its AudioServer connection through connect_audio_server, and its
 // VideoDecoderServer from the Browser, which launches one for it on request. Both servers it launches are listed with
@@ -103,6 +109,6 @@ struct MediaServerClientConnection {
     IPC::TransportHandle handle;
     int client_id { -1 };
 };
-WEBVIEW_API ErrorOr<MediaServerClientConnection> connect_new_media_server_client(RefPtr<MediaClient::Client>& controller, u64 owner_child_id, IsPrivate, Function<ErrorOr<IPC::TransportHandle>()> connect_audio_server);
+WEBVIEW_API ErrorOr<MediaServerClientConnection> connect_new_media_server_client(RefPtr<MediaClient::MediaServerControllerClient>& controller, u64 owner_child_id, IsPrivate, Function<ErrorOr<IPC::TransportHandle>()> connect_audio_server);
 
 }

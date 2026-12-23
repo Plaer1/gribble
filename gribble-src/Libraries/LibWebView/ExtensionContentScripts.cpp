@@ -9,6 +9,9 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/QuickSort.h>
 #include <AK/StringBuilder.h>
+#include <LibIPC/ReplyScope.h>
+#include <LibURL/Parser.h>
+#include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -16,6 +19,8 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/NavigationLoader.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 
@@ -24,7 +29,7 @@ namespace WebView::ExtensionContentScripts {
 // NB: An about:blank or about:srcdoc frame inherits its origin from its parent, if the origin is the same, and a parent
 //     that is such a frame itself inherited it from its own parent.
 // FIXME: Match a top-level about:blank document against the URL of the document that it inherits its origin from.
-static Optional<URL::URL> principal_url_of(CanonicalNavigable const& navigable, URL::Origin const& origin)
+Optional<URL::URL> principal_url_of(CanonicalNavigable const& navigable, URL::Origin const& origin)
 {
     if (origin.is_opaque())
         return {};
@@ -36,20 +41,48 @@ static Optional<URL::URL> principal_url_of(CanonicalNavigable const& navigable, 
     return {};
 }
 
-// Whether the extensions may put anything into the document that the page hosts. Nothing goes into the documents of
-// private sessions, or into an error page or the PDF viewer, which are the browser's own.
-static bool may_put_content_into(WebContentPage const& page, CanonicalDocument const& document)
+// Whether the extension may put anything into the document that the page hosts. Nothing goes into the documents of
+// private sessions, unless the extension runs in them, or into an error page or the PDF viewer, which are the browser's
+// own.
+static bool may_put_content_into(Extension const& extension, WebContentPage const& page, CanonicalDocument const& document)
 {
-    return page.client().is_private() == IsPrivate::No && !document.is_the_browsers_own();
+    return extension.may_run_in(page.client().is_private()) && !document.is_the_browsers_own();
 }
 
-void add_to_population(WebContentPage& page, CanonicalDocument* populated_document, Web::HTML::NavigationPopulation& population)
+static String fallback_origin(NavigationLoader const& loader, Web::HTML::DocumentInitialization const& document)
+{
+    auto const& url = document.creation_url;
+    if (url.scheme() == "blob"sv)
+        return loader.result().blob_content_script_origin;
+    auto is_blank = Web::HTML::url_matches_about_blank(url) || Web::HTML::url_matches_about_srcdoc(url);
+    if (url.scheme() == "data"sv || (document.origin.is_opaque() && is_blank)) {
+        auto const& creator = loader.creator_origin();
+        if (creator.has_value())
+            return creator->is_opaque() ? loader.creator_content_script_precursor() : creator->serialize();
+        return {};
+    }
+    if (is_blank)
+        return document.origin.serialize();
+    return {};
+}
+
+void add_to_population(WebContentPage& page, NavigationLoader const& loader, CanonicalDocument* populated_document, Web::HTML::NavigationPopulation& population)
 {
     if (!population.document.has_value() || !populated_document || populated_document->id() != population.document->initialization.document_id)
         return;
     auto& document = *population.document;
-    if (!may_put_content_into(page, *populated_document))
+    if (populated_document->is_the_browsers_own())
         return;
+    auto& initialization = document.initialization;
+    auto fallback_url = fallback_origin(loader, initialization);
+    if (initialization.origin.is_opaque()) {
+        auto const& url = initialization.creation_url;
+        if (has_flag(initialization.sandboxing_flags, Web::HTML::SandboxingFlagSet::SandboxedOrigin) && url.scheme().is_one_of("http"sv, "https"sv))
+            populated_document->set_content_script_precursor(url.origin().serialize());
+        else
+            populated_document->set_content_script_precursor(fallback_url);
+    }
+
     auto const& extensions = Application::extension_registry().extensions();
     if (extensions.is_empty())
         return;
@@ -57,11 +90,15 @@ void add_to_population(WebContentPage& page, CanonicalDocument* populated_docume
     if (!navigable.has_value())
         return;
 
-    auto& initialization = document.initialization;
     auto principal_url = principal_url_of(*navigable, initialization.origin);
+    if (!navigable->parent() && Web::HTML::url_matches_about_blank(initialization.creation_url)
+        && !initialization.origin.is_opaque() && loader.creator_origin() == initialization.origin)
+        principal_url = URL::Parser::basic_parse(initialization.origin.serialize());
     HashTable<u64> extensions_with_content_scripts;
     for (auto const& extension : extensions) {
-        if (auto scripts = extension->content_scripts_of_document(initialization.creation_url, principal_url, !navigable->parent()); scripts.has_value()) {
+        if (!may_put_content_into(*extension, page, *populated_document))
+            continue;
+        if (auto scripts = extension->content_scripts_of_document(initialization.creation_url, principal_url, fallback_url, !navigable->parent(), page.client().is_private()); scripts.has_value()) {
             initialization.content_scripts.append(scripts.release_value());
             extensions_with_content_scripts.set(extension->load_serial());
         }
@@ -97,7 +134,7 @@ bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNav
 
 bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNavigable const& navigable, CanonicalDocument const& document)
 {
-    if (!may_put_content_into(page, document))
+    if (!may_put_content_into(extension, page, document))
         return false;
     if (auto injected = injected_documents().get(document.id()); injected.has_value() && injected->contains(extension.load_serial()))
         return true;
@@ -112,11 +149,11 @@ bool run_in(Extension const& extension, WebContentPage const& page, CanonicalNav
     return extension.content_scripts_run_in_document(document.creation_url(), principal_url_of(navigable, document.origin()), !navigable.parent());
 }
 
-// Calls the callback for each navigable with an active document that a page of a process that is not private hosts.
+// Calls the callback for each navigable with an active document that a page hosts.
 static void for_each_hosted_navigable(Function<void(WebContentPage&, CanonicalNavigable const&)> const& callback)
 {
     WebContentClient::for_each_client([&](WebContentClient& client) {
-        if (!client.is_open() || client.is_private() == IsPrivate::Yes)
+        if (!client.is_open())
             return IterationDecision::Continue;
         client.for_each_page([&](WebContentPage& page) {
             // NB: A page that is not open never answers, and one that closed has no traversable.
@@ -144,20 +181,16 @@ namespace {
 
 // A request of tabs.executeScript(), scripting.executeScript() and the like, which waits for the documents it went to.
 struct PendingInjection {
-    RefPtr<WebContentPage> requester_page;
-    Web::HTML::CrossProcessId requester_document_id;
-    u64 request_id { 0 };
+    AK_ALLOC_WITH_KMALLOC;
+
+    ExtensionAPIReply reply;
     // The load of the extension that asked.
     u64 extension_load_serial { 0 };
     bool is_script { false };
     bool is_insertion_of_style_sheet { false };
     bool is_of_scripting_api { false };
-    // The documents that did not do the injection yet, with the page of each and their position in the results.
-    struct AwaitedDocument {
-        RefPtr<WebContentPage> page;
-        size_t index { 0 };
-    };
-    HashMap<Web::HTML::CrossProcessId, AwaitedDocument> awaited_documents;
+    HashMap<Web::HTML::CrossProcessId, RefPtr<WebContentPage>> awaited_documents;
+    IPC::ReplyScope requests;
     // What the scripts did in each document, in the order of the frames: the JSON of their result, or the message of
     // what they threw. A document that went away before its time came has neither.
     struct Result {
@@ -168,37 +201,34 @@ struct PendingInjection {
     Vector<Result> results;
     // The message of what the scripts threw first.
     Optional<String> first_error;
+    // The length of the JSON of the results that the Hub holds, in bytes.
+    size_t results_length { 0 };
     // Whether a document did the injection, rather than go away before it.
     bool was_done { false };
 };
 
 }
 
-static HashMap<u64, PendingInjection>& pending_injections()
+static Vector<NonnullOwnPtr<PendingInjection>>& pending_injections()
 {
-    static NeverDestroyed<HashMap<u64, PendingInjection>> injections;
+    static NeverDestroyed<Vector<NonnullOwnPtr<PendingInjection>>> injections;
     return *injections;
 }
 
 static void answer(PendingInjection const& injection)
 {
-    if (!injection.requester_page->is_open())
-        return;
-    auto respond = [&](Optional<String> error, Optional<String> result_json) {
-        injection.requester_page->async_deliver_extension_api_response(injection.requester_document_id, {}, injection.request_id, move(error), move(result_json));
-    };
     // NB: A throw rejects a call of the tabs API, and is the result of its frame for the scripting API.
     if (injection.first_error.has_value() && !injection.is_of_scripting_api) {
-        respond(injection.first_error, {});
+        injection.reply(injection.first_error, {});
         return;
     }
     // NB: A style sheet that no document took in is not there to be taken out, so its insertion fails.
     if (injection.is_insertion_of_style_sheet && !injection.was_done && !injection.is_of_scripting_api) {
-        respond("The tab has no document"_string, {});
+        injection.reply("The tab has no document"_string, {});
         return;
     }
     if (!injection.is_script) {
-        respond({}, {});
+        injection.reply({}, {});
         return;
     }
     StringBuilder builder;
@@ -222,13 +252,43 @@ static void answer(PendingInjection const& injection)
             builder.appendff("\"result\":{}}}", *result.json);
     }
     builder.append(']');
-    respond({}, builder.to_string_without_validation());
+    injection.reply({}, builder.to_string_without_validation());
 }
 
-void inject(WebContentPage& requester_page, Extension const& extension, Web::HTML::CrossProcessId requester_document_id, u64 request_id, CanonicalTraversable const& traversable, ExtensionTabsAction const& action)
+// The longest message of a throw that the Hub takes from a document.
+static constexpr size_t max_error_message_length = 64 * KiB;
+
+// The most bytes of JSON of the results of one injection that the Hub holds, over all its documents, as each document
+// may send a result of up to that length.
+static constexpr size_t max_results_length = 64 * MiB;
+
+static void record_result(PendingInjection& injection, size_t index, Web::WebExtensions::ContentInjectionOutcome outcome, Optional<String> result)
+{
+    injection.was_done |= outcome != Web::WebExtensions::ContentInjectionOutcome::DocumentWentAway;
+    if (injection.is_script && outcome == Web::WebExtensions::ContentInjectionOutcome::Threw) {
+        auto message = result.has_value() && result->bytes().size() <= max_error_message_length ? result.release_value() : "The script threw an error"_string;
+        if (!injection.first_error.has_value())
+            injection.first_error = message;
+        injection.results[index].error = move(message);
+    } else if (injection.is_script && result.has_value()) {
+        if (result->bytes().size() > max_results_length - injection.results_length) {
+            auto message = "The results are too long"_string;
+            if (!injection.first_error.has_value())
+                injection.first_error = message;
+            injection.results[index].error = move(message);
+        } else if (!Extension::message_response_error(*result).has_value()) {
+            injection.results_length += result->bytes().size();
+            injection.results[index].json = move(result);
+        } else {
+            injection.results[index].json = "null"_string;
+        }
+    }
+}
+
+void inject(Extension const& extension, ExtensionAPIReply reply, CanonicalTraversable const& traversable, ExtensionTabsAction const& action)
 {
     auto reject = [&](String error) {
-        requester_page.async_deliver_extension_api_response(requester_document_id, {}, request_id, move(error), {});
+        reply(move(error), {});
     };
 
     // NB: The injection goes into the frames that it names, or into every frame, of those that the extension has the
@@ -241,6 +301,12 @@ void inject(WebContentPage& requester_page, Extension const& extension, Web::HTM
     Vector<Target> targets;
     HashTable<u64> found_frame_ids;
     bool may_inject_into_named_frames = true;
+    auto tab = traversable.view();
+    if (!tab.has_value()) {
+        reject("The tab is gone"_string);
+        return;
+    }
+    auto tab_id = tab->view_id();
     for_each_hosted_navigable([&](WebContentPage& page, CanonicalNavigable const& navigable) {
         if (&page.traversable() != &traversable)
             return;
@@ -248,7 +314,7 @@ void inject(WebContentPage& requester_page, Extension const& extension, Web::HTM
         if (!is_named && !action.all_frames)
             return;
         auto const& document = navigable.active_document();
-        auto may_inject = may_put_content_into(page, document) && extension.may_inject_into(document.creation_url(), principal_url_of(navigable, document.origin()), action.match_about_blank);
+        auto may_inject = may_put_content_into(extension, page, document) && extension.may_inject_into(document.creation_url(), principal_url_of(navigable, document.origin()), action.match_about_blank, tab_id);
         if (is_named) {
             found_frame_ids.set(navigable.extension_frame_id());
             may_inject_into_named_frames &= may_inject;
@@ -286,6 +352,19 @@ void inject(WebContentPage& requester_page, Extension const& extension, Web::HTM
     // NB: The top-level frame comes first, as the frames of a page come before those of another.
     quick_sort(targets, [](auto const& a, auto const& b) { return !a.navigable->parent() && b.navigable->parent(); });
 
+    // NB: An injection waits for its documents for as long as they take to reach its time, so the Hub holds a bounded
+    //     number of them for each extension.
+    static constexpr size_t max_pending_injections_per_extension = 1024;
+    size_t pending_injections_of_extension = 0;
+    for (auto const& pending : pending_injections()) {
+        if (pending->extension_load_serial == extension.load_serial())
+            ++pending_injections_of_extension;
+    }
+    if (pending_injections_of_extension >= max_pending_injections_per_extension) {
+        reject("Too many injections are pending"_string);
+        return;
+    }
+
     auto is_script = action.kind == ExtensionTabsAction::Kind::ExecuteScript;
     Web::WebExtensions::ContentInjection injection {
         .kind = is_script                                         ? Web::WebExtensions::ContentInjectionKind::Script
@@ -293,7 +372,7 @@ void inject(WebContentPage& requester_page, Extension const& extension, Web::HTM
                                                                   : Web::WebExtensions::ContentInjectionKind::RemoveStyleSheet,
         .extension_uuid = extension.uuid(),
         .extension_load_serial = extension.load_serial(),
-        .api_bootstrap_json = extension.api_bootstrap_json(),
+        .api_bootstrap_json = extension.api_bootstrap_json(tab->is_private()),
         .files = action.files,
         .run_at = action.run_at,
         .is_user_style_sheet = action.is_user_style_sheet,
@@ -310,108 +389,73 @@ void inject(WebContentPage& requester_page, Extension const& extension, Web::HTM
             injected_documents().ensure(target.navigable->active_document().id()).set(extension.load_serial());
     }
 
-    auto token = Extension::allocate_event_token();
-    PendingInjection pending {
-        .requester_page = requester_page,
-        .requester_document_id = requester_document_id,
-        .request_id = request_id,
+    auto pending = adopt_own(*new PendingInjection {
+        .reply = move(reply),
         .extension_load_serial = extension.load_serial(),
         .is_script = is_script,
         .is_insertion_of_style_sheet = action.kind == ExtensionTabsAction::Kind::InsertCSS,
         .is_of_scripting_api = action.is_of_scripting_api,
         .awaited_documents = {},
+        .requests = {},
         .results = {},
         .first_error = {},
-        .was_done = false,
-    };
-    pending.results.ensure_capacity(targets.size());
+    });
+    pending->results.ensure_capacity(targets.size());
     for (size_t index = 0; index < targets.size(); ++index) {
         auto const& target = targets[index];
         auto document_id = target.navigable->active_document().id();
-        pending.results.unchecked_append({ .frame_id = target.navigable->extension_frame_id(), .json = {}, .error = {} });
-        pending.awaited_documents.set(document_id, { target.page, index });
-        target.page->async_inject_extension_content(target.navigable->id(), document_id, token, injection);
+        pending->results.unchecked_append({ .frame_id = target.navigable->extension_frame_id(), .json = {}, .error = {} });
+        pending->awaited_documents.set(document_id, target.page);
+        target.page->async_inject_extension_content(target.navigable->id(), document_id, injection, pending->requests.track([&pending = *pending, document_id, index](IPC::ReplyOr<Messages::WebContentServer::InjectExtensionContentResponse> response) {
+            if (!pending.awaited_documents.remove(document_id))
+                return;
+            if (!response.is_error())
+                record_result(pending, index, response.value().outcome(), response.value().take_result());
+            if (pending.awaited_documents.is_empty()) {
+                answer(pending);
+                pending_injections().remove_first_matching([&](auto& entry) { return entry.ptr() == &pending; });
+            }
+        }));
     }
-    pending_injections().set(token, move(pending));
-}
-
-// The longest message of a throw that the Hub takes from a document.
-static constexpr size_t max_error_message_length = 64 * KiB;
-
-// NB: The process may be compromised, so the Hub takes the answer only of a document it awaits, from its page, once,
-//     and only a result that is valid JSON of a bounded length, or a message of a bounded length.
-void did_inject(WebContentPage& page, Web::HTML::CrossProcessId document_id, u64 token, Web::WebExtensions::ContentInjectionOutcome outcome, Optional<String> result)
-{
-    auto it = pending_injections().find(token);
-    if (it == pending_injections().end())
-        return;
-    auto& injection = it->value;
-    auto awaited = injection.awaited_documents.get(document_id);
-    if (!awaited.has_value() || awaited->page != &page)
-        return;
-    auto index = awaited->index;
-    injection.awaited_documents.remove(document_id);
-    injection.was_done |= outcome != Web::WebExtensions::ContentInjectionOutcome::DocumentWentAway;
-    if (injection.is_script && outcome == Web::WebExtensions::ContentInjectionOutcome::Threw) {
-        auto message = result.has_value() && result->bytes().size() <= max_error_message_length ? result.release_value() : "The script threw an error"_string;
-        if (!injection.first_error.has_value())
-            injection.first_error = message;
-        injection.results[index].error = move(message);
-    } else if (injection.is_script && result.has_value()) {
-        if (!Extension::message_response_error(*result).has_value())
-            injection.results[index].json = move(result);
-        else
-            injection.results[index].json = "null"_string;
-    }
-    if (!injection.awaited_documents.is_empty())
-        return;
-    answer(injection);
-    pending_injections().remove(it);
+    pending_injections().append(move(pending));
 }
 
 // Stops waiting for the documents that the predicate matches, and answers the injections that await no more documents.
-static void stop_awaiting_documents(Function<bool(Web::HTML::CrossProcessId, PendingInjection::AwaitedDocument const&)> const& predicate)
+static void stop_awaiting_documents(Function<bool(Web::HTML::CrossProcessId, RefPtr<WebContentPage> const&)> const& predicate)
 {
-    Vector<u64> answered_tokens;
-    for (auto& [token, injection] : pending_injections()) {
-        if (injection.awaited_documents.remove_all_matching(predicate) && injection.awaited_documents.is_empty())
-            answered_tokens.append(token);
-    }
-    for (auto token : answered_tokens)
-        answer(pending_injections().take(token).release_value());
+    pending_injections().remove_all_matching([&](auto& injection) {
+        if (!injection->awaited_documents.remove_all_matching(predicate) || !injection->awaited_documents.is_empty())
+            return false;
+        answer(*injection);
+        return true;
+    });
 }
 
-// NB: The injections of a load of an extension that went away do nothing, even in the documents whose time for them did
-//     not come yet, and the extension's page that asked hears that they failed, if it is still there.
 static void cancel_injections_of(Extension const& extension)
 {
-    Vector<u64> cancelled_tokens;
-    for (auto const& [token, injection] : pending_injections()) {
-        if (injection.extension_load_serial == extension.load_serial())
-            cancelled_tokens.append(token);
-    }
     HashTable<WebContentPage*> cancelled_pages;
-    for (auto token : cancelled_tokens) {
-        auto injection = pending_injections().take(token).release_value();
-        for (auto const& [document_id, awaited] : injection.awaited_documents) {
-            if (cancelled_pages.set(awaited.page.ptr()) == HashSetResult::InsertedNewEntry && awaited.page->is_open())
-                awaited.page->async_cancel_extension_content_injections(extension.uuid(), extension.load_serial());
+    pending_injections().remove_all_matching([&](auto& injection) {
+        if (injection->extension_load_serial != extension.load_serial())
+            return false;
+        for (auto const& [document_id, page] : injection->awaited_documents) {
+            if (cancelled_pages.set(page.ptr()) == HashSetResult::InsertedNewEntry && page->is_open())
+                page->async_cancel_extension_content_injections(extension.uuid(), extension.load_serial());
         }
-        if (injection.requester_page->is_open())
-            injection.requester_page->async_deliver_extension_api_response(injection.requester_document_id, {}, injection.request_id, "The extension unloaded"_string, {});
-    }
+        injection->reply("The extension unloaded"_string, {});
+        return true;
+    });
 }
 
 void page_did_close(WebContentPage& page)
 {
-    stop_awaiting_documents([&](auto, auto const& awaited) { return awaited.page == &page; });
+    stop_awaiting_documents([&](auto, auto const& awaited) { return awaited == &page; });
 }
 
-void document_did_go_away(Web::HTML::CrossProcessId document_id)
+void document_did_go_away(WebContentPage const& page, Web::HTML::CrossProcessId document_id)
 {
     if (pending_injections().is_empty())
         return;
-    stop_awaiting_documents([&](auto id, auto const&) { return id == document_id; });
+    stop_awaiting_documents([&](auto id, auto const& awaited) { return id == document_id && awaited == &page; });
 }
 
 }

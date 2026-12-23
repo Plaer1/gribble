@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
@@ -21,12 +22,11 @@
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SingleWordHostLookup.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/GestureInputFilter.h>
 #include <UI/Qt/LocationEdit.h>
-#include <UI/Qt/PasskeyPopover.h>
-#include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -41,10 +41,6 @@
 #include <QWidget>
 
 class QAction;
-class QColorDialog;
-class QDialog;
-class QFileDialog;
-class QMessageBox;
 class QTimer;
 class QVariantAnimation;
 
@@ -55,9 +51,10 @@ class BookmarkPopover;
 class BrowserWindow;
 class BrowserCommandDispatcher;
 enum class ChromeIcon;
-class JavaScriptDialog;
 class MessagePopover;
-class PastePopover;
+class NotificationBar;
+class PageDialogs;
+class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
 public:
@@ -115,6 +112,7 @@ public:
     bool is_loaded() const { return m_view != nullptr; }
     WebContentView& detach_view_for_tile(QWidget* parent);
     void restore_view_from_tile();
+    bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
     void restore_native_session_history(Optional<WebView::SessionHistorySnapshot>, URL::URL const& fallback_url);
@@ -191,7 +189,7 @@ public:
     // Activity facts that protect a background page from hibernation. They are conservative: input typed into an
     // editable field or a granted/pending permission holds until the next top-level navigation.
     bool has_unsaved_user_input() const { return m_has_unsaved_user_input; }
-    bool has_capture_permission_activity() const { return m_permission_granted_for_document || m_permission_prompts.has_pending(); }
+    bool has_capture_permission_activity() const;
     bool has_open_dialog() const;
     void set_hibernation_fenced(bool);
 
@@ -239,6 +237,8 @@ private:
     void initialize(Optional<u64> hub_view_id);
     FindInPageWidget& ensure_find_in_page();
 
+    void dismiss_host_suggestion();
+    void show_host_suggestion(URL::URL const&);
     void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind, Optional<Web::HTML::PreparedNavigationDescriptor>);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
@@ -255,14 +255,14 @@ private:
     void show_force_dark_popover();
     void show_zoom_popover(QAction& zoom_level);
     void show_zoom_hud();
+    void describe_display_sharing();
+    void show_display_sharing_menu();
 
     void update_chrome_style();
     void update_tab_title();
     void leave_report_review();
     void position_private_session_popover();
     QWidget& site_settings_anchor() const;
-    void update_permission_prompts();
-    PasskeyPopover& passkey_popover();
     void hide_hover_label();
     bool hover_text_belongs_on_right(QPoint pointer) const;
     QImage render_hover_text(QString const&) const;
@@ -272,7 +272,6 @@ private:
     void set_screen_wake_lock_state(Web::ScreenWakeLockState);
 
     QPointer<MessagePopover> m_private_session_popover;
-    QPointer<PastePopover> m_paste_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
     QPointer<SiteCustomizationsPopover> m_site_customizations_popover;
     QPointer<QWidget> m_site_settings_popover_anchor;
@@ -288,10 +287,19 @@ private:
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
     QPointer<QMenu> m_translation_menu;
+    QPointer<QMenu> m_display_sharing_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;
     QPointer<LocationEdit> m_location_edit;
     WebContentView* m_view { nullptr };
+    QPointer<PageHost> m_page_host_before_tiling;
+    struct SingleWordSearch {
+        URL::URL search_url;
+        String input;
+    };
+    Optional<SingleWordSearch> m_single_word_search;
+    WebView::SingleWordHostLookup m_host_lookup;
+    NotificationBar* m_host_suggestion { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     Optional<WakeLock::DisplaySleepInhibitor> m_screen_display_sleep_inhibitor;
     BrowserWindow* m_window { nullptr };
@@ -340,25 +348,10 @@ private:
     WebView::TabPerformanceStats m_performance_stats;
     Optional<Compositing::CompositorLayersDescription> m_compositor_layers;
 
-    JavaScriptDialog* m_javascript_dialog { nullptr };
-    Function<void(bool)> m_before_unload_completion;
-    QPointer<QColorDialog> m_color_picker_dialog;
-    QPointer<QDialog> m_date_picker_dialog;
-    QPointer<QFileDialog> m_file_picker_dialog;
-    QPointer<QMessageBox> m_external_url_confirmation_dialog;
-    bool m_has_unsaved_user_input { false };
-    bool m_permission_granted_for_document { false };
-    PermissionPromptQueue m_permission_prompts;
-    QPointer<PasskeyPopover> m_passkey_popover;
+    PageDialogs* m_page_dialogs { nullptr };
+    OwnPtr<PagePrompts> m_page_prompts;
 
-    bool m_suppress_javascript_dialogs_until_navigation { false };
-    u64 m_close_preflight_generation { 0 };
-    bool m_close_preflight_may_reveal_view { false };
-    // The dialogs the current document has shown, and whether the user stopped it from showing more.
-    u64 m_javascript_dialogs_shown_by_document { 0 };
-    bool m_javascript_dialogs_blocked_for_document { false };
-    bool m_already_requested_close { false };
-    bool m_preserve_close_retry_state_on_dialog_dismissal { false };
+    bool m_has_unsaved_user_input { false };
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
     bool m_hibernation_fenced { false };

@@ -77,7 +77,7 @@ BrowserOwnedNavigation::NetworkResult BrowserOwnedNavigation::request_network(Re
 
     auto* source_session = m_source_session.ptr();
     if (!source_session || source_session->is_private() != IsPrivate::No
-        || &server.session() != source_session || server.is_retired()
+        || server.session() != source_session || server.is_retired()
         || !server.has_client(permitted_consumer_client_id)) {
         if (m_state == State::Pending)
             m_state = State::Declined;
@@ -225,7 +225,7 @@ ErrorOr<void> BrowserOwnedNavigation::normalize_issued_response()
 void BrowserOwnedNavigation::observe_native_request(RequestServerInstance& server, Requests::Request& request, Web::Loader::BrowserNavigationRequest const& data)
 {
     // A redirect or transport retry is a new request, even when it returns to the same URL.
-    if (m_state != State::Pending || server.is_retired() || m_source_session.ptr() != &server.session() || !request.has_transfer_lease()) {
+    if (m_state != State::Pending || server.is_retired() || !m_source_session || m_source_session.ptr() != server.session() || !request.has_transfer_lease()) {
         m_state = State::Declined;
         return;
     }

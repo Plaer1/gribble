@@ -6,10 +6,10 @@
 
 #include <Compositor/BackingStoreFactory.h>
 #include <Compositor/ConnectionFromClient.h>
-#include <Compositor/DisplayListPlayerSkia.h>
+#include <Compositor/SkiaPainter.h>
 
 #include <Compositor/FontSkia.h>
-#include <Compositor/MainDispatchQueue.h>
+#include <Compositor/OpenGLContext.h>
 #include <Compositor/Sandbox.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/VideoFrameSkia.h>
@@ -17,6 +17,7 @@
 #include <LibCore/CrashHandler.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/InheritedHandles.h>
+#include <LibCore/Platform/MainDispatchQueue.h>
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
@@ -61,6 +62,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(force_fontconfig, "Force using fontconfig for font loading", "force-fontconfig");
     args_parser.add_option(disable_sandbox, "Disable process sandboxing", "disable-sandbox");
     args_parser.add_option(gpu_device, "The GPU to paint on, as the presentation identifies it", "gpu-device", 0, "identity");
+    StringView presentation_render_node;
+    args_parser.add_option(presentation_render_node, "The presentation GPU's render node", "presentation-render-node", 0, "major:minor");
     StringView drm_format_modifiers;
     args_parser.add_option(drm_format_modifiers, "The DRM format modifiers the presentation can import from that GPU", "drm-format-modifiers", 0, "hex,...");
     args_parser.parse(arguments);
@@ -78,6 +81,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         preferred_gpu_device = Gfx::GpuDeviceIdentity::from_string(gpu_device);
         if (!preferred_gpu_device.has_value())
             return Error::from_string_literal("Malformed GPU device identity");
+    }
+
+    if (!presentation_render_node.is_empty()) {
+        auto node = Gfx::DrmRenderNode::from_string(presentation_render_node);
+        if (!node.has_value())
+            return Error::from_string_literal("Malformed presentation render node");
+        Compositor::OpenGLContext::set_presentation_render_node(*node);
     }
 
     if (!drm_format_modifiers.is_empty()) {
@@ -115,7 +125,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (enable_test_mode)
         Compositor::use_test_font_rendering();
 
-    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(TRY(String::from_utf8(resource_root))));
+    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(resource_root));
     if (force_fontconfig)
         Compositor::set_font_rasterizer(Compositor::FontRasterizer::FreeType);
 
@@ -133,9 +143,22 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Gfx::SkiaBackendContext::initialize_gpu_backend(preferred_gpu_device);
     auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
 
+#if defined(AK_OS_LINUX) && defined(USE_VULKAN)
+    if (skia_backend_context) {
+        auto const& context = skia_backend_context->vulkan_context();
+        VkPhysicalDeviceProperties properties;
+        vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+        auto name = StringView { properties.deviceName, strnlen(properties.deviceName, sizeof(properties.deviceName)) };
+        auto device = ByteString::formatted("{} ({:04x}:{:04x}), preferred: {}", name, properties.vendorID, properties.deviceID, context.is_preferred_device);
+        Core::CrashHandler::record_vulkan_device(device);
+    } else {
+        Core::CrashHandler::record_vulkan_device("none (CPU painting)"sv);
+    }
+#endif
+
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
 #ifdef AK_OS_MACOS
-    if (auto result = Compositor::drain_main_dispatch_queue_in_event_loop(); result.is_error())
+    if (auto result = Core::Platform::drain_main_dispatch_queue_in_event_loop(); result.is_error())
         warnln("Unable to drain the main dispatch queue, so HDR video will not show: {}", result.error());
 #endif
 

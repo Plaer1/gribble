@@ -104,7 +104,7 @@ static void refresh_session_snapshot_digest(WebView::SessionStorageSnapshot& sna
 
 static NonnullRefPtr<WebView::CanonicalSessionHistoryEntry> initial_history_entry()
 {
-    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {})));
+    return MUST(WebView::CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_initial_session_history_entry_descriptor({}, {}, {}, {})));
 }
 
 TEST_CASE(storage_round_trips_on_fresh_database)
@@ -343,9 +343,9 @@ static void bottle_usage_is_per_endpoint_in(WebView::StorageJar& jar)
     jar.set_item(WebView::StorageEndpointType::LocalStorage, "https://example.com"_string, "key"_utf16, "value"_utf16);
     jar.set_item(WebView::StorageEndpointType::SessionStorage, "https://example.com"_string, "k"_utf16, "\u00e9"_utf16);
 
-    EXPECT_EQ(jar.bottle_usage(WebView::StorageEndpointType::LocalStorage, "https://example.com"_string), 8u);
-    EXPECT_EQ(jar.bottle_usage(WebView::StorageEndpointType::SessionStorage, "https://example.com"_string), 3u);
-    EXPECT_EQ(jar.bottle_usage(WebView::StorageEndpointType::LocalStorage, "https://other.example"_string), 0u);
+    EXPECT_EQ(jar.bottle_usage(WebView::StorageEndpointType::LocalStorage, "https://example.com"_string).value(), 8u);
+    EXPECT_EQ(jar.bottle_usage(WebView::StorageEndpointType::SessionStorage, "https://example.com"_string).value(), 3u);
+    EXPECT_EQ(jar.bottle_usage(WebView::StorageEndpointType::LocalStorage, "https://other.example"_string).value(), 0u);
     EXPECT_EQ(jar.usage("https://example.com"_string), 11u);
 }
 
@@ -369,14 +369,14 @@ static void get_all_items_returns_every_pair_in(WebView::StorageJar& jar)
     jar.set_item(WebView::StorageEndpointType::LocalStorage, "https://example.com"_string, "b"_utf16, "2"_utf16);
     jar.set_item(WebView::StorageEndpointType::SessionStorage, "https://example.com"_string, "c"_utf16, "3"_utf16);
 
-    auto items = jar.get_all_items(WebView::StorageEndpointType::LocalStorage, "https://example.com"_string);
+    auto items = jar.get_all_items(WebView::StorageEndpointType::LocalStorage, "https://example.com"_string).release_value();
     EXPECT_EQ(items.size(), 2u);
     HashMap<Utf16String, Utf16String> by_key;
     for (auto const& item : items)
         by_key.set(item.key, item.value);
     EXPECT_EQ(by_key.get("a"_utf16), Optional<Utf16String> { "1"_utf16 });
     EXPECT_EQ(by_key.get("b"_utf16), Optional<Utf16String> { "2"_utf16 });
-    EXPECT(jar.get_all_items(WebView::StorageEndpointType::LocalStorage, "https://other.example"_string).is_empty());
+    EXPECT(jar.get_all_items(WebView::StorageEndpointType::LocalStorage, "https://other.example"_string).value().is_empty());
 }
 
 TEST_CASE(get_all_items_returns_every_pair_transient)
@@ -406,7 +406,7 @@ TEST_CASE(session_storage_snapshot_round_trips_all_shelves_and_utf16_code_units)
     EXPECT_EQ(snapshot.digest, session_snapshot_digest(snapshot.payload.bytes()));
 
     auto restored = TRY_OR_FAIL(WebView::StorageJar::create_from_session_storage_snapshot(snapshot));
-    EXPECT_EQ(restored->get_all_keys(WebView::StorageEndpointType::SessionStorage, "https://a.example"_string).size(), 2u);
+    EXPECT_EQ(TRY_OR_FAIL(restored->get_all_items(WebView::StorageEndpointType::SessionStorage, "https://a.example"_string)).size(), 2u);
     EXPECT_EQ(restored->get_item(WebView::StorageEndpointType::SessionStorage, "https://a.example"_string, "b"_utf16), Optional<Utf16String> { "second"_utf16 });
     auto restored_surrogate = restored->get_item(WebView::StorageEndpointType::SessionStorage, "https://b.example"_string, "z"_utf16);
     EXPECT(restored_surrogate.has_value());

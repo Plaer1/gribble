@@ -42,6 +42,7 @@ public:
     // What the open context menu is about: the item it acts on and the folder it would drop into.
     String const& selected_bookmark_menu_item_id() const { return m_selected_bookmark_menu_item_id; }
     Optional<String> const& selected_bookmark_menu_target_folder_id() const { return m_selected_bookmark_menu_target_folder_id; }
+    void show_context_menu_for_items(QPoint, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete);
 
     bool is_dragging_bookmark() const { return !m_dragged_item_id.isEmpty(); }
 

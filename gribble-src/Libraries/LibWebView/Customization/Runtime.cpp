@@ -2308,10 +2308,9 @@ void Runtime::handle_gm_request(WebContentPage& page, String const& token_hex, u
         if (*mime_type == "text/plain"sv) {
             Application::the().set_clipboard_text(*data);
         } else {
-            Application::the().insert_clipboard_entry({
-                .name = "text/html"_string,
-                .data = data->to_byte_string(),
-            });
+            Web::Clipboard::SystemClipboardItem item;
+            item.system_clipboard_representations.append({ .name = "text/html"_string, .data = data->to_byte_string() });
+            Application::the().insert_clipboard_item(move(item));
         }
         send_response(page, token_hex, request_id, JsonValue {});
         return;

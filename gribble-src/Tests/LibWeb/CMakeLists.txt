@@ -2,7 +2,9 @@ add_subdirectory("test-web")
 
 if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-http-error-responses.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-devtools-extensions.py ARGS $<TARGET_FILE:test-web>)
     ladybird_python_test(test-devtools-module-environment.py ARGS $<TARGET_FILE:ladybird>)
+    ladybird_python_test(test-devtools-port.py ARGS $<TARGET_FILE:ladybird>)
     ladybird_python_test(test-devtools-indexed-db-records.py ARGS $<TARGET_FILE:ladybird>)
 endif()
 
@@ -13,6 +15,7 @@ endif()
 ladybird_test_suite(LibWeb)
 
 set(TEST_SOURCES
+    TestAgentThreads.cpp
     TestBlobBytes.cpp
     TestContentBlockerSelectorCandidate.cpp
     TestDynamicContentBlockingIntegration.cpp
@@ -35,14 +38,17 @@ set(TEST_SOURCES
     TestFetchResponse.cpp
     TestFetchTaskDestination.cpp
     TestFetchURL.cpp
+    TestFontPluginWithoutInstalledFonts.cpp
     TestHighResolutionTime.cpp
     TestImageData.cpp
     TestInlineStyle.cpp
     TestLoaderConfig.cpp
+    TestLocalTraversableNavigable.cpp
     TestMimeSniff.cpp
     TestNumbers.cpp
     TestRuntimeIdentity.cpp
     TestScreenshotCaptureLimits.cpp
+    TestPageHoverLink.cpp
     TestSecureContexts.cpp
     TestSessionHistoryEntry.cpp
     TestSharedCompiledStyleSheet.cpp
@@ -58,7 +64,7 @@ if (NOT WIN32)
     list(APPEND TEST_SOURCES
         # These call Rust FFI symbols directly, which the lagom-web DLL does not export.
         TestCSSSyntaxParser.cpp
-        TestLengthAbsolutizeParity.cpp
+        TestCSSPixelsParity.cpp
         TestStylePropertyMetadataParity.cpp
         TestStructuredSerializeCorpus.cpp
         TestStructuredSerializeDurability.cpp
@@ -72,7 +78,6 @@ target_sources(TestLibWeb PRIVATE
     ${TEST_SOURCES}
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/Palette.cpp
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/DocumentLoadEventDelayer.cpp
-    ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
     ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
 )
 target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCore LibCrypto LibFetch LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
@@ -94,7 +99,7 @@ if (BUILD_TESTING AND NOT WIN32 AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION)
             --compile-commands ${CMAKE_BINARY_DIR}/compile_commands.json
             --source-root ${LADYBIRD_SOURCE_DIR}
             $<TARGET_FILE:libweb_bindings_rust>
-            $<TARGET_FILE:libweb_content_blocker_rust>)
+            $<TARGET_FILE:libfetch_rust>)
 endif()
 
 

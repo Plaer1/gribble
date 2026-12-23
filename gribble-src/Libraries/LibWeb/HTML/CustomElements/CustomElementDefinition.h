@@ -20,9 +20,6 @@ namespace Web::HTML {
 class WEB_API CustomElementDefinition final : public GC::ForeignCell {
 public:
     bool observes_attribute(Utf16FlyString const& attribute_name) const;
-
-    bool form_associated() const;
-    bool disable_internals() const;
 };
 
 }

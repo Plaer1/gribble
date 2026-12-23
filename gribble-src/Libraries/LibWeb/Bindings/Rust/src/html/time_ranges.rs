@@ -7,16 +7,13 @@
 
 //! https://html.spec.whatwg.org/multipage/media.html#time-ranges
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
-use crate::bindings::interface::{InterfaceCell, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
-/// A range of a TimeRanges object, which C++ hands over as it creates one.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TimeRange {
@@ -32,6 +29,12 @@ pub(crate) struct TimeRanges {
 }
 
 impl Wrappable for TimeRanges {}
+
+impl TimeRanges {
+    pub(crate) fn create(vm: &Vm, ranges: Box<[TimeRange]>) -> Ref<Self> {
+        allocate(vm, |_| Self { ranges })
+    }
+}
 
 fn index_size_error() -> Exception {
     Exception::Dom(
@@ -68,18 +71,6 @@ impl TimeRanges {
         // in seconds measured from the start of the timeline that the object covers.
         Ok(self.range(index)?.end)
     }
-}
-
-/// Creates a TimeRanges object with the `count` ranges at `ranges`.
-///
-/// # Safety
-/// `ranges` points to `count` ranges.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_time_ranges_create(ranges: *const TimeRange, count: usize) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    // SAFETY: The caller passes `count` ranges at `ranges`.
-    let ranges: Box<[TimeRange]> = unsafe { ak::slice_from_raw_parts(ranges, count) }.into();
-    cell_into_abi(allocate(vm, |_| TimeRanges { ranges }))
 }
 
 #[unsafe(no_mangle)]

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
@@ -14,6 +15,7 @@
 #include <LibWebView/Settings.h>
 #include <UI/Qt/BookmarkStore.h>
 
+#include <QKeySequence>
 #include <QObject>
 #include <QPointer>
 
@@ -22,6 +24,8 @@ class QMenu;
 class QWidget;
 
 namespace Ladybird {
+
+class WebContentView;
 
 // Everything about bookmarks: they are a feature of this application, of which the Hub knows nothing.
 class Bookmarks final
@@ -36,6 +40,7 @@ public:
     void add_bookmark(BookmarkItem::Bookmark, Optional<String const&> target_folder_id = {});
     Vector<WebView::AutocompleteSuggestion> suggestions_for(StringView query, size_t max_suggestions) const;
 
+    static QList<QKeySequence> shortcuts();
     QMenu& create_menu(QWidget& parent);
     QAction& create_bookmark_action(QWidget& parent, BookmarkItem const&, Optional<String const&> parent_folder_id = {});
     QMenu& create_folder_menu(QWidget& parent, BookmarkItem const&, Optional<String const&> parent_folder_id = {});
@@ -46,11 +51,13 @@ public:
         Folder,
     };
     QMenu& create_context_menu(QWidget& parent, ContextMenuType, String const& id = {}, Optional<String> target_folder_id = {}, Optional<String> parent_folder_id = {});
+    // Moving and deleting the items is up to whoever shows them, which asks the user about it first.
+    QMenu& create_context_menu_for_items(QWidget& parent, ReadonlySpan<String> ids, Function<void()> on_move, Function<void()> on_delete);
 
     QAction* toggle_bookmark_bar_action() { return m_toggle_bookmark_bar_action; }
     QAction* bookmark_all_tabs_action() { return m_bookmark_all_tabs_action; }
     void update_toggle_bookmark_action();
-    void open_in_new_tab(String const& bookmark_id, Web::HTML::ActivateTab);
+    void open_in_new_tab(String const& bookmark_id, Web::HTML::ActivateTab, WebContentView* source_view = nullptr);
 
 private:
     virtual void bookmarks_changed() override;
@@ -66,7 +73,9 @@ private:
     void open_url(URL::URL const&) const;
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab) const;
     void open_url_in_new_window(String const& bookmark_id, WebView::IsPrivate) const;
+    Vector<URL::URL> urls_to_open(ReadonlySpan<String> ids) const;
     void open_folder_in_new_tabs(String const& folder_id) const;
+    void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
 
     void update_autocomplete_bookmarks();
 

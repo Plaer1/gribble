@@ -13,17 +13,14 @@
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapAccess.h>
-#include <LibWeb/Animations/NamedTimelines.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/FontComputer.h>
-#include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/EventTiming/EventTiming.h>
-#include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/ClockPlan.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -43,7 +40,6 @@
 #include <LibWeb/HTML/WorkletGlobalScope.h>
 #include <LibWeb/HighResolutionTime/Performance.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/IndexedDB/IDBFactory.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
@@ -66,6 +62,17 @@ void web_html_restore_the_javascript_execution_context_stack();
 bool web_html_javascript_execution_context_stack_is_empty();
 // Defined in Bindings/Rust/src/paint_timing/paint_timing.rs.
 void web_rust_paint_timing_mark_paint_timing(DOM::Document&);
+// Defined in Bindings/Rust/src/request_idle_callback/idle_callbacks.rs.
+bool web_html_window_has_idle_callbacks(Window&);
+void web_html_window_start_an_idle_period(Window&);
+// Defined in Bindings/Rust/src/html/animation_frame_callbacks.rs.
+bool web_html_global_scope_has_animation_frame_callbacks(DOM::EventTarget&);
+size_t web_html_global_scope_run_the_animation_frame_callbacks(DOM::EventTarget&, double now);
+
+// Called by Bindings/Rust/src/request_idle_callback/idle_callbacks.rs.
+void web_html_event_loop_did_request_idle_callback();
+void web_html_event_loop_did_run_idle_callback();
+double web_html_event_loop_compute_deadline();
 }
 
 GC_DEFINE_ALLOCATOR(EventLoop);
@@ -171,28 +178,6 @@ bool EventLoop::destroy_if_requested()
         on_destroyed();
     return true;
 }
-
-// NB: Spins the event loop until goal_condition(goal_context) is true, for the agent of the VM, which the Rust bindings
-//     set up in Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs. The goal holds no cell edges.
-struct SpinGoalCondition {
-    bool (*condition)(void*);
-    void* context;
-};
-
-}
-
-GC_UNTRACED_CAPTURE(Web::HTML::SpinGoalCondition);
-
-extern "C" void web_html_spin_event_loop_until(Web::HTML::EventLoop&, bool (*goal_condition)(void*), void* goal_context);
-
-void web_html_spin_event_loop_until(Web::HTML::EventLoop& event_loop, bool (*goal_condition)(void*), void* goal_context)
-{
-    event_loop.spin_until(GC::create_function(GC::Heap::the(), GC::captures(Web::HTML::SpinGoalCondition { goal_condition, goal_context }), [](auto& goal) {
-        return goal.condition(goal.context);
-    }));
-}
-
-namespace Web::HTML {
 
 EventLoop& main_thread_event_loop()
 {
@@ -354,9 +339,10 @@ bool EventLoop::run_one_turn_of_the_processing_model()
 
         // 5. Set the event loop's currently running task to oldestTask.
         m_currently_running_task = oldest_task.ptr();
-        m_microtasks_run_when_task_started = m_microtask_checkpoint_state.microtasks_run;
+        m_microtask_checkpoint_state.has_currently_running_task = true;
+        m_microtask_checkpoint_state.microtasks_run_when_task_started = m_microtask_checkpoint_state.microtasks_run;
         // NB: A task that spins the event loop runs other tasks in the middle of its own, so each restores what it found.
-        TemporaryChange timer_nesting_level_for_microtasks { m_timer_nesting_level_for_microtasks, oldest_task->timer_nesting_level() };
+        TemporaryChange timer_nesting_level { m_microtask_checkpoint_state.timer_nesting_level, oldest_task->timer_nesting_level() };
         // NB: A microtask that spins the event loop is not the currently running task while the tasks it runs do.
         TemporaryChange running_a_microtask { m_microtask_checkpoint_state.running_a_microtask, false };
 
@@ -365,6 +351,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
 
         // 7. Set the event loop's currently running task back to null.
         m_currently_running_task = nullptr;
+        m_microtask_checkpoint_state.has_currently_running_task = false;
 
         // 8. Perform a microtask checkpoint.
         perform_a_microtask_checkpoint();
@@ -425,7 +412,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
         bool has_idle_callbacks = false;
         bool has_callbacks_of_hidden_document = false;
         for (auto& window : windows) {
-            if (!window->has_idle_callbacks())
+            if (!web_html_window_has_idle_callbacks(*window))
                 continue;
             if (window->associated_document().hidden()) {
                 has_callbacks_of_hidden_document = true;
@@ -436,7 +423,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
         }
         // NB: same_loop_windows() leaves out a document that is not fully active, whose callbacks wait for it to come back.
         bool has_callbacks_of_inactive_document = any_of(m_documents, [](auto const& document) {
-            return document && !document->is_fully_active() && document->window() && document->window()->has_idle_callbacks();
+            return document && !document->is_fully_active() && document->window() && web_html_window_has_idle_callbacks(*document->window());
         });
         // OPTIMIZATION: Nothing is looked at here again until an idle callback is asked for.
         m_may_have_idle_callbacks = has_idle_callbacks || has_callbacks_of_hidden_document || has_callbacks_of_inactive_document;
@@ -461,7 +448,7 @@ bool EventLoop::run_one_turn_of_the_processing_model()
 
             // 3. For each win of the same-loop windows for this event loop, perform the start an idle period algorithm for win with the following step: return the result of calling computeDeadline, coarsened given win's relevant settings object's cross-origin isolated capability. [REQUESTIDLECALLBACK]
             for (auto& window : windows)
-                window->start_an_idle_period();
+                web_html_window_start_an_idle_period(*window);
             has_runnable_tasks = m_task_queue->has_runnable_tasks();
         }
     }
@@ -627,7 +614,7 @@ void EventLoop::process_input_events() const
             if (auto const* mouse_event = event.event.get_pointer<Web::MouseEvent>(); mouse_event && (!mouse_event->pointer_data.ptr() || mouse_event->pointer_data.ptr()->pointer_type == PointerType::Mouse)) {
                 auto document = root->active_document();
                 auto* arena = document ? document->layout_node_arena_if_created() : nullptr;
-                input_is_outdated = arena && Layout::RustFFI::document_host_mouse_event_is_outdated(arena->host(), mouse_event->id);
+                input_is_outdated = arena && Layout::RustFFI::document_host_mouse_event_is_outdated(arena->host(), mouse_event->id, mouse_event->type == Web::MouseEvent::Type::MouseWheel);
                 // A move with a button held is a drag's, whose script hears every move: it is handled, as outdated.
                 if (input_is_outdated && mouse_event->buttons == 0 && first_is_one_of(mouse_event->type, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseLeave)) {
                     finish_handling_coalesced_input_events(event);
@@ -648,9 +635,9 @@ void EventLoop::process_input_events() const
                 [&](Web::KeyEvent const& key_event) {
                     switch (key_event.type) {
                     case Web::KeyEvent::Type::KeyDown:
-                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.physical_key);
+                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.physical_key, key_event.unmodified_key);
                     case Web::KeyEvent::Type::KeyUp:
-                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.physical_key);
+                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.physical_key, key_event.unmodified_key);
                     }
                     VERIFY_NOT_REACHED();
                 },
@@ -670,9 +657,12 @@ void EventLoop::process_input_events() const
                     //     screen.
                     auto locked_pointer_movement = mouse_event.locked_pointer_movement.value_or({}).scaled(1 / page.client().device_pixels_per_css_pixel());
                     TemporaryChange movement_of_locked_pointer { page.locked_pointer_movement({}), CSSPixelPoint { locked_pointer_movement.x(), locked_pointer_movement.y() } };
+                    // NB: As the UI process opens the link of such a click in a background tab, so may a click that
+                    //     script dispatches while the page handles it.
+                    TemporaryChange handling_background_tab_click { page.is_handling_background_tab_click({}), mouse_event.type == Web::MouseEvent::Type::MouseUp && mouse_event.button == Web::UIEvents::MouseButton::Primary && mouse_event.modifiers == Web::UIEvents::Mod_PlatformCtrl };
                     switch (mouse_event.type) {
                     case Web::MouseEvent::Type::MouseDown:
-                        return page.handle_mousedown(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.click_count, mouse_event.scrollbar_dragged_by_compositor, &remote_target);
+                        return page.handle_mousedown(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.click_count, mouse_event.scrollbar_dragged_by_compositor, &remote_target, mouse_event.ends_middle_button_scroll);
                     case Web::MouseEvent::Type::MouseUp:
                         return page.handle_mouseup(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, &remote_target);
                     case Web::MouseEvent::Type::MouseMove:
@@ -896,7 +886,11 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
     return HeldTasks::None;
 }
 
-static void update_style_and_layout_for_rendering(DOM::Document&, u64 update_serial);
+enum class SkipsRowsEnrolledSinceLastRecord : bool {
+    No,
+    Yes,
+};
+static void update_style_and_layout_for_rendering(DOM::Document&, u64 update_serial, SkipsRowsEnrolledSinceLastRecord = SkipsRowsEnrolledSinceLastRecord::No);
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
 // NB: The documents step 3 of update the rendering keeps.
@@ -1041,7 +1035,7 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         // NB: Lanes that tick on beside a task may still name them, and report that later.
         bool const lanes_stopped = update_serial.has_value() && any_of(documents_with_lanes, [&](auto const& taken_in) { return taken_in.ptr() == document.ptr(); });
         if (lanes_stopped || !arena || !Layout::RustFFI::document_host_may_have_lanes(arena->host()))
-            style_computer->forget_style_nodes_retired_beside_lanes();
+            CSS::StyleEngineFFI::style_engine_forget_style_nodes_retired_beside_lanes(style_computer->style_engine().host());
     }
     return documents_with_lanes;
 }
@@ -1111,16 +1105,17 @@ void EventLoop::update_the_rendering()
     //    - doc's map of animation frame callbacks is empty.
     docs.remove_all_matching([](auto const& document) {
         // NB: Nothing of a document whose navigable container isn't being rendered (e.g. a display: none iframe) can be
-        //     seen. Its animations, observers and media query lists still report through the steps below, so keep a
-        //     document that has any of them to report.
+        //     seen. Its animations, observers, media query lists and last resize still report through the steps below,
+        //     so keep a document that has any of them to report.
         auto container = document->navigable()->container();
         if (!container || container->has_layout_box())
             return false;
-        return !document->window()->animation_frame_callback_driver().has_callbacks()
+        return !web_html_global_scope_has_animation_frame_callbacks(*document->window())
             && !document->has_associated_animations()
             && !document->has_intersection_observers()
             && !document->has_resize_observers()
-            && !document->needs_media_query_list_evaluation();
+            && !document->needs_media_query_list_evaluation()
+            && !document->has_resize_steps_to_run();
     });
 
     // FIXME: 5. Remove from docs all Document objects for which the user agent believes that it's preferable to skip updating the rendering for other reasons.
@@ -1136,7 +1131,7 @@ void EventLoop::update_the_rendering()
     for (auto& document : docs) {
         auto navigable = document->navigable();
         if (navigable && navigable->is_top_level_traversable())
-            document->flush_autofocus_candidates();
+            DOM::RustFFI::rust_html_flush_autofocus_candidates(document.ptr());
     }
 
     // 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
@@ -1146,11 +1141,8 @@ void EventLoop::update_the_rendering()
 
     // 9. For each doc of docs, run the scroll steps for doc. [CSSOMVIEW]
     for (auto& document : docs) {
-        if (auto navigable = document->navigable()) {
-            navigable->process_main_thread_smooth_scrolls();
-            navigable->adopt_pending_async_scroll_offsets();
-            navigable->end_scroll_sequences_that_completed_since_the_last_frame();
-        }
+        if (auto navigable = document->navigable())
+            navigable->run_scrolls_for_rendering_update();
         // AD-HOC: A text control that script edited reveals its cursor now, once for all of the edits. See the note
         //         at FormAssociatedTextControlElement::reveal_cursor_if_pending().
         if (auto* text_control = as_if<FormAssociatedTextControlElement>(document->focused_area().ptr()))
@@ -1200,9 +1192,10 @@ void EventLoop::update_the_rendering()
 
     // 14. For each doc of docs, run the animation frame callbacks for doc, passing in the relative high resolution time given frameTimestamp and doc's relevant global object as the timestamp.
     for (auto& document : docs) {
-        auto now = relative_frame_timestamp_for(*document);
-        run_animation_frame_callbacks(*document, now);
-        document->window()->animation_frame_callback_driver().run_after_callbacks(now);
+        // FIXME: Bring this closer to the spec.
+        set_rendering_pending(*document, RenderingPendingReason::ScheduledAnimationFrameCallbacks, 0);
+        auto callback_count = web_html_global_scope_run_the_animation_frame_callbacks(*document->window(), relative_frame_timestamp_for(*document));
+        set_rendering_pending(*document, RenderingPendingReason::ScheduledAnimationFrameCallbacks, callback_count);
     }
 
     // AD-HOC: Captures in this update's video frame and animation frame callbacks draw the frame that the video frame
@@ -1216,6 +1209,11 @@ void EventLoop::update_the_rendering()
     //         the steps of this one that ran script.
     note_script_ran_beside_rendering_update_in_flight();
     finish_ended_rendering_update_in_flight();
+
+    // AD-HOC: The rest of the last rendering update may have suppressed the rendering of a doc that step 3 kept.
+    docs.remove_all_matching([](auto const& document) {
+        return document->rendering_suppression_for_view_transitions();
+    });
 
     // AD-HOC: A doc the update took the lanes of in, which was not renderable or which script left unrenderable since,
     //         seals no plan: its lanes present nothing more, and hold none of its tasks. The plan the last rendering
@@ -1246,6 +1244,10 @@ void EventLoop::update_the_rendering()
                     flies = document.let_layout_fly(blocker);
                 }
                 if (flies) {
+                    // NB: Script runs beside the update from here on, and the rows its style changes enroll to
+                    //     remember their size wait for the next update to record it.
+                    if (auto* layout_node_arena = document.layout_node_arena_if_created())
+                        Layout::RustFFI::render_state_note_rendering_update_flies(layout_node_arena->host());
                     // The rendering task ends here: a rendering opportunity meanwhile queues the next one, which keeps
                     // its place in the queue until this update has finished.
                     m_running_rendering_task = false;
@@ -1275,15 +1277,16 @@ void EventLoop::update_whether_font_face_sets_are_pending_on_the_environment(Vec
         // - the document has pending stylesheet requests
         // - the document has pending layout operations which might cause the user agent to request a font, or which depend on recently-loaded fonts
         TemporaryExecutionContext context(document->relevant_settings_object(), TemporaryExecutionContext::CallbacksEnabled::Yes);
-        document->fonts()->set_is_pending_on_the_environment(document->readiness() == DocumentReadyState::Loading
-            || document->has_pending_style_sheet_requests()
-            || (taken_layout == TakenLayout::UpToDate && !document->layout_is_up_to_date()));
+        CSS::web_css_font_computer_set_fonts_are_pending_on_the_environment(document->font_computer(),
+            document->readiness() == DocumentReadyState::Loading
+                || document->has_pending_style_sheet_requests()
+                || (taken_layout == TakenLayout::UpToDate && !document->layout_is_up_to_date()));
     }
 }
 
 // Step 16 of updating the rendering, for one doc of docs: its style and layout, and the resize observations they
 // answer.
-static void update_style_and_layout_for_rendering(DOM::Document& document, u64 update_serial)
+static void update_style_and_layout_for_rendering(DOM::Document& document, u64 update_serial, SkipsRowsEnrolledSinceLastRecord skips_rows_enrolled_since_last_record)
 {
     // 1. Let resizeObserverDepth be 0.
     size_t resize_observer_depth = 0;
@@ -1313,7 +1316,8 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
 
             // AD-HOC: A user scroll gesture that ended while layout was out of date could not select the snap
             //         position it ends at, so it does now.
-            navigable->snap_user_scroll_gestures_that_awaited_layout();
+            if (navigable->has_scrolling_work(ScrollingWork::SnapsGesturesAfterLayout))
+                web_navigable_scrolling_snap_user_scroll_gestures_that_awaited_layout(navigable->scrolling());
         }
 
         // https://github.com/whatwg/html/pull/11613
@@ -1322,7 +1326,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
             // 1. Run snapshot post-layout state steps for doc.
             // NB: The state these steps snapshot is what scroll-state() container queries read. The content-visibility
             //     steps below are part of them in that change, but they stay where they are until it lands.
-            bool snapshotted_state_changed = document.scroll_state_query_containers().snapshot_post_layout_state(read, document, CSS::ScrollStateQueryContainers::Snapshot::AllContainers);
+            bool snapshotted_state_changed = DOM::RustFFI::rust_css_snapshot_post_layout_state(&document, read, false);
 
             // 2. Set didRunSnapshotPostLayoutStateSteps to true.
             did_run_snapshot_post_layout_state_steps = true;
@@ -1373,6 +1377,14 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         // 5. Gather active resize observations at depth resizeObserverDepth for doc.
         document.gather_active_resize_observations_at_depth(resize_observer_depth, update_serial);
 
+        // https://drafts.csswg.org/css-sizing-4/#last-remembered
+        // At the time that ResizeObserver events are determined and delivered, elements with auto in
+        // contain-intrinsic-size record their last remembered size.
+        // NB: The sizes are recorded before any ResizeObserver callback runs, which may already make an element skip
+        //     its contents.
+        if (auto* layout_node_arena = document.layout_node_arena_if_created())
+            Layout::RustFFI::render_state_record_last_remembered_sizes(layout_node_arena->host(), skips_rows_enrolled_since_last_record == SkipsRowsEnrolledSinceLastRecord::Yes);
+
         // 6. If doc has active resize observations:
         if (document.has_active_resize_observations()) {
             // 1. Set resizeObserverDepth to the result of broadcasting active resize observations given doc.
@@ -1415,8 +1427,18 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
     //     animation that moved to another timeline takes its time from it in this frame, so the timelines update their
     //     current time and style and layout run again.
     bool animations_changed_timeline = false;
-    if (document.has_named_timelines())
-        animations_changed_timeline = document.named_timelines().update_tracked_animations();
+    {
+        // NB: The animations stay alive while their timelines are looked up, which can run script.
+        GC::RootVector<Animations::AnimationRef> animations;
+        Animations::RustFFI::FfiNamedTimelinesHost host {
+            .context = &animations,
+            .timeline_declarations_generation = document.timeline_declarations_generation(),
+            .keep_alive = Animations::keep_animation_alive_in,
+            .in_execution_context = Animations::in_execution_context_of_animation,
+            .perform = Animations::web_animation_perform_host_effect,
+        };
+        animations_changed_timeline = Animations::RustFFI::animations_document_update_named_timelines(&document, &host);
+    }
     if (animations_changed_timeline)
         requires_style_and_layout_update = true;
 
@@ -1449,7 +1471,9 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     //         update, which makes them ready (https://drafts.csswg.org/web-animations-1/#ready): their pending play
     //         tasks run at its time, and the layout of step 19 samples them from there. Left pending until the next
     //         update, they would not run in the tasks before it, beside which the render clock ticks a document's
-    //         running animations. What the compositor may run keeps the start it is handed until then.
+    //         running animations, and they would start later than the ones that do by however late that update comes.
+    //         A transition the compositor may run stays pending, as it keeps the time of its style change event to
+    //         start at.
     for (auto& document : docs) {
         // NB: A play task resolves the animation's ready promise.
         TemporaryExecutionContext execution_context { document->relevant_settings_object() };
@@ -1526,7 +1550,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         if (!document->navigable() || document->navigable()->active_document().ptr() != document.ptr())
             continue;
         // AD-HOC: Nothing is painted for a document whose initial paint is deferred until its fonts load.
-        if (document->font_computer().should_defer_initial_paint())
+        if (CSS::web_css_font_computer_should_defer_initial_paint(document->font_computer()))
             continue;
         web_rust_paint_timing_mark_paint_timing(*document);
     }
@@ -1563,7 +1587,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     // AD-HOC: Any scroll or layout of a document between a navigable container and its local root moves the rect the
     //         UI process routes input over the container's content navigable by. Report the rects of the containers
     //         in docs, whose layout is up to date along with that of every document above them.
-    for (auto* container : NavigableContainer::all_instances()) {
+    for (auto container : NavigableContainer::all_instances()) {
         if (any_of(docs, [&](auto const& document) { return document.ptr() == &container->document(); })) {
             // The container's box is the rendering update's own read of its document's render state.
             Layout::ForcedReadScope read { container->document() };
@@ -1613,14 +1637,13 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
         return Blocker::NotInRenderingUpdate;
     if (document.has_active_view_transition())
         return Blocker::ViewTransition;
-    if (document.scroll_state_query_containers().has_containers())
+    if (document.has_scroll_state_query_containers())
         return Blocker::ScrollStateContainer;
+    if (document.style_computer().style_engine().has_size_dependent_starting_style())
+        return Blocker::SizeDependentStartingStyle;
     if (document.has_boxes_with_auto_content_visibility())
         return Blocker::ContentVisibilityAuto;
     if (Animations::RustFFI::animations_document_animations_query(&document.document_animations(), Animations::RustFFI::DocumentAnimationsQuery::AnyScrollTimeline))
-        return Blocker::ScrollTimeline;
-    // The animations that name their timeline look it up again after style and layout.
-    if (document.has_named_timelines())
         return Blocker::ScrollTimeline;
     return Blocker::None;
 }
@@ -1640,7 +1663,11 @@ void EventLoop::resume_rendering_update_in_flight()
     {
         TemporaryChange running { m_running_rendering_task, true };
         // The style and layout of the doc whose transaction flew take it in, waiting for it to land.
-        update_style_and_layout_for_rendering(update->document(), update->serial);
+        // NB: Script that ran beside the update ran after it, as far as the script can tell, so the elements its style
+        //     changes give auto in contain-intrinsic-size record their sizes in the next update, as resize observations
+        //     it makes are gathered there.
+        auto skips_rows_enrolled_since_last_record = update->ran_script_of_beside(update->document()) ? SkipsRowsEnrolledSinceLastRecord::Yes : SkipsRowsEnrolledSinceLastRecord::No;
+        update_style_and_layout_for_rendering(update->document(), update->serial, skips_rows_enrolled_since_last_record);
         update_the_rendering_after_style_and_layout(update->docs, update->frame_timestamp, update->serial, TakenLayout::UpToDate, update.ptr());
     }
     // What the steps asked for, an animation frame of a promise they resolved for one, asks for the next rendering
@@ -1947,12 +1974,15 @@ DOM::Document* web_html_decoded_svg_responsible_document(EnvironmentSettingsObje
 void web_html_run_in_decoded_svg_document(DOM::Document&, void* context, void (*steps)(void*));
 }
 
-static_assert(sizeof(MicrotaskCheckpointState) == 32);
+static_assert(sizeof(MicrotaskCheckpointState) == 48);
 static_assert(offsetof(MicrotaskCheckpointState, execution_pause_depth) == 4);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_checkpoint_deferrals) == 8);
 static_assert(offsetof(MicrotaskCheckpointState, script_forbidden_depth) == 12);
 static_assert(offsetof(MicrotaskCheckpointState, microtasks_run) == 16);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_queue_size) == 24);
+static_assert(offsetof(MicrotaskCheckpointState, microtasks_run_when_task_started) == 32);
+static_assert(offsetof(MicrotaskCheckpointState, timer_nesting_level) == 40);
+static_assert(offsetof(MicrotaskCheckpointState, has_currently_running_task) == 44);
 
 void queue_a_microtask(GC::Ptr<DOM::Document const> document, GC::Ref<GC::Function<void()>> steps)
 {
@@ -2016,22 +2046,9 @@ Optional<TaskID> EventLoop::currently_running_task_id()
         }
         return m_microtask_id;
     }
-    if (m_currently_running_task && m_microtasks_run_when_task_started == m_microtask_checkpoint_state.microtasks_run)
+    if (m_currently_running_task && m_microtask_checkpoint_state.microtasks_run_when_task_started == m_microtask_checkpoint_state.microtasks_run)
         return m_currently_running_task->id();
     return {};
-}
-
-u32 EventLoop::timer_nesting_level_of_currently_running_task() const
-{
-    // AD-HOC: The spec gives a microtask no timer nesting level, so a timer it schedules starts over at 0 — even in the
-    //         checkpoint that ends a deeply-nested timer callback. A page that re-arms a 0ms timer from a promise
-    //         reaction then never reaches the 4ms clamp, and spins. Instead, a microtask carries the nesting level of
-    //         the task whose checkpoint runs it, just as the timer callback itself would have.
-    if (m_microtask_checkpoint_state.running_a_microtask)
-        return m_timer_nesting_level_for_microtasks;
-    if (m_currently_running_task && m_microtasks_run_when_task_started == m_microtask_checkpoint_state.microtasks_run)
-        return m_currently_running_task->timer_nesting_level();
-    return 0;
 }
 
 Vector<GC::Root<DOM::Document>> EventLoop::documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const
@@ -2071,8 +2088,8 @@ void EventLoop::add_stats(JsonObject& values) const
             ++destroyed_documents;
         available_images += DOM::RustFFI::rust_html_available_images_count(&document->list_of_available_images());
         shared_image_requests += document->shared_resource_requests().size();
-        style_sheets += document->style_scope().style_sheets().size();
-        font_faces += document->fonts()->set_size();
+        document->style_scope().for_each_css_style_sheet([&](auto&) { ++style_sheets; });
+        font_faces += CSS::web_css_font_computer_font_face_count(document->font_computer());
     }
     values.set("dom.documents"sv, m_documents.size());
     values.set("dom.destroyed_documents"sv, destroyed_documents);
@@ -2197,6 +2214,21 @@ void EventLoop::did_request_idle_callback()
         m_idle_callback_requested_outside_idle_period = true;
 }
 
+void web_html_event_loop_did_request_idle_callback()
+{
+    main_thread_event_loop().did_request_idle_callback();
+}
+
+void web_html_event_loop_did_run_idle_callback()
+{
+    main_thread_event_loop().did_run_idle_callback();
+}
+
+double web_html_event_loop_compute_deadline()
+{
+    return main_thread_event_loop().compute_deadline();
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model:last-idle-period-start-time
 double EventLoop::compute_deadline() const
 {
@@ -2209,7 +2241,7 @@ double EventLoop::compute_deadline() const
         // 1. If windowInSameLoop's map of animation frame callbacks is not empty,
         //    or if the user agent believes that the windowInSameLoop might have pending rendering updates,
         //    set hasPendingRenders to true.
-        if (window->has_animation_frame_callbacks())
+        if (web_html_global_scope_has_animation_frame_callbacks(*window))
             has_pending_renders = true;
         // FIXME: 2. Let timerCallbackEstimates be the result of getting the values of windowInSameLoop's map of active timers.
         // FIXME: 3. For each timeoutDeadline of timerCallbackEstimates, if timeoutDeadline is less than deadline, set deadline to timeoutDeadline.

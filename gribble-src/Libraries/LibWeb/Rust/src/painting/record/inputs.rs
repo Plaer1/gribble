@@ -9,8 +9,6 @@ use crate::layout::node_data::NodeSlotId;
 use crate::painting::ffi::FfiChromeMetrics;
 use crate::painting::force_dark::ForceDarkSettings;
 use crate::painting::host::{FfiFlexOverlayInput, FfiGridOverlayInput, RootBackgroundSource};
-use libgfx_rust::font::FontHandle;
-use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{Color, IntRect, IntSize};
 
 /// The inputs read by content that is recorded outside per-box captures: scroll metadata,
@@ -108,11 +106,10 @@ pub(crate) struct RecordingInputs {
     pub tooltip_color: Color,
     pub tooltip_text_color: Color,
     pub tooltip_border_color: Color,
-    pub grid_overlays: Option<GridOverlays>,
+    pub grid_overlays: Box<[FfiGridOverlayInput]>,
     // These array elements are already plain values without pointers or optional-value tags.
     pub flex_overlays: Box<[FfiFlexOverlayInput]>,
     pub caret_debug_rect: Option<CssPixelRect>,
-    pub drag_image: Option<DragImageOverlay>,
     pub caret: Option<CaretPaint>,
     pub focused_text_control: Option<FocusedTextControlSelection>,
     pub focused_area_outline: Option<FocusedAreaOutline>,
@@ -157,26 +154,7 @@ pub(crate) struct FocusedAreaOutline {
 }
 
 #[derive(Clone)]
-pub(crate) struct OverlayLabelFonts {
-    pub css_font: FontHandle,
-    pub device_font: FontHandle,
-}
-
-#[derive(Clone)]
 pub(crate) struct InspectorHighlight {
     pub paintable: NodeSlotId,
     pub label: String,
-    pub fonts: OverlayLabelFonts,
-}
-
-#[derive(Clone)]
-pub(crate) struct DragImageOverlay {
-    pub frame: ImageFrameHandle,
-    pub rect: CssPixelRect,
-}
-
-#[derive(Clone)]
-pub(crate) struct GridOverlays {
-    pub inputs: Box<[FfiGridOverlayInput]>,
-    pub fonts: OverlayLabelFonts,
 }

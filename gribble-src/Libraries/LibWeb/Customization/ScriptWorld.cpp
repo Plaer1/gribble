@@ -1567,14 +1567,8 @@ DOM::Document* ScriptWorld::parse_response_document(String const& body_base64, S
         // reports malformed/unsupported encodings instead of returning parsererror DOMs.
         if (!build_xml_document(*document, response_bytes.value(), final_encoding, XMLScriptingSupport::Disabled))
             return nullptr;
-        if (!document_encoding.has_value()) {
-            if (auto xml_encoding = HTML::get_an_xml_encoding(response_bytes.value()); xml_encoding.has_value()) {
-                if (auto standardized = TextCodec::get_standardized_encoding(StringView { xml_encoding->bytes() }); standardized.has_value())
-                    document_encoding = Utf16String::from_utf8(*standardized);
-            }
-        }
         if (!document_encoding.has_value())
-            document_encoding = "UTF-8"_utf16;
+            document_encoding = Utf16String::from_utf8(determine_xml_encoding(response_bytes.value()));
     }
 
     document->set_url(*final_url);

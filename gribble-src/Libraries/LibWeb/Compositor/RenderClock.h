@@ -9,6 +9,7 @@
 #include <AK/Atomic.h>
 #include <AK/ConditionVariable.h>
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/Mutex.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
@@ -16,10 +17,12 @@
 #include <AK/RefPtr.h>
 #include <LibCore/Forward.h>
 #include <LibGfx/Point.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibIPC/ThreadSafeMessagePoster.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibThreading/Forward.h>
 #include <LibWeb/Export.h>
+#include <LibWeb/Forward.h>
 #include <LibWebCommon/Page/CompositorContextId.h>
 
 namespace Web::Layout::RustFFI {
@@ -95,6 +98,11 @@ public:
     // ticks by hand, whose ticks hear of it before this returns.
     void hand_pointer_move(Web::CompositorContextId, Optional<Gfx::FloatPoint> device_position, u32 buttons, bool scrolled_since_frame, u64 input_event_id);
 
+    // Asynchronous. The link hears of the context's next display tick, or of a refusal where none can come.
+    void wait_for_display_tick(Web::CompositorContextId, HTML::DedicatedWorkerThreadLink&);
+
+    void stop_waiting_for_display_tick(HTML::DedicatedWorkerThreadLink&);
+
     // Has a test tick the lanes by hand, whose pointer moves then arm no context.
     void set_manual_for_testing(bool manual) { m_manual_for_testing = manual; }
     bool is_manual_for_testing() const { return m_manual_for_testing; }
@@ -110,7 +118,6 @@ private:
     // On the clock thread.
     ErrorOr<void> replace_channel(IPC::TransportHandle);
     void drop_channel();
-    void did_lose_channel();
 
     NonnullRefPtr<Threading::Thread> m_thread;
     Atomic<bool> m_manual_for_testing { false };
@@ -124,6 +131,13 @@ private:
     RefPtr<RenderClockChannel> m_channel;
     RefPtr<IPC::ThreadSafeMessagePoster> m_poster_of_channel;
     RustFFI::RenderClockLanes& m_lanes;
+    struct WaitingWorkers {
+        AK_ALLOC_WITH_KMALLOC;
+
+        Vector<NonnullRefPtr<HTML::DedicatedWorkerThreadLink>> links;
+        IPC::ReplyScope tick;
+    };
+    HashMap<Web::CompositorContextId, NonnullOwnPtr<WaitingWorkers>> m_workers_waiting_for_display_tick;
 };
 
 }

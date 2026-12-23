@@ -11,7 +11,9 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::get_prototype_from_constructor;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::{
     Error, ErrorKind, EvalError, InternalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
@@ -40,6 +42,24 @@ define_native_function_class!(
     construct: ErrorConstructor::construct
 );
 
+pub(crate) static IS_ERROR_FUNCTION: RawNativeFunctionPointer = raw_native!(ErrorConstructor::is_error);
+
+// 20.5.2.1 Error.isError ( arg ), https://tc39.es/ecma262/#sec-error.iserror
+pub fn is_error(argument: Value) -> bool {
+    // 1. If arg is not an Object, return false.
+    if !argument.is_object() {
+        return false;
+    }
+
+    // 2. If arg does not have an [[ErrorData]] internal slot, return false.
+    if !argument.as_object().has_error_data() {
+        return false;
+    }
+
+    // 3. Return true.
+    true
+}
+
 impl ErrorConstructor {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ErrorConstructor> {
         realm.create_object(vm, |_| ErrorConstructor {
@@ -48,7 +68,7 @@ impl ErrorConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.Error.as_string().clone()),
+                Some(NAMES.Error.as_string().clone()),
             ),
         })
     }
@@ -57,14 +77,14 @@ impl ErrorConstructor {
         // 20.5.2.1 Error.prototype, https://tc39.es/ecma262/#sec-error.prototype
         object.define_direct_property(
             vm,
-            &vm.names.prototype,
+            &NAMES.prototype,
             Value::from_object(realm.intrinsics().error_prototype(vm)),
             PropertyAttributes::new(0),
         );
 
         object.define_direct_property(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             Value::from_i32(1),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -72,25 +92,17 @@ impl ErrorConstructor {
         // NB: Not in the specification, but the other engines have it: how many frames the stack of a new error keeps.
         object.define_direct_property(
             vm,
-            &vm.names.stackTraceLimit,
+            &NAMES.stackTraceLimit,
             Value::from_i32(DEFAULT_STACK_TRACE_LIMIT),
             PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
         );
 
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
+        object.define_native_function(vm, realm, &NAMES.isError, IS_ERROR_FUNCTION, 1, attributes, None);
         object.define_native_function(
             vm,
             realm,
-            &vm.names.isError,
-            raw_native!(ErrorConstructor::is_error),
-            1,
-            attributes,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.captureStackTrace,
+            &NAMES.captureStackTrace,
             raw_native!(ErrorConstructor::capture_stack_trace),
             2,
             attributes,
@@ -129,7 +141,7 @@ impl ErrorConstructor {
             // b. Perform CreateNonEnumerableDataPropertyOrThrow(O, "message", msg).
             error.create_non_enumerable_data_property_or_throw(
                 vm,
-                &vm.names.message,
+                &NAMES.message,
                 Value::from_string(PrimitiveString::create(vm, msg)),
             );
         }
@@ -154,11 +166,7 @@ impl ErrorConstructor {
 
         // NB: As the other engines do, refuse a non-extensible object even when it has a "stack" property already.
         if !object.is_extensible(vm)? {
-            return vm.throw_completion(
-                ErrorKind::TypeError,
-                ErrorType::ObjectIsNotExtensible,
-                &[&vm.names.stack],
-            );
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectIsNotExtensible, &[&NAMES.stack]);
         }
 
         // NB: A bound function or a proxy has no frame of its own, so it counts as no function at all.
@@ -181,7 +189,7 @@ impl ErrorConstructor {
         };
         object.define_property_or_throw(
             vm,
-            &vm.names.stack,
+            &NAMES.stack,
             &mut PropertyDescriptor {
                 value: Some(stack),
                 writable: Some(true),
@@ -196,20 +204,7 @@ impl ErrorConstructor {
     // 20.5.2.1 Error.isError ( arg ), https://tc39.es/ecma262/#sec-error.iserror
     #[allow(clippy::unnecessary_wraps, reason = "native functions can throw")]
     fn is_error(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let argument = vm.argument(0);
-
-        // 1. If arg is not an Object, return false.
-        if !argument.is_object() {
-            return Ok(Value::FALSE);
-        }
-
-        // 2. If arg does not have an [[ErrorData]] internal slot, return false.
-        if !argument.as_object().has_error_data() {
-            return Ok(Value::FALSE);
-        }
-
-        // 3. Return true.
-        Ok(Value::TRUE)
+        Ok(Value::from_bool(is_error(vm.argument(0))))
     }
 }
 
@@ -234,7 +229,7 @@ macro_rules! define_native_error_constructors {
                     realm.create_object(
                         vm,
                         |_| $constructor {
-                            base: NativeFunction::new_with_prototype(vm, Self::CLASS, realm, realm.intrinsics().error_constructor(vm).upcast(), Some(vm.names.$name.as_string().clone())),
+                            base: NativeFunction::new_with_prototype(vm, Self::CLASS, realm, realm.intrinsics().error_constructor(vm).upcast(), Some(NAMES.$name.as_string().clone())),
                         },
                     )
                 }
@@ -243,14 +238,14 @@ macro_rules! define_native_error_constructors {
                     // 20.5.6.2.1 NativeError.prototype, https://tc39.es/ecma262/#sec-nativeerror.prototype
                     object.define_direct_property(
                         vm,
-                        &vm.names.prototype,
+                        &NAMES.prototype,
                         Value::from_object(realm.intrinsics().$prototype(vm)),
                         PropertyAttributes::new(0),
                     );
 
                     object.define_direct_property(
                         vm,
-                        &vm.names.length,
+                        &NAMES.length,
                         Value::from_i32(1),
                         PropertyAttributes::new(Attribute::CONFIGURABLE),
                     );
@@ -289,7 +284,7 @@ macro_rules! define_native_error_constructors {
                         // b. Perform CreateNonEnumerableDataPropertyOrThrow(O, "message", msg).
                         error.create_non_enumerable_data_property_or_throw(
                             vm,
-                            &vm.names.message,
+                            &NAMES.message,
                             Value::from_string(PrimitiveString::create(vm, msg)),
                         );
                     }

@@ -1,29 +1,17 @@
 set(SOURCES
-    AffineTransform.cpp
     Bitmap.cpp
     BitmapSequence.cpp
     CMYKBitmap.cpp
     Color.cpp
-    ColorConversion.cpp
     ColorSpace.cpp
     Cursor.cpp
-    Font/FaceDescription.cpp
     Font/Font.cpp
-    Font/FontCatalog.cpp
     Font/FontDatabase.cpp
-    Font/FontSupport.cpp
-    Font/FontTable.cpp
+    Font/FontService.cpp
     Font/FontVariationSettings.cpp
-    Font/PathFontProvider.cpp
-    Font/SharedFontProvider.cpp
-    Font/SystemFallbackFonts.cpp
-    Font/SystemFontMatcher.cpp
     Font/Typeface.cpp
-    Font/WOFF/Loader.cpp
-    Font/WOFF2/Loader.cpp
     FontCascadeList.cpp
     GainMap.cpp
-    GlyphOutlines.cpp
     DrmRenderNode.cpp
     GpuDeviceIdentity.cpp
     LinuxDmaBufHandle.cpp
@@ -38,21 +26,14 @@ set(SOURCES
     SharedImage.cpp
     SharedImageBuffer.cpp
     ShareableBitmap.cpp
-    ShapeFeature.cpp
     Size.cpp
     SystemTheme.cpp
     TextLayout.cpp
     YUVData.cpp
 )
 
-if (APPLE)
-    list(APPEND SOURCES Font/TypefaceCoreText.cpp)
-    # MetalContext.mm / VideoSurfaceImage.mm are macOS-only: both use
-    # Core::IOSurfaceHandle (LibCore/IOSurface is gated APPLE AND NOT IOS) and
-    # MetalContext.h static_asserts AK_OS_MACOS. CoreText works on iOS.
-    if (NOT IOS)
-        list(APPEND SOURCES MetalContext.mm VideoSurfaceImage.mm)
-    endif()
+if (APPLE AND NOT IOS)
+    list(APPEND SOURCES MetalContext.mm VideoSurfaceImage.mm)
 endif()
 
 if (HAS_DIRECTX)
@@ -67,15 +48,7 @@ if (HAS_VULKAN)
 endif()
 
 if (HAS_FONTCONFIG)
-    list(APPEND SOURCES Font/GlobalFontConfig.cpp Font/SystemFontMatcherFontconfig.cpp)
-elseif (APPLE)
-    list(APPEND SOURCES Font/SystemFontMatcherCoreText.cpp)
-elseif (WIN32)
-    list(APPEND SOURCES Font/SystemFontMatcherDirectWrite.cpp)
-elseif (ANDROID)
-    list(APPEND SOURCES Font/SystemFontMatcherAndroid.cpp)
-else()
-    list(APPEND SOURCES Font/SystemFontMatcherNone.cpp)
+    list(APPEND SOURCES Font/GlobalFontConfig.cpp)
 endif()
 
 compile_ipc(Point.ipc PointCodecs.h)
@@ -88,10 +61,18 @@ target_link_libraries(LibGfx PRIVATE LibCore LibCrypto LibFileSystem LibTextCode
 
 target_link_libraries(LibGfx PRIVATE JPEG::JPEG harfbuzz)
 
+set(LIBGFX_RUST_FEATURES allocator)
+if (HAS_FONTCONFIG)
+    list(APPEND LIBGFX_RUST_FEATURES fontconfig)
+elseif (APPLE)
+    list(APPEND LIBGFX_RUST_FEATURES core-text)
+elseif (WIN32)
+    list(APPEND LIBGFX_RUST_FEATURES direct-write)
+endif()
 import_rust_crate(
     MANIFEST_PATH Rust/Cargo.toml
     CRATE_NAME libgfx_rust
-    FEATURES allocator
+    FEATURES ${LIBGFX_RUST_FEATURES}
     FFI_HEADER RustFFI.h
     KEEP_SYMBOLS ladybird_gfx_register_rust_crate_copy
 )
@@ -107,6 +88,8 @@ endif()
 
 if (APPLE)
     target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework Accelerate" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
+    # VideoSurfaceImage.mm reads the limits of video frames from LibMediaCodecs/VocabularyRustFFI.h.
+    add_dependencies(LibGfx libmedia_vocabulary_headers-ffi-headers)
 endif()
 
 if (HAS_DIRECTX)

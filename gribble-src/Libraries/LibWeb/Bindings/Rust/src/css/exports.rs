@@ -10,10 +10,9 @@ use core::ffi::c_void;
 use core::ptr::null_mut;
 use std::rc::Rc;
 
-use ak::Utf16String;
 use libcompositing_rust::css_pixels::{CssPixelRect, FfiCssPixelPoint, FfiCssPixelRect};
 use libjs_rust::api::Vm;
-use libweb_rust::{NativeMediaList, NativeRule, NativeRuleList};
+use libweb_rust::{NativeMediaList, NativeRule, NativeRuleList, NativeStyleSheet};
 
 use super::css_container_rule::CSSContainerRule;
 use super::css_counter_style_rule::CSSCounterStyleRule;
@@ -41,18 +40,15 @@ use super::css_starting_style_rule::CSSStartingStyleRule;
 use super::css_style_rule::CSSStyleRule;
 use super::css_style_sheet::CSSStyleSheet;
 use super::css_supports_rule::CSSSupportsRule;
-use super::font_face_set::{CppFontFaceState, FontFaceSet};
 use super::highlight_registry::HighlightRegistry;
 use super::media_list::MediaList;
 use super::media_query_list::MediaQueryList;
-use super::screen::Screen;
 use super::style_property_map::StylePropertyMap;
-use super::style_property_map_read_only::StylePropertyMapReadOnly;
-use super::style_sheet_list::StyleSheetList;
 use super::visual_viewport::VisualViewport;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class, vm_of_cell};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_from_abi, cell_into_abi};
+use crate::dom::abstract_range::AnyAbstractRange;
 
 /// A new MediaList that shares the media queries of `media`.
 #[unsafe(no_mangle)]
@@ -96,7 +92,7 @@ pub extern "C" fn web_media_query_list_create(
     // NB: The relevant realm of the document.
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let document = CppCell::from_lent(document);
-    cell_into_abi(MediaQueryList::create(vm, realm, document, media.share()))
+    cell_into_abi(MediaQueryList::create(vm, realm, document, media.queries()))
 }
 
 #[unsafe(no_mangle)]
@@ -109,93 +105,6 @@ pub extern "C" fn web_media_query_list_evaluate_and_report_change(list: &Interfa
     let vm = list.vm();
     let list = list.object::<MediaQueryList>();
     list.evaluate_and_report_change(vm);
-}
-
-/// A new FontFaceSet of the environment settings object.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_font_face_set_create(
-    environment: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    // NB: The set is created in the principal realm of the settings object, as script of every world shares it.
-    let realm = CppEnvironmentSettingsObject::from_lent(environment).realm();
-    let environment = CppCell::from_lent(environment);
-    cell_into_abi(FontFaceSet::create(vm, realm, environment))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_font_face_set_size(set: &InterfaceCell) -> usize {
-    set.object::<FontFaceSet>().size()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_font_face_set_relevant_settings_object(set: &InterfaceCell) -> *mut c_void {
-    set.object::<FontFaceSet>().relevant_settings_object().as_ptr()
-}
-
-/// # Safety
-///
-/// `set` must be a live FontFaceSet, and `font_face` a live FontFaceState.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_font_face_set_add_css_connected_font(set: &InterfaceCell, font_face: *mut c_void) {
-    let vm = set.vm();
-    // SAFETY: The caller passes a live FontFaceState.
-    let (set, font_face) = unsafe { (set.object::<FontFaceSet>(), CppFontFaceState::from_raw(font_face)) };
-    set.add_css_connected_font(vm, font_face);
-}
-
-/// # Safety
-///
-/// `set` must be a live FontFaceSet, and `font_face` a live FontFaceState.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_font_face_set_remove_css_connected_font(set: &InterfaceCell, font_face: *mut c_void) {
-    let vm = set.vm();
-    // SAFETY: The caller passes a live FontFaceState.
-    let (set, font_face) = unsafe { (set.object::<FontFaceSet>(), CppFontFaceState::from_raw(font_face)) };
-    set.remove_css_connected_font(vm, &font_face);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_font_face_set_synchronize_css_connected_font_order(set: &InterfaceCell) {
-    let vm = set.vm();
-    let set = set.object::<FontFaceSet>();
-    set.synchronize_css_connected_font_order(vm);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_font_face_set_set_is_pending_on_the_environment(
-    set: &InterfaceCell,
-    is_pending_on_the_environment: bool,
-) {
-    let vm = set.vm();
-    let set = set.object::<FontFaceSet>();
-    set.set_is_pending_on_the_environment(vm, is_pending_on_the_environment);
-}
-
-/// # Safety
-///
-/// `set` must be a live FontFaceSet, and `font_face` a live FontFaceState.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_font_face_set_font_started_loading(set: &InterfaceCell, font_face: *mut c_void) {
-    let vm = set.vm();
-    // SAFETY: The caller passes a live FontFaceState.
-    let (set, font_face) = unsafe { (set.object::<FontFaceSet>(), CppFontFaceState::from_raw(font_face)) };
-    set.font_started_loading(vm, font_face);
-}
-
-/// # Safety
-///
-/// `set` must be a live FontFaceSet, and `font_face` a live FontFaceState.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_font_face_set_font_finished_loading(
-    set: &InterfaceCell,
-    font_face: *mut c_void,
-    succeeded: bool,
-) {
-    let vm = set.vm();
-    // SAFETY: The caller passes a live FontFaceState.
-    let (set, font_face) = unsafe { (set.object::<FontFaceSet>(), CppFontFaceState::from_raw(font_face)) };
-    set.font_finished_loading(vm, font_face, succeeded);
 }
 
 /// A new HighlightRegistry of the document.
@@ -240,7 +149,7 @@ pub unsafe extern "C" fn web_highlight_registry_for_each_highlight_in_stacking_o
     let registry = registry.object::<HighlightRegistry>();
     for entry in registry.highlights_in_stacking_order(vm).values().iter() {
         let ranges = entry.highlight.ranges(vm);
-        let range_cells: Vec<*mut c_void> = ranges.values().iter().map(CppCell::as_ptr).collect();
+        let range_cells: Vec<*mut c_void> = ranges.values().iter().map(AnyAbstractRange::as_ptr).collect();
         // SAFETY: The caller passes a callback that takes the context, and the marked list keeps the ranges alive.
         unsafe {
             callback(
@@ -255,33 +164,10 @@ pub unsafe extern "C" fn web_highlight_registry_for_each_highlight_in_stacking_o
 
 /// A new StylePropertyMap of the declaration.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_style_property_map_create(
-    declaration: &LentCppCell<cpp_class::CSSStyleDeclaration>,
-) -> *mut c_void {
-    let vm = declaration.vm();
-    let declaration = CppCell::from_lent(declaration);
+pub unsafe extern "C" fn web_style_property_map_create(declaration: *mut c_void) -> *mut c_void {
+    // SAFETY: LibWeb passes the live cell of a CSSStyleProperties.
+    let (vm, declaration) = unsafe { (vm_of_cell(declaration), cell_from_abi(declaration)) };
     cell_into_abi(StylePropertyMap::create(vm, declaration))
-}
-
-/// A new StylePropertyMapReadOnly of the computed style of the element.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_style_property_map_read_only_create(element: &LentCppCell<cpp_class::Element>) -> *mut c_void {
-    let vm = element.vm();
-    let element = CppCell::from_lent(element);
-    cell_into_abi(StylePropertyMapReadOnly::create_computed_style(vm, element))
-}
-
-/// A new Screen of the window.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_screen_create(
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    window: &LentCppCell<cpp_class::Window>,
-) -> *mut c_void {
-    let vm = settings.vm();
-    // NB: The relevant realm of the window.
-    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    let window = CppCell::from_lent(window);
-    cell_into_abi(Screen::create(vm, realm, window))
 }
 
 /// The object of the rule whose cell C++ holds, which C++ names by any of the interfaces it is an object of.
@@ -347,14 +233,6 @@ pub extern "C" fn web_css_rule_serialized(rule: &InterfaceCell) -> usize {
     let vm = rule.vm();
     let rule = rule_from_abi(rule);
     rule.serialized(vm).into_raw()
-}
-
-/// The cell of the CSSStyleDeclaration of the declarations of the rule.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_rule_declarations(rule: &InterfaceCell) -> *mut c_void {
-    let vm = rule.vm();
-    let rule = rule_from_abi(rule);
-    rule.declarations(vm).as_ptr()
 }
 
 /// The cell of the list of child rules of the rule.
@@ -473,18 +351,28 @@ pub extern "C" fn web_css_import_rule_import(rule: &InterfaceCell) -> *mut c_voi
     rule.import_cell()
 }
 
+/// A new CSSStyleSheet for the cell that holds the state of the sheet, and its native sheet.
+///
+/// # Safety
+///
+/// `native` must point to the live native sheet of the state.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_rule_set_selector_text(rule: &InterfaceCell, text: Utf16String) {
-    let rule = rule.object::<CSSStyleRule>();
-    rule.replace_selectors(&text);
-}
-
-/// A new CSSStyleSheet for the cell that holds the state of the sheet.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_sheet_create(state: &LentCppCell<cpp_class::StyleSheetStateCell>) -> *mut c_void {
+#[cfg_attr(
+    ladybird_gc_lints,
+    expect(
+        gc_container_on_stack,
+        reason = "the CSS::StyleSheetState of the sheet traces the nodes it holds"
+    )
+)]
+pub unsafe extern "C" fn web_css_style_sheet_create(
+    state: &LentCppCell<cpp_class::StyleSheetStateCell>,
+    native: *const NativeStyleSheet,
+) -> *mut c_void {
     let vm = state.vm();
     let state = CppCell::from_lent(state);
-    cell_into_abi(CSSStyleSheet::create(vm, state))
+    // SAFETY: Guaranteed by the caller.
+    let native = unsafe { NativeStyleSheet::retained_from_raw(native) };
+    cell_into_abi(CSSStyleSheet::create(vm, state, native))
 }
 
 /// The cell that holds the state of the sheet.
@@ -492,22 +380,6 @@ pub extern "C" fn web_css_style_sheet_create(state: &LentCppCell<cpp_class::Styl
 pub extern "C" fn web_css_style_sheet_state(sheet: &InterfaceCell) -> *mut c_void {
     let sheet: Ref<CSSStyleSheet> = sheet.object();
     sheet.state_cell().as_ptr()
-}
-
-/// A new StyleSheetList of the sheets of `scope`, which belongs to `node`.
-///
-/// # Safety
-///
-/// `scope` must be the live StyleScope owned by the Document or ShadowRoot `node`, which keeps it alive for as long
-/// as the StyleSheetList holds `node`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_css_style_sheet_list_create(
-    scope: *mut c_void,
-    node: &LentCppCell<cpp_class::Node>,
-) -> *mut c_void {
-    let vm = node.vm();
-    let node = CppCell::from_lent(node);
-    cell_into_abi(allocate(vm, |_| StyleSheetList::new(scope, node)))
 }
 
 /// A new VisualViewport of the document.

@@ -66,6 +66,8 @@ public:
 
         u64 id { 0 };
         IsPrivate is_private { IsPrivate::No };
+        // Standalone downloads don't belong to a window's private session.
+        Optional<u64> private_session_id {};
         URL::URL url;
         LexicalPath destination;
         DownloadStatus status { DownloadStatus::InProgress };
@@ -73,8 +75,12 @@ public:
         Optional<u64> total_size;
         Optional<String> error;
 
+        // Private partial files cannot be restored after the browser quits.
+        bool can_resume_after_quit() const { return is_private == IsPrivate::No && can_resume; }
+
+        bool is_detached { false };
         bool can_resume { false };
-        u32 connection_count { 0 };
+        bool can_retry { false };
         Optional<u64> bytes_per_second;
         bool is_waiting_to_retry { false };
         UnixDateTime created_time;
@@ -91,10 +97,35 @@ public:
         Yes,
     };
 
+    enum class RequestCredentials : u8 {
+        Omit,
+        SameOrigin,
+        Include,
+    };
+
+    struct RetryRequest {
+        // An empty optional denotes a standalone or ordinary download. An expired session cannot be retried.
+        Optional<WeakPtr<BrowsingSession>> private_session {};
+        HTTP::Cookie::SameSiteContext same_site_context;
+        Optional<DownloadRequestContext> context {};
+        RequestCredentials credentials { RequestCredentials::Include };
+        MayReplaceDestination may_replace_destination { MayReplaceDestination::No };
+    };
+
+    // A view supplies its own session, which can differ from the current one after a reset.
+    // Callers without a view can request a private download even when no private window is open.
+    struct WEBVIEW_API DownloadSource {
+        DownloadSource(BrowsingSession&);
+        DownloadSource(IsPrivate);
+
+        IsPrivate is_private;
+        RefPtr<BrowsingSession> private_session;
+    };
+
     using RedirectPolicy = Function<bool(URL::URL const&)>;
     using DownloadAllocatedCallback = Function<void(u64)>;
     using ResponseMetadataCallback = Function<ErrorOr<Optional<LexicalPath>>(URL::URL const&, HTTP::HeaderList const&)>;
-    u64 download_file(IsPrivate, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<DownloadRequestContext> = {}, ResponseMetadataCallback = {});
+    u64 download_file(DownloadSource const&, URL::URL const&, LexicalPath, MayReplaceDestination = MayReplaceDestination::No, RedirectPolicy = {}, DownloadAllocatedCallback = {}, Optional<DownloadRequestContext> = {}, ResponseMetadataCallback = {});
     using ResponseFinished = Function<void(u64 decoded_body_size, Requests::RequestTimingInfo const*,
         Optional<StringView> error)>;
     // Whether an adopted download may make requests of its own.
@@ -102,25 +133,38 @@ public:
         No,
         Yes,
     };
-    u64 adopt_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, ResponseFinished = {}, Optional<DownloadRequestContext> = {});
     ErrorOr<u64> adopt_browser_owned_download(RequestServerInstance&, u64 original_request_id, LexicalPath, DownloadRequestContext, HTTP::Cookie::SameSiteContext, ReadonlyBytes native_body_prefix = {}, ResponseFinished = {});
-    u64 start_download(IsPrivate, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No);
+    u64 adopt_download(BrowsingSession&, URL::URL const&, LexicalPath, Optional<u64> total_size, HTTP::Cookie::SameSiteContext, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests, Optional<RequestCredentials> retry_credentials = {}, ResponseFinished = {}, MayReplaceDestination = MayReplaceDestination::No, Optional<DownloadRequestContext> = {});
+    u64 start_download(DownloadSource const&, URL::URL const&, LexicalPath, Optional<u64> total_size = {}, MayReplaceDestination = MayReplaceDestination::No, Optional<RetryRequest> = {}, DownloadAllocatedCallback = {});
+    // Lists a download that failed before any of it was received.
+    u64 add_failed_download(DownloadSource const&, URL::URL const&, LexicalPath, String error);
+    // A hyperlink download starts before the response determines its filename and destination.
+    struct PendingDownload {
+        NonnullRefPtr<BrowsingSession> session;
+        NonnullRefPtr<FetchController> controller;
+    };
+    void add_pending_download(u64, PendingDownload);
+    Optional<PendingDownload> pending_download(u64) const;
+    void finish_pending_download(u64);
+
     bool has_active_downloads() const;
+    bool has_detached_downloads() const;
     bool has_unresumable_downloads() const;
-    void set_cancel_callback(u64 id, Function<void()>);
     void append_download_data(u64 id, ReadonlyBytes);
     void finish_download(u64 id);
     void cancel_unresumable_downloads();
-    void discard_private_downloads();
+    void discard_private_downloads(BrowsingSession* = nullptr);
     void cancel_download(u64 id);
     void pause_download(u64 id);
     void resume_download(u64 id);
+    void retry_download(u64 id);
     void pause_active_downloads();
     void fail_download(u64 id, String);
     // Removes one inactive history row without touching its downloaded file.
     bool remove_inactive_download(u64 id, IsPrivate);
-    Vector<u64> prune_inactive_downloads(IsPrivate);
-    Vector<u64> remove_inactive_downloads_created_since(UnixDateTime, Optional<IsPrivate> = {});
+    void remove_inactive_download(u64 id);
+    void prune_inactive_downloads(IsPrivate);
+    void remove_inactive_downloads_created_since(UnixDateTime, Optional<IsPrivate> = {});
 
     ReadonlySpan<Download> downloads() const { return m_downloads.span(); }
     // The downloads of one browsing session, which that session's UI lists without the other's.
@@ -140,7 +184,7 @@ private:
 
     Download* mutable_download_or_null(u64 id);
     ActiveDownload* active_download(u64 id);
-    u64 start_download_with_callback(IsPrivate, URL::URL const&, LexicalPath, Optional<u64>, MayReplaceDestination, DownloadAllocatedCallback);
+    ActiveDownload* create_active_download(Download const&, MayReplaceDestination, BrowsingSession* private_session);
     void start_download_request(u64 id, URL::URL const&);
     void retry_initial_download_request(u64 id);
     void follow_download_redirect(u64 id, HTTP::HeaderList const&);
@@ -181,12 +225,16 @@ private:
     void maybe_finish_download(u64 id);
     void discard_active_download(u64 id);
 
+    void notify_detached_downloads_changed();
+    void cancel_pending_private_downloads();
     void notify_download_added(Download const&);
     void notify_download_updated(Download const&);
     void notify_download_removed(u64 id, IsPrivate);
 
+    HashMap<u64, PendingDownload> m_pending_downloads;
     Vector<Download> m_downloads;
     HashMap<u64, NonnullOwnPtr<ActiveDownload>> m_active_downloads;
+    HashMap<u64, RetryRequest> m_retry_requests;
     Vector<FileDownloaderObserver&> m_observers;
     DownloadStore* m_download_store { nullptr };
     HashTable<ByteString> m_directories_cleared_of_orphaned_temporary_files;
@@ -200,6 +248,7 @@ public:
 
     virtual void download_added(FileDownloader::Download const&) { }
     virtual void download_updated(FileDownloader::Download const&) { }
+    virtual void detached_downloads_changed(bool) { }
     virtual void download_removed(u64, IsPrivate) { }
 
 private:

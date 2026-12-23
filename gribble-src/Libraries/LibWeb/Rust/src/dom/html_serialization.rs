@@ -14,7 +14,6 @@ use ak::Utf16StringUnits;
 use super::attributes::synchronize_attribute;
 use super::attributes::{HTML_NAMESPACE, SVG_NAMESPACE};
 use super::hooks;
-use super::hooks::HtmlSerializationStep;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::NodeType;
@@ -26,6 +25,10 @@ use super::slots::SHADOW_ROOT_CLONABLE;
 use super::slots::SHADOW_ROOT_DELEGATES_FOCUS;
 use super::slots::SHADOW_ROOT_SERIALIZABLE;
 use super::strings::{push_units, units_equal_ascii};
+use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::is_a_global_custom_element_registry;
+use crate::html::custom_element_registry::is_value;
+use crate::html::custom_element_registry::look_up_a_custom_element_registry;
 use crate::html::template::template_contents;
 use crate::stage::MainThread;
 
@@ -44,6 +47,30 @@ fn append_ascii(markup: &mut Vec<u16>, ascii: &str) {
 enum AttributeMode {
     No,
     Yes,
+}
+
+/// The steps that decide shouldAppendRegistryAttribute for `shadow`.
+/// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+fn should_append_registry_attribute(shadow: NodeRef) -> bool {
+    // 1. Let documentRegistry be shadow's node document's custom element registry.
+    let document_registry = CustomElementRegistry::of_document(shadow.document());
+
+    // 2. Let shadowRegistry be shadow's custom element registry.
+    let shadow_registry = look_up_a_custom_element_registry(shadow);
+
+    // 3. If documentRegistry is null and shadowRegistry is null, then return false.
+    if document_registry.is_none() && shadow_registry.is_none() {
+        return false;
+    }
+
+    // 4. If documentRegistry is a global custom element registry and shadowRegistry is a global custom
+    //    element registry, then return false.
+    if is_a_global_custom_element_registry(document_registry) && is_a_global_custom_element_registry(shadow_registry) {
+        return false;
+    }
+
+    // 5. Return true.
+    true
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#escapingString
@@ -142,9 +169,9 @@ impl Serializer<'_, '_> {
         // mode, followed by a U+0022 QUOTATION MARK character (").
         let has_is_attribute = core.attributes().iter().any(|attribute| {
             let name = attribute.name().parts();
-            name.prefix().is_none() && units_equal_ascii(name.local_name().units(), "is")
+            name.prefix().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("is")
         });
-        if !has_is_attribute && let Some(is_value) = hooks::html_serialization_is_value(self.main_thread, element) {
+        if !has_is_attribute && let Some(is_value) = is_value(element) {
             append_ascii(self.markup, " is=\"");
             append_escaped(self.markup, is_value.as_units(), AttributeMode::Yes);
             append_ascii(self.markup, "\"");
@@ -199,7 +226,7 @@ impl Serializer<'_, '_> {
             }
             // -> If the attribute is in the XMLNS namespace and the attribute's local name is xmlns:
             else if namespace_is(attribute_namespace, XMLNS_NAMESPACE)
-                && units_equal_ascii(local_name.as_units(), "xmlns")
+                && local_name.raw_identity() == ak::fly_string_raw!("xmlns")
             {
                 // The attribute's serialized name is the string "xmlns".
                 append_ascii(self.markup, "xmlns");
@@ -345,11 +372,7 @@ impl Serializer<'_, '_> {
 
         // 7. Let shouldAppendRegistryAttribute be the result of running these steps:
         // 8. If shouldAppendRegistryAttribute is true, then append " shadowrootcustomelementregistry=""".
-        if hooks::html_serialization_step(
-            self.main_thread,
-            shadow,
-            HtmlSerializationStep::ShouldAppendRegistryAttribute,
-        ) {
+        if should_append_registry_attribute(shadow) {
             append_ascii(self.markup, " shadowrootcustomelementregistry=\"\"");
         }
 
@@ -443,15 +466,18 @@ impl Serializer<'_, '_> {
             .qualified_name()
             .parts()
             .local_name()
-            .units();
-        if ["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext"]
-            .iter()
-            .any(|name| units_equal_ascii(local_name, name))
-        {
-            return true;
+            .raw_identity();
+        match local_name {
+            ak::fly_string_raw!("style")
+            | ak::fly_string_raw!("script")
+            | ak::fly_string_raw!("xmp")
+            | ak::fly_string_raw!("iframe")
+            | ak::fly_string_raw!("noembed")
+            | ak::fly_string_raw!("noframes")
+            | ak::fly_string_raw!("plaintext") => true,
+            ak::fly_string_raw!("noscript") => !hooks::scripting_is_disabled(self.main_thread, parent),
+            _ => false,
         }
-        units_equal_ascii(local_name, "noscript")
-            && !hooks::html_serialization_step(self.main_thread, parent, HtmlSerializationStep::ScriptingIsDisabled)
     }
 }
 

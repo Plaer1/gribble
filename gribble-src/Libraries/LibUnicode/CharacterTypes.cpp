@@ -5,7 +5,6 @@
  */
 
 #include <AK/Array.h>
-#include <AK/ByteString.h>
 #include <AK/CharacterTypes.h>
 #include <AK/Diagnostics.h>
 #include <AK/Find.h>
@@ -13,10 +12,10 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/String.h>
 #include <AK/Traits.h>
+#include <AK/UnicodeUtils.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibUnicode/ICU.h>
 
-#include <unicode/locid.h>
 #include <unicode/uchar.h>
 #include <unicode/uniset.h>
 #include <unicode/uscript.h>
@@ -160,19 +159,9 @@ bool code_point_has_general_category(u32 code_point, GeneralCategory general_cat
     return set->contains(icu_code_point);
 }
 
-bool code_point_has_letter_general_category(u32 code_point)
-{
-    return code_point_has_general_category(code_point, GENERAL_CATEGORY_LETTER);
-}
-
 bool code_point_has_mark_general_category(u32 code_point)
 {
     return code_point_has_general_category(code_point, GENERAL_CATEGORY_MARK);
-}
-
-bool code_point_has_number_general_category(u32 code_point)
-{
-    return code_point_has_general_category(code_point, GENERAL_CATEGORY_NUMBER);
 }
 
 bool code_point_has_punctuation_general_category(u32 code_point)
@@ -471,33 +460,6 @@ bool code_point_has_script(u32 code_point, Script script)
     return false;
 }
 
-Optional<String> likely_language_for_script_of(u32 code_point)
-{
-    UErrorCode status = U_ZERO_ERROR;
-    auto script = uscript_getScript(static_cast<UChar32>(code_point), &status);
-    if (icu_failure(status))
-        return {};
-    switch (script) {
-    case USCRIPT_COMMON:
-    case USCRIPT_INHERITED:
-    case USCRIPT_UNKNOWN:
-    case USCRIPT_LATIN:
-    case USCRIPT_HAN:
-        return {};
-    default:
-        break;
-    }
-
-    auto locale = icu::Locale::createFromName(ByteString::formatted("und_{}", uscript_getShortName(script)).characters());
-    locale.addLikelySubtags(status);
-    if (icu_failure(status))
-        return {};
-    StringView language { locale.getLanguage(), strlen(locale.getLanguage()) };
-    if (language.is_empty() || language == "und"sv)
-        return {};
-    return MUST(String::from_utf8(language));
-}
-
 bool code_point_has_script_extension(u32 code_point, Script script)
 {
     auto icu_code_point = static_cast<UChar32>(code_point);
@@ -572,18 +534,28 @@ BidiClass bidirectional_class(u32 code_point)
 size_t find_forced_line_break(Utf16View const& text, bool preserve_line_feeds)
 {
     // https://drafts.csswg.org/css-text-3/#line-break-details
-    for (auto iterator = text.begin(); iterator != text.end(); ++iterator) {
-        auto code_point = *iterator;
-        if (code_point == '\n' && preserve_line_feeds)
-            return text.iterator_offset(iterator);
-        // BK and NL have no printable ASCII members.
-        if (code_point >= 0x20 && code_point < 0x7f)
-            continue;
-        auto line_break = u_getIntPropertyValue(static_cast<UChar32>(code_point), UCHAR_LINE_BREAK);
-        if (line_break == U_LB_MANDATORY_BREAK || line_break == U_LB_NEXT_LINE)
-            return text.iterator_offset(iterator);
-    }
-    return text.length_in_code_units();
+    auto scan = [&](auto units) {
+        for (size_t offset = 0; offset < units.size();) {
+            u32 code_point = units[offset];
+            // BK and NL have no printable ASCII members.
+            if (is_ascii_printable(code_point)) {
+                ++offset;
+                continue;
+            }
+            if (AK::UnicodeUtils::is_utf16_high_surrogate(code_point))
+                code_point = text.code_point_at(offset);
+            if (code_point == '\n' && preserve_line_feeds)
+                return offset;
+            auto line_break = u_getIntPropertyValue(static_cast<UChar32>(code_point), UCHAR_LINE_BREAK);
+            if (line_break == U_LB_MANDATORY_BREAK || line_break == U_LB_NEXT_LINE)
+                return offset;
+            offset += AK::UnicodeUtils::code_unit_length_for_code_point(code_point);
+        }
+        return units.size();
+    };
+    if (text.has_latin1_storage())
+        return scan(text.latin1_span());
+    return scan(text.utf16_span());
 }
 
 LineBreakClass line_break_class(u32 code_point)
@@ -777,6 +749,12 @@ Vector<CodePointRange> expand_range_case_insensitive(u32 from, u32 to)
 
 void for_each_case_folded_code_point(u32 code_point, Function<IterationDecision(u32)> callback)
 {
+    // OPTIMIZATION: Building the closure is slow, and a code point without case mappings is only equivalent to itself.
+    if (!u_hasBinaryProperty(static_cast<UChar32>(code_point), UCHAR_CASE_SENSITIVE)) {
+        callback(code_point);
+        return;
+    }
+
     u32 canonical = canonicalize(code_point, true);
 
     icu::UnicodeSet closure(static_cast<UChar32>(canonical), static_cast<UChar32>(canonical));
@@ -842,35 +820,6 @@ static constexpr Optional<StringView> optional_string_view_from_ffi(unsigned cha
     return {};
 }
 
-static bool has_property(u32 code_point, StringView name, Optional<StringView> value)
-{
-    if (value.has_value()) {
-        if (name.is_one_of("sc"sv, "Script"sv, "scx"sv, "Script_Extensions"sv)) {
-            if (auto script = Unicode::script_from_string(*value); script.has_value()) {
-                if (name.is_one_of("sc"sv, "Script"sv))
-                    return Unicode::code_point_has_script(code_point, *script);
-                return Unicode::code_point_has_script_extension(code_point, *script);
-            }
-        } else if (name.is_one_of("gc"sv, "General_Category"sv)) {
-            if (auto category = Unicode::general_category_from_string(*value); category.has_value())
-                return Unicode::code_point_has_general_category(code_point, *category);
-        }
-
-        return false;
-    }
-
-    if (auto property = Unicode::property_from_string(name); property.has_value())
-        return Unicode::code_point_has_property(code_point, *property);
-
-    if (auto category = Unicode::general_category_from_string(name); category.has_value())
-        return Unicode::code_point_has_general_category(code_point, *category);
-
-    if (auto script = Unicode::script_from_string(name); script.has_value())
-        return Unicode::code_point_has_script(code_point, *script);
-
-    return false;
-}
-
 static bool resolve_property(StringView name, Optional<StringView> value, unsigned char* out_kind, u32* out_id)
 {
     if (value.has_value()) {
@@ -916,10 +865,6 @@ static bool resolve_property(StringView name, Optional<StringView> value, unsign
 
 extern "C" {
 
-bool unicode_property_matches(u32, unsigned char const*, size_t, unsigned char const*, size_t);
-bool unicode_property_matches_case_insensitive(u32, unsigned char const*, size_t, unsigned char const*, size_t);
-bool unicode_property_all_case_equivalents_match(u32, unsigned char const*, size_t, unsigned char const*, size_t);
-
 bool unicode_resolve_property(unsigned char const*, size_t, unsigned char const*, size_t, unsigned char*, u32*);
 bool unicode_resolved_property_matches(u32, unsigned char, u32);
 
@@ -949,58 +894,8 @@ u8 unicode_layout_joining_type(u32);
 bool unicode_layout_code_point_has_emoji_property(u32);
 u8 unicode_layout_vertical_orientation(u32);
 u8 unicode_layout_cjk_script_class(u32);
+u8 unicode_layout_autospace_class(u32);
 i32 unicode_layout_paired_bracket_key(u32);
-}
-
-extern "C" bool unicode_property_matches(
-    u32 code_point,
-    unsigned char const* name_ptr, size_t name_len,
-    unsigned char const* value_ptr, size_t value_len)
-{
-    auto name = string_view_from_ffi(name_ptr, name_len);
-    auto value = optional_string_view_from_ffi(value_ptr, value_len);
-
-    return has_property(code_point, name, value);
-}
-
-extern "C" bool unicode_property_matches_case_insensitive(
-    u32 code_point,
-    unsigned char const* name_ptr, size_t name_len,
-    unsigned char const* value_ptr, size_t value_len)
-{
-    auto name = string_view_from_ffi(name_ptr, name_len);
-    auto value = optional_string_view_from_ffi(value_ptr, value_len);
-    bool found = false;
-
-    Unicode::for_each_case_folded_code_point(code_point, [&](u32 cp) {
-        if (has_property(cp, name, value)) {
-            found = true;
-            return IterationDecision::Break;
-        }
-        return IterationDecision::Continue;
-    });
-
-    return found;
-}
-
-extern "C" bool unicode_property_all_case_equivalents_match(
-    u32 code_point,
-    unsigned char const* name_ptr, size_t name_len,
-    unsigned char const* value_ptr, size_t value_len)
-{
-    auto name = string_view_from_ffi(name_ptr, name_len);
-    auto value = optional_string_view_from_ffi(value_ptr, value_len);
-    bool all_match = true;
-
-    Unicode::for_each_case_folded_code_point(code_point, [&](u32 cp) {
-        if (!has_property(cp, name, value)) {
-            all_match = false;
-            return IterationDecision::Break;
-        }
-        return IterationDecision::Continue;
-    });
-
-    return all_match;
 }
 
 extern "C" bool unicode_resolve_property(
@@ -1203,6 +1098,65 @@ extern "C" u8 unicode_layout_vertical_orientation(u32 code_point)
 extern "C" u8 unicode_layout_cjk_script_class(u32 code_point)
 {
     return to_underlying(Unicode::cjk_script_class(code_point));
+}
+
+// https://drafts.csswg.org/css-text-4/#text-spacing-classes
+// LibWeb's layout code mirrors these values as its autospace character classes.
+extern "C" u8 unicode_layout_autospace_class(u32 code_point)
+{
+    enum : u8 {
+        Other,
+        Ideograph,
+        NonIdeographicLetter,
+        NonIdeographicNumeral,
+        Mark,
+        EnclosingMark,
+    };
+
+    auto icu_code_point = static_cast<UChar32>(code_point);
+    auto category_mask = U_GET_GC_MASK(icu_code_point);
+
+    // NB: A mark belongs to the typographic character unit of its base, so it takes no class of its own. That includes
+    //     the combining voiced sound marks among the kana, and the halfwidth ones that extend a grapheme without being
+    //     marks. An enclosing mark makes its whole unit a symbol, so its class has to stay apart.
+    if (category_mask & U_GC_ME_MASK)
+        return EnclosingMark;
+    if ((category_mask & U_GC_M_MASK) || u_hasBinaryProperty(icu_code_point, UCHAR_GRAPHEME_EXTEND))
+        return Mark;
+
+    // "ideographs: Includes all typographic character units whose base character is listed below:
+    //  - All characters in the range of U+3041 to U+30FF, except those that belong to Unicode Punctuation [P*] general
+    //    category.
+    //  - CJK Strokes (U+31C0 to U+31EF).
+    //  - Katakana Phonetic Extensions (U+31F0 to U+31FF).
+    //  - All characters that have the Han extended script property."
+    if (code_point >= 0x3041 && code_point <= 0x30FF)
+        return (category_mask & U_GC_P_MASK) ? Other : Ideograph;
+    if (code_point >= 0x31C0 && code_point <= 0x31FF)
+        return Ideograph;
+    // AD-HOC: Other engines go by the Script property rather than the extended one, which would make ideographic
+    //         punctuation such as U+3002 IDEOGRAPHIC FULL STOP ideographs too. The spec's classes are under review:
+    //         https://github.com/w3c/csswg-drafts/issues/9503
+    UErrorCode status = U_ZERO_ERROR;
+    if (uscript_getScript(icu_code_point, &status) == USCRIPT_HAN && !Unicode::icu_failure(status))
+        return Ideograph;
+
+    auto east_asian_width = u_getIntPropertyValue(icu_code_point, UCHAR_EAST_ASIAN_WIDTH);
+
+    // "non-ideographic letters: Includes all typographic character units that belong to Unicode Letters [L*] and Mark
+    //  [M*] general category, except when any of the following conditions are met:
+    //  - is defined as ideograph.
+    //  - is categorized as East Asian Wide (W) or Fullwidth (F) by [UAX11]."
+    if ((category_mask & U_GC_L_MASK) && east_asian_width != U_EA_WIDE && east_asian_width != U_EA_FULLWIDTH)
+        return NonIdeographicLetter;
+
+    // "non-ideographic numerals: Includes all typographic character units that belong to the Unicode Decimal Digit
+    //  Number [Nd] general category, except when any of the following conditions are met:
+    //  - is categorized as East Asian Fullwidth (F) by [UAX11]."
+    if ((category_mask & U_GC_ND_MASK) && east_asian_width != U_EA_FULLWIDTH)
+        return NonIdeographicNumeral;
+
+    return Other;
 }
 
 extern "C" i32 unicode_layout_paired_bracket_key(u32 code_point)

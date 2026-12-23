@@ -68,20 +68,10 @@ pub struct FfiDisplayListDumpOptions {
 pub struct FfiPaintingDumpCallbacks {
     context: *mut c_void,
     append_text: extern "C" fn(context: *mut c_void, bytes: *const u8, byte_count: usize),
-    /// Describes the font, a `Gfx::Font`, by its family, pixel size and weight.
-    describe_font: extern "C" fn(context: *mut c_void, font: *const c_void, description_sink: *mut c_void),
     gain_map_size: extern "C" fn(context: *mut c_void, image_frame: *const c_void, size: &mut IntSize),
 }
 
 impl FfiPaintingDumpCallbacks {
-    fn describe_font(&self, _: &MainThread, font: &libgfx_rust::font::FontHandle) -> String {
-        let mut description = Vec::new();
-        // The C++ host fills the description sink synchronously through the exported push function, and the handle
-        // keeps the font alive for the call.
-        (self.describe_font)(self.context, font.as_raw(), (&raw mut description).cast());
-        String::from_utf8_lossy(&description).into_owned()
-    }
-
     fn gain_map_size(&self, _: &MainThread, frame: &libgfx_rust::image_frame::ImageFrameHandle) -> Option<IntSize> {
         let mut size = IntSize::default();
         (self.gain_map_size)(self.context, frame.as_raw(), &mut size);
@@ -92,6 +82,17 @@ impl FfiPaintingDumpCallbacks {
         // The C++ sink copies the completed dump synchronously.
         (self.append_text)(self.context, text.as_ptr(), text.len());
     }
+}
+
+/// The family, pixel size and weight of the font.
+fn describe_font(font: &libgfx_rust::font::FontHandle) -> String {
+    let facts = font.facts();
+    format!(
+        "{} {}px {}",
+        String::from_utf16_lossy(&font.typeface().facts().family.to_utf16()),
+        ak::float_format::format_f32(facts.pixel_size),
+        facts.style.weight
+    )
 }
 
 struct VisualContextNodeOwners {
@@ -320,8 +321,9 @@ pub unsafe extern "C" fn painting_dump(
         crate::painting::ffi::read_arena(host, read, (), |arena, ()| arena.paint_state().last_recording.clone())
             .expect("the dump records the document first");
     // The dump shows the tape as the compositor replays it, with the records of the SVG images it draws.
+    let tape = recording.display_list();
     let display_list = DisplayListStorage::recorded(
-        &display_list_holding_vector_image_records(&recording.display_list, &recording.resources.vector_images),
+        &display_list_holding_vector_image_records(&tape, &recording.resources.vector_images),
         recording
             .visual_context_tree
             .clone()
@@ -338,7 +340,7 @@ pub unsafe extern "C" fn painting_dump(
     };
     let record_notes = (options.owners || options.text).then(|| {
         let record_notes = recording.record_notes.clone().unwrap_or_default();
-        record_notes_in_tape_order(&recording.display_list, &record_notes)
+        record_notes_in_tape_order(&tape, &record_notes)
     });
     let owner_labels = record_notes
         .as_ref()
@@ -355,7 +357,7 @@ pub unsafe extern "C" fn painting_dump(
         resources
             .fonts
             .iter()
-            .map(|(id, font)| (*id, callbacks.describe_font(&main_thread, font)))
+            .map(|(id, font)| (*id, describe_font(font)))
             .collect::<HashMap<_, _>>()
     });
     let mut names = if options.raw_node_indices {

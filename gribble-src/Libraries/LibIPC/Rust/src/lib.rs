@@ -25,22 +25,30 @@ mod rust_demangle;
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
+mod anonymous_buffer;
 pub mod attachment;
+pub mod connection;
 pub mod cpp_connection;
 #[cfg(all(target_os = "macos", feature = "cpp_transport"))]
 pub mod cpp_mach_bootstrap;
 #[cfg(feature = "cpp_transport")]
 pub mod cpp_transport;
+mod dispatcher_slot;
 #[cfg(windows)]
 mod handle_broker;
 #[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 mod poller;
 mod receive_queue;
+mod reply;
+mod response_router;
 #[cfg(unix)]
 mod shared_memory;
 #[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
 mod socket;
+pub mod startup_transport;
 pub mod transport;
+mod transport_handle;
+pub mod transport_handle_ffi;
 #[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
 mod transport_mach_port;
 #[cfg(all(unix, any(not(target_vendor = "apple"), target_os = "ios")))]
@@ -74,13 +82,20 @@ pub mod mach;
 pub mod mach_bootstrap;
 
 pub use attachment::Attachment;
+pub use connection::{
+    Arrival, CallError, Connection, ConnectionClosed, DispatchStatus, Dispatcher, PostError, RequestCancellation,
+    RequestError, UnsentCall,
+};
+pub use dispatcher_slot::{ArrivedMessages, DispatcherSlot};
 #[cfg(unix)]
-pub use shared_memory::create_anonymous_file;
+pub use libcore_rust::system::create_anonymous_file;
+pub use reply::{Reply, ReplyPoster, ReplyTo};
+pub use transport_handle::TransportHandle;
 #[cfg(windows)]
 pub use windows_section::{copy_payload_from_section, copy_payload_to_section};
 pub use wire::{
-    Decode, DecodeError, Decoder, DispatchError, Encode, EncodeError, EncodedMessage, Encoder, EndpointMessage,
-    Misbehavior,
+    AsyncMessage, Decode, DecodeError, Decoder, DispatchError, Encode, EncodeError, EncodedMessage, Encoder, Endpoint,
+    EndpointMessage, MessageHeader, Misbehavior, SyncMessage, set_request_id,
 };
 
 #[cfg(all(test, unix))]

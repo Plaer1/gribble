@@ -11,6 +11,7 @@ use core::ptr::NonNull;
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 use libjs_abi::Builtin;
+use libjs_abi::direct_getter::{DirectGetter, FieldKind, WrapperLink};
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
 use crate::gc::visitor::Visitor;
@@ -43,7 +44,6 @@ pub struct NativeFunctionMethods {
     pub call: fn(&NativeFunction, &Vm) -> ThrowCompletionOr<Value>,
     pub construct: fn(&NativeFunction, &Vm, Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>>,
     pub function_environment_needed: fn(&NativeFunction) -> bool,
-    pub function_environment_bindings_count: fn(&NativeFunction) -> usize,
     /// For a function that the embedder calls as a step that cannot fail. Its own steps must have a bounded stack use.
     pub ignores_stack_space_limit: bool,
 }
@@ -53,7 +53,6 @@ pub static NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFuncti
     // Needs to be overridden if [[Construct]] is needed.
     construct: |_, _, _| unreachable!("NativeFunction::construct has to be overridden"),
     function_environment_needed: |_| false,
-    function_environment_bindings_count: |_| 0,
     ignores_stack_space_limit: false,
 };
 
@@ -109,6 +108,25 @@ impl NativeFunction {
     ) -> NativeFunction {
         let base =
             FunctionObject::new_with_prototype(vm, class, realm, prototype, MayInterfereWithIndexedPropertyAccess::No);
+        base.set_builtin(builtin);
+        Self::from_function_object(base, None, realm)
+    }
+
+    /// A native function of `realm` with the realm's shape of native functions, whose "length" and "name" are
+    /// undefined until initialize_name_and_length() sets them.
+    ///
+    /// OPTIMIZATION: The function gets that shape at once, rather than first the shape of functions with
+    ///               %Function.prototype% and no properties, which nothing else keeps alive.
+    pub(crate) fn new_with_native_function_shape(
+        class: &'static Class,
+        realm: Gc<Realm>,
+        builtin: Option<Builtin>,
+    ) -> NativeFunction {
+        let base = FunctionObject::new_with_shape(
+            class,
+            realm.native_function_shape(),
+            MayInterfereWithIndexedPropertyAccess::No,
+        );
         base.set_builtin(builtin);
         Self::from_function_object(base, None, realm)
     }
@@ -170,7 +188,7 @@ impl NativeFunction {
         let realm = realm.unwrap_or_else(|| vm.current_realm().expect("there is a current realm"));
 
         // 2. If prototype is not present, set prototype to realm.[[Intrinsics]].[[%Function.prototype%]].
-        let prototype = realm.function_prototype();
+        // NB: That is the prototype of the realm's shape of native functions, which the function gets.
 
         // 3. Let internalSlotsList be a List containing the names of all the internal slots that 10.3 requires for the built-in function object that is about to be created.
         // 4. Append to internalSlotsList the elements of additionalInternalSlotsList.
@@ -182,25 +200,56 @@ impl NativeFunction {
         // 9. Set func.[[InitialName]] to null.
         let function = CapturingNativeFunction::create(
             vm,
-            NativeFunction::new_with_realm(vm, CapturingNativeFunction::CLASS, Some(prototype), realm, builtin),
+            NativeFunction::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, builtin),
             captures,
             behaviour,
         );
 
-        function.unsafe_set_shape(realm.native_function_shape());
+        function.initialize_name_and_length(vm, realm, Value::from_i32(length), name, prefix)
+    }
 
+    pub fn create_with_constructor<C: Trace + 'static>(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        captures: C,
+        call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
+        construct: Option<NativeConstructor<C>>,
+        length: f64,
+        name: &PropertyKey,
+    ) -> Gc<NativeFunction> {
+        let function = allocate_object(vm, |_| CapturingNativeFunction {
+            base: Self::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, None),
+            native_function: Box::new(ConstructorBehaviour {
+                captures,
+                call,
+                construct,
+            }),
+        });
+        function
+            .base
+            .initialize_name_and_length(vm, realm, Value::from_f64(length), name, None)
+    }
+
+    fn initialize_name_and_length(
+        &self,
+        vm: &Vm,
+        realm: Gc<Realm>,
+        length: Value,
+        name: &PropertyKey,
+        prefix: Option<&str>,
+    ) -> Gc<NativeFunction> {
         // 10. Perform SetFunctionLength(func, length).
-        function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
+        self.initialize_direct(realm.native_function_length_offset(), length);
 
         // 11. If prefix is not present, then
         //     a. Perform SetFunctionName(func, name).
         // 12. Else,
         //     a. Perform SetFunctionName(func, name, prefix).
-        let function_name = function.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
-        function.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
+        let function_name = self.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
+        self.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
 
         // 13. Return func.
-        function
+        self.as_native_function_gc()
     }
 
     /// CreateBuiltinFunction(behaviour, length, "", « »).
@@ -264,6 +313,22 @@ impl NativeFunction {
         })
     }
 
+    /// The entry at which JIT code constructs this function with itself as the new target, in the frame of a call of
+    /// it that it built like `internal_construct()` builds the frame of the construct, or nothing if it is no
+    /// constructor or its frame needs a function environment.
+    #[cfg(feature = "jit")]
+    pub(crate) fn construct_entry(&self) -> RawNativeFunctionPointer {
+        if !self.has_constructor() || self.function_environment_needed() {
+            return None;
+        }
+        crate::raw_native!(|vm| {
+            let function = vm.active_function_object().expect("the native frame has its function");
+            let native_function: &NativeFunction = cast_ref(&*function);
+            // NB: Step 10 of [[Construct]] (see internal_construct()), with the function as the new target.
+            native_function.construct(vm, function).map(Value::from_object)
+        })
+    }
+
     pub fn as_native_function_gc(&self) -> Gc<NativeFunction> {
         Gc::from_ref(self)
     }
@@ -281,7 +346,22 @@ impl NativeFunction {
         this_argument: Value,
     ) -> ThrowCompletionOr<Value> {
         let function = as_native_function(object);
+        let methods = function.methods();
+        Self::call_with_context(function, vm, callee_context, this_argument, methods, || {
+            (methods.call)(function, vm)
+        })
+    }
 
+    /// [[Call]] of `function` in `callee_context`, where `steps` evaluate F.
+    #[inline]
+    fn call_with_context(
+        function: &NativeFunction,
+        vm: &Vm,
+        callee_context: &ExecutionContext,
+        this_argument: Value,
+        methods: &'static NativeFunctionMethods,
+        steps: impl FnOnce() -> ThrowCompletionOr<Value>,
+    ) -> ThrowCompletionOr<Value> {
         // 1. Let callerContext be the running execution context.
         let caller_context = vm
             .running_execution_context_if_any()
@@ -303,7 +383,7 @@ impl NativeFunction {
         // 8. Perform any necessary implementation-defined initialization of calleeContext.
         callee_context.this_value.set(this_argument);
 
-        if function.function_environment_needed() {
+        if (methods.function_environment_needed)(function) {
             // 7. Let localEnv be NewFunctionEnvironment(F, newTarget).
             let native_javascript_backed_function = as_native_javascript_backed_function(function);
             let local_environment = new_function_environment_for_native_javascript_backed_function(
@@ -311,13 +391,6 @@ impl NativeFunction {
                 native_javascript_backed_function,
                 None,
             );
-            let shared_data = native_javascript_backed_function.shared_data();
-            let function_environment_bindings_count = shared_data.function_environment_bindings_count();
-            local_environment.set_environment_shape_cache(
-                shared_data.function_environment_shape_cache(),
-                function_environment_bindings_count,
-            );
-            local_environment.ensure_capacity(function_environment_bindings_count);
 
             // 8. Set the LexicalEnvironment of calleeContext to localEnv.
             callee_context.lexical_environment.set(Some(local_environment.upcast()));
@@ -333,14 +406,14 @@ impl NativeFunction {
         // </8.> --------------------------------------------------------------------------
 
         // 9. Push calleeContext onto the execution context stack; calleeContext is now the running execution context.
-        if vm.did_reach_stack_space_limit() && !function.methods().ignores_stack_space_limit {
+        if vm.did_reach_stack_space_limit() && !methods.ignores_stack_space_limit {
             return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
         }
         // NB: The realm of the context is F.[[Realm]] (see step 6).
         vm.push_execution_context_in_realm(NonNull::from(callee_context), Some(function.realm()));
 
         // 10. Let result be the Completion Record that is the result of evaluating F in a manner that conforms to the specification of F. thisArgument is the this value, argumentsList provides the named parameters, and the NewTarget value is undefined.
-        let result = function.call(vm);
+        let result = steps();
 
         // 11. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
         vm.pop_execution_context();
@@ -384,13 +457,6 @@ impl NativeFunction {
                 native_javascript_backed_function,
                 None,
             );
-            let shared_data = native_javascript_backed_function.shared_data();
-            let function_environment_bindings_count = shared_data.function_environment_bindings_count();
-            local_environment.set_environment_shape_cache(
-                shared_data.function_environment_shape_cache(),
-                function_environment_bindings_count,
-            );
-            local_environment.ensure_capacity(function_environment_bindings_count);
 
             // 8. Set the LexicalEnvironment of calleeContext to localEnv.
             callee_context.lexical_environment.set(Some(local_environment.upcast()));
@@ -434,10 +500,6 @@ impl NativeFunction {
         (self.methods().function_environment_needed)(self)
     }
 
-    pub fn function_environment_bindings_count(&self) -> usize {
-        (self.methods().function_environment_bindings_count)(self)
-    }
-
     pub fn name_for_call_stack(&self) -> Utf16String {
         Utf16String::from(&self.name())
     }
@@ -468,6 +530,14 @@ impl FunctionObject {
 /// The behaviour of a native function that captures state, which a CapturingNativeFunction calls.
 pub trait NativeFunctionBehaviour: Trace + 'static {
     fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value>;
+
+    fn has_constructor(&self) -> bool {
+        false
+    }
+
+    fn construct(&self, _vm: &Vm, _new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        unreachable!("this behaviour has no constructor")
+    }
 
     /// The state the behaviour captures.
     fn captures(&self) -> &dyn core::any::Any;
@@ -501,6 +571,35 @@ where
     }
 }
 
+type NativeConstructor<C> = fn(&Vm, &C, Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>>;
+
+#[derive(Trace)]
+struct ConstructorBehaviour<C: Trace> {
+    captures: C,
+    #[gc(untraced)]
+    call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
+    #[gc(untraced)]
+    construct: Option<NativeConstructor<C>>,
+}
+
+impl<C: Trace + 'static> NativeFunctionBehaviour for ConstructorBehaviour<C> {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        (self.call)(vm, &self.captures)
+    }
+
+    fn has_constructor(&self) -> bool {
+        self.construct.is_some()
+    }
+
+    fn construct(&self, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        self.construct.expect("the function is a constructor")(vm, &self.captures, new_target)
+    }
+
+    fn captures(&self) -> &dyn core::any::Any {
+        &self.captures
+    }
+}
+
 /// A native function whose behaviour captures state.
 #[repr(C)]
 #[derive(Trace)]
@@ -511,10 +610,18 @@ struct CapturingNativeFunction {
 
 static CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFunctionMethods {
     call: CapturingNativeFunction::call,
+    construct: |function, vm, new_target| {
+        let function: &CapturingNativeFunction = cast_ref(function);
+        function.native_function.construct(vm, new_target)
+    },
     ..NATIVE_FUNCTION_VIRTUAL_METHODS
 };
 
 static CAPTURING_NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
+    has_constructor: |object| {
+        let function: &CapturingNativeFunction = cast_ref(object);
+        function.native_function.has_constructor()
+    },
     native_function: Some(&CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS),
     ..NATIVE_FUNCTION_METHODS
 };
@@ -793,6 +900,31 @@ impl RawNativeFunction {
         })
     }
 
+    #[inline]
+    pub(crate) fn call_getter(&self, vm: &Vm, context: &ExecutionContext, receiver: Value) -> ThrowCompletionOr<Value> {
+        self.call_with_steps(vm, context, receiver, |vm| RawNativeFunction::call(self, vm))
+    }
+
+    /// [[Call]] of this function in `context`, with `steps` in place of the steps of the function: they run in the
+    /// frame of the function, with its realm, as part of it.
+    #[inline]
+    pub(crate) fn call_with_steps(
+        &self,
+        vm: &Vm,
+        context: &ExecutionContext,
+        this_argument: Value,
+        steps: impl FnOnce(&Vm) -> ThrowCompletionOr<Value>,
+    ) -> ThrowCompletionOr<Value> {
+        NativeFunction::call_with_context(
+            self,
+            vm,
+            context,
+            this_argument,
+            &RAW_NATIVE_FUNCTION_VIRTUAL_METHODS,
+            || steps(vm),
+        )
+    }
+
     fn call(function: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
         let function: &RawNativeFunction = cast_ref(function);
         call_raw_native_function(function.native_function(vm), vm)
@@ -804,21 +936,6 @@ impl RawNativeFunction {
             NativeFunctionType::RawNativeFunction,
         )
     }
-}
-
-/// Where a DirectGetterFunction finds the value it returns in a platform object.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DirectGetterConfiguration {
-    // These are byte offsets to fields read directly by the interpreter. The bindings generator obtains them from
-    // PlatformObject::wrapped_implementation_offset(), the implementation field's generated offset helper,
-    // Wrappable::main_world_wrapper_offset(), and GC::WeakImpl::value_offset(), respectively. They are pointer-sized,
-    // but for the implementation value, which is a compressed cell pointer if implementation_value_is_compressed is set.
-    // DirectGetterFunction validates their alignment and converts all but the implementation value to word offsets.
-    pub wrapper_implementation_offset: usize,
-    pub implementation_value_offset: usize,
-    pub main_world_wrapper_offset: usize,
-    pub weak_impl_value_offset: usize,
-    pub implementation_value_is_compressed: bool,
 }
 
 define_cell!(
@@ -849,11 +966,11 @@ impl DirectGetterFunction {
         behaviour: RawNativeFunctionPointer,
         length: i32,
         name: &PropertyKey,
-        configuration: DirectGetterConfiguration,
+        descriptor: &'static DirectGetter,
         prefix: Option<&str>,
     ) -> Gc<DirectGetterFunction> {
         let function = allocate_object(vm, |_| {
-            Self::new(vm, behaviour, realm.function_prototype(), realm, configuration)
+            Self::new(vm, behaviour, realm.function_prototype(), realm, descriptor)
         });
         function.unsafe_set_shape(realm.native_function_shape());
         function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
@@ -867,32 +984,30 @@ impl DirectGetterFunction {
         native_function: RawNativeFunctionPointer,
         prototype: Gc<Object>,
         realm: Gc<Realm>,
-        configuration: DirectGetterConfiguration,
+        descriptor: &'static DirectGetter,
     ) -> DirectGetterFunction {
         let base = RawNativeFunction::new_with_realm(vm, Self::CLASS, native_function, Some(prototype), realm, None);
-        let word_size = size_of::<usize>();
-        let value_size = if configuration.implementation_value_is_compressed {
-            size_of::<u32>()
-        } else {
-            word_size
-        };
-        assert!(configuration.wrapper_implementation_offset.is_multiple_of(word_size));
-        assert!(configuration.implementation_value_offset.is_multiple_of(value_size));
-        assert!(configuration.main_world_wrapper_offset.is_multiple_of(word_size));
-        assert!(configuration.weak_impl_value_offset.is_multiple_of(word_size));
-        let word_offset =
-            |offset: usize| u32::try_from(offset / word_size).expect("the word offset of a field fits in u32");
-        let function = DirectGetterFunction {
-            base,
-            wrapper_implementation_word_offset: Cell::new(word_offset(configuration.wrapper_implementation_offset)),
-            implementation_value_offset: Cell::new(
-                u32::try_from(configuration.implementation_value_offset).expect("the offset of a field fits in u32"),
-            ),
-            main_world_wrapper_word_offset: Cell::new(word_offset(configuration.main_world_wrapper_offset)),
-            weak_impl_value_word_offset: Cell::new(word_offset(configuration.weak_impl_value_offset)),
-            implementation_value_is_compressed: Cell::new(u32::from(configuration.implementation_value_is_compressed)),
-        };
-        function.set_is_direct_getter_function();
+        let aligned = |offset: u32| offset.is_multiple_of(size_of::<usize>() as u32);
+        assert!(aligned(descriptor.wrapper_implementation));
+        assert!(aligned(descriptor.wrappers.main_world_wrapper) && aligned(descriptor.wrappers.weak_impl_value));
+        assert!(descriptor.receiver_wrapper.is_none_or(aligned));
+        let ids = descriptor.class.ids;
+        assert_ne!(
+            ids.first != 0,
+            descriptor.class.host != 0,
+            "a getter requires one receiver check"
+        );
+        assert!(ids.offset.is_multiple_of(2) && ids.first <= ids.last);
+        let function = DirectGetterFunction { base, descriptor };
+        // Flap handles only plain links and the most frequent scalar loads, all from wrappables.
+        use FieldKind::*;
+        if descriptor.wrapper_implementation == crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET as u32
+            && (descriptor.class.host == 0 || descriptor.class.subclasses)
+            && matches!(descriptor.field.kind, Pointer | CompressedPointer | Uint16 | Flag)
+            && descriptor.field.link == WrapperLink::Plain
+        {
+            function.set_is_direct_getter_function();
+        }
         function
     }
 }

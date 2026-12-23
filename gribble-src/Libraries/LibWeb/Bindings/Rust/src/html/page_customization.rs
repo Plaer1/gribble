@@ -92,19 +92,24 @@ pub unsafe extern "C" fn web_run_page_customization_bootstrap(
     true
 }
 
-/// Resolves the loader's promise with a copy of a bundled WebP image in its realm.
+/// Resolves the loader's promise with bundled WebP bytes or null for an unavailable image.
 ///
 /// # Safety
 ///
-/// The promise must be live and the image bytes readable for the call.
+/// The promise must be live. A non-null buffer must be readable for `size` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_resolve_background_emoji_bytes(promise: *mut c_void, bytes: *const u8, size: usize) {
     use crate::bindings::promise::{promise_from_abi, promise_realm, resolve_promise};
     use libjs_rust::api::{ArrayBuffer, ArrayBufferShared};
 
     let vm = Vm::of_this_thread();
-    // SAFETY: The caller lends the live promise and bounded, nonempty image bytes.
-    let (promise, bytes) = unsafe { (promise_from_abi(promise), core::slice::from_raw_parts(bytes, size)) };
+    // SAFETY: The caller lends the live promise.
+    let promise = unsafe { promise_from_abi(promise) };
+    if bytes.is_null() {
+        return resolve_promise(vm, promise, Value::NULL);
+    }
+    // SAFETY: The caller provides a readable, non-null image buffer.
+    let bytes = unsafe { core::slice::from_raw_parts(bytes, size) };
     let buffer = ArrayBuffer::create_from_bytes(vm, promise_realm(promise), bytes, ArrayBufferShared::No);
     resolve_promise(vm, promise, Value::from_object(buffer.upcast::<Object>()));
 }

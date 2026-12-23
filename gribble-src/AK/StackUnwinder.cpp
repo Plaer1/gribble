@@ -29,15 +29,6 @@ namespace AK {
 // A frame is no larger than the stack of a thread, which is usually 8 MiB.
 static constexpr FlatPtr maximum_frame_size = 8 * MiB;
 
-#if defined(AK_OS_MACOS) && ARCH(AARCH64)
-static FlatPtr strip_pointer_authentication(FlatPtr address)
-{
-    register FlatPtr link_register asm("x30") = address;
-    asm("xpaclri" : "+r"(link_register));
-    return link_register;
-}
-#endif
-
 bool StackFrameWalk::ask_walkers_for_caller(StackFrame& caller) const
 {
     auto found = false;
@@ -75,11 +66,7 @@ bool StackFrameWalk::move_to_caller()
     if (!walker_knows_frame && !read_frame_record(caller))
         return false;
 
-    auto return_address = caller.return_address;
-#if defined(AK_OS_MACOS) && ARCH(AARCH64)
-    // Return addresses in system libraries may be pointer-authenticated.
-    return_address = strip_pointer_authentication(return_address);
-#endif
+    auto return_address = strip_pointer_authentication(caller.return_address);
     if (!return_address)
         return false;
 

@@ -20,16 +20,12 @@
 #include <LibCore/Timer.h>
 #include <LibCrypto/Hash/Hash.h>
 #include <LibHTTP/HeaderList.h>
-#include <LibRequests/Request.h>
-#include <LibRequests/RequestClient.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
-#include <LibWebView/Application.h>
 #include <LibWebView/ReportSubmission.h>
 #include <LibWebView/SystemDescription.h>
 
 namespace WebView {
-
 
 static constexpr auto challenge_path = "/api/v1/challenges"sv;
 static constexpr auto report_path = "/api/v1/reports"sv;
@@ -279,8 +275,6 @@ void ReportSubmission::cancel()
         m_request_timeout->stop();
         m_request_timeout = nullptr;
     }
-    if (auto request = move(m_request))
-        request->stop();
     cancel_post();
     m_self_while_in_flight = nullptr;
 
@@ -425,11 +419,8 @@ void ReportSubmission::arm_request_timeout()
             auto self = weak_this.strong_ref();
             if (!self)
                 return;
-            auto request = move(self->m_request);
             self->m_request_timeout = nullptr;
             ++self->m_post_serial;
-            if (request)
-                request->stop();
             self->cancel_post();
             self->fail("The report server did not respond in time."_string, ShouldRetry::Yes);
         });

@@ -37,6 +37,7 @@ add_library(ladybird_impl STATIC
     BrowserWindow.cpp
     BrowserCommandDispatcher.cpp
     BuddyWidget.cpp
+    CardDialog.cpp
     ChromeStyle.cpp
     WindowBackdrop.cpp
     CloseFade.cpp
@@ -45,11 +46,14 @@ add_library(ladybird_impl STATIC
     CrashReportReviewWidget.cpp
     DashboardMemoryDiagnostics.cpp
     DevToolsBanner.cpp
+    DisplaySourcePicker.cpp
     ElidedLabel.cpp
     EventLoopImplementationQt.cpp
     EventLoopImplementationQtEventTarget.cpp
     ExtensionInstall.cpp
     ExtensionPopover.cpp
+    ExtensionSidePanel.cpp
+    ExtensionWindow.cpp
     FeedbackPopover.cpp
     FindInPageWidget.cpp
     GestureInputFilter.cpp
@@ -57,6 +61,7 @@ add_library(ladybird_impl STATIC
     HiddenPageSizing.cpp
     HistoryPage.cpp
     HubConnection.cpp
+    HubWindow.cpp
     Icon.cpp
     InputMethodUtils.cpp
     JavaScriptDialog.cpp
@@ -69,7 +74,11 @@ add_library(ladybird_impl STATIC
     NewTabPage.cpp
     NotificationBar.cpp
     PageCard.cpp
+    PageCover.cpp
+    PageDialogs.cpp
     PerformanceMonitorWidget.cpp
+    PageHost.cpp
+    PagePrompts.cpp
     PasskeyPopover.cpp
     PermissionPromptPopover.cpp
     PictureInPictureWindow.cpp
@@ -118,7 +127,7 @@ add_library(ladybird_impl STATIC
     WindowScreenObserver.cpp
     WindowToolbar.cpp
 )
-if (NOT APPLE AND NOT WIN32 AND NOT ANDROID)
+if (NOT APPLE AND NOT ANDROID)
     target_sources(ladybird_impl PRIVATE
         AccessibilityInterface.cpp
     )
@@ -134,8 +143,8 @@ if (TARGET Qt6::Positioning)
 endif()
 
 if (LINUX AND NOT ANDROID)
-    target_sources(ladybird_impl PRIVATE DefaultBrowserLinux.cpp ExternalURLActivationToken.cpp ExternalURLHandler.cpp X11Window.cpp X11Window.h)
-    target_link_libraries(ladybird_impl PRIVATE LibThreading PkgConfig::GIO PkgConfig::XCB_ICCCM)
+    target_sources(ladybird_impl PRIVATE DefaultBrowserLinux.cpp ExternalURLActivationToken.cpp ExternalURLHandler.cpp VerticalTextCursorLinux.cpp X11Window.cpp X11Window.h)
+    target_link_libraries(ladybird_impl PRIVATE LibThreading Qt::DBus PkgConfig::GIO PkgConfig::XCB_ICCCM)
     if (WAYLAND_CLIENT_FOUND)
         target_sources(ladybird_impl PRIVATE WaylandWindow.cpp WaylandWindow.h)
         target_link_libraries(ladybird_impl PRIVATE PkgConfig::WAYLAND_CLIENT)
@@ -152,7 +161,7 @@ if (LINUX AND NOT ANDROID)
         # https://github.com/wayland-mirror/wayland-protocols/blob/1.41/unstable/relative-pointer/relative-pointer-unstable-v1.xml
         set(wayland_protocols xdg-activation-v1 pointer-constraints-unstable-v1 relative-pointer-unstable-v1)
         if (USE_VULKAN_DMABUF_IMAGES)
-            list(APPEND wayland_protocols linux-dmabuf-v1 viewporter)
+            list(APPEND wayland_protocols linux-dmabuf-v1 presentation-time viewporter)
         endif()
 
         foreach(protocol IN LISTS wayland_protocols)
@@ -208,12 +217,14 @@ if (APPLE)
         MacWindowFocus.mm
         NativeTextEditingBindings.mm
         Menu.mm
+        PageHostMac.mm
         PlatformColorsMac.mm
         PlaybackSpeedMenuItemMac.mm
         ScrollbarPreferencesMac.mm
         SpellCheckerMac.mm
         SystemAppearanceMac.mm
         TranslateIconMac.mm
+        VerticalTextCursorMac.mm
         WebContentViewAccessibility.mm
         WebContentViewMac.mm
     )
@@ -228,6 +239,7 @@ if (APPLE)
         SpellCheckerMac.mm
         TranslateIconMac.mm
         TranslatorMac.mm
+        VerticalTextCursorMac.mm
         WebContentViewAccessibility.mm
         PROPERTIES COMPILE_FLAGS "-fobjc-arc"
     )
@@ -256,6 +268,9 @@ if (APPLE)
             set(ladybird_swift_architecture "${CMAKE_OSX_ARCHITECTURES}")
         endif()
         set(CMAKE_Swift_COMPILER_TARGET "${ladybird_swift_architecture}-apple-macosx${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        if (POLICY CMP0157)
+            cmake_policy(SET CMP0157 NEW)
+        endif()
         enable_language(Swift)
         # NB: Whatever links the library keeps linking as C++, so it keeps the link options that only apply to C and C++
         #     links.
@@ -312,6 +327,7 @@ if (NOT APPLE AND USE_VULKAN_DMABUF_IMAGES)
     )
 
     target_sources(ladybird_impl PRIVATE
+        PageHostLinux.cpp
         WebContentViewLinux.cpp
         "${WEB_CONTENT_VIEW_LINUX_VERT_SHADER_HEADER}"
         "${WEB_CONTENT_VIEW_LINUX_FRAG_SHADER_HEADER}"
@@ -322,13 +338,15 @@ if (NOT APPLE AND USE_VULKAN_DMABUF_IMAGES)
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(ladybird_impl PRIVATE FloatingSurfaceLayerWindows.cpp WebContentViewWindows.cpp)
+    target_sources(ladybird_impl PRIVATE FloatingSurfaceLayerWindows.cpp PageHostWindows.cpp)
     target_link_libraries(ladybird_impl PRIVATE d3d11 dcomp dxgi)
 endif()
 
 if (WIN32)
-    target_sources(ladybird_impl PRIVATE DefaultBrowserWindows.cpp)
-    target_link_libraries(ladybird_impl PRIVATE dwmapi shlwapi)
+    target_sources(ladybird_impl PRIVATE CaptureAuthorizerWindows.cpp DefaultBrowserWindows.cpp DisplaySourcesWindows.cpp SpellCheckerWindows.cpp TouchpadGesturesWindows.cpp)
+    target_link_libraries(ladybird_impl PRIVATE dwmapi runtimeobject shlwapi)
+else()
+    target_sources(ladybird_impl PRIVATE DisplaySources.cpp)
 endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)

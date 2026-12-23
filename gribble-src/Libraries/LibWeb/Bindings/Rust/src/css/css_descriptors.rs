@@ -7,20 +7,15 @@
 //! What the interfaces of the descriptors of an at-rule share: each is a CSSStyleDeclaration with an attribute for each
 //! descriptor.
 
-/// An interface of the descriptors of an at-rule, with the entry point through which LibWeb creates its objects, and
-/// the getter and the setter of each descriptor.
+/// An interface of the descriptors of an at-rule, with the getter and the setter of each descriptor.
 macro_rules! descriptors_interface {
-    ($interface:ident, $create:ident, $(($getter:ident, $setter:ident, $name:literal)),+ $(,)?) => {
+    (@attributes $interface:ident, $(($getter:ident, $setter:ident, $name:literal)),+ $(,)?) => {
         #[derive(libjs_rust::api::Trace)]
         pub(crate) struct $interface {
             declaration: $crate::css::css_style_declaration::CSSStyleDeclaration,
         }
 
-        impl $crate::bindings::interface::Wrappable for $interface {
-            fn cpp_parent(&self) -> Option<core::ptr::NonNull<core::ffi::c_void>> {
-                self.declaration.as_cpp_parent()
-            }
-        }
+        $crate::css::css_style_declaration::impl_declaration_wrappable!($interface);
 
         impl $crate::bindings::interface::Inherits<$crate::css::css_style_declaration::CSSStyleDeclaration>
             for $interface
@@ -48,25 +43,41 @@ macro_rules! descriptors_interface {
                 }
             )+
         }
+    };
+    (@declarations $interface:ident, $($attributes:tt)+) => {
+        $crate::css::css_descriptors::descriptors_interface!(@attributes $interface, $($attributes)+);
 
-        /// A new object that owns the descriptors, which LibWeb created.
-        ///
-        /// # Safety
-        ///
-        /// `descriptors` must be the live cell of a Web::CSS::CSSDescriptors.
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $create(descriptors: *mut core::ffi::c_void) {
-            // SAFETY: The caller passes a live cell.
-            let (vm, descriptors) = unsafe {
-                (
-                    $crate::bindings::cpp_cell::vm_of_cell(descriptors),
-                    $crate::bindings::cpp_cell::CppCell::from_raw(descriptors),
-                )
-            };
-            let object = $crate::bindings::interface::allocate(vm, |_| $interface {
-                declaration: $crate::css::css_style_declaration::CSSStyleDeclaration::new(descriptors),
-            });
-            object.declaration.set_owner(object);
+        impl $interface {
+            /// The descriptors that are the declarations of the rule.
+            pub(crate) fn create(
+                vm: &libjs_rust::api::Vm,
+                rule: $crate::css::css_rule::AnyCSSRule,
+            ) -> $crate::bindings::interface::Ref<Self> {
+                use $crate::css::css_style_declaration::{CSSStyleDeclaration, DeclarationsOwner, DeclaredDeclarations};
+                let block = rule.native_rule().cssom_declarations();
+                $crate::bindings::interface::allocate(vm, |_| $interface {
+                    declaration: CSSStyleDeclaration::Declared(DeclaredDeclarations::new(
+                        DeclarationsOwner::Rule(rule),
+                        block,
+                    )),
+                })
+            }
+        }
+    };
+    ($interface:ident, $($attributes:tt)+) => {
+        $crate::css::css_descriptors::descriptors_interface!(@attributes $interface, $($attributes)+);
+
+        impl $interface {
+            /// The descriptors of the rule, of the at-rule with the id.
+            pub(crate) fn create(
+                vm: &libjs_rust::api::Vm,
+                rule: $crate::css::css_rule::AnyCSSRule,
+                at_rule: u8,
+            ) -> $crate::bindings::interface::Ref<Self> {
+                $crate::bindings::interface::allocate(vm, |_| $interface {
+                    declaration: $crate::css::css_style_declaration::CSSStyleDeclaration::Descriptors(rule, at_rule),
+                })
+            }
         }
     };
 }

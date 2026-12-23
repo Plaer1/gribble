@@ -8,15 +8,14 @@
 //! what they recorded, for LIBJS_JIT=dump-feedback and the `jit` testing object.
 
 use core::fmt::Write;
+use libjs_jit::bytecode::{FeedbackSlots, feedback_slots_and_length_at};
 
 use crate::bytecode::executable::Executable;
 use crate::bytecode::feedback::{
-    CallFeedback, CallFeedbackForwarding, KeyedFeedback, arith_feedback, call_feedback_flags, keyed_feedback_bits,
+    CallFeedbackForwarding, CallSite, KeyedSite, arith_feedback, call_feedback_flags, keyed_feedback_bits,
     value_feedback,
 };
-use crate::bytecode::instruction::{
-    instruction_feedback_slots_from_bytes, instruction_length_from_bytes, instruction_name_from_opcode,
-};
+use crate::bytecode::instruction::instruction_name_from_opcode;
 use crate::gc::class::class_of;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::function_object::NativeFunction;
@@ -116,7 +115,7 @@ fn append_value_feedback(out: &mut String, bits: u16) {
     );
 }
 
-fn append_call_feedback(out: &mut String, feedback: &CallFeedback) {
+fn append_call_feedback(out: &mut String, feedback: CallSite<'_>) {
     out.push_str("target=");
     append_cell(out, feedback.target());
     out.push_str(" flags=");
@@ -137,6 +136,7 @@ fn append_call_feedback(out: &mut String, feedback: &CallFeedback) {
         forwarding if forwarding == CallFeedbackForwarding::Call as u8 => "call",
         forwarding if forwarding == CallFeedbackForwarding::Bound as u8 => "bound",
         forwarding if forwarding == CallFeedbackForwarding::Callback as u8 => "callback",
+        forwarding if forwarding == CallFeedbackForwarding::Construct as u8 => "construct",
         _ => return,
     };
     let _ = write!(
@@ -147,12 +147,18 @@ fn append_call_feedback(out: &mut String, feedback: &CallFeedback) {
     append_cell(out, feedback.forwarded_target());
 }
 
-fn append_keyed_feedback(out: &mut String, feedback: &KeyedFeedback) {
+fn append_keyed_feedback(out: &mut String, feedback: KeyedSite<'_>) {
     let bits = feedback.bits.get();
+    // NB: The slots of GetIterator record no keys, and one key bit means another thing there.
+    let iterated_iterator = if bits & keyed_feedback_bits::ITERATOR_KINDS_MASK != 0 {
+        bits & keyed_feedback_bits::ITERATED_ITERATOR
+    } else {
+        0
+    };
     out.push_str("keys=");
     append_bits(
         out,
-        bits & keyed_feedback_bits::KEY_KINDS_MASK,
+        bits & keyed_feedback_bits::KEY_KINDS_MASK & !iterated_iterator,
         &[
             (keyed_feedback_bits::INT32_INDEX, "Int32Index"),
             (keyed_feedback_bits::STRING_KEY, "String"),
@@ -167,6 +173,7 @@ fn append_keyed_feedback(out: &mut String, feedback: &KeyedFeedback) {
         (keyed_feedback_bits::HOLEY, "Holey"),
         (keyed_feedback_bits::OTHER_ELEMENTS, "Other"),
         (keyed_feedback_bits::MAGICAL_LENGTH, "MagicalLength"),
+        (keyed_feedback_bits::DIRECT_INDEXED_GETTER, "DirectIndexedGetter"),
     ];
     let typed_array_names = TYPED_ARRAY_KINDS.map(|kind| format!("{kind:?}"));
     for (kind, name) in TYPED_ARRAY_KINDS.iter().zip(&typed_array_names) {
@@ -174,11 +181,31 @@ fn append_keyed_feedback(out: &mut String, feedback: &KeyedFeedback) {
     }
     append_bits(
         out,
-        bits & !keyed_feedback_bits::KEY_KINDS_MASK & !keyed_feedback_bits::OUT_OF_BOUNDS,
+        bits & !keyed_feedback_bits::KEY_KINDS_MASK
+            & !keyed_feedback_bits::OUT_OF_BOUNDS
+            & !keyed_feedback_bits::ITERATOR_KINDS_MASK,
         &element_names,
     );
     if bits & keyed_feedback_bits::OUT_OF_BOUNDS != 0 {
         out.push_str(" out-of-bounds");
+    }
+    if bits & keyed_feedback_bits::ITERATOR_KINDS_MASK != 0 {
+        out.push_str(" iterators=");
+        append_bits(
+            out,
+            bits & keyed_feedback_bits::ITERATOR_KINDS_MASK,
+            &[
+                (keyed_feedback_bits::ARRAY_ITERATOR, "Array"),
+                (keyed_feedback_bits::MAP_ITERATOR, "Map"),
+                (keyed_feedback_bits::SET_ITERATOR, "Set"),
+                (keyed_feedback_bits::STRING_ITERATOR, "String"),
+                (keyed_feedback_bits::OTHER_ITERATOR, "Other"),
+                (keyed_feedback_bits::FAST_ARRAY_MODE, "FastArrayMode"),
+            ],
+        );
+        if iterated_iterator != 0 {
+            out.push_str(" iterated-iterator");
+        }
     }
     if feedback.last_key().is_some() {
         out.push_str(" last_key=");
@@ -202,13 +229,11 @@ pub fn describe_feedback(executable: &Executable) -> Option<String> {
 
     let bytecode = executable.bytecode();
     let mut at = 0;
-    while at < bytecode.len() {
-        let opcode = bytecode[at];
-        let slots = instruction_feedback_slots_from_bytes(opcode, bytecode, at);
-        let [arith, value, call, keyed, cache_value] = slots;
-        if slots.iter().any(Option::is_some) {
+    while let Some((slots, length)) = feedback_slots_and_length_at(bytecode, at) {
+        if slots != FeedbackSlots::default() {
+            let opcode = bytecode[at as usize];
             let _ = write!(out, "  [{at:4x}] {}", instruction_name_from_opcode(opcode));
-            if let Some(slot) = arith {
+            if let Some(slot) = slots.arith {
                 let _ = write!(out, " arith#{slot}: ");
                 append_bits(
                     &mut out,
@@ -225,30 +250,27 @@ pub fn describe_feedback(executable: &Executable) -> Option<String> {
                     ],
                 );
             }
-            if let Some(slot) = value {
+            if let Some(slot) = slots.value {
                 let _ = write!(out, " value#{slot}: ");
                 append_value_feedback(&mut out, feedback.value()[usize::from(slot)].get());
             }
-            if let Some(cache) = cache_value {
+            if let Some(cache) = slots.cache_value {
                 let _ = write!(out, " value of cache#{cache}: ");
                 append_value_feedback(&mut out, feedback.cache_value()[usize::from(cache)].get());
             }
-            if let Some(slot) = call {
+            if let Some(slot) = slots.call {
                 let _ = write!(out, " call#{slot}: ");
-                let call = &feedback.call()[usize::from(slot)];
+                let call = feedback.call_site(slot);
                 append_call_feedback(&mut out, call);
                 out.push_str(" returned: ");
                 append_value_feedback(&mut out, call.value.get());
             }
-            if let Some(slot) = keyed {
+            if let Some(slot) = slots.keyed {
                 let _ = write!(out, " keyed#{slot}: ");
-                append_keyed_feedback(&mut out, &feedback.keyed()[usize::from(slot)]);
+                append_keyed_feedback(&mut out, feedback.keyed_site(slot));
             }
             out.push('\n');
         }
-        let Ok(length) = instruction_length_from_bytes(opcode, bytecode, at) else {
-            break;
-        };
         at += length;
     }
     Some(out)

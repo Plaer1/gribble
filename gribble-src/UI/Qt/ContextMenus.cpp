@@ -5,6 +5,8 @@
  */
 
 #include <LibGfx/Bitmap.h>
+#include <AK/AnyOf.h>
+#include <AK/HashMap.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebView/SearchEngine.h>
@@ -24,17 +26,19 @@
 
 #include <AK/JsonArray.h>
 #include <AK/StringBuilder.h>
-#include <UI/Qt/StringUtils.h>
 #include <QActionGroup>
 #include <QApplication>
 #include <QMessageBox>
 #include <QStatusBar>
+#include <QGuiApplication>
 #include <QMenu>
 
 namespace Ladybird {
 
 using WebView::ContextMenuKind;
 using WebView::ContextMenuMediaAction;
+using WebView::ContextMenuNavigationAction;
+using WebView::ContextMenuNavigationTarget;
 using WebView::ContextMenuRequest;
 
 static void show_search_error(StringView message)
@@ -76,43 +80,11 @@ static void add_copy_url_action(QMenu& menu, StringView text, URL::URL const& ur
     });
 }
 
-// A URL from the context menu is the page's, a link's or an image's, so it's navigated to from the page, unless the
-// user selected it as text.
-static void add_open_in_new_tab_action(QMenu& menu, u64 view_id, StringView text, URL::URL const& url, Optional<Web::HTML::PreparedNavigationDescriptor> const& navigation)
+static Function<void()> do_navigation_action(u64 view_id, u64 context_menu_id, ContextMenuNavigationTarget target, ContextMenuNavigationAction action)
 {
-    add_menu_action(menu, text, ActionID::OpenInNewTab, on_view(view_id, [url, navigation](RemoteView& view) {
-        if (navigation.has_value())
-            view.open_navigation_in_new_tab(*navigation, Web::HTML::ActivateTab::No);
-        else
-            view.open_url_in_new_tab(url, Web::HTML::ActivateTab::No);
-    }));
-}
-
-static void add_open_url_actions(QMenu& menu, RemoteView& view, URL::URL const& url, Optional<Web::HTML::PreparedNavigationDescriptor> const& navigation)
-{
-    auto view_id = view.view_id();
-    add_open_in_new_tab_action(menu, view_id, "Open Link in New Tab"sv, url, navigation);
-    if (view.is_private() == WebView::IsPrivate::No) {
-        add_menu_action(menu, "Open Link in New Window"sv, ActionID::OpenInNewWindow, on_view(view_id, [url, navigation](RemoteView& view) {
-            if (navigation.has_value())
-                view.open_navigation_in_new_window(*navigation, WebView::IsPrivate::No);
-            else
-                view.open_url_in_new_window(url, WebView::IsPrivate::No);
-        }));
-    }
-    if (Application::the().supports_private_browsing_windows()) {
-        add_menu_action(menu, "Open Link in Private Window"sv, ActionID::OpenInNewPrivateWindow, on_view(view_id, [url, navigation](RemoteView& view) {
-            if (!navigation.has_value()) {
-                view.open_url_in_new_window(url, WebView::IsPrivate::Yes);
-                return;
-            }
-            // A private window still gets the page as the navigation's initiator, but never the page's URL as its
-            // referrer.
-            auto private_navigation = *navigation;
-            private_navigation.referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::NoReferrer;
-            view.open_navigation_in_new_window(move(private_navigation), WebView::IsPrivate::Yes);
-        }));
-    }
+    return [view_id, context_menu_id, target, action]() {
+        HubConnection::the().async_view_do_context_menu_navigation_action(view_id, context_menu_id, target, action);
+    };
 }
 
 static BrowserWindow* browser_window_for_view(RemoteView& view)
@@ -344,9 +316,10 @@ static QMenu& create_box_selection_context_menu(WebContentView& view, QRect cons
     return *menu;
 }
 
-static void add_link_actions(QMenu& menu, RemoteView& view, Web::HTML::PreparedNavigationDescriptor const& navigation)
+static void add_link_actions(QMenu& menu, RemoteView& view, ContextMenuRequest const& request)
 {
-    auto url = navigation.url;
+    auto view_id = view.view_id();
+    auto const& url = *request.link_url;
     auto copy_url_text = [&] {
         switch (WebView::url_type(url)) {
         case WebView::URLType::Email:
@@ -359,15 +332,15 @@ static void add_link_actions(QMenu& menu, RemoteView& view, Web::HTML::PreparedN
         VERIFY_NOT_REACHED();
     }();
 
-    add_open_url_actions(menu, view, url, navigation);
+    add_menu_action(menu, "Open Link in New Tab"sv, ActionID::OpenInNewTab, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::OpenInNewTab));
+    if (view.is_private() == WebView::IsPrivate::No)
+        add_menu_action(menu, "Open Link in New Window"sv, ActionID::OpenInNewWindow, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::OpenInNewWindow));
+    if (Application::the().supports_private_browsing_windows())
+        add_menu_action(menu, "Open Link in Private Window"sv, ActionID::OpenInNewPrivateWindow, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::OpenInPrivateWindow));
     menu.addSeparator();
     add_copy_url_action(menu, copy_url_text, url);
-    add_menu_action(menu, "Download Linked File"sv, ActionID::DownloadLinkedFile, on_view(view.view_id(), [url](RemoteView& view) {
-        view.download_url(url, RemoteView::PromptForPath::No);
-    }));
-    add_menu_action(menu, "Save Link As…"sv, ActionID::DownloadLinkedFileAs, on_view(view.view_id(), [url](RemoteView& view) {
-        view.download_url(url, RemoteView::PromptForPath::Yes);
-    }));
+    add_menu_action(menu, "Download Linked File"sv, ActionID::DownloadLinkedFile, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::Download));
+    add_menu_action(menu, "Save Link As…"sv, ActionID::DownloadLinkedFileAs, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Link, ContextMenuNavigationAction::SaveAs));
     add_menu_action(menu, "Queue Link in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view.view_id(), [url](RemoteView& source_view) {
         auto* window = browser_window_for_view(source_view);
         if (!window)
@@ -589,7 +562,20 @@ static QMenu& create_selected_text_link_context_menu(WebContentView& view, Conte
 
     auto* menu = new QMenu(QObject::tr("Selected Text Link Context Menu"), &view);
     add_look_up_action(*menu, view_id, request);
-    add_open_url_actions(*menu, view, url, {});
+    // NB: The user selected the URL as text, so it's opened from the browser's UI rather than from the page.
+    add_menu_action(*menu, "Open Link in New Tab"sv, ActionID::OpenInNewTab, on_view(view_id, [url](RemoteView& view) {
+        view.open_url_in_new_tab(url, Web::HTML::ActivateTab::No);
+    }));
+    if (view.is_private() == WebView::IsPrivate::No) {
+        add_menu_action(*menu, "Open Link in New Window"sv, ActionID::OpenInNewWindow, on_view(view_id, [url](RemoteView& view) {
+            view.open_url_in_new_window(url, WebView::IsPrivate::No);
+        }));
+    }
+    if (Application::the().supports_private_browsing_windows()) {
+        add_menu_action(*menu, "Open Link in Private Window"sv, ActionID::OpenInNewPrivateWindow, on_view(view_id, [url](RemoteView& view) {
+            view.open_url_in_new_window(url, WebView::IsPrivate::Yes);
+        }));
+    }
     menu->addSeparator();
     add_text_edit_actions(*menu, view_id, request.is_editable, true);
     menu->addSeparator();
@@ -605,7 +591,7 @@ static QMenu& create_selected_text_link_context_menu(WebContentView& view, Conte
 static QMenu& create_link_context_menu(WebContentView& view, ContextMenuRequest const& request)
 {
     auto* menu = new QMenu(QObject::tr("Link Context Menu"), &view);
-    add_link_actions(*menu, view, *request.link_navigation);
+    add_link_actions(*menu, view, request);
     add_copy_link_to_highlight_action(*menu, view, request);
     add_content_blocking_actions(*menu, view);
     add_inspect_element_action(*menu, view.view_id(), request);
@@ -615,8 +601,7 @@ static QMenu& create_link_context_menu(WebContentView& view, ContextMenuRequest 
 static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest const& request)
 {
     auto view_id = view.view_id();
-    auto const& navigation = *request.navigation;
-    auto url = navigation.url;
+    auto const& url = *request.resource_url;
 
     auto* menu = new QMenu(QObject::tr("Image Context Menu"), &view);
     auto* copy_image_action = create_action(*menu, "Copy Image"sv, [view_id]() {
@@ -625,20 +610,16 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
     set_radial_action_id(*copy_image_action, ActionID::CopyImage);
     copy_image_action->setEnabled(request.image_can_be_copied);
 
-    if (request.link_navigation.has_value()) {
-        add_link_actions(*menu, view, *request.link_navigation);
+    if (request.link_url.has_value()) {
+        add_link_actions(*menu, view, request);
         menu->addSeparator();
     }
-    add_open_in_new_tab_action(*menu, view_id, "Open Image in New Tab"sv, url, navigation);
-    add_menu_action(*menu, "Open Image"sv, ActionID::OpenImage, on_view(view_id, [navigation](RemoteView& view) {
-        view.load(navigation);
-    }));
+    add_menu_action(*menu, "Open Image in New Tab"sv, ActionID::OpenInNewTab, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Resource, ContextMenuNavigationAction::OpenInNewTab));
+    add_menu_action(*menu, "Open Image"sv, ActionID::OpenImage, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Resource, ContextMenuNavigationAction::Open));
     menu->addSeparator();
     menu->addAction(copy_image_action);
     add_copy_url_action(*menu, "Copy Image Address"sv, url);
-    add_menu_action(*menu, "Save Image As…"sv, ActionID::SaveImage, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
-        view.download_url(url, RemoteView::PromptForPath::Yes, image_mime_type);
-    }));
+    add_menu_action(*menu, "Save Image As…"sv, ActionID::SaveImage, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Resource, ContextMenuNavigationAction::SaveAs));
     add_menu_action(*menu, "Queue Image in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& source_view) {
         auto* window = browser_window_for_view(source_view);
         if (!window)
@@ -743,11 +724,9 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
     if (media.media_url.has_value()) {
         auto url = *media.media_url;
         // NB: The page controls the media URL, so it's opened only as a navigation from the page.
-        if (request.navigation.has_value()) {
-            add_open_in_new_tab_action(*menu, view_id, media.is_video ? "Open Video in New Tab"sv : "Open Audio in New Tab"sv, url, request.navigation);
-            add_menu_action(*menu, media.is_video ? "Open Video"sv : "Open Audio"sv, media.is_video ? ActionID::OpenVideo : ActionID::OpenAudio, on_view(view_id, [navigation = *request.navigation](RemoteView& view) {
-                view.load(navigation);
-            }));
+        if (request.resource_url.has_value()) {
+            add_menu_action(*menu, media.is_video ? "Open Video in New Tab"sv : "Open Audio in New Tab"sv, ActionID::OpenInNewTab, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Resource, ContextMenuNavigationAction::OpenInNewTab));
+            add_menu_action(*menu, media.is_video ? "Open Video"sv : "Open Audio"sv, media.is_video ? ActionID::OpenVideo : ActionID::OpenAudio, do_navigation_action(view_id, request.id, ContextMenuNavigationTarget::Resource, ContextMenuNavigationAction::Open));
         }
         add_copy_url_action(*menu, media.is_video ? "Copy Video Address"sv : "Copy Audio Address"sv, url);
         add_menu_action(*menu, media.is_video ? "Queue Video in Download Center…"sv : "Queue Audio in Download Center…"sv, ActionID::QueueLinkedFileInDownloadCenter, on_view(view_id, [url, is_video = media.is_video](RemoteView& source_view) {
@@ -766,38 +745,85 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
     return *menu;
 }
 
-QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
+void add_extension_menu_items(QMenu& menu, u64 view_id, Vector<WebView::ExtensionMenuItem> const& items)
+{
+    HashMap<u64, QMenu*> submenus;
+    for (auto const& item : items) {
+        auto* target = item.parent_id.has_value() ? submenus.get(*item.parent_id).value_or(nullptr) : &menu;
+        if (!target)
+            continue;
+        if (item.type == "separator"sv) {
+            target->addSeparator();
+            continue;
+        }
+        auto has_children = any_of(items, [&](auto const& other) { return other.parent_id == item.id; });
+        if (has_children) {
+            auto* submenu = target->addMenu(qstring_from_ak_string(item.title));
+            submenu->setEnabled(item.enabled);
+            submenus.set(item.id, submenu);
+            continue;
+        }
+        auto* action = add_menu_action(*target, item.title, [view_id, item_id = item.id] {
+            // NB: The window system is asked, as an open menu may keep Qt from seeing keys that were pressed meanwhile.
+            auto modifiers = get_modifiers_from_qt_keyboard_modifiers(QGuiApplication::queryKeyboardModifiers());
+            HubConnection::the().async_view_click_extension_menu_item(view_id, item_id, modifiers);
+        });
+        action->setEnabled(item.enabled);
+        if (item.type.is_one_of("checkbox"sv, "radio"sv)) {
+            action->setCheckable(true);
+            action->setChecked(item.checked);
+        }
+    }
+}
+
+// NB: An extension with one top-level item shows it in the menu itself, and one with more shows them in a submenu of its
+//     name, as other browsers do.
+static void add_extension_items(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
+{
+    for (auto const& extension_menu : request.extension_menus) {
+        size_t top_level_count = 0;
+        for (auto const& item : extension_menu.items)
+            top_level_count += item.parent_id.has_value() ? 0 : 1;
+        menu.addSeparator();
+        auto* top_level_menu = top_level_count > 1 ? menu.addMenu(escape_ampersands(qstring_from_ak_string(extension_menu.extension_name))) : &menu;
+        add_extension_menu_items(*top_level_menu, view_id, extension_menu.items);
+    }
+}
+
+static QMenu& create_menu_for_request(WebContentView& view, ContextMenuRequest const& request)
 {
     if (view.has_box_selection())
         return create_box_selection_context_menu(view, view.box_selection_rect());
 
-    auto& menu = [&]() -> QMenu& {
-        switch (request.kind) {
-        case ContextMenuKind::Page:
-            if (request.selected_text.has_value()) {
-                if (auto url = WebView::url_from_text(*request.selected_text); url.has_value())
-                    return create_selected_text_link_context_menu(view, request, *url);
-            }
-            return create_page_context_menu(view, request);
-        case ContextMenuKind::Link:
-            if (request.link_navigation.has_value())
-                return create_link_context_menu(view, request);
-            break;
-        case ContextMenuKind::Image:
-            if (request.navigation.has_value())
-                return create_image_context_menu(view, request);
-            break;
-        case ContextMenuKind::Media:
-            if (request.media.has_value())
-                return create_media_context_menu(view, request);
-            break;
+    switch (request.kind) {
+    case ContextMenuKind::Page:
+        if (request.selected_text.has_value()) {
+            if (auto url = WebView::url_from_text(*request.selected_text); url.has_value())
+                return create_selected_text_link_context_menu(view, request, *url);
         }
         return create_page_context_menu(view, request);
-    }();
+    case ContextMenuKind::Link:
+        if (request.link_url.has_value())
+            return create_link_context_menu(view, request);
+        break;
+    case ContextMenuKind::Image:
+        if (request.resource_url.has_value())
+            return create_image_context_menu(view, request);
+        break;
+    case ContextMenuKind::Media:
+        if (request.media.has_value())
+            return create_media_context_menu(view, request);
+        break;
+    }
+    return create_page_context_menu(view, request);
+}
 
-    auto page_url = view.url();
+QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
+{
+    auto& menu = create_menu_for_request(view, request);
+    add_extension_items(menu, view.view_id(), request);
     menu.addSeparator();
-    add_menu_action(menu, "Copy Page URL"sv, ActionID::CopyPageURL, [page_url = move(page_url)] {
+    add_menu_action(menu, "Copy Page URL"sv, ActionID::CopyPageURL, [page_url = view.url()] {
         copy_text(WebView::url_text_to_copy(page_url));
     });
     return menu;

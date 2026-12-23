@@ -5,6 +5,11 @@
  */
 
 use ak::Utf16FlyString;
+use ak::unicode_utils::{
+    code_point_at, code_point_to_utf16, code_unit_length_for_code_point, is_utf16_high_surrogate,
+    is_utf16_low_surrogate,
+};
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -13,10 +18,13 @@ use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
 
+use crate::css::parser::block::Unit;
+use crate::css::parser::lexer::{
+    Kind, Lexer, Text, Token, flag, is_ident, is_ident_start, name_of, number_of, string_of, url_of,
+};
 use crate::css::serialize::trim_ascii_whitespace_start;
 
-const REPLACEMENT_CHARACTER: u32 = 0xFFFD;
-const TOKENIZER_EOF: u32 = u32::MAX;
+const REPLACEMENT_CHARACTER: u32 = char::REPLACEMENT_CHARACTER as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -51,13 +59,6 @@ pub enum CssTokenType {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub enum CssHashType {
-    Id,
-    Unrestricted,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
 pub enum CssNumberType {
     Number,
     IntegerWithExplicitSign,
@@ -86,14 +87,51 @@ pub unsafe extern "C" fn rust_css_tokenize_for_syntax_highlighting(
     ctx: *mut c_void,
     callback: unsafe extern "C" fn(ctx: *mut c_void, token: *const CssSyntaxToken),
 ) {
-    unsafe {
-        let Some(input) = TokenizerInput::from_raw_parts(ascii_input, utf16_input, input_len) else {
-            return;
-        };
+    let Some(input) = (unsafe { TokenizerInput::from_raw_parts(ascii_input, utf16_input, input_len) }) else {
+        return;
+    };
+    let emit = |token: CssSyntaxToken| unsafe { callback(ctx, &raw const token) };
+    match filter_code_points(input).as_input() {
+        TokenizerInput::Latin1(units) => highlight(units, emit),
+        TokenizerInput::Utf16(units) => highlight(units, emit),
+    }
+}
 
-        tokenize(input, |token, _| {
-            let ffi_token = token.as_syntax_ffi();
-            callback(ctx, &raw const ffi_token);
+fn highlight<U: Unit>(units: &[U], mut emit: impl FnMut(CssSyntaxToken)) {
+    for (token, range) in positioned_tokens(units) {
+        let token_type = match token.kind {
+            Kind::EndOfFile => CssTokenType::EndOfFile,
+            Kind::Ident => CssTokenType::Ident,
+            Kind::Function => CssTokenType::Function,
+            Kind::AtKeyword => CssTokenType::AtKeyword,
+            Kind::Hash => CssTokenType::Hash,
+            Kind::String => CssTokenType::String,
+            Kind::BadString => CssTokenType::BadString,
+            Kind::Url => CssTokenType::Url,
+            Kind::BadUrl => CssTokenType::BadUrl,
+            Kind::Delim => CssTokenType::Delim,
+            Kind::Number => CssTokenType::Number,
+            Kind::Percentage => CssTokenType::Percentage,
+            Kind::Dimension => CssTokenType::Dimension,
+            Kind::Whitespace | Kind::Comment => CssTokenType::Whitespace,
+            Kind::Cdo => CssTokenType::CDO,
+            Kind::Cdc => CssTokenType::CDC,
+            Kind::Colon => CssTokenType::Colon,
+            Kind::Semicolon => CssTokenType::Semicolon,
+            Kind::Comma => CssTokenType::Comma,
+            Kind::OpenSquare => CssTokenType::OpenSquare,
+            Kind::CloseSquare => CssTokenType::CloseSquare,
+            Kind::OpenParen => CssTokenType::OpenParen,
+            Kind::CloseParen => CssTokenType::CloseParen,
+            Kind::OpenCurly => CssTokenType::OpenCurly,
+            Kind::CloseCurly => CssTokenType::CloseCurly,
+        };
+        emit(CssSyntaxToken {
+            token_type,
+            start_line: range.start.line as usize,
+            start_column: range.start.column as usize,
+            end_line: range.end.line as usize,
+            end_column: range.end.column as usize,
         });
     }
 }
@@ -104,22 +142,94 @@ pub(crate) struct SourcePosition {
     pub column: u32,
 }
 
-#[derive(Clone, Copy)]
-struct NumericValue {
-    number_type: CssNumberType,
-    value: f64,
+/// Finds the line and column of places in a source that it is asked for in order.
+#[derive(Default)]
+pub(crate) struct LineCursor {
+    offset: usize,
+    line: usize,
+    column: usize,
 }
 
-pub(crate) struct Token {
-    token_type: TokenType,
-    original_source_range: Range<usize>,
-    range: Range<SourcePosition>,
+impl LineCursor {
+    pub(crate) fn position<U: Unit>(&mut self, units: &[U], offset: usize) -> SourcePosition {
+        if offset < self.offset {
+            *self = Self::default();
+        }
+        // NB: The places are near each other, so this reads the units between them once.
+        let units = &units[self.offset..offset];
+        let mut lines = 0;
+        let mut line_start = 0;
+        // NB: The source has no lone surrogate, so each low surrogate is the second unit of a code point.
+        let mut low_surrogates = 0;
+        for (index, unit) in units.iter().enumerate() {
+            let code = unit.code();
+            if code == u32::from(b'\n') {
+                lines += 1;
+                line_start = index + 1;
+                low_surrogates = 0;
+            } else if U::WIDE && is_utf16_low_surrogate(code as u16) {
+                low_surrogates += 1;
+            }
+        }
+        if lines != 0 {
+            self.line += lines;
+            self.column = 0;
+        }
+        self.column += units.len() - line_start - low_surrogates;
+        self.offset = offset;
+        SourcePosition {
+            // NB: A position past what 32 bits hold is at the last one, as no sheet is that long.
+            line: u32::try_from(self.line).unwrap_or(u32::MAX),
+            column: u32::try_from(self.column).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum TokenizerInput<'a> {
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
+}
+
+impl PartialEq for TokenizerInput<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (TokenizerInput::Latin1(first), TokenizerInput::Latin1(second)) => first == second,
+            (TokenizerInput::Utf16(first), TokenizerInput::Utf16(second)) => first == second,
+            // NB: Text up to U+00FF may be kept as bytes or as UTF-16, whichever it arrived as.
+            (TokenizerInput::Latin1(bytes), TokenizerInput::Utf16(units))
+            | (TokenizerInput::Utf16(units), TokenizerInput::Latin1(bytes)) => {
+                bytes.iter().copied().map(u16::from).eq(units.iter().copied())
+            }
+        }
+    }
+}
+
+impl Eq for TokenizerInput<'_> {}
+
+impl std::hash::Hash for TokenizerInput<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Equal inputs must make the same calls to the hasher, regardless of their storage width.
+        // Widen Latin-1 in chunks so neither encoding needs an allocation or a write per character.
+        const CHUNK: usize = 64;
+        self.len().hash(state);
+        match self {
+            Self::Latin1(units) => {
+                let mut widened = [0u16; CHUNK];
+                for chunk in units.chunks(CHUNK) {
+                    for (unit, destination) in chunk.iter().zip(widened.iter_mut()) {
+                        *destination = u16::from(*unit);
+                    }
+                    u16::hash_slice(&widened[..chunk.len()], state);
+                }
+            }
+            Self::Utf16(units) => {
+                for chunk in units.chunks(CHUNK) {
+                    u16::hash_slice(chunk, state);
+                }
+            }
+        }
+    }
 }
 
 impl Default for TokenizerInput<'_> {
@@ -167,6 +277,23 @@ impl TokenizerInput<'_> {
         }
     }
 
+    /// A short, unescaped ASCII identifier that takes up the whole input, as in a keyword value.
+    /// Leave leading hyphens, escapes and any input that needs filtering to the full tokenizer.
+    pub(crate) fn short_identifier(self) -> Option<ParserString> {
+        let mut name = SmallVec::new();
+        if self.is_empty() || self.len() > name.inline_size() || !is_ident_start(self.code_unit_at(0).into()) {
+            return None;
+        }
+        for index in 0..self.len() {
+            let unit = self.code_unit_at(index);
+            if unit > 0x7f || !is_ident(unit.into()) {
+                return None;
+            }
+            name.push(unit);
+        }
+        Some(ParserString::Inline(name))
+    }
+
     pub(crate) fn append_to(self, output: &mut Vec<u16>) {
         match self {
             Self::Latin1(units) => output.extend(units.iter().copied().map(u16::from)),
@@ -189,6 +316,7 @@ impl FilteredTokenizerInput<'_> {
     }
 }
 
+// https://drafts.csswg.org/css-syntax-3/#input-preprocessing
 pub(crate) fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizerInput<'_> {
     let needs_filtering = match input {
         TokenizerInput::Latin1(units) => units.iter().any(|unit| matches!(unit, b'\r' | b'\x0c' | b'\0')),
@@ -201,15 +329,11 @@ pub(crate) fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizer
                     needs_filtering = true;
                     break;
                 }
-                if (0xd800..=0xdbff).contains(&unit)
-                    && units
-                        .get(index + 1)
-                        .is_some_and(|unit| (0xdc00..=0xdfff).contains(unit))
-                {
+                if is_utf16_high_surrogate(unit) && units.get(index + 1).copied().is_some_and(is_utf16_low_surrogate) {
                     index += 2;
                     continue;
                 }
-                if (0xd800..=0xdfff).contains(&unit) {
+                if ak::character_types::is_unicode_surrogate(u32::from(unit)) {
                     needs_filtering = true;
                     break;
                 }
@@ -229,22 +353,15 @@ pub(crate) fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizer
         let (code_point, length) = match input {
             TokenizerInput::Latin1(units) => (u32::from(units[index]), 1),
             TokenizerInput::Utf16(units) => {
-                let first = units[index];
-                if (0xd800..=0xdbff).contains(&first)
-                    && let Some(&second) = units.get(index + 1)
-                    && (0xdc00..=0xdfff).contains(&second)
-                {
-                    (
-                        0x10000 + ((u32::from(first) - 0xd800) << 10) + (u32::from(second) - 0xdc00),
-                        2,
-                    )
-                } else {
-                    (u32::from(first), 1)
-                }
+                let code_point = code_point_at(units, index);
+                (code_point, code_unit_length_for_code_point(code_point))
             }
         };
         index += length;
 
+        // Replace any U+000D CARRIAGE RETURN (CR) code points, U+000C FORM FEED (FF) code points,
+        // or pairs of U+000D CARRIAGE RETURN (CR) followed by U+000A LINE FEED (LF) in input by a single
+        // U+000A LINE FEED (LF) code point.
         if code_point == u32::from(b'\r') {
             if last_was_carriage_return {
                 output.push(u16::from(b'\n'));
@@ -265,13 +382,11 @@ pub(crate) fn filter_code_points(input: TokenizerInput<'_>) -> FilteredTokenizer
                 }
             }
             value if value == u32::from(b'\x0c') => output.push(u16::from(b'\n')),
-            0 | 0xd800..=0xdfff => output.push(REPLACEMENT_CHARACTER as u16),
-            value if value <= u32::from(u16::MAX) => output.push(value as u16),
-            value => {
-                let value = value - 0x10000;
-                output.push(0xd800 | (value >> 10) as u16);
-                output.push(0xdc00 | (value & 0x3ff) as u16);
+            // Replace any U+0000 NULL or surrogate code points in input with U+FFFD REPLACEMENT CHARACTER (�).
+            value if value == 0 || ak::character_types::is_unicode_surrogate(value) => {
+                output.push(REPLACEMENT_CHARACTER as u16);
             }
+            value => code_point_to_utf16(value, |unit| output.push(unit)),
         }
         last_was_carriage_return = false;
     }
@@ -323,9 +438,11 @@ impl<'a> From<&'a Vec<u16>> for TokenizerInput<'a> {
     }
 }
 
+const INLINE_STRING_CAPACITY: usize = 16;
+
 #[derive(Clone, Debug)]
 pub(crate) enum ParserString {
-    Inline(SmallVec<[u16; 16]>),
+    Inline(SmallVec<[u16; INLINE_STRING_CAPACITY]>),
     Owned(Box<[u16]>),
     Shared {
         storage: Arc<[u16]>,
@@ -340,16 +457,6 @@ pub(crate) enum ParserString {
 }
 
 impl ParserString {
-    fn intern(&mut self) {
-        let value = Utf16FlyString::from_utf16(self);
-        let original = std::mem::replace(self, Self::Inline(SmallVec::new()));
-        let (storage, range) = match original {
-            Self::Shared { storage, range } => (storage, range),
-            string => (string.as_ref().into(), 0..string.len()),
-        };
-        *self = Self::Interned { storage, range, value };
-    }
-
     pub(crate) fn fly_string(&self) -> Cow<'_, Utf16FlyString> {
         match self {
             Self::Interned { value, .. } => Cow::Borrowed(value),
@@ -364,15 +471,25 @@ impl ParserString {
             _ => {}
         }
     }
+}
 
-    fn finish_shared(&mut self, storage: Arc<[u16]>, offset: usize) {
-        let Self::Pending(range) = self else {
-            return;
-        };
-        *self = Self::Shared {
-            storage,
-            range: range.start + offset..range.end + offset,
-        };
+impl From<Text<'_>> for ParserString {
+    fn from(text: Text<'_>) -> Self {
+        fn widen<T: Copy + Into<u16>>(units: &[T]) -> ParserString {
+            if units.len() <= INLINE_STRING_CAPACITY {
+                ParserString::Inline(units.iter().map(|&unit| unit.into()).collect())
+            } else {
+                ParserString::Owned(units.iter().map(|&unit| unit.into()).collect())
+            }
+        }
+        match text {
+            Text::Source(TokenizerInput::Latin1(units)) => widen(units),
+            Text::Source(TokenizerInput::Utf16(units)) => widen(units),
+            Text::Unescaped(units) if units.len() <= INLINE_STRING_CAPACITY => {
+                ParserString::Inline(SmallVec::from_slice(&units))
+            }
+            Text::Unescaped(units) => ParserString::Owned(units.into_boxed_slice()),
+        }
     }
 }
 
@@ -453,6 +570,72 @@ pub(crate) enum ParserTokenKind {
 }
 
 impl ParserTokenKind {
+    pub(crate) fn from_lexer<U: Unit>(units: &[U], token: Token, storage: Option<&mut Vec<u16>>) -> ParserTokenKind {
+        let string = |text: Text<'_>| {
+            let Some(storage) = storage else {
+                return ParserString::from(text);
+            };
+            let start = storage.len();
+            text.input().append_to(storage);
+            ParserString::Pending(start..storage.len())
+        };
+        let number = || {
+            let (start, end) = token.number_range();
+            let number_type = if !token.has(flag::INTEGER) {
+                CssNumberType::Number
+            } else if token.has(flag::SIGNED) {
+                CssNumberType::IntegerWithExplicitSign
+            } else {
+                CssNumberType::Integer
+            };
+            (number_of(&units[start..end]), number_type)
+        };
+        match token.kind {
+            Kind::EndOfFile => ParserTokenKind::EndOfFile,
+            Kind::Whitespace => ParserTokenKind::Whitespace,
+            Kind::Comment => unreachable!("comments are discarded before parsing"),
+            Kind::Ident => ParserTokenKind::Ident(string(name_of(units, token))),
+            Kind::Function => ParserTokenKind::Function(string(name_of(units, token))),
+            Kind::AtKeyword => ParserTokenKind::AtKeyword(string(name_of(units, token))),
+            Kind::Hash => ParserTokenKind::Hash {
+                value: string(name_of(units, token)),
+                is_id: token.has(flag::ID),
+            },
+            Kind::String => ParserTokenKind::String(string(string_of(units, token))),
+            Kind::BadString => ParserTokenKind::BadString,
+            Kind::Url => ParserTokenKind::Url(string(url_of(units, token))),
+            Kind::BadUrl => ParserTokenKind::BadUrl,
+            Kind::Delim => ParserTokenKind::Delim(units[token.start as usize].code()),
+            Kind::Number => {
+                let (value, number_type) = number();
+                ParserTokenKind::Number { value, number_type }
+            }
+            Kind::Percentage => {
+                let (value, number_type) = number();
+                ParserTokenKind::Percentage { value, number_type }
+            }
+            Kind::Dimension => {
+                let (value, number_type) = number();
+                ParserTokenKind::Dimension {
+                    value,
+                    number_type,
+                    unit: string(name_of(units, token)),
+                }
+            }
+            Kind::Cdo => ParserTokenKind::Cdo,
+            Kind::Cdc => ParserTokenKind::Cdc,
+            Kind::Colon => ParserTokenKind::Colon,
+            Kind::Semicolon => ParserTokenKind::Semicolon,
+            Kind::Comma => ParserTokenKind::Comma,
+            Kind::OpenSquare => ParserTokenKind::OpenSquare,
+            Kind::CloseSquare => ParserTokenKind::CloseSquare,
+            Kind::OpenParen => ParserTokenKind::OpenParen,
+            Kind::CloseParen => ParserTokenKind::CloseParen,
+            Kind::OpenCurly => ParserTokenKind::OpenCurly,
+            Kind::CloseCurly => ParserTokenKind::CloseCurly,
+        }
+    }
+
     /// Detaches the token's string, if it has one (see `ParserString::detach`).
     pub(crate) fn detach(&mut self, detacher: &mut TextDetacher) {
         if let Some(string) = self.string_mut() {
@@ -460,13 +643,22 @@ impl ParserTokenKind {
         }
     }
 
-    fn finish_shared_strings(&mut self, storage: Arc<[u16]>, offset: usize) {
-        if let Some(string) = self.string_mut() {
-            string.finish_shared(storage, offset);
-        }
-        if let Self::Ident(name) = self {
-            name.intern();
-        }
+    fn finish_shared_string(&mut self, storage: &Arc<[u16]>) {
+        let intern = matches!(self, Self::Ident(_));
+        let Some(string) = self.string_mut() else {
+            return;
+        };
+        let ParserString::Pending(range) = string else {
+            unreachable!("the tokenizer records the range of each string in the shared storage");
+        };
+        let range = range.clone();
+        let storage = storage.clone();
+        *string = if intern {
+            let value = Utf16FlyString::from_utf16(&storage[range.clone()]);
+            ParserString::Interned { storage, range, value }
+        } else {
+            ParserString::Shared { storage, range }
+        };
     }
 
     fn string_mut(&mut self) -> Option<&mut ParserString> {
@@ -699,253 +891,110 @@ impl PartialEq for ParserSource {
 
 impl Eq for ParserSource {}
 
-pub(crate) fn tokenize_for_parser<'a>(input: impl Into<TokenizerInput<'a>>) -> Vec<ParserToken> {
-    tokenize_for_parser_with_comments(input.into(), Comments::AsWhitespace)
+fn positioned_tokens<U: Unit>(units: &[U]) -> impl Iterator<Item = (Token, Range<SourcePosition>)> {
+    let mut lexer = Lexer::new(units);
+    let mut cursor = LineCursor::default();
+    let mut next_start = Some(SourcePosition::default());
+    std::iter::from_fn(move || {
+        let start = next_start?;
+        let token = lexer.next_with_whitespace();
+        let end = cursor.position(units, token.end as usize);
+        next_start = (token.kind != Kind::EndOfFile).then_some(end);
+        Some((token, start..end))
+    })
 }
 
-/// The tokens of `input`, whose comments tokenize as `comments` says.
-pub(crate) fn tokenize_for_parser_with_comments(input: TokenizerInput<'_>, comments: Comments) -> Vec<ParserToken> {
-    let source = Arc::new(SourceStorage::from_input(filter_code_points(input).as_input()));
-    let mut tokenizer = Tokenizer::new(source.as_input());
-    tokenizer.comments = comments;
-    let mut tokens = Vec::with_capacity(input.len() / 3);
+/// The component parser consumes these tokens without retaining their source.
+pub(crate) fn tokens_without_source<U: Unit>(units: &[U]) -> impl Iterator<Item = ParserToken> {
+    positioned_tokens(units)
+        .take_while(|(token, _)| token.kind != Kind::EndOfFile)
+        .filter(|(token, _)| token.kind != Kind::Comment)
+        .map(|(token, range)| ParserToken {
+            kind: ParserTokenKind::from_lexer(units, token, None),
+            source: ParserSource::Empty,
+            start_position: range.start,
+            end_position: range.end,
+        })
+}
+
+pub(crate) fn tokenize_for_parser<'a>(input: impl Into<TokenizerInput<'a>>) -> Vec<ParserToken> {
+    let source = Arc::new(SourceStorage::from_input(filter_code_points(input.into()).as_input()));
+    match source.as_ref() {
+        SourceStorage::Latin1(units) => tokens_with_source(units, &source),
+        SourceStorage::Utf16(units) => tokens_with_source(units, &source),
+    }
+}
+
+fn tokens_with_source<U: Unit>(units: &[U], source: &Arc<SourceStorage>) -> Vec<ParserToken> {
+    let mut tokens = Vec::with_capacity(units.len() / 3);
     let mut string_storage = Vec::new();
-    loop {
-        let token = tokenizer.next_token();
-        if matches!(token.token_type, TokenType::EndOfFile) {
+    for (token, range) in positioned_tokens(units) {
+        if token.kind == Kind::EndOfFile {
             break;
         }
-        let token_source = ParserSource::shared(source.clone(), token.original_source_range.clone());
-        tokens.push(parser_token(&token, token_source, |value| {
-            let start = string_storage.len();
-            string_storage.extend_from_slice(value);
-            ParserString::Pending(start..string_storage.len())
-        }));
+        if token.kind == Kind::Comment {
+            continue;
+        }
+        let kind = ParserTokenKind::from_lexer(units, token, Some(&mut string_storage));
+        tokens.push(ParserToken {
+            kind,
+            source: ParserSource::shared(source.clone(), token.start as usize..token.end as usize),
+            start_position: range.start,
+            end_position: range.end,
+        });
     }
     finish_shared_strings(&mut tokens, string_storage);
     tokens
 }
 
-/// What a comment between two tokens tokenizes as.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Comments {
-    /// A whitespace token, as in text an author wrote, for serializing custom properties as written.
-    AsWhitespace,
-    /// Nothing: in text the engine serialized from tokens, a comment only keeps two tokens apart
-    /// that would otherwise tokenize as one.
-    Separating,
-}
-
-pub(crate) type SmallParserTokenList = SmallVec<[ParserToken; 8]>;
-
-pub(crate) fn tokenize_for_parser_without_source<'a>(input: impl Into<TokenizerInput<'a>>) -> SmallParserTokenList {
-    let mut tokens = SmallParserTokenList::new();
-    tokenize(input.into(), |token, _| {
-        if matches!(token.token_type, TokenType::EndOfFile) {
-            return;
-        }
-        // NB: These tokens are parsed to a value and dropped. No list of them is kept that a later comparison of
-        //     identifiers by identity would be for, so the identifiers are not interned.
-        tokens.push(parser_token(token, ParserSource::Empty, |value| {
-            ParserString::Inline(value.clone())
-        }));
-    });
-    tokens
-}
-
-fn parser_token(
-    token: &Token,
-    source: ParserSource,
-    mut string: impl FnMut(&TokenString) -> ParserString,
-) -> ParserToken {
-    let kind = match &token.token_type {
-        TokenType::Ident { value } => ParserTokenKind::Ident(string(value)),
-        TokenType::Function { name } => ParserTokenKind::Function(string(name)),
-        TokenType::AtKeyword { name } => ParserTokenKind::AtKeyword(string(name)),
-        TokenType::Hash { hash_type, value } => ParserTokenKind::Hash {
-            value: string(value),
-            is_id: *hash_type == CssHashType::Id,
-        },
-        TokenType::String { value } => ParserTokenKind::String(string(value)),
-        TokenType::BadString => ParserTokenKind::BadString,
-        TokenType::Url { value } => ParserTokenKind::Url(string(value)),
-        TokenType::BadUrl => ParserTokenKind::BadUrl,
-        TokenType::Delim { value } => ParserTokenKind::Delim(*value),
-        TokenType::Number { number } => ParserTokenKind::Number {
-            value: number.value,
-            number_type: number.number_type,
-        },
-        TokenType::Percentage { number } => ParserTokenKind::Percentage {
-            value: number.value,
-            number_type: number.number_type,
-        },
-        TokenType::Dimension { number, unit } => ParserTokenKind::Dimension {
-            value: number.value,
-            number_type: number.number_type,
-            unit: string(unit),
-        },
-        TokenType::Whitespace => ParserTokenKind::Whitespace,
-        TokenType::Cdo => ParserTokenKind::Cdo,
-        TokenType::Cdc => ParserTokenKind::Cdc,
-        TokenType::Colon => ParserTokenKind::Colon,
-        TokenType::Semicolon => ParserTokenKind::Semicolon,
-        TokenType::Comma => ParserTokenKind::Comma,
-        TokenType::OpenSquare => ParserTokenKind::OpenSquare,
-        TokenType::CloseSquare => ParserTokenKind::CloseSquare,
-        TokenType::OpenParen => ParserTokenKind::OpenParen,
-        TokenType::CloseParen => ParserTokenKind::CloseParen,
-        TokenType::OpenCurly => ParserTokenKind::OpenCurly,
-        TokenType::CloseCurly => ParserTokenKind::CloseCurly,
-        TokenType::EndOfFile => unreachable!(),
-    };
-    ParserToken {
-        kind,
-        source,
-        start_position: token.range.start,
-        end_position: token.range.end,
-    }
-}
-
 fn finish_shared_strings(tokens: &mut [ParserToken], string_storage: Vec<u16>) {
     let string_storage: Arc<[u16]> = string_storage.into();
     for token in tokens {
-        token.kind.finish_shared_strings(string_storage.clone(), 0);
+        token.kind.finish_shared_string(&string_storage);
     }
-}
-
-type TokenString = SmallVec<[u16; 16]>;
-
-enum TokenType {
-    EndOfFile,
-    Ident { value: TokenString },
-    Function { name: TokenString },
-    AtKeyword { name: TokenString },
-    Hash { hash_type: CssHashType, value: TokenString },
-    String { value: TokenString },
-    BadString,
-    Url { value: TokenString },
-    BadUrl,
-    Delim { value: u32 },
-    Number { number: NumericValue },
-    Percentage { number: NumericValue },
-    Dimension { number: NumericValue, unit: TokenString },
-    Whitespace,
-    Cdo,
-    Cdc,
-    Colon,
-    Semicolon,
-    Comma,
-    OpenSquare,
-    CloseSquare,
-    OpenParen,
-    CloseParen,
-    OpenCurly,
-    CloseCurly,
-}
-
-impl Token {
-    fn create(token_type: TokenType, original_source_range: Range<usize>) -> Self {
-        Self {
-            token_type,
-            original_source_range,
-            range: SourcePosition::default()..SourcePosition::default(),
-        }
-    }
-
-    fn as_syntax_ffi(&self) -> CssSyntaxToken {
-        let token_type = match &self.token_type {
-            TokenType::EndOfFile => CssTokenType::EndOfFile,
-            TokenType::Ident { .. } => CssTokenType::Ident,
-            TokenType::Function { .. } => CssTokenType::Function,
-            TokenType::AtKeyword { .. } => CssTokenType::AtKeyword,
-            TokenType::Hash { .. } => CssTokenType::Hash,
-            TokenType::String { .. } => CssTokenType::String,
-            TokenType::BadString => CssTokenType::BadString,
-            TokenType::Url { .. } => CssTokenType::Url,
-            TokenType::BadUrl => CssTokenType::BadUrl,
-            TokenType::Delim { .. } => CssTokenType::Delim,
-            TokenType::Number { .. } => CssTokenType::Number,
-            TokenType::Percentage { .. } => CssTokenType::Percentage,
-            TokenType::Dimension { .. } => CssTokenType::Dimension,
-            TokenType::Whitespace => CssTokenType::Whitespace,
-            TokenType::Cdo => CssTokenType::CDO,
-            TokenType::Cdc => CssTokenType::CDC,
-            TokenType::Colon => CssTokenType::Colon,
-            TokenType::Semicolon => CssTokenType::Semicolon,
-            TokenType::Comma => CssTokenType::Comma,
-            TokenType::OpenSquare => CssTokenType::OpenSquare,
-            TokenType::CloseSquare => CssTokenType::CloseSquare,
-            TokenType::OpenParen => CssTokenType::OpenParen,
-            TokenType::CloseParen => CssTokenType::CloseParen,
-            TokenType::OpenCurly => CssTokenType::OpenCurly,
-            TokenType::CloseCurly => CssTokenType::CloseCurly,
-        };
-
-        CssSyntaxToken {
-            token_type,
-            start_line: self.range.start.line as usize,
-            start_column: self.range.start.column as usize,
-            end_line: self.range.end.line as usize,
-            end_column: self.range.end.column as usize,
-        }
-    }
-}
-
-pub(crate) fn tokenize<F>(input: TokenizerInput<'_>, callback: F)
-where
-    F: FnMut(&Token, TokenizerInput<'_>),
-{
-    let filtered_input = filter_code_points(input);
-    Tokenizer::new(filtered_input.as_input()).tokenize(callback);
 }
 
 pub(crate) fn trim_component_value_boundary_whitespace(source: &[u16]) -> &[u16] {
     let source = trim_ascii_whitespace_start(source);
-    let is_ascii_whitespace = |unit: &u16| matches!(*unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20);
-    if !source.last().is_some_and(is_ascii_whitespace) {
+    if !source.last().copied().is_some_and(is_ascii_whitespace) {
         return source;
     }
 
     let mut source_end = source.len();
     let code_points = filter_code_points(source.into());
-    let input = code_points.as_input();
-    let mut tokenizer = Tokenizer::new(input);
-    let mut expected_closings = SmallVec::<[CssTokenType; 8]>::new();
+    let TokenizerInput::Utf16(units) = code_points.as_input() else {
+        unreachable!("preprocessing UTF-16 preserves its storage width");
+    };
+    let mut lexer = Lexer::new(units);
+    let mut expected_closings = SmallVec::<[Kind; 8]>::new();
     let mut trailing_whitespace_length = 0;
     let mut follows_backslash = false;
-
     loop {
-        let token = tokenizer.next_token();
-        let token_type = token.as_syntax_ffi().token_type;
-        match token_type {
-            CssTokenType::EndOfFile => break,
-            CssTokenType::Function | CssTokenType::OpenParen => expected_closings.push(CssTokenType::CloseParen),
-            CssTokenType::OpenSquare => expected_closings.push(CssTokenType::CloseSquare),
-            CssTokenType::OpenCurly => expected_closings.push(CssTokenType::CloseCurly),
-            token_type if expected_closings.last() == Some(&token_type) => {
-                expected_closings.pop();
-            }
-            _ => {}
+        let token = lexer.next_with_whitespace();
+        if token.kind == Kind::EndOfFile {
+            break;
         }
-        // Comments are emitted as whitespace tokens whose source starts with '/'.
-        if token_type == CssTokenType::Whitespace
-            && is_whitespace(u32::from(input.code_unit_at(token.original_source_range.start)))
-        {
-            trailing_whitespace_length += token.original_source_range.len();
+        if let Some(closer) = token.kind.closer() {
+            expected_closings.push(closer);
+        } else if expected_closings.last() == Some(&token.kind) {
+            expected_closings.pop();
+        }
+        if token.kind == Kind::Whitespace {
+            trailing_whitespace_length = token.end - token.start;
         } else {
             trailing_whitespace_length = 0;
-            follows_backslash = matches!(token.token_type, TokenType::Delim { value } if value == u32::from(b'\\'));
+            follows_backslash = token.kind == Kind::Delim && units[token.start as usize] == u16::from(b'\\');
         }
     }
 
     // Whitespace inside an unclosed function or block belongs to that component value.
     if !expected_closings.is_empty() {
-        return &source[..source_end];
+        return source;
     }
 
     // Token source lengths count CRLF as a single code point after input preprocessing.
     for _ in 0..trailing_whitespace_length {
-        let is_crlf = source[..source_end].ends_with(&[0x0d, 0x0a]);
+        let is_crlf = source[..source_end].ends_with(&[u16::from(b'\r'), u16::from(b'\n')]);
         source_end -= if is_crlf { 2 } else { 1 };
     }
 
@@ -954,1192 +1003,6 @@ pub(crate) fn trim_component_value_boundary_whitespace(source: &[u16]) -> &[u16]
         source_end += 1;
     }
     &source[..source_end]
-}
-
-struct Tokenizer<'a> {
-    input: TokenizerInput<'a>,
-    index: usize,
-    prev_index: usize,
-    current_code_point: u32,
-    position: SourcePosition,
-    prev_position: SourcePosition,
-    comments: Comments,
-}
-
-impl<'a> Tokenizer<'a> {
-    fn new(input: TokenizerInput<'a>) -> Self {
-        Self {
-            input,
-            index: 0,
-            prev_index: 0,
-            current_code_point: TOKENIZER_EOF,
-            position: SourcePosition::default(),
-            prev_position: SourcePosition::default(),
-            comments: Comments::AsWhitespace,
-        }
-    }
-
-    fn next_token(&mut self) -> Token {
-        let token_start = self.position;
-        let mut token = self.consume_a_token();
-        token.range = token_start..self.position;
-        token
-    }
-
-    fn tokenize<F>(mut self, mut callback: F)
-    where
-        F: FnMut(&Token, TokenizerInput<'a>),
-    {
-        loop {
-            let token = self.next_token();
-            let is_eof = matches!(token.token_type, TokenType::EndOfFile);
-            callback(&token, self.input);
-
-            if is_eof {
-                return;
-            }
-        }
-    }
-
-    fn current_byte_offset(&self) -> usize {
-        self.index
-    }
-
-    fn current_code_point(&self) -> u32 {
-        self.current_code_point
-    }
-
-    fn consume_code_point(&mut self) -> u32 {
-        let Some((code_point, length)) = self.code_point_at(self.index) else {
-            return TOKENIZER_EOF;
-        };
-
-        self.prev_index = self.index;
-        self.prev_position = self.position;
-        self.current_code_point = code_point;
-        self.index += length;
-
-        if is_newline(code_point) {
-            self.position.line = self.position.line.saturating_add(1);
-            self.position.column = 0;
-        } else {
-            self.position.column = self.position.column.saturating_add(1);
-        }
-
-        code_point
-    }
-
-    fn peek_code_point(&self, offset: usize) -> u32 {
-        let mut index = self.index;
-        for _ in 0..offset {
-            let Some((_, length)) = self.code_point_at(index) else {
-                return TOKENIZER_EOF;
-            };
-            index += length;
-        }
-        self.code_point_at(index)
-            .map(|(code_point, _)| code_point)
-            .unwrap_or(TOKENIZER_EOF)
-    }
-
-    fn code_point_at(&self, index: usize) -> Option<(u32, usize)> {
-        match self.input {
-            TokenizerInput::Latin1(units) => units.get(index).map(|unit| (u32::from(*unit), 1)),
-            TokenizerInput::Utf16(units) => {
-                let first = *units.get(index)?;
-                if (0xD800..=0xDBFF).contains(&first)
-                    && let Some(&second) = units.get(index + 1)
-                    && (0xDC00..=0xDFFF).contains(&second)
-                {
-                    return Some((
-                        0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00),
-                        2,
-                    ));
-                }
-                Some((u32::from(first), 1))
-            }
-        }
-    }
-
-    fn peek_twin(&self) -> (u32, u32) {
-        (self.peek_code_point(0), self.peek_code_point(1))
-    }
-
-    fn peek_triplet(&self) -> (u32, u32, u32) {
-        (
-            self.peek_code_point(0),
-            self.peek_code_point(1),
-            self.peek_code_point(2),
-        )
-    }
-
-    fn start_of_input_stream_twin(&mut self) -> (u32, u32) {
-        (self.current_code_point(), self.peek_code_point(0))
-    }
-
-    fn start_of_input_stream_triplet(&mut self) -> (u32, u32, u32) {
-        (
-            self.current_code_point(),
-            self.peek_code_point(0),
-            self.peek_code_point(1),
-        )
-    }
-
-    fn reconsume_current_input_code_point(&mut self) {
-        self.index = self.prev_index;
-        self.position = self.prev_position;
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-comment
-    fn consume_comments(&mut self) {
-        // This section describes how to consume comments from a stream of code points.
-        // It returns nothing.
-
-        loop {
-            // If the next two input code point are U+002F SOLIDUS (/) followed by a U+002A ASTERISK (*),
-            // consume them and all following code points up to and including the first U+002A ASTERISK (*)
-            // followed by a U+002F SOLIDUS (/), or up to an EOF code point. Return to the start of this step.
-            //
-            // If the preceding paragraph ended by consuming an EOF code point, this is a parse error.
-            //
-            // Return nothing.
-            let (first, second) = self.peek_twin();
-            if !(is_solidus(first) && is_asterisk(second)) {
-                return;
-            }
-
-            self.consume_code_point();
-            self.consume_code_point();
-
-            loop {
-                let (first, second) = self.peek_twin();
-                if is_eof(first) || is_eof(second) {
-                    return;
-                }
-
-                if is_asterisk(first) && is_solidus(second) {
-                    self.consume_code_point();
-                    self.consume_code_point();
-                    break;
-                }
-
-                self.consume_code_point();
-            }
-        }
-    }
-
-    fn consume_as_much_whitespace_as_possible(&mut self) {
-        while is_whitespace(self.peek_code_point(0)) {
-            self.consume_code_point();
-        }
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-escaped-code-point
-    fn consume_escaped_code_point(&mut self) -> u32 {
-        // This section describes how to consume an escaped code point.
-        // It assumes that the U+005C REVERSE SOLIDUS (\) has already been consumed and that the next
-        // input code point has already been verified to be part of a valid escape.
-        // It will return a code point.
-
-        // Consume the next input code point.
-        let input = self.consume_code_point();
-
-        // hex digit
-        if is_hex_digit(input) {
-            let mut repr = SmallVec::<[u8; 8]>::new();
-            append_ascii_code_point(&mut repr, input);
-
-            // Consume as many hex digits as possible, but no more than 5.
-            // Note that this means 1-6 hex digits have been consumed in total.
-            let mut counter = 0usize;
-            while is_hex_digit(self.peek_code_point(0)) && counter < 5 {
-                counter += 1;
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-            }
-
-            // If the next input code point is whitespace, consume it as well.
-            if is_whitespace(self.peek_code_point(0)) {
-                self.consume_code_point();
-            }
-
-            // Interpret the hex digits as a hexadecimal number.
-            let unhexed = u32::from_str_radix(unsafe { std::str::from_utf8_unchecked(&repr) }, 16).unwrap_or(0);
-            // If this number is zero, or is for a surrogate, or is greater than the maximum allowed
-            // code point, return U+FFFD REPLACEMENT CHARACTER (�).
-            if unhexed == 0 || is_unicode_surrogate(unhexed) || is_greater_than_maximum_allowed_code_point(unhexed) {
-                return REPLACEMENT_CHARACTER;
-            }
-
-            // Otherwise, return the code point with that value.
-            return unhexed;
-        }
-
-        // EOF
-        if is_eof(input) {
-            // This is a parse error. Return U+FFFD REPLACEMENT CHARACTER (�).
-            return REPLACEMENT_CHARACTER;
-        }
-
-        // anything else
-        // Return the current input code point.
-        input
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-ident-like-token
-    fn consume_an_ident_like_token(&mut self) -> Token {
-        // This section describes how to consume an ident-like token from a stream of code points.
-        // It returns an <ident-token>, <function-token>, <url-token>, or <bad-url-token>.
-
-        // Consume an ident sequence, and let string be the result.
-        let start_byte_offset = self.current_byte_offset();
-        let string = self.consume_an_ident_sequence();
-
-        // If string’s value is an ASCII case-insensitive match for "url", and the next input code
-        // point is U+0028 LEFT PARENTHESIS ((), consume it.
-        if utf16_equals_ascii_case_insensitive(&string, b"url") && is_left_paren(self.peek_code_point(0)) {
-            self.consume_code_point();
-
-            // While the next two input code points are whitespace, consume the next input code point.
-            loop {
-                let (first, second) = self.peek_twin();
-                if !(is_whitespace(first) && is_whitespace(second)) {
-                    break;
-                }
-                self.consume_code_point();
-            }
-
-            // If the next one or two input code points are U+0022 QUOTATION MARK ("), U+0027 APOSTROPHE ('),
-            // or whitespace followed by U+0022 QUOTATION MARK (") or U+0027 APOSTROPHE ('), then create a
-            // <function-token> with its value set to string and return it.
-            let (first, second) = self.peek_twin();
-            if is_quotation_mark(first)
-                || is_apostrophe(first)
-                || (is_whitespace(first) && (is_quotation_mark(second) || is_apostrophe(second)))
-            {
-                return Token::create(
-                    TokenType::Function { name: string },
-                    start_byte_offset..self.current_byte_offset(),
-                );
-            }
-
-            // Otherwise, consume a url token, and return it.
-            return self.consume_a_url_token(start_byte_offset);
-        }
-
-        // Otherwise, if the next input code point is U+0028 LEFT PARENTHESIS ((), consume it.
-        if is_left_paren(self.peek_code_point(0)) {
-            self.consume_code_point();
-
-            // Create a <function-token> with its value set to string and return it.
-            return Token::create(
-                TokenType::Function { name: string },
-                start_byte_offset..self.current_byte_offset(),
-            );
-        }
-
-        // Otherwise, create an <ident-token> with its value set to string and return it.
-        Token::create(
-            TokenType::Ident { value: string },
-            start_byte_offset..self.current_byte_offset(),
-        )
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-number
-    fn consume_a_number(&mut self) -> NumericValue {
-        // This section describes how to consume a number from a stream of code points.
-        // It returns a numeric value, and a type which is either "integer" or "number".
-        //
-        // Note: This algorithm does not do the verification of the first few code points
-        // that are necessary to ensure a number can be obtained from the stream. Ensure
-        // that the stream starts with a number before calling this algorithm.
-
-        // Execute the following steps in order:
-
-        // 1. Initially set type to "integer". Let repr be the empty string.
-        let mut repr = SmallVec::<[u8; 32]>::new();
-        let mut number_type = CssNumberType::Integer;
-
-        // 2. If the next input code point is U+002B PLUS SIGN (+) or U+002D HYPHEN-MINUS (-),
-        // consume it and append it to repr.
-        let mut has_explicit_sign = false;
-        let next_input = self.peek_code_point(0);
-        if is_plus_sign(next_input) || is_hyphen_minus(next_input) {
-            has_explicit_sign = true;
-            append_ascii_code_point(&mut repr, self.consume_code_point());
-        }
-
-        // 3. While the next input code point is a digit, consume it and append it to repr.
-        while is_digit(self.peek_code_point(0)) {
-            append_ascii_code_point(&mut repr, self.consume_code_point());
-        }
-
-        // 4. If the next 2 input code points are U+002E FULL STOP (.) followed by a digit, then:
-        let (first, second) = self.peek_twin();
-        if is_full_stop(first) && is_digit(second) {
-            // 1. Consume them.
-            // 2. Append them to repr.
-            append_ascii_code_point(&mut repr, self.consume_code_point());
-            append_ascii_code_point(&mut repr, self.consume_code_point());
-
-            // 3. Set type to "number".
-            number_type = CssNumberType::Number;
-
-            // 4. While the next input code point is a digit, consume it and append it to repr.
-            while is_digit(self.peek_code_point(0)) {
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-            }
-        }
-
-        // 5. If the next 2 or 3 input code points are U+0045 LATIN CAPITAL LETTER E (E) or
-        // U+0065 LATIN SMALL LETTER E (e), optionally followed by U+002D HYPHEN-MINUS (-)
-        // or U+002B PLUS SIGN (+), followed by a digit, then:
-        let (first, second, third) = self.peek_triplet();
-        if (is_e(first) || is_uppercase_e(first))
-            && (((is_plus_sign(second) || is_hyphen_minus(second)) && is_digit(third)) || is_digit(second))
-        {
-            // 1. Consume them.
-            // 2. Append them to repr.
-            if (is_plus_sign(second) || is_hyphen_minus(second)) && is_digit(third) {
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-            } else if is_digit(second) {
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-            }
-
-            // 3. Set type to "number".
-            number_type = CssNumberType::Number;
-
-            // 4. While the next input code point is a digit, consume it and append it to repr.
-            while is_digit(self.peek_code_point(0)) {
-                append_ascii_code_point(&mut repr, self.consume_code_point());
-            }
-        }
-
-        // 6. Convert repr to a number, and set the value to the returned value.
-        let value = unsafe { std::str::from_utf8_unchecked(&repr) }
-            .parse::<f64>()
-            .unwrap()
-            .clamp(f64::from(f32::MIN), f64::from(f32::MAX));
-
-        // 7. Return value and type.
-        if number_type == CssNumberType::Integer && has_explicit_sign {
-            return NumericValue {
-                number_type: CssNumberType::IntegerWithExplicitSign,
-                value,
-            };
-        }
-
-        NumericValue { number_type, value }
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-name
-    fn consume_an_ident_sequence(&mut self) -> TokenString {
-        // This section describes how to consume an ident sequence from a stream of code points.
-        // It returns a string containing the largest name that can be formed from adjacent
-        // code points in the stream, starting from the first.
-        //
-        // Note: This algorithm does not do the verification of the first few code points that
-        // are necessary to ensure the returned code points would constitute an <ident-token>.
-        // If that is the intended use, ensure that the stream starts with an ident sequence before
-        // calling this algorithm.
-
-        // Let result initially be an empty string.
-        let mut result = TokenString::new();
-
-        // Repeatedly consume the next input code point from the stream:
-        loop {
-            let input = self.consume_code_point();
-
-            if is_eof(input) {
-                break;
-            }
-
-            // name code point
-            if is_ident_code_point(input) {
-                // Append the code point to result.
-                append_code_point(&mut result, input);
-                continue;
-            }
-
-            // the stream starts with a valid escape
-            if is_valid_escape_sequence(self.start_of_input_stream_twin()) {
-                // Consume an escaped code point. Append the returned code point to result.
-                append_code_point(&mut result, self.consume_escaped_code_point());
-                continue;
-            }
-
-            // anything else
-            // Reconsume the current input code point. Return result.
-            self.reconsume_current_input_code_point();
-            break;
-        }
-
-        result
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-url-token
-    fn consume_a_url_token(&mut self, start_byte_offset: usize) -> Token {
-        // This section describes how to consume a url token from a stream of code points.
-        // It returns either a <url-token> or a <bad-url-token>.
-        //
-        // Note: This algorithm assumes that the initial "url(" has already been consumed.
-        // This algorithm also assumes that it’s being called to consume an "unquoted" value,
-        // like url(foo). A quoted value, like url("foo"), is parsed as a <function-token>.
-        // Consume an ident-like token automatically handles this distinction; this algorithm
-        // shouldn’t be called directly otherwise.
-
-        // 1. Initially create a <url-token> with its value set to the empty string.
-        let mut value = TokenString::new();
-
-        // 2. Consume as much whitespace as possible.
-        self.consume_as_much_whitespace_as_possible();
-
-        // 3. Repeatedly consume the next input code point from the stream:
-        loop {
-            let input = self.consume_code_point();
-
-            // U+0029 RIGHT PARENTHESIS ())
-            if is_right_paren(input) {
-                // Return the <url-token>.
-                return Token::create(TokenType::Url { value }, start_byte_offset..self.current_byte_offset());
-            }
-
-            // EOF
-            if is_eof(input) {
-                // This is a parse error. Return the <url-token>.
-                return Token::create(TokenType::Url { value }, start_byte_offset..self.current_byte_offset());
-            }
-
-            // whitespace
-            if is_whitespace(input) {
-                // Consume as much whitespace as possible.
-                self.consume_as_much_whitespace_as_possible();
-                let next_input = self.peek_code_point(0);
-
-                // If the next input code point is U+0029 RIGHT PARENTHESIS ()) or EOF, consume it
-                // and return the <url-token> (if EOF was encountered, this is a parse error);
-                if is_right_paren(next_input) {
-                    self.consume_code_point();
-                    return Token::create(TokenType::Url { value }, start_byte_offset..self.current_byte_offset());
-                }
-
-                if is_eof(next_input) {
-                    self.consume_code_point();
-                    return Token::create(TokenType::Url { value }, start_byte_offset..self.current_byte_offset());
-                }
-
-                // otherwise, consume the remnants of a bad url, create a <bad-url-token>, and return it.
-                self.consume_the_remnants_of_a_bad_url();
-                return Token::create(TokenType::BadUrl, start_byte_offset..self.current_byte_offset());
-            }
-
-            // U+0022 QUOTATION MARK (")
-            // U+0027 APOSTROPHE (')
-            // U+0028 LEFT PARENTHESIS (()
-            // non-printable code point
-            if is_quotation_mark(input)
-                || is_apostrophe(input)
-                || is_left_paren(input)
-                || is_non_printable_code_point(input)
-            {
-                // This is a parse error. Consume the remnants of a bad url, create a <bad-url-token>, and return it.
-                self.consume_the_remnants_of_a_bad_url();
-                return Token::create(TokenType::BadUrl, start_byte_offset..self.current_byte_offset());
-            }
-
-            // U+005C REVERSE SOLIDUS (\)
-            if is_reverse_solidus(input) {
-                // If the stream starts with a valid escape,
-                if is_valid_escape_sequence(self.start_of_input_stream_twin()) {
-                    // consume an escaped code point and append the returned code point to the <url-token>’s value.
-                    append_code_point(&mut value, self.consume_escaped_code_point());
-                    continue;
-                }
-
-                // Otherwise, this is a parse error.
-                // Consume the remnants of a bad url, create a <bad-url-token>, and return it.
-                self.consume_the_remnants_of_a_bad_url();
-                return Token::create(TokenType::BadUrl, start_byte_offset..self.current_byte_offset());
-            }
-
-            // anything else
-            // Append the current input code point to the <url-token>’s value.
-            append_code_point(&mut value, input);
-        }
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-remnants-of-bad-url
-    fn consume_the_remnants_of_a_bad_url(&mut self) {
-        // This section describes how to consume the remnants of a bad url from a stream of code points,
-        // "cleaning up" after the tokenizer realizes that it’s in the middle of a <bad-url-token> rather
-        // than a <url-token>. It returns nothing; its sole use is to consume enough of the input stream
-        // to reach a recovery point where normal tokenizing can resume.
-
-        // Repeatedly consume the next input code point from the stream:
-        loop {
-            let input = self.consume_code_point();
-
-            // U+0029 RIGHT PARENTHESIS ())
-            // EOF
-            if is_eof(input) || is_right_paren(input) {
-                // Return.
-                return;
-            }
-
-            // the input stream starts with a valid escape
-            if is_valid_escape_sequence(self.start_of_input_stream_twin()) {
-                // Consume an escaped code point.
-                // This allows an escaped right parenthesis ("\)") to be encountered without ending
-                // the <bad-url-token>. This is otherwise identical to the "anything else" clause.
-                self.consume_escaped_code_point();
-            }
-
-            // anything else
-            // Do nothing.
-        }
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-numeric-token
-    fn consume_a_numeric_token(&mut self) -> Token {
-        // This section describes how to consume a numeric token from a stream of code points.
-        // It returns either a <number-token>, <percentage-token>, or <dimension-token>.
-
-        let start_byte_offset = self.current_byte_offset();
-
-        // Consume a number and let number be the result.
-        let number = self.consume_a_number();
-
-        // If the next 3 input code points would start an ident sequence, then:
-        if would_start_an_ident_sequence(self.peek_triplet()) {
-            // 1. Create a <dimension-token> with the same value and type flag as number,
-            //    and a unit set initially to the empty string.
-
-            // 2. Consume an ident sequence. Set the <dimension-token>’s unit to the returned value.
-            let unit = self.consume_an_ident_sequence();
-
-            // 3. Return the <dimension-token>.
-            return Token::create(
-                TokenType::Dimension { number, unit },
-                start_byte_offset..self.current_byte_offset(),
-            );
-        }
-
-        // Otherwise, if the next input code point is U+0025 PERCENTAGE SIGN (%), consume it.
-        if is_percent(self.peek_code_point(0)) {
-            self.consume_code_point();
-
-            // Create a <percentage-token> with the same value as number, and return it.
-            return Token::create(
-                TokenType::Percentage { number },
-                start_byte_offset..self.current_byte_offset(),
-            );
-        }
-
-        // Otherwise, create a <number-token> with the same value and type flag as number, and return it.
-        Token::create(
-            TokenType::Number { number },
-            start_byte_offset..self.current_byte_offset(),
-        )
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-string-token
-    fn consume_string_token(&mut self, ending_code_point: u32) -> Token {
-        // This section describes how to consume a string token from a stream of code points.
-        // It returns either a <string-token> or <bad-string-token>.
-        //
-        // This algorithm may be called with an ending code point, which denotes the code point
-        // that ends the string. If an ending code point is not specified, the current input
-        // code point is used.
-
-        // Initially create a <string-token> with its value set to the empty string.
-        let start_byte_offset = self.current_byte_offset() - 1;
-        let mut value = TokenString::new();
-
-        // Repeatedly consume the next input code point from the stream:
-        loop {
-            let input = self.consume_code_point();
-
-            // ending code point
-            if input == ending_code_point {
-                // Return the <string-token>.
-                return Token::create(
-                    TokenType::String { value },
-                    start_byte_offset..self.current_byte_offset(),
-                );
-            }
-
-            // EOF
-            if is_eof(input) {
-                // This is a parse error. Return the <string-token>.
-                return Token::create(
-                    TokenType::String { value },
-                    start_byte_offset..self.current_byte_offset(),
-                );
-            }
-
-            // newline
-            if is_newline(input) {
-                // This is a parse error. Reconsume the current input code point, create a
-                // <bad-string-token>, and return it.
-                self.reconsume_current_input_code_point();
-                return Token::create(TokenType::BadString, start_byte_offset..self.current_byte_offset());
-            }
-
-            // U+005C REVERSE SOLIDUS (\)
-            if is_reverse_solidus(input) {
-                // If the next input code point is EOF, do nothing.
-                let next_input = self.peek_code_point(0);
-                if is_eof(next_input) {
-                    continue;
-                }
-
-                // Otherwise, if the next input code point is a newline, consume it.
-                if is_newline(next_input) {
-                    self.consume_code_point();
-                    continue;
-                }
-
-                // Otherwise, (the stream starts with a valid escape) consume an escaped code
-                // point and append the returned code point to the <string-token>’s value.
-                append_code_point(&mut value, self.consume_escaped_code_point());
-                continue;
-            }
-
-            // anything else
-            // Append the current input code point to the <string-token>’s value.
-            append_code_point(&mut value, input);
-        }
-    }
-
-    // https://www.w3.org/TR/css-syntax-3/#consume-token
-    fn consume_a_token(&mut self) -> Token {
-        // This section describes how to consume a token from a stream of code points.
-        // It will return a single token of any type.
-
-        let mut start_byte_offset = self.current_byte_offset();
-
-        // Consume comments.
-        self.consume_comments();
-
-        // AD-HOC: Preserve comments as whitespace tokens, for serializing custom properties.
-        let after_comments_byte_offset = self.current_byte_offset();
-        if after_comments_byte_offset != start_byte_offset {
-            match self.comments {
-                Comments::AsWhitespace => {
-                    return Token::create(TokenType::Whitespace, start_byte_offset..self.current_byte_offset());
-                }
-                Comments::Separating => start_byte_offset = after_comments_byte_offset,
-            }
-        }
-
-        // Consume the next input code point.
-        let input = self.consume_code_point();
-
-        match input {
-            // whitespace
-            c if is_whitespace(c) => {
-                // Consume as much whitespace as possible. Return a <whitespace-token>.
-                self.consume_as_much_whitespace_as_possible();
-                Token::create(TokenType::Whitespace, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+0022 QUOTATION MARK (")
-            0x22 => {
-                // Consume a string token and return it.
-                self.consume_string_token(input)
-            }
-
-            // U+0023 NUMBER SIGN (#)
-            0x23 => {
-                // If the next input code point is an ident code point or the next two input code points
-                // are a valid escape, then:
-                if is_ident_code_point(self.peek_code_point(0)) || is_valid_escape_sequence(self.peek_twin()) {
-                    // 1. Create a <hash-token>.
-                    // 2. If the next 3 input code points would start an ident sequence, set the <hash-token>’s
-                    //    type flag to "id".
-                    let hash_type = if would_start_an_ident_sequence(self.peek_triplet()) {
-                        CssHashType::Id
-                    } else {
-                        CssHashType::Unrestricted
-                    };
-
-                    // 3. Consume an ident sequence, and set the <hash-token>’s value to the returned string.
-                    let value = self.consume_an_ident_sequence();
-
-                    // 4. Return the <hash-token>.
-                    Token::create(
-                        TokenType::Hash { hash_type, value },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                } else {
-                    // Otherwise, return a <delim-token> with its value set to the current input code point.
-                    Token::create(
-                        TokenType::Delim { value: input },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                }
-            }
-
-            // U+0027 APOSTROPHE (')
-            0x27 => {
-                // Consume a string token and return it.
-                self.consume_string_token(input)
-            }
-
-            // U+0028 LEFT PARENTHESIS (()
-            0x28 => {
-                // Return a <(-token>.
-                Token::create(TokenType::OpenParen, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+0029 RIGHT PARENTHESIS ())
-            0x29 => {
-                // Return a <)-token>.
-                Token::create(TokenType::CloseParen, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+002B PLUS SIGN (+)
-            0x2B => {
-                // If the input stream starts with a number, reconsume the current input code point,
-                // consume a numeric token and return it.
-                if would_start_a_number(self.start_of_input_stream_triplet()) {
-                    self.reconsume_current_input_code_point();
-                    self.consume_a_numeric_token()
-                } else {
-                    // Otherwise, return a <delim-token> with its value set to the current input code point.
-                    Token::create(
-                        TokenType::Delim { value: input },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                }
-            }
-
-            // U+002C COMMA (,)
-            0x2C => {
-                // Return a <comma-token>.
-                Token::create(TokenType::Comma, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+002D HYPHEN-MINUS (-)
-            0x2D => {
-                // If the input stream starts with a number, reconsume the current input code point,
-                // consume a numeric token, and return it.
-                if would_start_a_number(self.start_of_input_stream_triplet()) {
-                    self.reconsume_current_input_code_point();
-                    return self.consume_a_numeric_token();
-                }
-
-                // Otherwise, if the next 2 input code points are U+002D HYPHEN-MINUS U+003E
-                // GREATER-THAN SIGN (->), consume them and return a <CDC-token>.
-                let (first, second) = self.peek_twin();
-                if is_hyphen_minus(first) && is_greater_than_sign(second) {
-                    self.consume_code_point();
-                    self.consume_code_point();
-                    return Token::create(TokenType::Cdc, start_byte_offset..self.current_byte_offset());
-                }
-
-                // Otherwise, if the input stream starts with an identifier, reconsume the current
-                // input code point, consume an ident-like token, and return it.
-                if would_start_an_ident_sequence(self.start_of_input_stream_triplet()) {
-                    self.reconsume_current_input_code_point();
-                    return self.consume_an_ident_like_token();
-                }
-
-                // Otherwise, return a <delim-token> with its value set to the current input code point.
-                Token::create(
-                    TokenType::Delim { value: input },
-                    start_byte_offset..self.current_byte_offset(),
-                )
-            }
-
-            // U+002E FULL STOP (.)
-            0x2E => {
-                // If the input stream starts with a number, reconsume the current input code point,
-                // consume a numeric token, and return it.
-                if would_start_a_number(self.start_of_input_stream_triplet()) {
-                    self.reconsume_current_input_code_point();
-                    self.consume_a_numeric_token()
-                } else {
-                    // Otherwise, return a <delim-token> with its value set to the current input code point.
-                    Token::create(
-                        TokenType::Delim { value: input },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                }
-            }
-
-            // U+003A COLON (:)
-            0x3A => {
-                // Return a <colon-token>.
-                Token::create(TokenType::Colon, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+003B SEMICOLON (;)
-            0x3B => {
-                // Return a <semicolon-token>.
-                Token::create(TokenType::Semicolon, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+003C LESS-THAN SIGN (<)
-            0x3C => {
-                // If the next 3 input code points are U+0021 EXCLAMATION MARK U+002D HYPHEN-MINUS
-                // U+002D HYPHEN-MINUS (!--), consume them and return a <CDO-token>.
-                let (first, second, third) = self.peek_triplet();
-                if is_exclamation_mark(first) && is_hyphen_minus(second) && is_hyphen_minus(third) {
-                    self.consume_code_point();
-                    self.consume_code_point();
-                    self.consume_code_point();
-                    Token::create(TokenType::Cdo, start_byte_offset..self.current_byte_offset())
-                } else {
-                    // Otherwise, return a <delim-token> with its value set to the current input code point.
-                    Token::create(
-                        TokenType::Delim { value: input },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                }
-            }
-
-            // U+0040 COMMERCIAL AT (@)
-            0x40 => {
-                // If the next 3 input code points would start an ident sequence, consume an ident sequence, create
-                // an <at-keyword-token> with its value set to the returned value, and return it.
-                if would_start_an_ident_sequence(self.peek_triplet()) {
-                    let name = self.consume_an_ident_sequence();
-                    Token::create(
-                        TokenType::AtKeyword { name },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                } else {
-                    // Otherwise, return a <delim-token> with its value set to the current input code point.
-                    Token::create(
-                        TokenType::Delim { value: input },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                }
-            }
-
-            // U+005B LEFT SQUARE BRACKET ([)
-            0x5B => {
-                // Return a <[-token>.
-                Token::create(TokenType::OpenSquare, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+005C REVERSE SOLIDUS (\)
-            0x5C => {
-                // If the input stream starts with a valid escape, reconsume the current input code point,
-                // consume an ident-like token, and return it.
-                if is_valid_escape_sequence(self.start_of_input_stream_twin()) {
-                    self.reconsume_current_input_code_point();
-                    self.consume_an_ident_like_token()
-                } else {
-                    // Otherwise, this is a parse error. Return a <delim-token> with its value set to the
-                    // current input code point.
-                    Token::create(
-                        TokenType::Delim { value: input },
-                        start_byte_offset..self.current_byte_offset(),
-                    )
-                }
-            }
-
-            // U+005D RIGHT SQUARE BRACKET (])
-            0x5D => {
-                // Return a <]-token>.
-                Token::create(TokenType::CloseSquare, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+007B LEFT CURLY BRACKET ({)
-            0x7B => {
-                // Return a <{-token>.
-                Token::create(TokenType::OpenCurly, start_byte_offset..self.current_byte_offset())
-            }
-
-            // U+007D RIGHT CURLY BRACKET (})
-            0x7D => {
-                // Return a <}-token>.
-                Token::create(TokenType::CloseCurly, start_byte_offset..self.current_byte_offset())
-            }
-
-            // digit
-            0x30..=0x39 => {
-                // Reconsume the current input code point, consume a numeric token, and return it.
-                self.reconsume_current_input_code_point();
-                self.consume_a_numeric_token()
-            }
-
-            // EOF
-            TOKENIZER_EOF => {
-                // Return an <EOF-token>.
-                Token::create(TokenType::EndOfFile, start_byte_offset..self.current_byte_offset())
-            }
-
-            // name-start code point
-            c if is_ident_start_code_point(c) => {
-                // Reconsume the current input code point, consume an ident-like token, and return it.
-                self.reconsume_current_input_code_point();
-                self.consume_an_ident_like_token()
-            }
-
-            // anything else
-            _ => {
-                // Return a <delim-token> with its value set to the current input code point.
-                Token::create(
-                    TokenType::Delim { value: input },
-                    start_byte_offset..self.current_byte_offset(),
-                )
-            }
-        }
-    }
-}
-
-fn append_code_point(builder: &mut impl Extend<u16>, code_point: u32) {
-    if code_point < 0x10000 {
-        builder.extend(std::iter::once(code_point as u16));
-        return;
-    }
-    let value = code_point - 0x10000;
-    builder.extend([0xD800 + (value >> 10) as u16, 0xDC00 + (value & 0x3FF) as u16]);
-}
-
-fn append_ascii_code_point(builder: &mut impl Extend<u8>, code_point: u32) {
-    debug_assert!(code_point <= 0x7f);
-    builder.extend(std::iter::once(code_point as u8));
-}
-
-fn utf16_equals_ascii_case_insensitive(value: &[u16], expected: &[u8]) -> bool {
-    value.len() == expected.len()
-        && value
-            .iter()
-            .zip(expected)
-            .all(|(&left, &right)| left <= 0x7f && (left as u8).eq_ignore_ascii_case(&right))
-}
-
-fn is_eof(code_point: u32) -> bool {
-    code_point == TOKENIZER_EOF
-}
-
-fn is_ascii(code_point: u32) -> bool {
-    code_point <= 0x7F
-}
-
-fn is_ascii_alpha(code_point: u32) -> bool {
-    (0x41..=0x5A).contains(&code_point) || (0x61..=0x7A).contains(&code_point)
-}
-
-fn is_unicode(code_point: u32) -> bool {
-    code_point <= 0x10FFFF
-}
-
-fn is_unicode_surrogate(code_point: u32) -> bool {
-    (0xD800..=0xDFFF).contains(&code_point)
-}
-
-fn is_digit(code_point: u32) -> bool {
-    (0x30..=0x39).contains(&code_point)
-}
-
-fn is_hex_digit(code_point: u32) -> bool {
-    is_digit(code_point) || (0x41..=0x46).contains(&code_point) || (0x61..=0x66).contains(&code_point)
-}
-
-fn is_ident_start_code_point(code_point: u32) -> bool {
-    is_ascii_alpha(code_point) || (!is_ascii(code_point) && is_unicode(code_point)) || code_point == '_' as u32
-}
-
-fn is_ident_code_point(code_point: u32) -> bool {
-    is_ident_start_code_point(code_point) || is_digit(code_point) || code_point == '-' as u32
-}
-
-fn is_non_printable_code_point(code_point: u32) -> bool {
-    code_point <= 0x8 || code_point == 0xB || (0xE..=0x1F).contains(&code_point) || code_point == 0x7F
-}
-
-fn is_newline(code_point: u32) -> bool {
-    code_point == 0x0A
-}
-
-fn is_whitespace(code_point: u32) -> bool {
-    is_newline(code_point) || code_point == '\t' as u32 || code_point == ' ' as u32
-}
-
-fn is_greater_than_maximum_allowed_code_point(code_point: u32) -> bool {
-    code_point > 0x10FFFF
-}
-
-fn is_quotation_mark(code_point: u32) -> bool {
-    code_point == 0x22
-}
-
-fn is_hyphen_minus(code_point: u32) -> bool {
-    code_point == 0x2D
-}
-
-fn is_reverse_solidus(code_point: u32) -> bool {
-    code_point == 0x5C
-}
-
-fn is_apostrophe(code_point: u32) -> bool {
-    code_point == 0x27
-}
-
-fn is_left_paren(code_point: u32) -> bool {
-    code_point == 0x28
-}
-
-fn is_right_paren(code_point: u32) -> bool {
-    code_point == 0x29
-}
-
-fn is_plus_sign(code_point: u32) -> bool {
-    code_point == 0x2B
-}
-
-fn is_full_stop(code_point: u32) -> bool {
-    code_point == 0x2E
-}
-
-fn is_asterisk(code_point: u32) -> bool {
-    code_point == 0x2A
-}
-
-fn is_solidus(code_point: u32) -> bool {
-    code_point == 0x2F
-}
-
-fn is_greater_than_sign(code_point: u32) -> bool {
-    code_point == 0x3E
-}
-
-fn is_percent(code_point: u32) -> bool {
-    code_point == 0x25
-}
-
-fn is_exclamation_mark(code_point: u32) -> bool {
-    code_point == 0x21
-}
-
-fn is_e(code_point: u32) -> bool {
-    code_point == 0x65
-}
-
-fn is_uppercase_e(code_point: u32) -> bool {
-    code_point == 0x45
-}
-
-// https://www.w3.org/TR/css-syntax-3/#starts-with-a-valid-escape
-fn is_valid_escape_sequence((first, second): (u32, u32)) -> bool {
-    // This section describes how to check if two code points are a valid escape.
-    // The algorithm described here can be called explicitly with two code points,
-    // or can be called with the input stream itself. In the latter case, the two
-    // code points in question are the current input code point and the next input
-    // code point, in that order.
-    //
-    // Note: This algorithm will not consume any additional code point.
-
-    // If the first code point is not U+005C REVERSE SOLIDUS (\), return false.
-    if !is_reverse_solidus(first) {
-        return false;
-    }
-
-    // Otherwise, if the second code point is a newline, return false.
-    if is_newline(second) {
-        return false;
-    }
-
-    // Otherwise, return true.
-    true
-}
-
-// https://www.w3.org/TR/css-syntax-3/#would-start-an-identifier
-fn would_start_an_ident_sequence((first, second, third): (u32, u32, u32)) -> bool {
-    // This section describes how to check if three code points would start an ident sequence.
-    // The algorithm described here can be called explicitly with three code points, or
-    // can be called with the input stream itself. In the latter case, the three code
-    // points in question are the current input code point and the next two input code
-    // points, in that order.
-    //
-    // Note: This algorithm will not consume any additional code points.
-
-    // Look at the first code point:
-
-    // U+002D HYPHEN-MINUS
-    if is_hyphen_minus(first) {
-        // If the second code point is a name-start code point or a U+002D HYPHEN-MINUS,
-        // or the second and third code points are a valid escape, return true.
-        if is_ident_start_code_point(second) || is_hyphen_minus(second) || is_valid_escape_sequence((second, third)) {
-            return true;
-        }
-        // Otherwise, return false.
-        return false;
-    }
-
-    // name-start code point
-    if is_ident_start_code_point(first) {
-        // Return true.
-        return true;
-    }
-
-    // U+005C REVERSE SOLIDUS (\)
-    if is_reverse_solidus(first) {
-        // If the first and second code points are a valid escape, return true.
-        if is_valid_escape_sequence((first, second)) {
-            return true;
-        }
-        // Otherwise, return false.
-        return false;
-    }
-
-    // anything else
-    // Return false.
-    false
-}
-
-// https://www.w3.org/TR/css-syntax-3/#starts-with-a-number
-fn would_start_a_number((first, second, third): (u32, u32, u32)) -> bool {
-    // This section describes how to check if three code points would start a number.
-    // The algorithm described here can be called explicitly with three code points,
-    // or can be called with the input stream itself. In the latter case, the three
-    // code points in question are the current input code point and the next two input
-    // code points, in that order.
-    //
-    // Note: This algorithm will not consume any additional code points.
-
-    // Look at the first code point:
-
-    // U+002B PLUS SIGN (+)
-    // U+002D HYPHEN-MINUS (-)
-    if is_plus_sign(first) || is_hyphen_minus(first) {
-        // If the second code point is a digit, return true.
-        if is_digit(second) {
-            return true;
-        }
-
-        // Otherwise, if the second code point is a U+002E FULL STOP (.) and the third
-        // code point is a digit, return true.
-        if is_full_stop(second) && is_digit(third) {
-            return true;
-        }
-
-        // Otherwise, return false.
-        return false;
-    }
-
-    // U+002E FULL STOP (.)
-    if is_full_stop(first) {
-        // If the second code point is a digit, return true. Otherwise, return false.
-        return is_digit(second);
-    }
-
-    // digit
-    if is_digit(first) {
-        // Return true.
-        return true;
-    }
-
-    // anything else
-    // Return false.
-    false
 }
 
 #[cfg(test)]
@@ -2163,84 +1026,86 @@ mod tests {
         value
     }
 
-    fn debug_token(token: &Token, input: TokenizerInput<'_>) -> String {
-        let source = match input {
-            TokenizerInput::Latin1(units) => units[token.original_source_range.clone()]
-                .iter()
-                .copied()
-                .map(u16::from)
-                .collect::<Vec<_>>(),
-            TokenizerInput::Utf16(units) => units[token.original_source_range.clone()].to_vec(),
-        };
-        let (name, mut fields) = match &token.token_type {
-            TokenType::EndOfFile => ("__EOF__", vec![]),
-            TokenType::Ident { value } => ("Ident", vec![format!("value={}", debug_string(value))]),
-            TokenType::Function { name } => ("Function", vec![format!("value={}", debug_string(name))]),
-            TokenType::AtKeyword { name } => ("AtKeyword", vec![format!("value={}", debug_string(name))]),
-            TokenType::Hash { hash_type, value } => (
+    fn debug_token(token: Token, range: Range<SourcePosition>, units: &[u16]) -> String {
+        let source = &units[token.start as usize..token.end as usize];
+        let kind = ParserTokenKind::from_lexer(units, token, None);
+        let (name, mut fields) = match &kind {
+            ParserTokenKind::EndOfFile => ("__EOF__", vec![]),
+            ParserTokenKind::Ident(value) => ("Ident", vec![format!("value={}", debug_string(value))]),
+            ParserTokenKind::Function(name) => ("Function", vec![format!("value={}", debug_string(name))]),
+            ParserTokenKind::AtKeyword(name) => ("AtKeyword", vec![format!("value={}", debug_string(name))]),
+            ParserTokenKind::Hash { is_id, value } => (
                 "Hash",
                 vec![
                     format!("value={}", debug_string(value)),
-                    format!("hash_type={hash_type:?}"),
+                    format!("hash_type={}", if *is_id { "Id" } else { "Unrestricted" }),
                 ],
             ),
-            TokenType::String { value } => ("String", vec![format!("value={}", debug_string(value))]),
-            TokenType::BadString => ("BadString", vec![]),
-            TokenType::Url { value } => ("Url", vec![format!("value={}", debug_string(value))]),
-            TokenType::BadUrl => ("BadUrl", vec![]),
-            TokenType::Delim { value } => (
+            ParserTokenKind::String(value) => ("String", vec![format!("value={}", debug_string(value))]),
+            ParserTokenKind::BadString => ("BadString", vec![]),
+            ParserTokenKind::Url(value) => ("Url", vec![format!("value={}", debug_string(value))]),
+            ParserTokenKind::BadUrl => ("BadUrl", vec![]),
+            ParserTokenKind::Delim(value) => (
                 "Delim",
                 vec![
                     format!("value={}", debug_string(&[*value as u16])),
                     format!("code_point=U+{value:04X}"),
                 ],
             ),
-            TokenType::Number { number } => (
+            ParserTokenKind::Number { value, number_type } => (
                 "Number",
                 vec![
-                    format!("value={}", debug_number(number.value)),
-                    format!("number_type={:?}", number.number_type),
+                    format!("value={}", debug_number(*value)),
+                    format!("number_type={number_type:?}"),
                 ],
             ),
-            TokenType::Percentage { number } => (
+            ParserTokenKind::Percentage { value, number_type } => (
                 "Percentage",
                 vec![
-                    format!("value={}", debug_number(number.value)),
-                    format!("number_type={:?}", number.number_type),
+                    format!("value={}", debug_number(*value)),
+                    format!("number_type={number_type:?}"),
                 ],
             ),
-            TokenType::Dimension { number, unit } => (
+            ParserTokenKind::Dimension {
+                value,
+                number_type,
+                unit,
+            } => (
                 "Dimension",
                 vec![
-                    format!("value={}", debug_number(number.value)),
-                    format!("number_type={:?}", number.number_type),
+                    format!("value={}", debug_number(*value)),
+                    format!("number_type={number_type:?}"),
                     format!("unit={}", debug_string(unit)),
                 ],
             ),
-            TokenType::Whitespace => ("Whitespace", vec![]),
-            TokenType::Cdo => ("CDO", vec![]),
-            TokenType::Cdc => ("CDC", vec![]),
-            TokenType::Colon => ("Colon", vec![]),
-            TokenType::Semicolon => ("Semicolon", vec![]),
-            TokenType::Comma => ("Comma", vec![]),
-            TokenType::OpenSquare => ("OpenSquare", vec![]),
-            TokenType::CloseSquare => ("CloseSquare", vec![]),
-            TokenType::OpenParen => ("OpenParen", vec![]),
-            TokenType::CloseParen => ("CloseParen", vec![]),
-            TokenType::OpenCurly => ("OpenCurly", vec![]),
-            TokenType::CloseCurly => ("CloseCurly", vec![]),
+            ParserTokenKind::Whitespace => ("Whitespace", vec![]),
+            ParserTokenKind::Cdo => ("CDO", vec![]),
+            ParserTokenKind::Cdc => ("CDC", vec![]),
+            ParserTokenKind::Colon => ("Colon", vec![]),
+            ParserTokenKind::Semicolon => ("Semicolon", vec![]),
+            ParserTokenKind::Comma => ("Comma", vec![]),
+            ParserTokenKind::OpenSquare => ("OpenSquare", vec![]),
+            ParserTokenKind::CloseSquare => ("CloseSquare", vec![]),
+            ParserTokenKind::OpenParen => ("OpenParen", vec![]),
+            ParserTokenKind::CloseParen => ("CloseParen", vec![]),
+            ParserTokenKind::OpenCurly => ("OpenCurly", vec![]),
+            ParserTokenKind::CloseCurly => ("CloseCurly", vec![]),
         };
-        fields.push(format!("source={}", debug_string(&source)));
-        fields.push(format!("start={}:{}", token.range.start.line, token.range.start.column));
-        fields.push(format!("end={}:{}", token.range.end.line, token.range.end.column));
+        fields.push(format!("source={}", debug_string(source)));
+        fields.push(format!("start={}:{}", range.start.line, range.start.column));
+        fields.push(format!("end={}:{}", range.end.line, range.end.column));
         format!("{name}({})", fields.join(", "))
     }
 
     fn check_tokenizer_corpus(input: Vec<u16>, expected: &str) {
-        let mut actual = Vec::new();
-        tokenize(TokenizerInput::Utf16(&input), |token, input| {
-            actual.push(debug_token(token, input));
-        });
+        let filtered = filter_code_points(TokenizerInput::Utf16(&input));
+        let TokenizerInput::Utf16(units) = filtered.as_input() else {
+            unreachable!();
+        };
+        let actual = positioned_tokens(units)
+            .filter(|(token, _)| token.kind != Kind::Comment)
+            .map(|(token, range)| debug_token(token, range, units))
+            .collect::<Vec<_>>();
         assert_eq!(actual.join("\n") + "\n", expected);
     }
 
@@ -2312,6 +1177,47 @@ mod tests {
     }
 
     #[test]
+    fn trims_only_whitespace_outside_component_values() {
+        for (input, expected) in [
+            ("  a\r\n  ", "a"),
+            (" a /**/  ", "a /**/"),
+            (" a /* unfinished  ", "a /* unfinished  "),
+            (" f([a]  ", "f([a]  "),
+            (" f([a])  ", "f([a])"),
+            (" \\61  ", "\\61 "),
+            (" \\\n  ", "\\\n"),
+        ] {
+            let units = input.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(
+                String::from_utf16(trim_component_value_boundary_whitespace(&units)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn comments_separate_tokens_without_adding_whitespace() {
+        let tokens = tokenize_for_parser(b"a/**/b /**/ c");
+        let sources = tokens
+            .iter()
+            .map(|token| String::from_utf16(&token.source.to_vec()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["a", "b", " ", " ", "c"]);
+        assert_eq!(tokens[1].start_position.column, 5);
+    }
+
+    #[test]
+    fn standalone_values_keep_the_same_tokens_with_or_without_source() {
+        let text = r#"var(--color, rgb(1 2 3)) /**/ -2.5e2px url(a\ b) "é" \61 bc"#;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut retained = tokenize_for_parser(&units);
+        for token in &mut retained {
+            token.source = ParserSource::Empty;
+        }
+        assert!(tokens_without_source(&units).eq(retained));
+    }
+
+    #[test]
     fn ascii_and_utf16_inputs_tokenize_equivalently() {
         let ascii = b"color: rgb(1 2 3)";
         let utf16 = ascii.iter().copied().map(u16::from).collect::<Vec<_>>();
@@ -2378,6 +1284,27 @@ mod tests {
         assert!(matches!(storage.as_ref(), SourceStorage::Utf16(_)));
         assert_eq!(range.clone(), 0..utf16.len());
         assert_eq!(utf16_tokens[0].source.to_vec(), utf16);
+    }
+
+    #[test]
+    fn highlights_function_parentheses_and_counts_unicode_columns() {
+        let units: Vec<u16> = "𐀀/**/url(  'x')".encode_utf16().collect();
+        let mut spans = Vec::new();
+        highlight(&units, |token| {
+            spans.push((token.token_type, token.start_column, token.end_column));
+        });
+        assert_eq!(
+            spans,
+            [
+                (CssTokenType::Ident, 0, 1),
+                (CssTokenType::Whitespace, 1, 5),
+                (CssTokenType::Function, 5, 9),
+                (CssTokenType::Whitespace, 9, 11),
+                (CssTokenType::String, 11, 14),
+                (CssTokenType::CloseParen, 14, 15),
+                (CssTokenType::EndOfFile, 15, 15),
+            ]
+        );
     }
 
     #[test]

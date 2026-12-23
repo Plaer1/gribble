@@ -8,13 +8,10 @@
 
 #include <AK/Utf16String.h>
 #include <LibGC/Ptr.h>
-#include <LibWeb/Bindings/RTCSessionDescription.h>
 #include <LibWeb/Bindings/RustInterface.h>
+#include <LibWebCommon/Bindings/RTCSessionDescription.h>
 
 namespace Web::WebRTC {
-
-using Bindings::RTCLocalSessionDescriptionInit;
-using Bindings::RTCSessionDescriptionInit;
 
 // https://w3c.github.io/webrtc-pc/#rtcsessiondescription-class
 // RTCSessionDescription is implemented in Bindings/Rust/src/web_rtc/rtc_session_description.rs.

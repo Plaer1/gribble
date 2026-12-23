@@ -59,14 +59,21 @@ public:
     void for_each_process_statistics(Function<void(Process&, Core::Platform::ProcessInfo const&)>);
     Optional<Process> remove_process(u64 child_id);
     void remove_all_processes();
+#if defined(LADYBIRD_PGO_GENERATE)
+    Vector<Core::Process> take_removed_processes() { return move(m_removed_processes); }
+#endif
     Optional<Process&> find_process(pid_t);
     Optional<Process&> find_child(u64 child_id);
     ErrorOr<void> terminate_child(u64 child_id, Core::Process::TerminationMode);
     // Register a runtime child whose owner waits for it only through this manager. Auxiliary children receive a
     // terminal callback only; they do not become managed Processes and have no stop/signaling authority here.
     ErrorOr<void> register_auxiliary_child(Core::Process const&, Function<void(Optional<int> exit_status)> on_exit);
+    ErrorOr<void> watch_for_exit(Core::Process const&, Function<void()> on_exit);
     void cancel_forced_exit(u64 child_id);
     void force_exit_after_timeout(u64 child_id, int timeout_ms);
+#if !defined(AK_OS_WINDOWS)
+    void handle_exited_processes();
+#endif
 
     enum class PinnedIdentityStatus : u8 {
         Available,
@@ -155,6 +162,9 @@ private:
     void check_web_content_memory_use();
 
     Core::Platform::ProcessStatistics m_statistics;
+#if defined(LADYBIRD_PGO_GENERATE)
+    Vector<Core::Process> m_removed_processes;
+#endif
     HashMap<u64, Process> m_processes;
     // NB: Exit notifications and statistics name processes by PID.
     HashMap<pid_t, u64> m_child_ids_by_pid;

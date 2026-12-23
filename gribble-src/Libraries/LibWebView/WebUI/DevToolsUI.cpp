@@ -397,29 +397,6 @@ void DevToolsUI::bind_tab(DevTools::TabDescription const& description)
         self->async_send_message("consoleMessage"sv, move(message));
     });
 
-    delegate().listen_for_dom_properties(description, [weak_this = make_weak_ptr<DevToolsUI>()](DOMNodeProperties properties) {
-        auto* self = weak_this.ptr();
-        if (!self)
-            return;
-        JsonObject message;
-        switch (properties.type) {
-        case DOMNodeProperties::Type::Layout:
-            message.set("type"sv, "layout"sv);
-            break;
-        case DOMNodeProperties::Type::ComputedStyle:
-            message.set("type"sv, "computed-style"sv);
-            break;
-        case DOMNodeProperties::Type::AppliedStyleRules:
-            message.set("type"sv, "applied-style-rules"sv);
-            break;
-        case DOMNodeProperties::Type::UsedFonts:
-            message.set("type"sv, "used-fonts"sv);
-            break;
-        }
-        message.set("properties"sv, move(properties.properties));
-        self->async_send_message("nodeProperties"sv, move(message));
-    });
-
     JsonObject bound;
     bound.set("id"sv, description.id);
     bound.set("title"sv, description.title);
@@ -442,12 +419,12 @@ void DevToolsUI::unbind_tab()
         delegate().detach_debugger(*m_bound_tab);
         m_debugger_attached = false;
     }
-    delegate().stop_listening_for_style_sheet_sources(*m_bound_tab);
+    ++m_style_sheet_request;
     delegate().stop_listening_for_sources(*m_bound_tab);
     delegate().clear_highlighted_dom_node(*m_bound_tab);
     delegate().clear_inspected_dom_node(*m_bound_tab);
     delegate().stop_listening_for_console_messages(*m_bound_tab);
-    delegate().stop_listening_for_dom_properties(*m_bound_tab);
+    ++m_node_properties_request;
     delegate().did_disconnect_devtools_client(*m_bound_tab);
 
     m_bound_tab.clear();
@@ -483,9 +460,24 @@ void DevToolsUI::request_node_properties(u64 node_id)
         return;
 
     Web::UniqueNodeID unique_node_id { static_cast<i64>(node_id) };
-    delegate().inspect_dom_node(*m_bound_tab, DOMNodeProperties::Type::Layout, unique_node_id, {});
-    delegate().inspect_dom_node(*m_bound_tab, DOMNodeProperties::Type::ComputedStyle, unique_node_id, {});
-    delegate().inspect_dom_node(*m_bound_tab, DOMNodeProperties::Type::AppliedStyleRules, unique_node_id, {});
+    auto request = ++m_node_properties_request;
+    auto inspect = [&](DOMNodeProperties::Type type, StringView name, JsonObject options = {}) {
+        delegate().inspect_dom_node(*m_bound_tab, type, unique_node_id, {}, move(options),
+            [weak_this = make_weak_ptr<DevToolsUI>(), request, name](DOMNodeProperties properties) {
+                auto* self = weak_this.ptr();
+                if (!self || request != self->m_node_properties_request)
+                    return;
+                JsonObject message;
+                message.set("type"sv, name);
+                message.set("properties"sv, move(properties.properties));
+                self->async_send_message("nodeProperties"sv, move(message));
+            });
+    };
+    inspect(DOMNodeProperties::Type::Layout, "layout"sv);
+    inspect(DOMNodeProperties::Type::ComputedStyle, "computed-style"sv);
+    JsonObject options;
+    options.set("inherited"sv, true);
+    inspect(DOMNodeProperties::Type::AppliedStyleRules, "applied-style-rules"sv, move(options));
 }
 
 void DevToolsUI::inspect_node(JsonValue const& data)
@@ -823,17 +815,16 @@ void DevToolsUI::load_style_sheet_source(JsonValue const& data)
     if (dom_element_unique_id.has_value())
         identifier.dom_element_unique_id = Web::UniqueNodeID { static_cast<i64>(*dom_element_unique_id) };
 
-    // Sources arrive through the listener; it is set once and left in place while the panel is bound.
-    delegate().listen_for_style_sheet_sources(*m_bound_tab, [weak_this = make_weak_ptr<DevToolsUI>()](Web::CSS::StyleSheetIdentifier const& sheet, Utf16String const& source) {
-        auto* self = weak_this.ptr();
-        if (!self)
-            return;
-        JsonObject message;
-        message.set("identifier"sv, serialize_style_sheet_identifier(sheet));
-        message.set("source"sv, source.to_utf8());
-        self->async_send_message("styleSheetSource"sv, move(message));
-    });
-    delegate().retrieve_style_sheet_source(*m_bound_tab, identifier);
+    delegate().retrieve_style_sheet_source(*m_bound_tab, identifier,
+        [weak_this = make_weak_ptr<DevToolsUI>(), request = ++m_style_sheet_request, identifier](Utf16String source) {
+            auto* self = weak_this.ptr();
+            if (!self || request != self->m_style_sheet_request)
+                return;
+            JsonObject message;
+            message.set("identifier"sv, serialize_style_sheet_identifier(identifier));
+            message.set("source"sv, source.to_utf8());
+            self->async_send_message("styleSheetSource"sv, move(message));
+        });
 }
 
 // -- Sources / debugger page -----------------------------------------------------

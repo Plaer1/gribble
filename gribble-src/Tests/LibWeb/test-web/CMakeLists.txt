@@ -41,17 +41,30 @@ if (BUILD_TESTING)
     )
 
     add_test(
+        NAME LibWebExtensions
+        COMMAND $<TARGET_FILE:test-web> --per-test-timeout 120
+            --run-extension-tests -f "Text/input/WebExtensions/*"
+            --results-dir test-dumps/extension-results
+    )
+
+    add_test(
         NAME LibWebUIProcessSessionHistory
         COMMAND $<TARGET_FILE:test-web> --per-test-timeout 120
             --temporary-profile --run-ui-process-session-history-tests -f "Text/input/navigation/*"
             --results-dir test-dumps/ui-process-session-history-results
     )
 
-    set_tests_properties(LibWeb LibWebUIProcessSessionHistory PROPERTIES
+    add_test(
+        NAME LibWebSelectPickerReset
+        COMMAND $<TARGET_FILE:test-web> -j1 --repeat 2 -f Text/input/Internals/select-picker-reset.html
+            --results-dir test-dumps/select-picker-reset-results
+    )
+
+    set_tests_properties(LibWeb LibWebExtensions LibWebUIProcessSessionHistory LibWebSelectPickerReset PROPERTIES
         ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}
         RUN_SERIAL TRUE)
     # CTest refuses to run tests with a timeout signal on Windows.
     if (NOT WIN32)
-        set_tests_properties(LibWeb LibWebUIProcessSessionHistory PROPERTIES TIMEOUT_SIGNAL_NAME SIGTERM)
+        set_tests_properties(LibWeb LibWebExtensions LibWebUIProcessSessionHistory PROPERTIES TIMEOUT_SIGNAL_NAME SIGTERM)
     endif()
 endif()

@@ -703,7 +703,7 @@ pub(crate) fn cell_index(cell: NodeRef) -> i32 {
 /// Publishes the spans the attributes of `element` give it, under its identity, which table fixup reads before the build
 /// that stamps the element's row is over: a td or th element's colspan and rowspan, and a col or colgroup element's
 /// span. Every other element spans one of each and publishes nothing.
-fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
+pub(crate) fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
     let class = element.class_id();
     let element = element.read(main_thread);
     let Some(node) = element.core().style_node_id() else {
@@ -716,10 +716,10 @@ fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
     let value = |name| attribute(attributes, name).map(|value| value.units());
     let (column_span, row_span) = match class {
         NodeClassId::HTMLTableCellElement => (
-            table_cell_column_span(value("colspan")),
-            table_cell_row_span(value("rowspan")),
+            table_cell_column_span(value(ak::fly_string_raw!("colspan"))),
+            table_cell_row_span(value(ak::fly_string_raw!("rowspan"))),
         ),
-        NodeClassId::HTMLTableColElement => (table_column_span(value("span")), 1),
+        NodeClassId::HTMLTableColElement => (table_column_span(value(ak::fly_string_raw!("span"))), 1),
         _ => return,
     };
     let spans = TableSpans {

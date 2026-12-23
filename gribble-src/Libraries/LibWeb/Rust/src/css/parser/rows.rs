@@ -20,17 +20,6 @@ use std::ops::Range;
 /// The text of a name or a string, as UTF-16.
 pub(crate) type Name = SmallVec<[u16; 124]>;
 
-/// The token that ends the block or function that a token of `kind` starts.
-#[inline]
-pub(crate) fn closer_of(kind: Kind) -> Option<Kind> {
-    match kind {
-        Kind::Function | Kind::OpenParen => Some(Kind::CloseParen),
-        Kind::OpenSquare => Some(Kind::CloseSquare),
-        Kind::OpenCurly => Some(Kind::CloseCurly),
-        _ => None,
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Rows {
     /// The tokens, and after them one end-of-file token, which says whether whitespace or a comment ends the source.
@@ -55,11 +44,11 @@ impl Rows {
     pub(crate) fn push(&mut self, token: Token) {
         let row = self.tokens.len() as u32;
         if let Some(&open) = self.open.last()
-            && closer_of(self.tokens[open as usize].kind) == Some(token.kind)
+            && self.tokens[open as usize].kind.closer() == Some(token.kind)
         {
             self.open.pop();
             self.tokens[open as usize].part = row;
-        } else if closer_of(token.kind).is_some() {
+        } else if token.kind.closer().is_some() {
             // NB: This is the depth at which a list of component values fails to parse.
             if self.open.len() >= MAXIMUM_COMPONENT_VALUE_NESTING_DEPTH {
                 self.is_too_deep = true;
@@ -125,7 +114,7 @@ impl Rows {
         }
     }
 
-    /// The component values of the rows, which are tokens of `source`. With `skip_gap`, whitespace and comments before
+    /// The component values of the rows, which are tokens of `source`. With `skip_gap`, whitespace before
     /// the first token are not part of them.
     pub(crate) fn values<'a>(&'a self, source: TokenizerInput<'a>, skip_gap: bool) -> Values<'a> {
         Values {
@@ -140,8 +129,7 @@ impl Rows {
 
 /// A list of component values, and a position in it.
 ///
-/// Whitespace and comments are not rows. The list has one whitespace value wherever a row follows either, which is
-/// what a grammar can tell about them.
+/// A row preceded by whitespace contributes one whitespace value, even across comments.
 #[derive(Clone, Copy)]
 pub(crate) struct Values<'a> {
     tokens: &'a [Token],
@@ -162,7 +150,7 @@ impl<'a> Values<'a> {
     #[inline]
     pub(crate) fn peek(&self) -> Option<Cv<'a>> {
         let token = self.tokens[self.row as usize];
-        let is_whitespace = !self.gap_taken && token.follows_a_gap();
+        let is_whitespace = !self.gap_taken && token.has(flag::SPACE_BEFORE);
         if self.row == self.end && !is_whitespace {
             return None;
         }
@@ -192,7 +180,7 @@ impl<'a> Values<'a> {
             return Some(value);
         }
         let token = self.tokens[self.row as usize];
-        if closer_of(token.kind).is_none() {
+        if token.kind.closer().is_none() {
             self.row += 1;
             self.gap_taken = false;
         } else if token.part == self.last_row() {
@@ -325,7 +313,7 @@ impl<'a> Cv<'a> {
     /// Where the value ends in the source.
     fn source_end(&self) -> usize {
         let token = self.token();
-        if closer_of(token.kind).is_none() {
+        if token.kind.closer().is_none() {
             return token.end as usize;
         }
         let closing = self.tokens[token.part as usize];
@@ -426,14 +414,14 @@ impl<'a> Cv<'a> {
 #[cfg(test)]
 mod tests {
     use super::{Rows, Values};
-    use crate::css::css_tokenizer::{ParserTokenKind, TokenizerInput, tokenize_for_parser};
+    use crate::css::css_tokenizer::{ParserTokenKind, TokenizerInput, filter_code_points, tokenize_for_parser};
     use crate::css::parser::component_value::{ComponentKind, ComponentValue, consume_a_list_of_component_values};
     use std::fmt::Write;
 
     fn old_shape(values: &[ComponentValue], output: &mut String) {
         let mut was_whitespace = false;
         for value in values {
-            // NB: A run of whitespace and comments is one whitespace value in the rows.
+            // NB: Consecutive whitespace tokens occupy one position in the rows.
             if value.is_whitespace() {
                 if !was_whitespace {
                     output.push('_');
@@ -535,6 +523,14 @@ mod tests {
             "",
             " ",
             "a",
+            "inline-FLEX",
+            "x2_y",
+            "a234567890123456",
+            "a2345678901234567",
+            "12px",
+            "--name",
+            "a\\62 c",
+            "a\0b",
             " a ",
             "a b",
             "a/**/b",
@@ -555,7 +551,7 @@ mod tests {
             "{a(b}c",
         ] {
             let tokens = tokenize_for_parser(source.as_bytes());
-            let old = consume_a_list_of_component_values(tokens.as_slice()).unwrap();
+            let old = consume_a_list_of_component_values(tokens).unwrap();
             let mut expected = String::new();
             old_shape(&old, &mut expected);
             for wide in [false, true] {
@@ -565,6 +561,18 @@ mod tests {
                 } else {
                     TokenizerInput::Latin1(source.as_bytes())
                 };
+                let values = crate::css::parser::value_parser::component_values_from_source(input).unwrap();
+                assert_eq!(values.len(), old.len());
+                for (value, original) in values.iter().zip(&old) {
+                    assert_eq!(value.start_position, original.start_position);
+                    assert_eq!(value.end_position, original.end_position);
+                }
+                let mut without_source = String::new();
+                old_shape(&values, &mut without_source);
+                assert_eq!(without_source, expected, "{source:?} without source, wide: {wide}");
+
+                let filtered = filter_code_points(input);
+                let input = filtered.as_input();
                 let mut rows = Rows::default();
                 rows.fill_from(input).unwrap();
                 let mut actual = String::new();
@@ -603,12 +611,14 @@ mod tests {
     fn fails_where_component_values_are_too_deep() {
         let source = "(".repeat(crate::css::parser::component_value::MAXIMUM_COMPONENT_VALUE_NESTING_DEPTH + 1);
         let tokens = tokenize_for_parser(source.as_bytes());
-        assert!(consume_a_list_of_component_values(tokens.as_slice()).is_err());
+        assert!(consume_a_list_of_component_values(tokens).is_err());
+        assert!(crate::css::parser::value_parser::component_values_from_source(source.as_bytes()).is_err());
         let mut rows = Rows::default();
         assert!(rows.fill_from(TokenizerInput::Latin1(source.as_bytes())).is_err());
         let source = &source[1..];
         let tokens = tokenize_for_parser(source.as_bytes());
-        assert!(consume_a_list_of_component_values(tokens.as_slice()).is_ok());
+        assert!(consume_a_list_of_component_values(tokens).is_ok());
+        assert!(crate::css::parser::value_parser::component_values_from_source(source.as_bytes()).is_ok());
         assert!(rows.fill_from(TokenizerInput::Latin1(source.as_bytes())).is_ok());
     }
 }

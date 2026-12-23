@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::profile_files::{self, MissingDirectory};
+use super::profile_files::{self, FileLock, MissingDirectory};
 use super::resource_path::{self, ResourcePathError};
 
 /// The quotas of a storage area, which the page sees as the constants of the area's object.
@@ -43,10 +43,11 @@ const SYNC_QUOTAS: Quotas = Quotas {
 };
 // https://developer.chrome.com/docs/extensions/reference/api/storage#property-session
 const SESSION_QUOTA_BYTES: usize = 10 * 1024 * 1024;
-/// How much an extension with the unlimitedStorage permission may keep in storage.local.
+/// How much an extension with the unlimitedStorage permission may keep in storage.local. Other browsers bound it only by
+/// the disk; a bound keeps one extension from filling the disk and the memory of the Hub, which holds the items.
 // FIXME: Write only the items that change, and not on the event loop, so that a large area does not cost a rewrite of
-//        its file on each change. Until then, the area stays small enough for that to take little time.
-const UNLIMITED_STORAGE_BYTES: usize = 32 * 1024 * 1024;
+//        its file on each change.
+const UNLIMITED_STORAGE_BYTES: usize = 256 * 1024 * 1024;
 
 /// A storage area of the API.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -315,12 +316,9 @@ impl Area {
         }
     }
 
-    /// Takes the lock of the area's file, if it has one, which is released when the returned file closes.
-    fn lock(&self) -> Result<Option<std::fs::File>, String> {
-        self.file
-            .as_ref()
-            .map(|file| profile_files::lock(&lock_path(file), MissingDirectory::Fail))
-            .transpose()
+    /// Takes the lock of the area's file, if it has one.
+    fn lock(&self) -> Result<Option<FileLock>, String> {
+        self.file.as_deref().map(lock_storage_file).transpose()
     }
 
     /// The items, under the lock of the area, which are read from the file if it was replaced since they last were. A
@@ -454,6 +452,12 @@ impl Area {
                 }
                 Ok(Outcome::Result(Value::Object(result).to_string()))
             }
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/getKeys
+            "getKeys" => {
+                argument(0)?;
+                let keys: Vec<&String> = self.items()?.values.keys().collect();
+                Ok(Outcome::Result(json!(keys).to_string()))
+            }
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/getBytesInUse
             "getBytesInUse" => {
                 let keys = argument(1)?;
@@ -503,8 +507,11 @@ impl Area {
     }
 }
 
-fn lock_path(file: &Path) -> PathBuf {
-    file.with_extension("json.lock")
+fn lock_storage_file(file: &Path) -> Result<FileLock, String> {
+    // Hold the first lock only while taking the second. A waiter can then take the first lock during a write,
+    // so the writer can't take the second lock again before the waiter gets it.
+    let _turn = profile_files::lock(&file.with_extension("json.wait.lock"), MissingDirectory::Fail)?;
+    profile_files::lock(&file.with_extension("json.lock"), MissingDirectory::Fail)
 }
 
 /// The areas whose items are kept in files.
@@ -519,7 +526,7 @@ fn file_of(directory: &Path, area: AreaName) -> PathBuf {
 pub fn delete_directory(directory: &Path) -> Result<(), String> {
     let mut locks = Vec::new();
     for area in AREAS_WITH_FILES {
-        match profile_files::lock(&lock_path(&file_of(directory, area)), MissingDirectory::Fail) {
+        match lock_storage_file(&file_of(directory, area)) {
             Ok(lock) => locks.push(lock),
             Err(_) if !directory.exists() => return Ok(()),
             Err(error) => return Err(error),
@@ -619,6 +626,16 @@ fn try_read_access_levels(file: &Path) -> Result<([Option<AccessLevel>; 3], Opti
 
 impl ExtensionStorage {
     /// Storage whose local and sync areas are files in the directory, or only in memory if there is none.
+    /// Gives storage.local the quota of an extension with or without the unlimitedStorage permission, as after the user
+    /// granted or took it away.
+    pub fn set_has_unlimited_storage(&mut self, has_unlimited_storage: bool) {
+        self.local.quotas.bytes = if has_unlimited_storage {
+            UNLIMITED_STORAGE_BYTES
+        } else {
+            AreaName::Local.quotas().bytes
+        };
+    }
+
     pub fn new(directory: Option<PathBuf>, has_unlimited_storage: bool) -> Self {
         // NB: An area whose directory cannot be made fails each call.
         if let Some(directory) = &directory {
@@ -672,7 +689,7 @@ impl ExtensionStorage {
         };
         // NB: Other processes of the profile may set the levels of other areas, so the file is read again under its
         //     lock, and written with the one level changed.
-        let _lock = profile_files::lock(&lock_path(&file), MissingDirectory::Fail)?;
+        let _lock = lock_storage_file(&file)?;
         // NB: A file that cannot be read stays as it is, so that its levels come back once it can be read again. One that
         //     is not valid is replaced, with every other area kept from content scripts.
         let (mut levels, _) = try_read_access_levels(&file)?;
@@ -845,6 +862,10 @@ mod tests {
         );
         assert_eq!(get(&mut storage, local, r#"["a","x"],{}"#), r#"{"a":1}"#);
         assert_eq!(
+            call(&mut storage, local, "getKeys", "[]"),
+            Ok(Outcome::Result(r#"["a","b"]"#.to_owned()))
+        );
+        assert_eq!(
             call(&mut storage, local, "getBytesInUse", r#"[["a","a"]]"#),
             Ok(Outcome::Result("2".to_owned()))
         );
@@ -912,6 +933,14 @@ mod tests {
         );
         let mut unlimited = ExtensionStorage::new(None, true);
         assert!(call(&mut unlimited, AreaName::Local, "set", &large).is_ok());
+        let larger = format!(r#"[{{"l":"{}"}}]"#, "x".repeat(40 * 1024 * 1024));
+        assert!(call(&mut unlimited, AreaName::Local, "set", &larger).is_ok());
+        assert_eq!(
+            call(&mut unlimited, AreaName::Local, "getBytesInUse", "[null]"),
+            Ok(Outcome::Result(
+                (LOCAL_QUOTA_BYTES + 40 * 1024 * 1024 + 2 * 3).to_string()
+            ))
+        );
     }
 
     #[test]
@@ -1018,7 +1047,8 @@ mod tests {
                 scope.spawn(move || {
                     for index in 0..50 {
                         let items = format!(r#"[{{"{writer} {index}":{index}}}]"#);
-                        assert!(call(&mut storage, AreaName::Local, "set", &items).is_ok());
+                        // The other writer can keep the lock busy until a call gives up, which changes nothing.
+                        assert!((0..30).any(|_| call(&mut storage, AreaName::Local, "set", &items).is_ok()));
                     }
                 });
             }

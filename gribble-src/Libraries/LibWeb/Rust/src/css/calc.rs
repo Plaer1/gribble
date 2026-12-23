@@ -68,6 +68,7 @@ pub enum CalcNumericValue {
 
 pub(crate) const BASE_TYPE_COUNT: usize = 7;
 pub(crate) const BASE_TYPE_LENGTH: usize = 0;
+pub(crate) const BASE_TYPE_ANGLE: usize = 1;
 pub(crate) const BASE_TYPE_PERCENT: usize = 6;
 
 /// https://drafts.css-houdini.org/css-typed-om-1/#numeric-typing
@@ -511,33 +512,6 @@ impl FfiNumericType {
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum FfiNumericTypeMatch {
-    Dimension,
-    Percentage,
-    Number,
-}
-
-/// Tests a numeric type against one of the CSS numeric matching categories.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_numeric_type_matches(
-    match_kind: FfiNumericTypeMatch,
-    numeric_type: &FfiNumericType,
-    base_type: u8,
-    has_percentages_resolve_as: bool,
-    percentages_resolve_as: u8,
-) -> bool {
-    let numeric_type = numeric_type.to_calc();
-    let resolve_as = resolve_as_for_value_type(has_percentages_resolve_as.then_some(percentages_resolve_as));
-    match match_kind {
-        FfiNumericTypeMatch::Dimension => numeric_type.matches_dimension(base_type as usize, resolve_as),
-        FfiNumericTypeMatch::Percentage => numeric_type.matches_percentage(),
-        FfiNumericTypeMatch::Number => numeric_type.matches_number(resolve_as),
-    }
-}
-
 /// https://drafts.csswg.org/css-values-4/#round-func
 /// The rounding strategy of round()
 #[derive(Clone, Copy, PartialEq)]
@@ -923,9 +897,53 @@ mod tests {
     }
 }
 
+/// Static description of a compile-time `calc()` expression tree for UA style sheets.
+pub enum StaticCalcExpr {
+    Numeric(CalcNumericValue),
+    Sum(&'static [StaticCalcExpr]),
+    Product(&'static [StaticCalcExpr]),
+    Negate(&'static StaticCalcExpr),
+    Invert(&'static StaticCalcExpr),
+}
+
+impl StaticCalcExpr {
+    fn to_calc_node(&self) -> Arc<CalcNode> {
+        match self {
+            Self::Numeric(value) => Arc::new(CalcNode::Numeric(*value)),
+            Self::Sum(children) => Arc::new(CalcNode::Sum(children.iter().map(Self::to_calc_node).collect())),
+            Self::Product(children) => Arc::new(CalcNode::Product(children.iter().map(Self::to_calc_node).collect())),
+            Self::Negate(child) => Arc::new(CalcNode::Negate(child.to_calc_node())),
+            Self::Invert(child) => Arc::new(CalcNode::Invert(child.to_calc_node())),
+        }
+    }
+}
+
+/// Static backing storage for a compile-time [`CalcNodeHandle`], lazily materializing its
+/// `Arc<CalcNode>` on first read.
+#[repr(align(8))]
+pub struct StaticCalcNode {
+    expr: StaticCalcExpr,
+    materialized: std::sync::OnceLock<Arc<CalcNode>>,
+}
+
+impl StaticCalcNode {
+    pub const fn new(expr: StaticCalcExpr) -> Self {
+        Self {
+            expr,
+            materialized: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> &Arc<CalcNode> {
+        self.materialized.get_or_init(|| self.expr.to_calc_node())
+    }
+}
+
 /// A Rust-owned calculation node handle: an `Arc<CalcNode>` as a raw pointer,
 /// repr(C) since it is embedded by value in the style value data. Ownership of
 /// one strong count transfers with the handle.
+///
+/// A pointer with bit 0 set points to a [`StaticCalcNode`] (1 byte past its start).
 #[repr(C)]
 pub struct CalcNodeHandle {
     node: *const CalcNode,
@@ -936,6 +954,24 @@ unsafe impl Send for CalcNodeHandle where CalcNode: Send + Sync {}
 unsafe impl Sync for CalcNodeHandle where CalcNode: Send + Sync {}
 
 impl CalcNodeHandle {
+    pub const fn from_static(static_node: &'static StaticCalcNode) -> Self {
+        const _: () = assert!(align_of::<StaticCalcNode>() >= 2);
+        const _: () = assert!(align_of::<CalcNode>() >= 2);
+        Self {
+            node: std::ptr::from_ref(static_node).cast::<u8>().wrapping_add(1).cast(),
+        }
+    }
+
+    fn static_node(&self) -> Option<&'static StaticCalcNode> {
+        if self.node.addr() & 1 != 0 {
+            let ptr = self.node.cast::<u8>().wrapping_sub(1).cast::<StaticCalcNode>();
+            // SAFETY: Tagged pointers are only created by `from_static` from a &'static StaticCalcNode.
+            Some(unsafe { &*ptr })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn from_arc(node: Arc<CalcNode>) -> Self {
         Self {
             node: Arc::into_raw(node),
@@ -943,12 +979,18 @@ impl CalcNodeHandle {
     }
 
     pub(crate) fn node(&self) -> &CalcNode {
+        if let Some(static_node) = self.static_node() {
+            return static_node.get();
+        }
         unsafe { &*self.node }
     }
 
     /// Borrows the handle's node as a shared reference without consuming the
     /// handle's strong count; the clone bumps and the temporary drops it.
     pub(crate) fn node_arc(&self) -> Arc<CalcNode> {
+        if let Some(static_node) = self.static_node() {
+            return Arc::clone(static_node.get());
+        }
         unsafe { Arc::increment_strong_count(self.node) };
         unsafe { Arc::from_raw(self.node) }
     }
@@ -962,6 +1004,9 @@ impl PartialEq for CalcNodeHandle {
 
 impl Clone for CalcNodeHandle {
     fn clone(&self) -> Self {
+        if self.static_node().is_some() {
+            return Self { node: self.node };
+        }
         Self::from_arc(self.node_arc())
     }
 }
@@ -1216,6 +1261,9 @@ fn drop_zero_length_terms(node: Arc<CalcNode>) -> Arc<CalcNode> {
 
 impl Drop for CalcNodeHandle {
     fn drop(&mut self) {
+        if self.static_node().is_some() {
+            return;
+        }
         drop(unsafe { Arc::from_raw(self.node) });
     }
 }
@@ -2684,21 +2732,6 @@ pub(crate) unsafe fn create_anchor_function_calculated(
     ))
 }
 
-/// The resolution inputs marshaled from the C++ CalculationResolutionContext.
-#[repr(C)]
-pub struct FfiCalcResolutionContext {
-    /// The percentage basis: kind 0 = none, then angle, frequency, length,
-    /// time, with the value in the given unit of that dimension.
-    pub basis_kind: u8,
-    pub basis_value: f64,
-    pub basis_unit: u8,
-    /// The length resolution context as an opaque pointer (its type lives in
-    /// the computed-values header), or null.
-    pub length_resolution_context: *const std::ffi::c_void,
-    /// The facts of the element the calculation resolves for, or null.
-    pub element_facts: *const crate::css::absolutize::FfiElementFacts,
-}
-
 /// One calculation leaf that needs state from outside the calculation, and its resolution.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CalcExternalResolutionKind {
@@ -2750,122 +2783,6 @@ pub(crate) fn collect_external_resolutions(node: &CalcNode, resolutions: &mut Ve
         _ => {}
     }
     node.for_each_child(&mut |child| collect_external_resolutions(child, resolutions));
-}
-
-/// A calculation's external leaves, resolved as far as a resolution context can.
-pub(crate) struct PreparedExternalResolutions {
-    pub(crate) resolutions: Vec<CalcExternalResolution>,
-}
-
-/// Resolves the external leaves of a calculation from a resolution context's length context
-/// and element facts. anchor() is left to layout, which resolves it itself.
-#[allow(clippy::arc_with_non_send_sync)]
-fn prepare_external_resolutions(root: &CalcNode, context: &FfiCalcResolutionContext) -> PreparedExternalResolutions {
-    use crate::css::style_value::StyleValueData;
-    let mut resolutions = Vec::new();
-    collect_external_resolutions(root, &mut resolutions);
-    // A container-relative percentage basis resolves like a container-relative leaf.
-    if context.basis_kind == 3
-        && root.contains_percentage()
-        && crate::css::style_compute::LENGTH_UNIT_NAMES[context.basis_unit as usize].starts_with("cq")
-    {
-        resolutions.push(CalcExternalResolution {
-            kind: CalcExternalResolutionKind::Length,
-            source: RetainedStyleValueData::none(),
-            input_value: context.basis_value,
-            unit_or_channel: context.basis_unit,
-            has_number: false,
-            number: 0.0,
-            resolved_node: None,
-            resolved_style_value: None,
-        });
-    }
-    let facts = unsafe { context.element_facts.as_ref() };
-    let length = unsafe {
-        context
-            .length_resolution_context
-            .cast::<crate::css::style_compute::FfiLengthResolutionContext>()
-            .as_ref()
-    };
-    for resolution in &mut resolutions {
-        match resolution.kind {
-            CalcExternalResolutionKind::NonMathFunction => {
-                let StyleValueData::TreeCountingFunction { function, .. } = resolution.source.data() else {
-                    continue;
-                };
-                let Some((sibling_count, sibling_index)) = facts.and_then(|facts| facts.tree_counting()) else {
-                    continue;
-                };
-                let node = Arc::new(CalcNode::Numeric(CalcNumericValue::Number {
-                    value: if *function == 0 { sibling_count } else { sibling_index } as f64,
-                    number_type: 0,
-                }));
-                resolution.resolved_node = Some(node);
-            }
-            CalcExternalResolutionKind::RandomSharing => {
-                let sharing = &resolution.source;
-                // When we are in the absolutization process we should absolutize the sharing options.
-                let sharing = if let Some(length) = length {
-                    match crate::css::absolutize::absolutize_with_element_facts(
-                        sharing.data(),
-                        length,
-                        None,
-                        &[],
-                        facts,
-                    ) {
-                        Some(crate::css::absolutize::Absolutized::Changed(sharing)) => sharing,
-                        _ => sharing.clone(),
-                    }
-                } else if facts.is_some_and(|facts| facts.has_element) || context.basis_kind != 0 {
-                    // NB: We don't want to resolve this before computation time even if it's possible.
-                    sharing.clone()
-                } else {
-                    continue;
-                };
-                let StyleValueData::RandomValueSharing(random_value_sharing_payload) = sharing.data() else {
-                    continue;
-                };
-                let RandomValueSharingPayload { fixed_value, .. } = &**random_value_sharing_payload;
-                let number = match fixed_value.optional_data() {
-                    Some(StyleValueData::Number { value }) => Some(*value),
-                    Some(calculated @ StyleValueData::Calculated { .. }) => {
-                        resolve_calculated_number_without_context(calculated)
-                    }
-                    _ => None,
-                };
-                let Some(number) = number else {
-                    continue;
-                };
-                resolution.has_number = true;
-                resolution.number = number;
-                if length.is_some() {
-                    resolution.resolved_style_value = Some(sharing);
-                }
-            }
-            CalcExternalResolutionKind::Length => {
-                let Some(length) = length else {
-                    continue;
-                };
-                let mut length = *length;
-                if let Some(facts) = facts {
-                    facts.fill_container_bases(
-                        crate::css::style_compute::container_relative_length_unit_bit(resolution.unit_or_channel),
-                        &mut length,
-                    );
-                }
-                let result = crate::css::style_compute::absolutize_length_for_calc(
-                    resolution.input_value,
-                    resolution.unit_or_channel as usize,
-                    &length,
-                );
-                if result.handled {
-                    resolution.has_number = true;
-                    resolution.number = result.px;
-                }
-            }
-        }
-    }
-    PreparedExternalResolutions { resolutions }
 }
 
 pub(crate) fn collect_unfixed_random_sharings(node: &CalcNode, sharings: &mut Vec<*const StyleValueData>) {
@@ -2927,28 +2844,16 @@ fn percentage_leaf_type_for(resolve_as: Option<ResolveAs>) -> CalcNumericType {
     percentage_leaf_type
 }
 
-/// Builds the evaluation context and simplify callbacks from an FFI resolution
-/// context and runs `f` with them; the setup shared by resolution and
-/// absolutization.
-fn with_ffi_evaluation<R>(
+/// Builds the evaluation context and simplify callbacks from external leaves already resolved and runs `f` with them; the
+/// setup shared by resolution and absolutization.
+fn with_external_resolutions<R>(
     resolve_as: Option<ResolveAs>,
-    context: &FfiCalcResolutionContext,
+    percentage_basis: Option<CalcNumericValue>,
+    length_context: Option<&crate::css::style_compute::FfiLengthResolutionContext>,
     external_resolutions: &[CalcExternalResolution],
     f: impl FnOnce(&CalcEvaluationContext, &CalcSimplifyCallbacks) -> R,
 ) -> R {
     let percentage_leaf_type = percentage_leaf_type_for(resolve_as);
-    let percentage_basis = match context.basis_kind {
-        0 => None,
-        1 => Some(CalcNumericValue::Angle {
-            value: context.basis_value,
-            unit: context.basis_unit,
-        }),
-        3 => Some(CalcNumericValue::Length {
-            value: context.basis_value,
-            unit: context.basis_unit,
-        }),
-        _ => unreachable!("invalid percentage basis kind"),
-    };
     let random_base_value = |sharing: &RetainedStyleValueData| -> Option<f64> {
         external_resolutions
             .iter()
@@ -2979,14 +2884,7 @@ fn with_ffi_evaluation<R>(
         resolve_as,
         percentage_basis,
         length_resolution: LengthResolution {
-            context: if context.length_resolution_context.is_null() {
-                None
-            } else {
-                Some(unsafe {
-                    &*(context.length_resolution_context
-                        as *const crate::css::style_compute::FfiLengthResolutionContext)
-                })
-            },
+            context: length_context,
             fallback: Some(&resolve_length_fallback),
         },
         random_base_value: Some(&random_base_value),
@@ -3020,17 +2918,7 @@ fn with_ffi_evaluation<R>(
     f(&evaluation_context, &callbacks)
 }
 
-/// The outcome of resolving a calculation.
-#[repr(C)]
-pub struct FfiResolvedCalc {
-    /// Whether the calculation fully resolved to a numeric value.
-    pub resolved: bool,
-    pub value: f64,
-    pub numeric_type: FfiNumericType,
-}
-
-/// The post-simplification resolution tail shared by the FFI entry and the
-/// crate-internal resolver: materialize the numeric result and apply the
+/// The post-simplification resolution tail shared by the resolvers: materialize the numeric result and apply the
 /// css-values-4 top-level censoring and clamping rules.
 fn resolve_simplified_calculation(
     simplified: &Arc<CalcNode>,
@@ -3597,35 +3485,13 @@ pub(crate) fn resolve_calculated_line_height_without_context(
         .then_some(ResolvedLineHeightCalc::Number(value))
 }
 
-/// Resolves a calculated style value: simplifies its tree with used-value
-/// information and, when the tree collapses to a numeric leaf, applies the
-/// css-values-4 top-level censoring and clamping rules.
-///
-/// # Safety
-/// `calculated` must point at Calculated style value data and `context` at a
-/// valid resolution context.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_calc_resolve(
-    calculated: &crate::css::style_value::StyleValueData,
-    context: &FfiCalcResolutionContext,
-    apply_censoring_and_clamping: bool,
-) -> FfiResolvedCalc {
-    let externals = prepare_external_resolutions(calc_root(calculated), context);
-    resolve_calculated(
-        calculated,
-        context,
-        &externals.resolutions,
-        apply_censoring_and_clamping,
-    )
-}
-
-/// Resolves a calculated style value with its external leaves already resolved.
+/// Resolves a calculated style value whose percentages are of a length in pixels, with its external leaves already
+/// resolved.
 pub(crate) fn resolve_calculated(
     calculated: &crate::css::style_value::StyleValueData,
-    context: &FfiCalcResolutionContext,
+    percentage_basis: f64,
     external_resolutions: &[CalcExternalResolution],
-    apply_censoring_and_clamping: bool,
-) -> FfiResolvedCalc {
+) -> Option<f64> {
     use crate::css::style_value::StyleValueData;
     let StyleValueData::Calculated(calculated_payload) = calculated else {
         unreachable!("resolve_calculated requires calculated value data");
@@ -3643,32 +3509,27 @@ pub(crate) fn resolve_calculated(
 
     // The percentage leaf type and resolve-as target from the creation-time fields.
     let resolve_as = resolve_as_from_fields(*has_percentages_resolve_as, *resolve_as_is_number, *resolve_as_base);
-    with_ffi_evaluation(
+    let percentage_basis = CalcNumericValue::Length {
+        value: percentage_basis,
+        unit: crate::css::style_compute::px_length_unit(),
+    };
+    with_external_resolutions(
         resolve_as,
-        context,
+        Some(percentage_basis),
+        None,
         external_resolutions,
         |evaluation_context, callbacks| {
             // The calculation tree is again simplified at used value time.
             let simplified = root.simplify(evaluation_context, callbacks);
-            match resolve_simplified_calculation(
+            let (value, _) = resolve_simplified_calculation(
                 &simplified,
                 evaluation_context,
                 resolve_as,
                 *resolve_numbers_as_integers,
                 accepted_ranges.as_slice(),
-                apply_censoring_and_clamping,
-            ) {
-                Some((value, numeric_type)) => FfiResolvedCalc {
-                    resolved: true,
-                    value,
-                    numeric_type: FfiNumericType::from_calc(numeric_type),
-                },
-                None => FfiResolvedCalc {
-                    resolved: false,
-                    value: 0.0,
-                    numeric_type: FfiNumericType::from_calc(None),
-                },
-            }
+                true,
+            )?;
+            Some(value)
         },
     )
 }
@@ -4271,6 +4132,52 @@ pub(crate) fn collapse_absolutized_calculation(
     }
 }
 
+/// A calculation of the type of the Calculated style value `value` whose tree is only positive or negative infinity, so
+/// that it resolves and serializes as infinite without a context. Returns None for a type other than a number, an
+/// angle or a percentage.
+pub(crate) fn infinite_calculation_like(
+    value: &crate::css::style_value::StyleValueData,
+    positive: bool,
+) -> Option<crate::css::style_value::StyleValueData> {
+    use crate::css::style_value::StyleValueData;
+    let StyleValueData::Calculated(calculated_payload) = value else {
+        return None;
+    };
+    let payload = &**calculated_payload;
+    let infinity = if positive { f64::INFINITY } else { f64::NEG_INFINITY };
+    let resolve_as = resolve_as_from_fields(
+        payload.has_percentages_resolve_as,
+        payload.resolve_as_is_number,
+        payload.resolve_as_base,
+    );
+    let numeric_type = payload.resolved_type.to_calc();
+    let leaf = if numeric_type.matches_number(resolve_as) {
+        CalcNumericValue::Number {
+            value: infinity,
+            number_type: 0,
+        }
+    } else if numeric_type.matches_dimension(BASE_TYPE_ANGLE, resolve_as) {
+        CalcNumericValue::Angle {
+            value: infinity,
+            unit: canonical_unit_code(&ANGLE_UNIT_CANONICAL_RATIOS),
+        }
+    } else if numeric_type.matches_percentage() {
+        CalcNumericValue::Percentage(infinity)
+    } else {
+        return None;
+    };
+    Some(StyleValueData::Calculated(StyleValueBox::new(CalculatedPayload {
+        rust_calculation: CalcNodeHandle::from_arc(Arc::new(CalcNode::Numeric(leaf))),
+        resolve_as_is_number: payload.resolve_as_is_number,
+        resolve_as_base: payload.resolve_as_base,
+        resolved_type: payload.resolved_type,
+        has_percentages_resolve_as: payload.has_percentages_resolve_as,
+        percentages_resolve_as: payload.percentages_resolve_as,
+        resolve_numbers_as_integers: payload.resolve_numbers_as_integers,
+        accepted_ranges: payload.accepted_ranges.clone(),
+    })))
+}
+
 /// The outcome of a native calc absolutization.
 pub(crate) enum AbsolutizedCalculation {
     Unchanged,
@@ -4473,17 +4380,11 @@ pub(crate) fn absolutize_calculation_value(
         }));
         external.resolved_node = Some(resolved);
     }
-    let context = FfiCalcResolutionContext {
-        basis_kind: 0,
-        basis_value: 0.0,
-        basis_unit: 0,
-        length_resolution_context: std::ptr::from_ref(length_context).cast(),
-        element_facts: std::ptr::null(),
-    };
     let resolve_as = resolve_as_from_fields(*has_percentages_resolve_as, *resolve_as_is_number, *resolve_as_base);
-    Some(with_ffi_evaluation(
+    Some(with_external_resolutions(
         resolve_as,
-        &context,
+        None,
+        Some(length_context),
         &externals,
         |evaluation_context, callbacks| {
             computed_calculation_from_simplified(
@@ -4602,23 +4503,17 @@ pub(crate) fn substitute_unresolvable_anchor_functions(
                     .expect("an anchor function is always substituted");
                 external.resolved_node = Some(length_percentage_calc_node(substituted.data())?);
             }
-            let context = FfiCalcResolutionContext {
-                basis_kind: 0,
-                basis_value: 0.0,
-                basis_unit: 0,
-                length_resolution_context: std::ptr::null(),
-                element_facts: std::ptr::null(),
-            };
             let resolve_as =
                 resolve_as_from_fields(*has_percentages_resolve_as, *resolve_as_is_number, *resolve_as_base);
-            let computed = with_ffi_evaluation(resolve_as, &context, &externals, |evaluation_context, callbacks| {
-                computed_calculation_from_simplified(
-                    value,
-                    &root,
-                    root.simplify(evaluation_context, callbacks),
-                    evaluation_context,
-                )
-            });
+            let computed =
+                with_external_resolutions(resolve_as, None, None, &externals, |evaluation_context, callbacks| {
+                    computed_calculation_from_simplified(
+                        value,
+                        &root,
+                        root.simplify(evaluation_context, callbacks),
+                        evaluation_context,
+                    )
+                });
             Some(Some(match computed {
                 AbsolutizedCalculation::Unchanged => unreachable!("substituting an anchor function changes the tree"),
                 AbsolutizedCalculation::Percentage(value) => {
@@ -4709,15 +4604,8 @@ pub(crate) fn flipped_edge_offset(
         Arc::new(CalcNode::Numeric(CalcNumericValue::Percentage(100.0))),
         Arc::new(CalcNode::Negate(offset_node)),
     ]));
-    let context = FfiCalcResolutionContext {
-        basis_kind: 0,
-        basis_value: 0.0,
-        basis_unit: 0,
-        length_resolution_context: std::ptr::null(),
-        element_facts: std::ptr::null(),
-    };
     let resolve_as = resolve_as_from_fields(true, false, BASE_TYPE_LENGTH as u8);
-    let simplified = with_ffi_evaluation(resolve_as, &context, &[], |evaluation_context, callbacks| {
+    let simplified = with_external_resolutions(resolve_as, None, None, &[], |evaluation_context, callbacks| {
         sum.simplify(evaluation_context, callbacks)
     });
     let mut length_type = CalcNumericType::default();

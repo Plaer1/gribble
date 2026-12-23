@@ -16,7 +16,6 @@
 #include <LibCore/System.h>
 #include <LibCrypto/Hash/Hash.h>
 #include <LibJS/Runtime/GlobalObject.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Script.h>
 #include <LibJS/Runtime/VM.h>
 #include <UserCSSCompiler/Compiler.h>
@@ -238,11 +237,11 @@ static ErrorOr<void> evaluate(JS::VM& vm, JS::Realm& realm, StringView source)
 {
     // The caller validates UTF-8 before reaching the parser; this conversion is infallible for that input.
     auto utf16_source = Utf16String::from_utf8(source);
-    auto parsed = JS::Script::parse(utf16_source, realm);
+    auto parsed = JS::Script::parse(utf16_source.utf16_view(), realm);
     if (parsed.is_error())
         return Error::from_string_literal("Less runtime script failed to parse");
-    auto completion = vm.run(*parsed.value());
-    if (completion.is_throw_completion())
+    auto completion = vm.run(parsed.value());
+    if (completion.is_error())
         return Error::from_string_literal("Less runtime script failed");
     return {};
 }
@@ -411,7 +410,7 @@ ErrorOr<Result> Compiler::compile(StringView source, StringView modify_vars_json
         auto value = MUST(m_realm->global_object().get("__ladybirdStylusResult"_utf16_fly_string));
         if (!value.is_string())
             return Result { false, {}, "compile-failed"_string, 0, 0 };
-        auto result_text = value.as_string().utf16_string_view().to_utf8_but_should_be_ported_to_utf16();
+        auto result_text = MUST(value.to_utf16_string(*m_vm)).to_utf8_but_should_be_ported_to_utf16();
         auto result_json = TRY(JsonValue::from_string(result_text));
         if (!result_json.is_object())
             return Result { false, {}, "compile-failed"_string, 0, 0 };
@@ -462,7 +461,7 @@ ErrorOr<Result> Compiler::compile(StringView source, StringView modify_vars_json
     auto value = MUST(m_realm->global_object().get("__ladybirdLessResult"_utf16_fly_string));
     if (!value.is_string())
         return Result { false, {}, "compile-failed"_string, 0, 0 };
-    auto result_text = value.as_string().utf16_string_view().to_utf8_but_should_be_ported_to_utf16();
+    auto result_text = MUST(value.to_utf16_string(*m_vm)).to_utf8_but_should_be_ported_to_utf16();
     auto result_json = TRY(JsonValue::from_string(result_text));
     if (!result_json.is_object())
         return Result { false, {}, "compile-failed"_string, 0, 0 };

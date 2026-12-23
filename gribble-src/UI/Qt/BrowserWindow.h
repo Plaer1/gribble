@@ -9,7 +9,10 @@
 
 #include <AK/HashMap.h>
 #include <AK/Array.h>
+#include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/Optional.h>
+#include <AK/ScopeGuard.h>
 #include <AK/kmalloc.h>
 #include <Hub/HubClientEndpoint.h>
 #include <LibURL/URL.h>
@@ -21,6 +24,7 @@
 #include <LibWebView/SessionIds.h>
 #include <LibWebView/TabHibernationPolicy.h>
 #include <UI/Qt/FullscreenDebounce.h>
+#include <UI/Qt/HubWindow.h>
 #include <UI/Qt/MacWindow.h>
 #include <UI/Qt/PageCard.h>
 #include <UI/Qt/SessionStore.h>
@@ -34,6 +38,7 @@
 #include <QMainWindow>
 #include <QPushButton>
 
+class QShortcut;
 class QIcon;
 class QFrame;
 class QLabel;
@@ -48,6 +53,7 @@ class QWindow;
 
 namespace Ladybird {
 
+class ExtensionSidePanel;
 class MenuZoomRow;
 
 class Tab;
@@ -62,6 +68,9 @@ class BrowserCommandDispatcher;
 class RadialHoldTimer;
 class RadialMenuWidget;
 class DevToolsBanner;
+
+// Whether a press of the left button at the position, on the widget itself, moves the widget's window.
+bool left_press_moves_window(QWidget const&, QPoint);
 
 // A toast at the top of the page that says which site went full screen or has control of the pointer, and how to take
 // it back.
@@ -146,7 +155,8 @@ private:
 
 class BrowserWindow
     : public QMainWindow
-    , public WebView::SettingsObserver {
+    , public WebView::SettingsObserver
+    , public HubWindow {
     Q_OBJECT
 
 public:
@@ -216,6 +226,14 @@ public:
     URL::URL logical_tab_url_at(int index) const;
     String logical_tab_title_at(int index) const;
     bool logical_tab_is_pinned_at(int index) const;
+    ExtensionSidePanel* extension_side_panel(u64 view_id) const { return m_extension_side_panels.get(view_id).value_or(nullptr); }
+    ExtensionSidePanel& open_extension_side_panel(Optional<u64> hub_view_id, String extension_id);
+    static QList<QKeySequence> window_shortcuts();
+    void update_extension_shortcuts();
+    void activate_extension_command(String const&);
+    void update_extension_side_panel_header();
+    void set_extension_side_panel_visible(ExtensionSidePanel&, bool);
+    void close_extension_side_panel(ExtensionSidePanel&);
     TabWidget& tab_widget() const { return *m_tabs_container; }
     WindowToolbar& toolbar() const { return m_tabs_container->toolbar(); }
     QMenuBar& application_menu_bar() const { return *m_application_menu_bar; }
@@ -256,19 +274,15 @@ public:
     void show_page_card(PageCardSlot, QString const& title, QString const& text, Vector<PageCard::Button>);
     void reposition_page_cards();
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment);
-    // Asks every tab's page if the window may close, without closing it, and reports the answer. Once the pages agree,
-    // a close() goes straight through.
-    void request_close_preflight(Function<void(bool approved)> on_complete);
+    virtual void request_close_preflight(Function<void(bool approved)> on_complete) override;
     // Brings the window forward for a page's beforeunload prompt during an application-wide close check.
     void show_tab_for_close_prompt(Tab&);
-    // Unminimizes, raises and activates the window, so the user sees it in front.
-    void bring_to_front();
     // The tab showing this view, if it's one of this window's.
     Tab* tab_for_view(RemoteView const&) const;
     Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id, TabLocation = TabLocation::end());
-    bool is_window_close_approved() const { return m_window_close_approved; }
+    virtual bool is_window_close_approved() const override { return m_window_close_approved; }
     void report_activation_to_session_store();
-    void cancel_window_close_preflight();
+    virtual void cancel_window_close_preflight() override;
     void on_tab_load_start(Tab&);
     void on_tab_navigated_by_user(Tab&);
     FullscreenMode& fullscreen_mode();
@@ -306,7 +320,7 @@ public:
         Yes,
     };
     BrowserWindow& detach_tab_to_new_window(int index, QPoint global_position, DetachedWindowFollowsPointer = DetachedWindowFollowsPointer::No);
-    void move_tab_to_window(int index, BrowserWindow& target_window, int target_index);
+    void move_tab_to_window(int index, BrowserWindow& target_window, int target_index, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes);
     void move_root_stack_to_window(WebView::StackId, BrowserWindow& target_window);
 
     // A download that failed marks the downloads button until the downloads are looked at.
@@ -318,10 +332,12 @@ public:
     Optional<u64> display_id() const { return m_screen_observer->display_id(); }
     Optional<float> high_dynamic_range_headroom() const { return m_screen_observer->high_dynamic_range_headroom(); }
 
-    void set_window_rect(Optional<Web::DevicePixels> x, Optional<Web::DevicePixels> y, Optional<Web::DevicePixels> width, Optional<Web::DevicePixels> height);
+
     // Returns the rect made no larger than the bounds, and moved to be inside them.
     static QRect rect_fitted_into(QRect, QRect const& bounds);
     void place_popup_window(Web::HTML::WebViewHints const&, QScreen const& opener_screen);
+    // Opens the window that a page asked for with window.open(), for the view of the page in it.
+    static void open_popup_window(Web::HTML::WebViewHints const&, WebView::IsPrivate, u64 hub_view_id, QScreen const& opener_screen);
 
     // Hibernation releases a background page's WebContent host while its logical tab keeps its title, URL, favicon and
     // committed history; activating the tab restores that history into one new host.
@@ -361,7 +377,7 @@ public slots:
     void tab_favicon_changed(int index, QIcon const& icon);
     void tab_audio_state_changed(int index);
     Tab& new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab, TabLocation);
-    void open_new_tab();
+    void open_new_tab(TabLocation = TabLocation::end());
     QAction* open_customizations_action() const { return m_open_customizations_action; }
     void activate_tab(int index);
     bool activate_logical_tab(WebView::SessionTabId);
@@ -401,6 +417,18 @@ public:
     ErrorOr<size_t> stack_tabs_matching_context(WebView::SessionTabId context_tab, HostStackGrouping grouping);
     // Groups unpinned siblings of the right-clicked tab by exact host.
     ErrorOr<size_t> stack_tabs_by_host(WebView::SessionTabId context_tab);
+    // Holds the reports of the window back while one action makes several changes to its tabs, such as an insertion and
+    // a selection, and sends one report of all of them as the guard goes, so that the Hub never sees the steps between.
+    [[nodiscard]] auto batch_reports_to_hub()
+    {
+        ++m_hub_report_batch_depth;
+        return ScopeGuard([this] {
+            if (--m_hub_report_batch_depth == 0 && m_hub_report_is_held_back) {
+                m_hub_report_is_held_back = false;
+                report_window_to_hub(exchange(m_held_back_moved_view_id, {}));
+            }
+        });
+    }
 
 private:
     void update_pointer_lock_toast();
@@ -518,6 +546,9 @@ private:
     void update_window_title(QString const&);
     void register_window_with_session_store();
     void sync_session_tab_order();
+    // Sends the Hub a complete report of the window, as each change of its tabs, its state or its focus does, with the
+    // view of the tab that the user moved, if a move made the report.
+    void report_window_to_hub(Optional<u64> moved_view_id = {});
     void begin_window_close_preflight(Function<void(bool approved)> on_complete = {});
 
     void set_current_tab(Tab* tab);
@@ -618,6 +649,9 @@ private:
     HashMap<WebView::SessionTabId, WebView::SessionTabId> m_opener_by_tab;
 
     QMenuBar* m_application_menu_bar { nullptr };
+    HashMap<u64, ExtensionSidePanel*> m_extension_side_panels;
+    Vector<QShortcut*> m_extension_shortcuts;
+    HashTable<String> m_extension_digit_shortcuts;
 
     struct SidebarLayout {
         bool vertical_tabs_enabled { false };
@@ -655,6 +689,12 @@ private:
     SessionWindowId m_logical_window_id { 0 };
     Optional<WebView::TabModel::ChangeObserverId> m_tab_model_observer_id;
     HashMap<WebView::SessionTabId, bool> m_untracked_tab_ids;
+    // Whether the window closes, which its last report to the Hub tells.
+    bool m_closing_for_hub { false };
+    bool m_reported_closing_to_hub { false };
+    u32 m_hub_report_batch_depth { 0 };
+    bool m_hub_report_is_held_back { false };
+    Optional<u64> m_held_back_moved_view_id;
     size_t m_failed_download_count { 0 };
     size_t m_acknowledged_failed_download_count { 0 };
     Optional<i64> m_window_close_active_tab_index;

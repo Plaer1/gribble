@@ -11,13 +11,11 @@ namespace Gfx {
 class SkiaBackendContext;
 }
 
-namespace Media {
-class VideoFrame;
-}
+#include <Compositor/VideoFrameView.h>
 
 namespace Compositor {
 
-sk_sp<SkImage> try_upscale_rtx_video(Media::VideoFrame const&, Gfx::SkiaBackendContext&, Gfx::IntSize output_size);
+sk_sp<SkImage> try_upscale_rtx_video(VideoFrameView const&, Gfx::SkiaBackendContext&, Gfx::IntSize output_size);
 void clear_rtx_video_upscaler();
 
 }

@@ -26,6 +26,8 @@ pub mod download_manager_ffi;
 pub mod emoji_pack;
 pub mod fetch;
 pub mod gesture_motion;
+pub mod content_security_policy;
+pub mod high_resolution_time;
 pub mod html;
 pub mod indexed_db;
 pub mod infra;

@@ -152,7 +152,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         slow: Label,
         done: Label,
     ) -> Result<(), CompileFailure> {
-        let scratch = self.pinned.scratch;
         let output = self.output(node);
         let rope = self.runtime.rope_allocation;
         let string_length = |string: Gpr| Address::new(string, rope.length_offset as i32);
@@ -185,9 +184,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         if key {
             self.emit_key_concatenation_cache_lookup(node, [lhs, rhs], [cell, other], done);
         }
-        self.masm.add64_imm(scratch, length, 1);
-        self.masm.shr64_imm(scratch, scratch, 32);
-        self.masm.branch_test64(Condition::NonZero, scratch, u64::MAX, slow);
+        self.masm
+            .branch64_imm(Condition::Above, length, i64::from(rope.max_length), slow);
 
         // The cell, per the allocation contract.
         self.emit_check_heap_threshold(rope.cell_size, cell, other, allocate);
@@ -279,11 +277,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let short_flag = u32::from(layout.utf16_short_string_flag);
         let count_shift = layout.utf16_short_string_byte_count_shift;
 
-        // NB: Strings without storage yet (deferred ones) have no short flag.
         self.emit_unbox_cell(word, lhs);
+        self.branch_if_string_is_deferred(word, slow);
         self.masm.load64(word, &Address::new(word, storage));
         self.masm.branch_test32(Condition::Zero, word, short_flag, slow);
         self.emit_unbox_cell(other, rhs);
+        self.branch_if_string_is_deferred(other, slow);
         self.masm.load64(other, &Address::new(other, storage));
         self.masm.branch_test32(Condition::Zero, other, short_flag, slow);
 

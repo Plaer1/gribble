@@ -24,8 +24,11 @@ use std::rc::Rc;
 
 use ak::Utf16StringUnits;
 
+use crate::css::css_pixels::{CssPixelSize, CssPixels};
+use crate::dom::cssom_view::{forced_read, host_of, layout_node};
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::hooks;
+use crate::dom::hooks::GeometryRead;
 use crate::dom::hooks::IMAGE_CONTINUATION_DELAYS_LOAD_EVENT;
 use crate::dom::hooks::IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET;
 use crate::dom::hooks::IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS;
@@ -48,10 +51,20 @@ use crate::dom::strings::units_equal;
 use crate::dom::strings::units_slice;
 use crate::html::available_images::{AvailableImageKey, AvailableImages};
 use crate::html::body::changed_attribute_value;
+use crate::html::image_provider::{
+    image_data_of_shared_resource_request, shared_resource_request_is_fetching, shown_image_of,
+};
+use crate::html::lazy_loading_element::{
+    is_lazy, start_intersection_observing_a_lazy_loading_element, stop_intersection_observing_a_lazy_loading_element,
+    will_lazy_load_element,
+};
 use crate::html::microsyntaxes::parse_non_negative_integer_units;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::source_set;
+use crate::layout::replaced_sizing::{SizeWithAspectRatio, run_default_sizing_algorithm};
+use crate::layout::used_values::FfiCssPixelSize;
+use crate::painting::paint_read::GeometryRead as _;
+use crate::painting::paintable_geometry;
 use crate::stage::MainThread;
 use core::ptr::NonNull;
 
@@ -85,12 +98,16 @@ pub struct ImageCore {
     pub associated_map_dom_tree_version: Cell<u64>,
     /// The raw GC::WeakImpl of the decoded image data that the img element registered with as a client, or 0.
     pub registered_image_data: Cell<usize>,
+    /// A cell that HTMLImageElement::visit_edges() traces, or null.
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
+    pub lazy_load_resumption_steps: Cell<*mut c_void>,
 }
 
 /// Whether the img element resumed lazy loading once, after which it does not defer a fetch anymore.
 pub const IMAGE_HAS_RESUMED_LAZY_LOADING: u8 = 1 << 0;
 /// Whether the img element retires its lazy load continuation, which then must not fetch.
 pub const IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION: u8 = 1 << 1;
+const IMAGE_UPDATE_QUEUED: u8 = 1 << 2;
 
 /// The state of the crossorigin attribute that requests no CORS, as C++'s HTML::CORSSettingAttribute::NoCORS has it.
 const CORS_SETTING_NO_CORS: u8 = 0;
@@ -174,6 +191,22 @@ impl ImageRequest {
 
     fn shared_resource_request(&self) -> *mut c_void {
         self.facts.shared_resource_request.get()
+    }
+
+    fn is_available_or_fetching(&self) -> bool {
+        // SAFETY: The img element traces the shared resource request of its request.
+        self.is_available()
+            || NonNull::new(self.shared_resource_request())
+                .is_some_and(|request| unsafe { shared_resource_request_is_fetching(request) })
+    }
+
+    /// Sets the image data of the request to that of its fetched resource.
+    fn set_image_data_from_fetch(&self) {
+        let shared_resource_request =
+            NonNull::new(self.shared_resource_request()).expect("a fetched request has its resource");
+        // SAFETY: The img element traces the shared resource request of its request.
+        let image_data = unsafe { image_data_of_shared_resource_request(shared_resource_request) };
+        self.set_image_data(image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr));
     }
 }
 
@@ -285,6 +318,15 @@ impl ImageCore {
         borrow_request(self.pending_request.get())
     }
 
+    fn current_request_is_available(&self) -> bool {
+        borrow_request(self.current_request.get()).is_some_and(|request| request.is_available())
+    }
+
+    fn current_src(&self) -> ak::Utf16String {
+        borrow_request(self.current_request.get())
+            .map_or_else(ak::Utf16String::default, |request| request.current_url())
+    }
+
     fn replace_current_request(&self, request: Rc<ImageRequest>) {
         drop(take_request(self.current_request.replace(into_raw_request(request))));
     }
@@ -318,11 +360,6 @@ impl Image<'_> {
     #[inline(always)]
     fn step(self, main_thread: &mut MainThread<'_>, step: ImageRequestStep) -> usize {
         hooks::image_request_step(main_thread, self.img, step, core::ptr::null_mut(), 0, 0.0, None)
-    }
-
-    #[inline(always)]
-    fn cell_step(self, main_thread: &mut MainThread<'_>, step: ImageRequestStep, cell: *mut c_void) -> usize {
-        hooks::image_request_step(main_thread, self.img, step, cell, 0, 0.0, None)
     }
 
     #[inline(always)]
@@ -400,28 +437,6 @@ impl Image<'_> {
         }
     }
 
-    fn is_available_or_fetching(self, main_thread: &mut MainThread<'_>, request: &ImageRequest) -> bool {
-        request.is_available()
-            || (!request.shared_resource_request().is_null()
-                && self.cell_step(
-                    main_thread,
-                    ImageRequestStep::SharedResourceRequestIsFetching,
-                    request.shared_resource_request(),
-                ) != 0)
-    }
-
-    /// Sets the image data of `request` to that of its fetched resource.
-    fn set_image_data_from_fetch(self, main_thread: &mut MainThread<'_>, request: &ImageRequest) {
-        let shared_resource_request = request.shared_resource_request();
-        assert!(!shared_resource_request.is_null(), "a fetched request has its resource");
-        let image_data = self.cell_step(
-            main_thread,
-            ImageRequestStep::SharedResourceRequestImageData,
-            shared_resource_request,
-        );
-        request.set_image_data(image_data as *mut c_void);
-    }
-
     /// Aborts the image request for the current request and the pending request.
     fn abort_current_and_pending_requests(self, main_thread: &mut MainThread<'_>) {
         self.step(main_thread, ImageRequestStep::UnregisterWithDecodedImageData);
@@ -446,6 +461,18 @@ impl Image<'_> {
         self.step(main_thread, ImageRequestStep::RegisterWithDecodedImageData);
         retire_lazy_load_continuation(main_thread, self);
         self.step(main_thread, ImageRequestStep::RecordReplacedContentInput);
+    }
+
+    fn settle_decodes_waiting_for_lazy_load(self, main_thread: &mut MainThread<'_>, resumed: bool) {
+        hooks::image_request_step(
+            main_thread,
+            self.img,
+            ImageRequestStep::SettleDecodesWaitingForLazyLoad,
+            core::ptr::null_mut(),
+            0,
+            f64::from(resumed),
+            None,
+        );
     }
 
     fn clear_load_event_delayer(self, main_thread: &mut MainThread<'_>) {
@@ -592,7 +619,7 @@ fn state_string(raw: usize) -> ak::Utf16String {
     unsafe { ak::Utf16String::from_raw_borrowed(raw) }
 }
 
-fn element_has_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str) -> bool {
+fn element_has_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: usize) -> bool {
     attribute(
         img.read(main_thread)
             .as_element()
@@ -602,7 +629,7 @@ fn element_has_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str)
     .is_some()
 }
 
-fn element_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str) -> Option<ak::Utf16String> {
+fn element_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: usize) -> Option<ak::Utf16String> {
     attribute(
         img.read(main_thread)
             .as_element()
@@ -616,7 +643,7 @@ fn element_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str) -> 
 fn uses_srcset_or_picture(main_thread: &MainThread<'_>, img: NodeRef) -> bool {
     // An img element is said to use srcset or picture if it has a srcset attribute specified or if it has a parent that
     // is a picture element.
-    element_has_attribute(main_thread, img, "srcset")
+    element_has_attribute(main_thread, img, ak::fly_string_raw!("srcset"))
         || img
             .parent()
             .is_some_and(|parent| parent.class_id() == NodeClassId::HTMLPictureElement)
@@ -628,7 +655,7 @@ fn loading_attribute_is_eager(main_thread: &MainThread<'_>, img: NodeRef) -> boo
         .read(main_thread)
         .as_element()
         .expect("an img element is an element");
-    !attribute(element, "loading").is_some_and(|value| equals_ignoring_case(value.units(), "lazy"))
+    !is_lazy(attribute(element, ak::fly_string_raw!("loading")).map(|value| value.units()))
 }
 
 /// https://html.spec.whatwg.org/multipage/images.html#select-an-image-source
@@ -641,6 +668,7 @@ fn select_an_image_source(main_thread: &mut MainThread<'_>, img: NodeRef) -> Opt
 fn update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<'_>, flags: u8) {
     let update_the_image_data_count = image.core.update_the_image_data_count.get() + 1;
     image.core.update_the_image_data_count.set(update_the_image_data_count);
+    image.core.set(IMAGE_UPDATE_QUEUED, false);
 
     // 1. If element's node document is not fully active, then:
     if !image.is_fully_active(main_thread) {
@@ -696,7 +724,7 @@ fn update_the_image_data_once_fully_active(
     //    1.0.
     let uses_srcset_or_picture = uses_srcset_or_picture(main_thread, image.img);
     if !uses_srcset_or_picture
-        && let Some(src) = element_attribute(main_thread, image.img, "src")
+        && let Some(src) = element_attribute(main_thread, image.img, ak::fly_string_raw!("src"))
         && !src.is_empty()
     {
         selected_source = Some(src);
@@ -750,6 +778,7 @@ fn update_the_image_data_once_fully_active(
     //    continue.
     let mut state = continuation_state(update_the_image_data_count, flags);
     state.previous_url = raw(&previous_url);
+    image.core.set(IMAGE_UPDATE_QUEUED, true);
     image.queue(main_thread, ImageContinuation::RestOfUpdateTheImageData, &state);
 }
 
@@ -799,6 +828,8 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     if state.update_the_image_data_count != image.core.update_the_image_data_count.get() {
         return;
     }
+
+    image.core.set(IMAGE_UPDATE_QUEUED, false);
 
     // AD-HOC: Bail out if the document became inactive (e.g. iframe removed or navigated) between when this microtask
     //         was queued and when it runs.
@@ -896,7 +927,7 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     {
         pending_request.set_current_pixel_density(pixel_density);
         // NB: Retire the superseded lazy continuation and recreate it below for this update.
-        if image.step(main_thread, ImageRequestStep::RunLazyLoadResumptionSteps) == 0 {
+        if !invoke_lazy_load_resumption_steps(main_thread, image) {
             return;
         }
     }
@@ -994,7 +1025,7 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     fetch_state.cors_setting = image.core.cors_setting.get();
 
     // AD-HOC: If the image request is already available or fetching, no need to start another fetch.
-    if image.is_available_or_fetching(main_thread, &image_request) {
+    if image_request.is_available_or_fetching() {
         image.queue_waiting_for_fetch(main_thread, ImageContinuation::AwaitTheFetch, &fetch_state);
         return;
     }
@@ -1014,27 +1045,32 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     // 28. If the will lazy load element steps given the img return true, then:
     // INTEROP: Like Blink and WebKit, only defer until the image first resumes lazy loading. Subsequent source changes
     //          must not wait for another intersection observation.
-    if !image.core.has(IMAGE_HAS_RESUMED_LAZY_LOADING)
-        && image.step(main_thread, ImageRequestStep::WillLazyLoadElement) != 0
-    {
+    if !image.core.has(IMAGE_HAS_RESUMED_LAZY_LOADING) && will_lazy_load_element(main_thread, image.img) {
         // 1. Set the img's lazy load resumption steps to the rest of this algorithm starting with the step labeled
         //    fetch the image.
         // NB: The image waits for the fetch only once it resumes. The shared resource request may stay unfetched, and
         //     callbacks added to it before then would keep the image alive for as long as its document lives.
-        // 2. Start intersection-observing a lazy loading element for element.
-        // 3. Return.
         fetch_state.flags &= !IMAGE_CONTINUATION_DELAYS_LOAD_EVENT;
         image.queue(main_thread, ImageContinuation::DeferFetchingTheImage, &fetch_state);
+
+        // 2. Start intersection-observing a lazy loading element for element.
+        start_intersection_observing_a_lazy_loading_element(main_thread, image.img);
+
+        // 3. Return.
         return;
     }
 
     image.queue_waiting_for_fetch(main_thread, ImageContinuation::FetchTheImage, &fetch_state);
 }
 
-/// The lazy load resumption steps that step 28 of "update the image data" sets, after C++ stopped intersection-observing
-/// the img element in the document that registered it. Answers whether they resume fetching the image, in which case
-/// they wait for its fetch, and C++ then fetches it before it settles the decode() calls that waited for them.
+/// Step 28.1 of "update the image data". Returns whether the Rust bindings must fetch the image.
 fn lazy_load_resumption(main_thread: &mut MainThread<'_>, image: Image<'_>, state: &ImageContinuationState) -> bool {
+    // NB: The image may have been adopted since the document started observing it.
+    let observing_document = state
+        .document()
+        .expect("the lazy load resumption steps have their document");
+    stop_intersection_observing_a_lazy_loading_element(main_thread, observing_document, image.img);
+
     let resumes = !image.core.has(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION)
         && state.update_the_image_data_count == image.core.update_the_image_data_count.get();
     if resumes {
@@ -1046,6 +1082,26 @@ fn lazy_load_resumption(main_thread: &mut MainThread<'_>, image: Image<'_>, stat
     resumes
 }
 
+/// Returns whether `image` had lazy load resumption steps. Can run script.
+fn invoke_lazy_load_resumption_steps(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
+    let resumption_steps = image.core.lazy_load_resumption_steps.replace(core::ptr::null_mut());
+    let Some(resumption_steps) = NonNull::new(resumption_steps) else {
+        return false;
+    };
+    let resumed = hooks::invoke_image_lazy_load_resumption_steps(main_thread, resumption_steps);
+    image.settle_decodes_waiting_for_lazy_load(main_thread, resumed);
+    true
+}
+
+pub(super) fn has_lazy_load_resumption_steps(img: NodeRef) -> bool {
+    !image_of(img).core.lazy_load_resumption_steps.get().is_null()
+}
+
+/// Can run script.
+pub(super) fn resume_lazy_loading(main_thread: &mut MainThread<'_>, img: NodeRef) {
+    invoke_lazy_load_resumption_steps(main_thread, image_of(img));
+}
+
 /// NB: Called when the current request is replaced or becomes broken. A continuation deferred by an earlier update of
 ///     the image data no longer applies, so run it now: being superseded, it stops intersection-observing the element
 ///     and rejects the decode() calls waiting for it, instead of making decode() calls on the new request wait for it.
@@ -1054,9 +1110,9 @@ fn retire_lazy_load_continuation(main_thread: &mut MainThread<'_>, image: Image<
     //     tell from the update count alone that it must not fetch.
     let was_retiring = image.core.has(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION);
     image.core.set(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION, true);
-    image.step(main_thread, ImageRequestStep::RunLazyLoadResumptionSteps);
+    invoke_lazy_load_resumption_steps(main_thread, image);
     image.core.set(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION, was_retiring);
-    image.step(main_thread, ImageRequestStep::RejectDecodesWaitingForLazyLoad);
+    image.settle_decodes_waiting_for_lazy_load(main_thread, false);
 }
 
 /// The steps of the task that step 11.2 of "update the image data" queues.
@@ -1076,7 +1132,8 @@ fn no_selected_source_task(main_thread: &mut MainThread<'_>, image: Image<'_>, s
     //    - element has a src attribute or it uses srcset or picture; and
     //    - maybe omit events is not set or previousURL is not the empty string
     //    then fire an event named error at element.
-    if (element_has_attribute(main_thread, image.img, "src") || uses_srcset_or_picture(main_thread, image.img))
+    if (element_has_attribute(main_thread, image.img, ak::fly_string_raw!("src"))
+        || uses_srcset_or_picture(main_thread, image.img))
         && (!state.has(IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS) || !current_request.current_url().is_empty())
     {
         image.fire_error_event(main_thread);
@@ -1131,7 +1188,7 @@ fn fetch_succeeded(main_thread: &mut MainThread<'_>, image: Image<'_>, state: &I
         return;
     };
 
-    image.set_image_data_from_fetch(main_thread, &image_request);
+    image_request.set_image_data_from_fetch();
 
     // 1. If image request is the pending request, abort the image request for the current request, upgrade the pending
     //    request to the current request and prepare image request for presentation given element.
@@ -1169,11 +1226,10 @@ fn fetch_succeeded(main_thread: &mut MainThread<'_>, image: Image<'_>, state: &I
         Some(originating_document),
     ) != 0
     {
-        let image_data = image.cell_step(
-            main_thread,
-            ImageRequestStep::SharedResourceRequestImageData,
-            shared_resource_request,
-        ) as *mut c_void;
+        let image_data = NonNull::new(shared_resource_request)
+            // SAFETY: The img element traces the shared resource request of its request.
+            .and_then(|request| unsafe { image_data_of_shared_resource_request(request) })
+            .map_or(core::ptr::null_mut(), NonNull::as_ptr);
         let key = image.available_image_key(
             main_thread,
             state_string(state.url),
@@ -1441,7 +1497,7 @@ fn environment_fetch_succeeded(main_thread: &mut MainThread<'_>, image: Image<'_
     //         canvas).
     // NB: Only the pending request finishes the update, so a request that is no longer the img element's keeps no data.
     if let Some(image_request) = image.core.request_with_serial(state.image_request) {
-        image.set_image_data_from_fetch(main_thread, &image_request);
+        image_request.set_image_data_from_fetch();
     }
 
     // 18.6.3. Queue an element task on the DOM manipulation task source given the img element and finishUpdate.
@@ -1497,7 +1553,8 @@ fn environment_image_task(main_thread: &mut MainThread<'_>, image: Image<'_>, st
 }
 
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
-fn complete(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
+pub(crate) fn complete(main_thread: &mut MainThread<'_>, img: NodeRef) -> bool {
+    let image = image_of(img);
     // The IDL attribute complete must return true if any of the following conditions is true:
 
     // - Both the src attribute and the srcset attribute are omitted.
@@ -1507,9 +1564,9 @@ fn complete(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
             .read(main_thread)
             .as_element()
             .expect("an img element is an element");
-        attribute(element, "src").map(|src| src.is_empty())
+        attribute(element, ak::fly_string_raw!("src")).map(|src| src.is_empty())
     };
-    let has_srcset = element_has_attribute(main_thread, image.img, "srcset");
+    let has_srcset = element_has_attribute(main_thread, image.img, ak::fly_string_raw!("srcset"));
     if src_is_empty.is_none() && !has_srcset {
         return true;
     }
@@ -1517,6 +1574,11 @@ fn complete(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
     // - The srcset attribute is omitted and the src attribute's value is the empty string.
     if !has_srcset && src_is_empty == Some(true) {
         return true;
+    }
+
+    // AD-HOC: HTML only checks the requests, but a script can read complete before the microtask starts the next load.
+    if image.core.has(IMAGE_UPDATE_QUEUED) {
+        return false;
     }
 
     // - The img element's current request's state is completely available and its pending request is null.
@@ -1539,35 +1601,174 @@ pub(crate) fn allows_auto_sizes(main_thread: &MainThread<'_>, img: NodeRef) -> b
         .read(main_thread)
         .as_element()
         .expect("an img element is an element");
-    attribute(element, "sizes").is_some_and(|sizes| {
+    attribute(element, ak::fly_string_raw!("sizes")).is_some_and(|sizes| {
         let sizes = sizes.units();
-        equals_ignoring_case(sizes, "auto")
-            || (sizes.len() >= 5 && equals_ignoring_case(units_slice(sizes, 0, 5), "auto,"))
+        sizes.eq_ignore_ascii_case("auto")
+            || (sizes.len() >= 5 && units_slice(sizes, 0, 5).eq_ignore_ascii_case("auto,"))
     })
 }
 
-/// Steps 4 and 5 of determining the dimensions of `img`, which set `width` and `height` to its width and height
-/// attributes where these parse.
-/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#determine-dimensions
-fn apply_dimension_attributes(main_thread: &MainThread<'_>, img: NodeRef, width: &mut f64, height: &mut f64) {
-    let element = img
-        .read(main_thread)
-        .as_element()
-        .expect("an img element is an element");
-    for (name, dimension) in [("width", width), ("height", height)] {
-        // 4. If element has a width attribute:
-        // 5. If element has a height attribute:
-        if let Some(value) = attribute(element, name) {
-            // 1. Let attributeWidth be the result of parsing that attribute's value.
-            // 2. If attributeWidth is not an error, then set width to attributeWidth.
-            // AD-HOC: Like the reflection of an unsigned long, a value above 2147483647 counts as an error.
-            if let Some(parsed) = parse_non_negative_integer_units(value.units())
-                && parsed <= 2147483647
-            {
-                *dimension = f64::from(parsed);
-            }
+/// https://html.spec.whatwg.org/multipage/images.html#density-corrected-intrinsic-width-and-height
+fn density_corrected_natural_width_and_height(_: &MainThread<'_>, img: NodeRef) -> CssPixelSize {
+    // 1. Let density be img's current request's current pixel density.
+    // 2. Let dimensions be img's current request's preferred density-corrected dimensions.
+    // 3. If dimensions is not null, then return a struct with its width set to dimensions's width divided by density
+    //    and its height set to dimensions's height divided by density.
+    // 4. Let intrinsicWidth, intrinsicHeight, and intrinsicRatio be img's intrinsic width, intrinsic height, and
+    //    intrinsic aspect ratio, if any, respectively.
+    // 5. If intrinsicWidth is not absent, then set intrinsicWidth to intrinsicWidth divided by density.
+    // 6. If intrinsicHeight is not absent, then set intrinsicHeight to intrinsicHeight divided by density.
+    // NB: The image an img element shows is corrected for the current pixel density, see shown_image_of().
+    // SAFETY: The img element is live, and the caller holds the token of the main thread.
+    let (_, natural_size) = unsafe { shown_image_of(img.cell()) }.expect("an img element shows an image");
+
+    // 7. Return the result of applying the default sizing algorithm with intrinsicWidth, intrinsicHeight, and
+    //    intrinsicRatio, using a default object size of 300 by 150.
+    run_default_sizing_algorithm(
+        None,
+        None,
+        &SizeWithAspectRatio::from_ffi(&natural_size),
+        CssPixelSize::new(CssPixels::from_integer(300), CssPixels::from_integer(150)),
+    )
+}
+
+struct Dimensions {
+    width: f64,
+    height: f64,
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#img-dimensions
+fn dimensions(main_thread: &mut MainThread<'_>, image: NodeRef, read: GeometryRead) -> Dimensions {
+    // 1. Let naturalDimensions be null.
+    let mut natural_dimensions = None;
+
+    // 2. If image is available, then set naturalDimensions to image's density-corrected natural width and height.
+    if image_of(image).core.current_request_is_available() {
+        natural_dimensions = Some(density_corrected_natural_width_and_height(main_thread, image));
+    }
+
+    // 3. Return the result of determining the dimensions of image given naturalDimensions.
+    determine_the_dimensions(main_thread, image, natural_dimensions, read)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content-other.html#determine-dimensions
+fn determine_the_dimensions(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    natural_dimensions: Option<CssPixelSize>,
+    read: GeometryRead,
+) -> Dimensions {
+    hooks::prepare_geometry_read(main_thread, element, read);
+
+    // 1. If element is being rendered, then return the width and height of element's content box, in CSS pixels. [CSS]
+    if let Some(host) = host_of(main_thread, element)
+        && let Some(slot) = layout_node(main_thread, host, element)
+    {
+        let content_size = host.read_rows(forced_read(), false, |rows| {
+            rows.paintable_row_is_populated(slot)
+                .then(|| paintable_geometry::unbroken_content_size(rows, slot))
+        });
+        if let Some(content_size) = content_size {
+            return Dimensions {
+                width: content_size.width.to_double(),
+                height: content_size.height.to_double(),
+            };
         }
     }
+
+    // 2. Let width and height be 0.
+    // NB: These are doubles, as attribute values can exceed the range of CSSPixels.
+    let mut width = 0.0;
+    let mut height = 0.0;
+
+    // 3. If naturalDimensions is not null, then set width to naturalDimensions's width and height to
+    //    naturalDimensions's height.
+    if let Some(natural_dimensions) = natural_dimensions {
+        width = natural_dimensions.width.to_double();
+        height = natural_dimensions.height.to_double();
+    }
+
+    let element = element
+        .read(main_thread)
+        .as_element()
+        .expect("an img or input element is an element");
+
+    // 4. If element has a width attribute:
+    if let Some(value) = attribute(element, ak::fly_string_raw!("width")) {
+        // 1. Let attributeWidth be the result of parsing that attribute's value.
+        let attribute_width = parse_non_negative_integer_units(value.units());
+
+        // 2. If attributeWidth is not an error, then set width to attributeWidth.
+        // AD-HOC: Like the reflection of an unsigned long, a value above 2147483647 counts as an error.
+        if let Some(attribute_width) = attribute_width
+            && attribute_width <= 2147483647
+        {
+            width = f64::from(attribute_width);
+        }
+    }
+
+    // 5. If element has a height attribute:
+    if let Some(value) = attribute(element, ak::fly_string_raw!("height")) {
+        // 1. Let attributeHeight be the result of parsing that attribute's value.
+        let attribute_height = parse_non_negative_integer_units(value.units());
+
+        // 2. If attributeHeight is not an error, then set height to attributeHeight.
+        // AD-HOC: Like the reflection of an unsigned long, a value above 2147483647 counts as an error.
+        if let Some(attribute_height) = attribute_height
+            && attribute_height <= 2147483647
+        {
+            height = f64::from(attribute_height);
+        }
+    }
+
+    // 6. Return a width of width and a height of height, in CSS pixels.
+    Dimensions { width, height }
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub(crate) fn width(main_thread: &mut MainThread<'_>, img: NodeRef) -> u32 {
+    // The width getter steps are to return the width of this's dimensions.
+    dimensions(main_thread, img, GeometryRead::HTMLImageElementWidth).width as u32
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub(crate) fn height(main_thread: &mut MainThread<'_>, img: NodeRef) -> u32 {
+    // The height getter steps are to return the height of this's dimensions.
+    dimensions(main_thread, img, GeometryRead::HTMLImageElementHeight).height as u32
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
+pub(crate) fn natural_width(main_thread: &MainThread<'_>, img: NodeRef) -> u32 {
+    // 1. If the image is not available, then return 0.
+    if !image_of(img).core.current_request_is_available() {
+        return 0;
+    }
+
+    // 2. Return the respective component of the image's density-corrected natural width and height, in CSS pixels.
+    //    [CSS]
+    density_corrected_natural_width_and_height(main_thread, img)
+        .width
+        .to_int() as u32
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
+pub(crate) fn natural_height(main_thread: &MainThread<'_>, img: NodeRef) -> u32 {
+    // 1. If the image is not available, then return 0.
+    if !image_of(img).core.current_request_is_available() {
+        return 0;
+    }
+
+    // 2. Return the respective component of the image's density-corrected natural width and height, in CSS pixels.
+    //    [CSS]
+    density_corrected_natural_width_and_height(main_thread, img)
+        .height
+        .to_int() as u32
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
+pub(crate) fn current_src(img: NodeRef) -> ak::Utf16String {
+    // The currentSrc IDL attribute must return the img element's current request's current URL.
+    image_of(img).core.current_src()
 }
 
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-a-hash-name-reference
@@ -1599,7 +1800,7 @@ fn parse_a_hash_name_reference_to_a_map_element(
                 .as_element()
                 .expect("a map element is an element");
             if element.id().is_some_and(|id| units_equal(id.units(), s))
-                || attribute(element, "name").is_some_and(|name| units_equal(name.units(), s))
+                || attribute(element, ak::fly_string_raw!("name")).is_some_and(|name| units_equal(name.units(), s))
             {
                 return Some(current);
             }
@@ -1611,9 +1812,8 @@ fn parse_a_hash_name_reference_to_a_map_element(
 
 /// The img element `img` and its core `core`.
 ///
-/// Where the ImageCore of an img element starts: right after its HTMLElement base and the LazyLoadingElement and
-/// DOM::ViewportClient bases of HTMLImageElement, which hold two vtable pointers and a pointer.
-const IMAGE_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET + 3 * size_of::<usize>();
+/// Where the ImageCore of an img element starts, after the vtable pointer of its DOM::ViewportClient base.
+const IMAGE_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET + size_of::<usize>();
 
 /// `img`, an img element, and its core.
 fn image_of(img: NodeRef) -> Image<'static> {
@@ -1647,13 +1847,13 @@ pub(crate) fn current_image_data(img: NodeRef) -> (Option<NonNull<c_void>>, f32)
 /// The state of the crossorigin attribute whose value is `value`, or none for an absent attribute, as C++'s
 /// HTML::CORSSettingAttribute has it.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attribute
-fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u8 {
+pub fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u8 {
     const CORS_SETTING_ANONYMOUS: u8 = 1;
     const CORS_SETTING_USE_CREDENTIALS: u8 = 2;
     match value {
         // its missing value default is the No CORS state
         None => CORS_SETTING_NO_CORS,
-        Some(value) if equals_ignoring_case(value, "use-credentials") => CORS_SETTING_USE_CREDENTIALS,
+        Some(value) if value.eq_ignore_ascii_case("use-credentials") => CORS_SETTING_USE_CREDENTIALS,
         // The attribute's invalid value default is the Anonymous state
         Some(_) => CORS_SETTING_ANONYMOUS,
     }
@@ -1662,7 +1862,7 @@ fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u
 /// The state of the referrerpolicy attribute whose value is `value`, or none for an absent attribute, as the index of
 /// its keyword, where the empty string and invalid values are the empty string state.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
-fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
+pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
     // https://w3c.github.io/webappsec-referrer-policy/#referrer-policies
     const REFERRER_POLICIES: [&str; 8] = [
         "no-referrer",
@@ -1678,14 +1878,9 @@ fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize
         .and_then(|value| {
             REFERRER_POLICIES
                 .iter()
-                .position(|policy| equals_ignoring_case(value, policy))
+                .position(|policy| value.eq_ignore_ascii_case(policy))
         })
         .map_or(0, |index| index + 1)
-}
-
-/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-loading-attributes
-fn is_lazy(value: Option<Utf16StringUnits<'_>>) -> bool {
-    value.is_some_and(|value| equals_ignoring_case(value, "lazy"))
 }
 
 /// Runs "update the image data" for `image` as a relevant mutation of its img element, with the
@@ -1732,7 +1927,7 @@ pub(crate) fn attribute_change_steps(
                 // 3. Set the img's lazy load resumption steps to null.
                 // 2. If resumptionSteps is null, then return.
                 // 4. Invoke resumptionSteps.
-                image.step(main_thread, ImageRequestStep::RunLazyLoadResumptionSteps);
+                invoke_lazy_load_resumption_steps(main_thread, image);
             }
         }
         // https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
@@ -1773,7 +1968,7 @@ pub(crate) fn attribute_change_steps(
         }
         b"decoding" => {
             if changed_attribute_value(main_thread, img, name, |value| {
-                equals_ignoring_case(value.units(), "sync")
+                value.units().eq_ignore_ascii_case("sync")
             })
             .unwrap_or(false)
             {
@@ -1835,7 +2030,14 @@ pub unsafe fn continue_image(
     let main_thread = &mut main_thread;
     match continuation {
         ImageContinuation::UpdateTheImageDataWhenFullyActive => {
-            update_the_image_data_once_fully_active(main_thread, image, state.flags, state.update_the_image_data_count);
+            if state.update_the_image_data_count == image.core.update_the_image_data_count.get() {
+                update_the_image_data_once_fully_active(
+                    main_thread,
+                    image,
+                    state.flags,
+                    state.update_the_image_data_count,
+                );
+            }
         }
         ImageContinuation::RestOfUpdateTheImageData => rest_of_update_the_image_data(main_thread, image, state),
         ImageContinuation::AvailableImageTask => available_image_task(main_thread, image, state),
@@ -1889,21 +2091,6 @@ pub unsafe extern "C" fn rust_html_image_react_to_changes_in_the_environment(img
     react_to_changes_in_the_environment(&mut main_thread, image);
 }
 
-/// Answers the complete IDL attribute of `img`. Runs no script.
-/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
-///
-/// # Safety
-///
-/// The img element must be live, its core must be the one it embeds, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_image_complete(img: &NodeCell, core: &ImageCore) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let image = unsafe { image(img, core, &main_thread) };
-    complete(&mut main_thread, image)
-}
-
 /// Releases what the core of an img element holds, as the element is finalized.
 ///
 /// # Safety
@@ -1925,25 +2112,70 @@ pub unsafe extern "C" fn rust_html_image_finalize(core: &ImageCore) {
 /// The core must be the one a live img element embeds, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_image_current_src(core: &ImageCore) -> usize {
-    borrow_request(core.current_request.get())
-        .map_or_else(ak::Utf16String::default, |request| request.current_url())
-        .into_raw()
+    core.current_src().into_raw()
 }
 
-/// Sets `width` and `height`, the width and height of `img` so far, to its width and height attributes where these
-/// parse, as steps 4 and 5 of determining its dimensions do. Runs no script.
-/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#determine-dimensions
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
 ///
 /// # Safety
 ///
 /// The img element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_image_apply_dimension_attributes(img: &NodeCell, width: &mut f64, height: &mut f64) {
+pub unsafe extern "C" fn rust_html_image_natural_width(img: &NodeCell) -> u32 {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
     // SAFETY: Guaranteed by the caller.
     let img = unsafe { NodeRef::from_cell(img, &main_thread) };
-    apply_dimension_attributes(&main_thread, img, width, height);
+    natural_width(&main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
+///
+/// # Safety
+///
+/// The img element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_image_natural_height(img: &NodeCell) -> u32 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let img = unsafe { NodeRef::from_cell(img, &main_thread) };
+    natural_height(&main_thread, img)
+}
+
+/// https://html.spec.whatwg.org/multipage/images.html#density-corrected-intrinsic-width-and-height
+///
+/// # Safety
+///
+/// The img element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_image_density_corrected_natural_width_and_height(
+    img: &NodeCell,
+    size: &mut FfiCssPixelSize,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let img = unsafe { NodeRef::from_cell(img, &main_thread) };
+    let natural = density_corrected_natural_width_and_height(&main_thread, img);
+    *size = FfiCssPixelSize {
+        width: natural.width,
+        height: natural.height,
+    };
+}
+
+/// https://html.spec.whatwg.org/multipage/images.html#use-srcset-or-picture
+///
+/// # Safety
+///
+/// The img element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_image_uses_srcset_or_picture(img: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let img = unsafe { NodeRef::from_cell(img, &main_thread) };
+    uses_srcset_or_picture(&main_thread, img)
 }
 
 /// Whether `img` allows auto-sizes. Runs no script.
@@ -1965,7 +2197,7 @@ pub unsafe extern "C" fn rust_html_image_allows_auto_sizes(img: &NodeCell) -> bo
 /// https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
 pub(crate) fn associated_map_element(main_thread: &MainThread<'_>, img: NodeRef) -> Option<NodeRef> {
     // If an img element has a usemap attribute specified, user agents must process it as follows:
-    let usemap = attribute(img.read(main_thread).as_element()?, "usemap")?;
+    let usemap = attribute(img.read(main_thread).as_element()?, ak::fly_string_raw!("usemap"))?;
 
     // OPTIMIZATION: Resolving the map element walks the entire tree, so the result is cached until the DOM changes.
     let image = image_of(img);

@@ -19,7 +19,7 @@ function category(text) {
     return 'Other';
 }
 export function exportCatalog(output) {
-    const psl = fs.readFileSync("../../../Libraries/LibFetch/ContentBlocker/Rust/vendor/adblock-0.13.3/src/url_parser/public_suffix_list.dat","utf8");
+    const psl = fs.readFileSync("../../../Libraries/LibFetch/Rust/vendor/adblock-0.14.0/src/url_parser/public_suffix_list.dat","utf8");
     const ascii = psl.split(/\r?\n/).map(line => {
         if (!line || line.startsWith("//")) return line;
         const prefix = line.startsWith("!") ? "!" : line.startsWith("*.") ? "*." : "";

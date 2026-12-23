@@ -9,13 +9,12 @@
 //! resolves on demand from the stored computed representation, so readers
 //! need no intermediate decoded value.
 
-use crate::css::calc;
 use crate::css::computed_value_types::{
-    AlignmentValues, AnchorValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues, ComputedAspectRatio,
-    ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind, ComputedStyleValueHandle,
-    ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues, InheritedSVGValues,
-    InheritedTextLayoutFacts, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues,
-    MiscLayoutValues, SVGResetValues, SizingValues, SurroundValues, TextResetValues, TransformValues,
+    AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues,
+    ComputedAspectRatio, ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind,
+    ComputedStyleValueHandle, ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues,
+    InheritedSVGValues, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues,
+    SVGResetValues, SizingValues, SurroundValues, TextResetValues, TransformValues,
 };
 use crate::css::computed_values::StyleBitField;
 use crate::css::css_enums::{direction, writing_mode};
@@ -25,16 +24,6 @@ use crate::css::style_value::StyleValueData;
 use crate::css::style_value::{CalculatedPayload, ContentPayload, CounterDefinitionsPayload};
 use crate::css::table_group_builder::group_index;
 use std::ffi::c_void;
-
-pub(crate) fn px_calc_resolution_context(percentage_basis: CssPixels) -> calc::FfiCalcResolutionContext {
-    calc::FfiCalcResolutionContext {
-        basis_kind: 3,
-        basis_value: percentage_basis.to_double(),
-        basis_unit: crate::css::style_compute::px_length_unit(),
-        length_resolution_context: std::ptr::null(),
-        element_facts: std::ptr::null(),
-    }
-}
 
 pub(crate) fn resolve_calc_to_px_without_rounding(calculated: *const c_void, percentage_basis: CssPixels) -> f64 {
     assert!(!calculated.is_null());
@@ -640,6 +629,8 @@ scalar_accessors! {
         contain_intrinsic_width_px: f64 => contain_intrinsic_width.length_px,
         contain_intrinsic_height_has_length: bool => contain_intrinsic_height.has_length,
         contain_intrinsic_height_px: f64 => contain_intrinsic_height.length_px,
+        contain_intrinsic_width_has_auto: bool => contain_intrinsic_width.has_auto,
+        contain_intrinsic_height_has_auto: bool => contain_intrinsic_height.has_auto,
         is_size_container: bool => is_size_container,
         is_inline_size_container: bool => is_inline_size_container,
         aspect_ratio_uses_natural_when_available: bool => aspect_ratio.use_natural_aspect_ratio_if_available,
@@ -674,8 +665,6 @@ scalar_accessors! {
         widows: u64 => widows,
         text_box_edge_over: u8 => text_box_edge.over,
         text_box_edge_under: u8 => text_box_edge.under,
-    }
-    inherited_text_facts: {
         text_justify: u8 => text_justify,
         line_break: u8 => line_break,
         letter_spacing: CssPixels => letter_spacing,
@@ -708,6 +697,8 @@ scalar_accessors! {
         align_items_is_last_baseline: bool => align_items_is_last_baseline,
         align_self_is_last_baseline: bool => align_self_is_last_baseline,
         align_content_is_last_baseline: bool => align_content_is_last_baseline,
+        justify_items_is_last_baseline: bool => justify_items_is_last_baseline,
+        justify_self_is_last_baseline: bool => justify_self_is_last_baseline,
         align_content: u8 => align_content,
         justify_content: u8 => justify_content,
         justify_items: u8 => justify_items,
@@ -764,6 +755,20 @@ reference_accessors! {
 }
 
 impl<'a> ComputedValuesView<'a> {
+    pub(crate) fn text_emphasis_style(self) -> &'a StyleValueData {
+        self.inherited_text()
+            .text_emphasis_style
+            .data()
+            .expect("computed text-emphasis-style has a style value")
+    }
+
+    pub(crate) fn text_emphasis_position(self) -> &'a StyleValueData {
+        self.inherited_text()
+            .text_emphasis_position
+            .data()
+            .expect("computed text-emphasis-position has a style value")
+    }
+
     pub(crate) fn block_ellipsis(self) -> &'a StyleValueData {
         self.inherited_text()
             .block_ellipsis
@@ -1022,7 +1027,7 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    fn inherited_table(self) -> &'a InheritedListTableValues {
+    fn inherited_list_table(self) -> &'a InheritedListTableValues {
         self.native_group(group_index::INHERITED_LIST_TABLE)
     }
 
@@ -1114,6 +1119,23 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn hyphens(self) -> u8 {
         self.bit(StyleBitField::Hyphens)
+    }
+
+    #[inline]
+    pub(crate) fn text_combine_upright(self) -> u8 {
+        self.bit(StyleBitField::TextCombineUpright)
+    }
+
+    /// Whether text in this style is set as horizontal-in-vertical compositions.
+    // https://drafts.csswg.org/css-writing-modes-4/#text-combine-upright
+    // "This property only has an effect in vertical writing modes."
+    // NB: As in other engines, the sideways writing modes set no compositions, as they set text sideways.
+    pub(crate) fn combines_text_upright(self) -> bool {
+        self.text_combine_upright() == crate::css::css_enums::text_combine_upright::ALL
+            && matches!(
+                self.writing_mode(),
+                crate::css::css_enums::writing_mode::VERTICAL_RL | crate::css::css_enums::writing_mode::VERTICAL_LR
+            )
     }
 
     #[inline]
@@ -1312,8 +1334,8 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    fn inherited_text_facts(self) -> &'a InheritedTextLayoutFacts {
-        self.native_group(group_index::INHERITED_TEXT)
+    pub(crate) fn animation(self) -> &'a AnimationValues {
+        self.native_group(group_index::ANIMATION)
     }
 
     pub(crate) fn is_floating(self) -> bool {
@@ -1503,12 +1525,25 @@ impl<'a> ComputedValuesView<'a> {
         self.inherited_text().overflow_wrap
     }
 
+    pub(crate) fn ruby_align(self) -> u8 {
+        self.inherited_list_table().ruby_align
+    }
+
+    pub(crate) fn ruby_position(self) -> u8 {
+        self.inherited_list_table().ruby_position
+    }
+
     pub(crate) fn text_wrap_style(self) -> u8 {
         self.inherited_text().text_wrap_style
     }
 
+    /// The text-autospace flags, see [`crate::css::computed_value_types::text_autospace`].
+    pub(crate) fn text_autospace(self) -> u8 {
+        self.inherited_text().text_autospace
+    }
+
     pub(crate) fn text_indent(self) -> LengthPercentageRef<'a> {
-        self.inherited_text_facts()
+        self.inherited_text()
             .text_indent
             .length_percentage
             .length_percentage()
@@ -1570,14 +1605,6 @@ impl<'a> ComputedValuesView<'a> {
             .expect("layout read a font group that never received a frozen font list")
     }
 
-    /// A counted reference to the frozen cascade, for a render row that outlives this payload.
-    pub(crate) fn frozen_font_list_ref(self) -> std::sync::Arc<libgfx_rust::font::FrozenFontList> {
-        self.font()
-            .frozen_font_list
-            .to_arc()
-            .expect("layout read a font group that never received a frozen font list")
-    }
-
     pub(crate) fn box_sizing_for_aspect_ratio(self) -> u8 {
         let values = self.box_values();
         if values.aspect_ratio.use_natural_aspect_ratio_if_available {
@@ -1592,11 +1619,11 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     pub(crate) fn border_spacing_horizontal(self) -> CssPixels {
-        CssPixels::from_raw(self.inherited_table().border_spacing_horizontal)
+        CssPixels::from_raw(self.inherited_list_table().border_spacing_horizontal)
     }
 
     pub(crate) fn border_spacing_vertical(self) -> CssPixels {
-        CssPixels::from_raw(self.inherited_table().border_spacing_vertical)
+        CssPixels::from_raw(self.inherited_list_table().border_spacing_vertical)
     }
 
     pub(crate) fn flex_basis(self) -> &'a ComputedSize {

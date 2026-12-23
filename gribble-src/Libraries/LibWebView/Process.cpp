@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllocationTrace.h>
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/LexicalPath.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
@@ -21,6 +23,10 @@
 #include <LibWebView/ProcessManager.h>
 
 #include <fcntl.h>
+
+#if defined(AK_OS_LINUX)
+#    include <LibCore/Zygote.h>
+#endif
 
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/TransportBootstrapMach.h>
@@ -253,6 +259,8 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
             is_allowed |= is_one_of(entry.name, audio_names);
         if (type == ProcessType::CameraServer)
             is_allowed |= is_one_of(entry.name, camera_names);
+        if (first_is_one_of(type, ProcessType::WebContent, ProcessType::Compositor))
+            is_allowed |= entry.name == "XDG_CURRENT_DESKTOP"sv;
         if (uses_gpu_driver) {
             is_allowed |= starts_with_one_of(entry.name, gpu_prefixes);
             is_allowed &= !starts_with_one_of(entry.name, driver_shader_cache_prefixes);
@@ -392,6 +400,46 @@ ErrorOr<Core::Process> Process::spawn_without_transport(ProcessType type, Core::
     return process;
 }
 
+#if defined(AK_OS_LINUX)
+// Makes a renderer as a copy of the zygote, which is started for the first one. Returns nothing for a process that the
+// zygote does not make, which is then spawned from its executable.
+static Optional<Core::Process> fork_from_zygote(ProcessType type, Core::ProcessSpawnOptions const& options)
+{
+    static NeverDestroyed<OwnPtr<Core::Zygote>> s_zygote_storage;
+    auto& s_zygote = *s_zygote_storage;
+    static bool s_tried_to_start_zygote = false;
+
+    if (type != ProcessType::WebContent || Application::browser_options().disable_zygote == DisableZygote::Yes)
+        return {};
+    // A trace must start before the renderer's first allocation. Forking
+    // would inherit both the zygote's live objects and its open trace file.
+    if (AK::AllocationTrace::is_requested())
+        return {};
+    // NB: A renderer that runs under another program, such as a profiler, is not a copy of anything.
+    if (options.search_for_executable_in_path)
+        return {};
+
+    if (!s_tried_to_start_zygote) {
+        s_tried_to_start_zygote = true;
+        auto zygote = Core::Zygote::start(options);
+        if (zygote.is_error())
+            warnln("Could not start the zygote: {}", zygote.error());
+        else
+            s_zygote = zygote.release_value();
+    }
+    if (!s_zygote || !s_zygote->makes_the_process_of(options))
+        return {};
+
+    auto process = s_zygote->fork_process(options);
+    if (process.is_error()) {
+        warnln("Could not fork a renderer from the zygote: {}", process.error());
+        s_zygote = nullptr;
+        return {};
+    }
+    return process.release_value();
+}
+#endif
+
 ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
 {
     // Set up pipes for stdout/stderr capture if requested
@@ -473,7 +521,11 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     // Only the helper's end reaches the helper, and only this helper.
     spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
 
-    process = TRY(Core::Process::spawn(spawn_options));
+#    if defined(AK_OS_LINUX)
+    process = fork_from_zygote(type, spawn_options);
+    if (!process.has_value())
+#    endif
+        process = TRY(Core::Process::spawn(spawn_options));
 
     auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
 #endif

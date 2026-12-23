@@ -13,7 +13,6 @@
 #include <LibWeb/Customization/ScriptWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
-#include <LibWeb/HTML/HTMLScriptElement.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibWeb/Page/Page.h>
@@ -173,54 +172,51 @@ void DocumentCosmeticRuntime::start_for_document(DOM::Document& document)
     }
 }
 
-void DocumentCosmeticRuntime::filter_inline_script_before_execution(HTML::HTMLScriptElement& script, Utf16View source)
+bool DocumentCosmeticRuntime::filter_inline_script_before_execution(DOM::Element& script, Utf16View source)
 {
     auto& document = script.document();
     auto runtime = document.content_blocker_runtime();
     if (!runtime || !runtime->m_started || runtime->m_pre_execution_script_text_includes.is_empty()
         || runtime->m_pre_execution_script_text_incomplete || !document_accepts_content_blocking(document)
         || !document.is_scripting_enabled())
-        return;
+        return false;
 
     // External scripts have no inline node text to filter. Their response bytes and requests are
     // deliberately outside this document-text scriptlet subset.
     if (script.has_attribute_ns({}, HTML::AttributeNames::src))
-        return;
+        return false;
 
     if (runtime->m_pre_execution_script_count_checked >= maximum_pre_execution_script_text_elements_per_document) {
         runtime->m_pre_execution_script_text_incomplete = true;
         runtime->m_pre_execution_script_text_includes.clear();
         dbgln("Content blocker pre-execution scriptlet reached its per-document element limit");
-        return;
+        return false;
     }
     ++runtime->m_pre_execution_script_count_checked;
 
     if (source.length_in_code_units() > maximum_pre_execution_script_text_source_code_units) {
         runtime->m_pre_execution_script_text_incomplete = true;
         dbgln("Content blocker skipped an oversized inline script for bounded text matching");
-        return;
+        return false;
     }
     auto source_utf8 = source.to_utf8();
     if (source_utf8.is_error())
-        return;
+        return false;
     auto const& source_string = source_utf8.value();
     if (source_string.bytes().size() > maximum_pre_execution_script_text_source_bytes_per_document - runtime->m_pre_execution_script_text_bytes_checked) {
         runtime->m_pre_execution_script_text_incomplete = true;
         runtime->m_pre_execution_script_text_includes.clear();
         dbgln("Content blocker pre-execution scriptlet reached its per-document text limit");
-        return;
+        return false;
     }
     runtime->m_pre_execution_script_text_bytes_checked += source_string.bytes().size();
 
     for (auto const& include : runtime->m_pre_execution_script_text_includes) {
         if (!source_string.contains(include))
             continue;
-        // Keep the DOM and the Trusted-Types-checked execution cache in agreement. The source is
-        // replaced before `prepare_script()` captures it for CSP and execution.
-        script.string_replace_all(Utf16View {});
-        script.set_string_text(Utf16View {});
-        return;
+        return true;
     }
+    return false;
 }
 
 ErrorOr<String> DocumentCosmeticRuntime::filter_for_picked_selector(DOM::Document& document, StringView selector)

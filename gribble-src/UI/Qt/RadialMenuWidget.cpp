@@ -448,7 +448,7 @@ void RadialMenuWidget::append_shortcut_item(Vector<Item>& destination, Shortcut 
             if ((required & (Web::Interaction::BrowserCommandWindow | Web::Interaction::BrowserCommandActiveTab))
                 && !m_custom_actions_allowed)
                 item.enabled = false;
-            if ((required & Web::Interaction::BrowserCommandHoveredLink) && !m_request.link_navigation.has_value())
+            if ((required & Web::Interaction::BrowserCommandHoveredLink) && !m_request.link_url.has_value())
                 item.enabled = false;
             if ((required & Web::Interaction::BrowserCommandSelectedText) && !m_request.selected_text.has_value())
                 item.enabled = false;

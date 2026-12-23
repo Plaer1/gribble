@@ -21,7 +21,6 @@
 #include <LibCore/ImmutableBytes.h>
 #include <LibHTTP/Forward.h>
 #include <LibHTTP/Header.h>
-#include <LibRequests/Forward.h>
 #include <LibThreading/Forward.h>
 #include <LibURL/Forward.h>
 #include <LibWebView/Forward.h>
@@ -141,9 +140,8 @@ private:
     void cancel_post();
     void did_receive_response(StringView activity, bool had_network_error, Optional<u32> response_code, HTTP::HeaderList const& response_headers, ReadonlyBytes body, Function<void(ByteString)> const& on_success);
 
-    RefPtr<Requests::Request> m_request;
     RefPtr<Core::Timer> m_request_timeout;
-    // Identifies the post made through the post function, so that a response to one given up on goes unnoticed.
+    // Identifies the latest post, so that a response to one given up on goes unnoticed.
     u64 m_post_serial { 0 };
     Function<void()> m_cancel_post;
     RefPtr<Core::Timer> m_retry_timer;

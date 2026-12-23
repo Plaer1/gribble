@@ -87,7 +87,7 @@ ErrorOr<CrashReportReview::Report> CrashReportReview::open(ByteString const& rep
         auto code = diagnostics.header("Termination exception code"sv);
         add_field("Termination exception"sv, code.is_empty() ? name : ByteString::formatted("{} ({})", name, code));
     }
-    add_field("Ladybird version"sv, diagnostics.header("Version"sv), true);
+    add_field("Gribble version"sv, diagnostics.header("Version"sv), true);
     add_field("Platform"sv, diagnostics.header("Platform"sv));
     add_field("Process"sv, diagnostics.header("Process"sv));
     add_field("Architecture"sv, diagnostics.header("Architecture"sv));

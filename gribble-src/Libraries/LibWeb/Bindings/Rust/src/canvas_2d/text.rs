@@ -18,6 +18,7 @@ use libgfx_rust::{AffineTransform, FloatPoint};
 
 use super::context::multiply_transforms;
 use super::drawing_state::DrawingState;
+use crate::css::font_face::resolve_pending_face;
 use crate::html::canvas_rendering_context2d::{CanvasTextAlign, CanvasTextBaseline};
 
 /// A run of the text that one font of the cascade shapes.
@@ -25,6 +26,7 @@ pub(crate) struct ShapedRun {
     pub(crate) font: FontHandle,
     pub(crate) glyphs: GlyphBuffer,
     pub(crate) width: f32,
+    visual_index: i32,
 }
 
 /// The code point at `index` and its length in code units, a lone surrogate standing for itself.
@@ -38,6 +40,7 @@ fn code_point_at(text: &[u16], index: usize) -> (u32, usize) {
 pub(crate) fn shape_text(
     fonts: &FrozenFontList,
     text: &[u16],
+    is_rtl: bool,
     baseline_start: FloatPoint,
     letter_spacing: f32,
     word_spacing: f32,
@@ -63,36 +66,37 @@ pub(crate) fn shape_text(
         return runs;
     }
 
-    let mut last_position = baseline_start;
-    let mut add_run = |text: &[u16], font: &FontHandle| {
+    let bidi = libweb_rust::BidiLine::resolve(text, is_rtl);
+    let mut add_run = |start: usize, end: usize, font: &FontHandle| {
+        let text_type = match &bidi {
+            Some(line) if line.is_rtl_at(start) => TextType::Rtl,
+            Some(_) => TextType::Ltr,
+            None => TextType::Common,
+        };
         let shaped = shape_text_in_font(
             font,
-            text,
-            TextType::Common,
+            &text[start..end],
+            text_type,
             0.0,
             letter_spacing,
             word_spacing,
             ShapingLanguage::default(),
         );
-        let width = shaped.width();
-        let mut glyphs = shaped.into_glyphs();
-        if last_position.x != 0.0 || last_position.y != 0.0 {
-            glyphs.update_positions(|_, x, y| {
-                *x += last_position.x;
-                *y += last_position.y;
-            });
-        }
-        last_position.x += width;
         runs.push(ShapedRun {
             font: font.clone(),
-            glyphs,
-            width,
+            width: shaped.width(),
+            glyphs: shaped.into_glyphs(),
+            visual_index: bidi.as_ref().map_or(0, |line| line.visual_index(start)),
         });
     };
 
     let (first_code_point, first_length) = code_point_at(text, 0);
     let mut last_font = fonts
-        .live_font_for_code_point(first_code_point, presentation_at(0, first_code_point, first_length))
+        .live_font_for_code_point(
+            first_code_point,
+            presentation_at(0, first_code_point, first_length),
+            &resolve_pending_face,
+        )
         .into_owned();
     let mut run_start = 0;
     let mut previous_code_point = first_code_point;
@@ -118,10 +122,13 @@ pub(crate) fn shape_text(
             && (presentation.is_emoji || !presentation.forced);
         let stays_in_run = matches!(code_point, 0xfe0e | 0xfe0f | ZERO_WIDTH_JOINER)
             || ((code_point_extends_emoji_sequence(code_point) || is_joined) && last_font.contains_glyph(code_point));
-        if !stays_in_run {
-            let font = fonts.live_font_for_code_point(code_point, presentation);
-            if *font != last_font {
-                add_run(&text[run_start..index], &last_font);
+        let level_changed = bidi
+            .as_ref()
+            .is_some_and(|line| line.level_at(index) != line.level_at(run_start));
+        if level_changed || !stays_in_run {
+            let font = fonts.live_font_for_code_point(code_point, presentation, &resolve_pending_face);
+            if level_changed || *font != last_font {
+                add_run(run_start, index, &last_font);
                 last_font = font.into_owned();
                 run_start = index;
             }
@@ -129,8 +136,20 @@ pub(crate) fn shape_text(
         previous_code_point = code_point;
         index += length;
     }
-    if run_start < text.len() {
-        add_run(&text[run_start..], &last_font);
+    add_run(run_start, text.len(), &last_font);
+
+    if bidi.is_some() {
+        runs.sort_unstable_by_key(|run| run.visual_index);
+    }
+    let mut position = baseline_start;
+    for run in &mut runs {
+        if position.x != 0.0 || position.y != 0.0 {
+            run.glyphs.update_positions(|_, x, y| {
+                *x += position.x;
+                *y += position.y;
+            });
+        }
+        position.x += run.width;
     }
     runs
 }
@@ -151,9 +170,9 @@ pub(crate) fn path_of_runs(runs: &[ShapedRun]) -> Path {
 /// as tall as the font size, and it's divided at the baseline in the same proportion as the font's ascent and descent.
 pub(crate) fn em_square_ascent_and_descent(font: &FontHandle) -> (f32, f32) {
     let facts = font.facts();
-    let font_height = facts.ascent + facts.descent;
+    let font_height = facts.metrics.ascent + facts.metrics.descent;
     let ascent = if font_height > 0.0 {
-        facts.pixel_size * facts.ascent / font_height
+        facts.pixel_size * facts.metrics.ascent / font_height
     } else {
         facts.pixel_size / 2.0
     };
@@ -163,8 +182,8 @@ pub(crate) fn em_square_ascent_and_descent(font: &FontHandle) -> (f32, f32) {
 /// The distance from the alphabetic baseline down to the baseline that textBaseline names, in the metrics of the
 /// first font of the cascade, https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-textbaseline
 pub(crate) fn baseline_offset(text_baseline: CanvasTextBaseline, first_font: &FontHandle) -> f32 {
-    let ascent = first_font.facts().ascent;
-    let descent = first_font.facts().descent;
+    let ascent = first_font.facts().metrics.ascent;
+    let descent = first_font.facts().metrics.descent;
     let (em_ascent, em_descent) = em_square_ascent_and_descent(first_font);
     match text_baseline {
         // "The top of the em square"

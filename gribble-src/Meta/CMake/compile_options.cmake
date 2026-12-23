@@ -63,8 +63,16 @@ if (LADYBIRD_BASELINE_CPU_TARGET)
         add_cxx_compile_options(-mcpu=apple-m1)
         set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=apple-m1)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-        add_cxx_compile_options(-march=armv8.2-a)
-        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-feature=+v8.2a)
+        # Keep distributed binaries usable on ARMv8.0 CPUs such as the Cortex-A53 and Cortex-A72. Atomic operations call
+        # small helpers that use the large system extensions (LSE) when the CPU has them, as rustc's target does too.
+        if (LADYBIRD_PGO_GENERATE)
+            # Every profile counter is updated atomically, so an instrumented build requires LSE instead.
+            add_cxx_compile_options(-march=armv8-a+lse)
+            set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=generic -Ctarget-feature=+lse)
+        else()
+            add_cxx_compile_options(-march=armv8-a -moutline-atomics)
+            set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=generic)
+        endif()
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         # Keep distributed binaries usable on SSE4.2/POPCNT machines without AVX or BMI.
         add_cxx_compile_options(-march=x86-64-v2)
@@ -184,8 +192,6 @@ elseif (MSVC)
     add_cxx_compile_options(/Zc:inline)
     # equivalent of -fvisibility-inlines-hidden
     add_cxx_compile_options(/Zc:dllexportInlines-)
-    # clang-cl has this off by default unlike other clang versions
-    add_cxx_compile_options(-fstrict-aliasing)
     add_cxx_compile_options(/clang:-fstrict-flex-arrays=2)
     add_cxx_compile_options(/clang:-ftrivial-auto-var-init=zero)
     # create COMDATs from functions and data, enables deduplication
@@ -267,6 +273,13 @@ if (NOT WIN32)
 
     if (NOT ENABLE_FUZZERS)
         add_cxx_link_option_if_supported(LINKER:-Bsymbolic-non-weak-functions)
+    endif()
+
+    # A folded function appears under another function's name in stack traces.
+    if (CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT ENABLE_FUZZERS AND NOT ENABLE_FUZZERS_LIBFUZZER
+        AND NOT ENABLE_FUZZERS_OSSFUZZ AND NOT ENABLE_ADDRESS_SANITIZER AND NOT ENABLE_MEMORY_SANITIZER
+        AND NOT ENABLE_THREAD_SANITIZER AND NOT ENABLE_UNDEFINED_SANITIZER AND NOT LADYBIRD_PGO_GENERATE)
+        add_cxx_link_option_if_supported(LINKER:--icf=safe)
     endif()
 endif()
 
@@ -362,6 +375,89 @@ if (LADYBIRD_ENABLE_LTO)
         endif()
     endif()
     message(STATUS "Link-time optimization of Rust code with the C++ code: ${rust_linker_plugin_lto}")
+endif()
+
+if (LADYBIRD_PGO_GENERATE OR LADYBIRD_PGO_PROFILE)
+    if (NOT CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$")
+        message(FATAL_ERROR "Profile-guided optimization needs Clang")
+    endif()
+    if (LADYBIRD_PGO_GENERATE AND LADYBIRD_PGO_PROFILE)
+        message(FATAL_ERROR "LADYBIRD_PGO_GENERATE and LADYBIRD_PGO_PROFILE cannot be set together")
+    endif()
+    if (ENABLE_LAGOM_COVERAGE_COLLECTION)
+        message(FATAL_ERROR "Profile-guided optimization cannot be combined with ENABLE_LAGOM_COVERAGE_COLLECTION")
+    endif()
+    if (LADYBIRD_PGO_PROFILE MATCHES "[ \t]" OR CMAKE_BINARY_DIR MATCHES "[ \t]")
+        message(FATAL_ERROR "Profile-guided optimization needs paths without whitespace, which separates the flags of "
+            "rustc")
+    endif()
+    if (DEFINED ENV{RUSTFLAGS} OR DEFINED ENV{CARGO_ENCODED_RUSTFLAGS})
+        message(FATAL_ERROR "Profile-guided optimization needs the Rust flags of the build, which Cargo ignores when "
+            "RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS is set")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/rust-toolchain.toml")
+    include(rust_toolchain)
+    rust_llvm_major_version(rust_llvm_version)
+    string(REGEX MATCH "^[0-9]+" clang_major_version "${CMAKE_CXX_COMPILER_VERSION}")
+    # Apple Clang numbers its versions apart from LLVM.
+    if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND NOT rust_llvm_version STREQUAL clang_major_version)
+        message(FATAL_ERROR "Profile-guided optimization needs rustc to be built on the LLVM of Clang "
+            "${clang_major_version}, which writes and reads the same profiles, but rustc is built on LLVM "
+            "${rust_llvm_version}")
+    endif()
+    # rustc names Rust functions after its own release, so a profile only matches Rust code that the same release
+    # compiles.
+    file(READ "${CMAKE_SOURCE_DIR}/rust-toolchain.toml" rust_toolchain)
+    if (rust_toolchain MATCHES "channel = \"([0-9]+\\.[0-9]+\\.[0-9]+)\"")
+        set(pinned_rust_version "${CMAKE_MATCH_1}")
+        execute_process(
+            COMMAND "${RUST_RUSTC}" --version
+            OUTPUT_VARIABLE rustc_version
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        )
+        string(REGEX REPLACE "^rustc ([^ ]+).*" "\\1" rustc_version "${rustc_version}")
+        if (NOT rustc_version STREQUAL pinned_rust_version)
+            message(FATAL_ERROR "Profile-guided optimization needs rustc ${pinned_rust_version}, which "
+                "rust-toolchain.toml pins, but ${RUST_RUSTC} is rustc ${rustc_version}")
+        endif()
+    endif()
+endif()
+if (LADYBIRD_PGO_GENERATE)
+    if (BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "LADYBIRD_PGO_GENERATE needs a static build, so that one profile runtime writes all the "
+            "counters of a process")
+    endif()
+    add_compile_definitions(LADYBIRD_PGO_GENERATE)
+    # Threads that run the same code at once lose counts without atomic updates.
+    # cc-rs passes the Rust flag on to the C code that crates compile, and refuses it without a directory.
+    if (MSVC)
+        # clang-cl names the profile runtime in each object, for the linker to find next to the compiler.
+        add_cxx_compile_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles /clang:-fprofile-update=atomic)
+        # lld-link folds identical code wherever it drops unreferenced code, unless it is told not to.
+        add_cxx_link_options(/OPT:NOICF)
+    else()
+        add_cxx_compile_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles -fprofile-update=atomic)
+        add_cxx_link_options(-fprofile-generate=${CMAKE_BINARY_DIR}/profiles)
+    endif()
+    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-generate=${CMAKE_BINARY_DIR}/profiles
+        -Cllvm-args=-instrprof-atomic-counter-update-all --cfg ladybird_pgo_generate)
+    if (MSVC)
+        # rustc gives each function a section of its own, which lld-link drops for the second copy of a function that
+        # two crate archives define, while the profile data of that copy still refers to it. Only an unstable flag
+        # turns these sections off.
+        list(APPEND RUSTC_TARGET_PGO_FLAGS -Zfunction-sections=no)
+        set(RUSTC_TARGET_PGO_ENVIRONMENT RUSTC_BOOTSTRAP=1)
+    endif()
+elseif (LADYBIRD_PGO_PROFILE)
+    # Clang and rustc take forward slashes on Windows too, which need no escaping on the way to them.
+    cmake_path(SET pgo_profile "${LADYBIRD_PGO_PROFILE}")
+    add_cxx_compile_options(-fprofile-use=${pgo_profile} -Wno-profile-instr-unprofiled
+        -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+    if (NOT MSVC)
+        add_cxx_link_options(-fprofile-use=${pgo_profile})
+    endif()
+    set(RUSTC_TARGET_PGO_FLAGS -Cprofile-use=${pgo_profile})
 endif()
 
 if (ENABLE_LAGOM_COVERAGE_COLLECTION)

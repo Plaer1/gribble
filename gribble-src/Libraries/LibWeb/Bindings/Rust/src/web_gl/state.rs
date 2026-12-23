@@ -16,15 +16,15 @@ use ak::Utf16String;
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, Trace, Visitor, Vm};
 
 use super::buffer_source::{NumberList, list_bytes};
-use super::canvas::{Canvas, TexImageSourceKind, texture_canvas_2d_source, texture_image_frame};
+use super::canvas::texture_image_frame;
 use super::constants::{
     GL_BROWSER_DEFAULT_WEBGL, GL_BYTE, GL_CONTEXT_LOST_WEBGL, GL_DRAW_FRAMEBUFFER, GL_FLOAT, GL_HALF_FLOAT,
     GL_HALF_FLOAT_OES, GL_INT, GL_INT_2_10_10_10_REV, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE,
-    GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS, GL_MAX_UNIFORM_BUFFER_BINDINGS,
-    GL_MAX_VERTEX_ATTRIBS, GL_NO_ERROR, GL_READ_FRAMEBUFFER, GL_SHORT, GL_TEXTURE_2D, GL_TEXTURE_2D_ARRAY,
-    GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, GL_TEXTURE_CUBE_MAP_POSITIVE_X,
-    GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_INT_2_10_10_10_REV,
-    GL_UNSIGNED_SHORT,
+    GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, GL_MAX_DRAW_BUFFERS, GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS,
+    GL_MAX_UNIFORM_BUFFER_BINDINGS, GL_MAX_VERTEX_ATTRIBS, GL_NO_ERROR, GL_READ_FRAMEBUFFER, GL_SHORT, GL_TEXTURE_2D,
+    GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z,
+    GL_TEXTURE_CUBE_MAP_POSITIVE_X, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT,
+    GL_UNSIGNED_INT_2_10_10_10_REV, GL_UNSIGNED_SHORT,
 };
 use super::extensions::{EnabledEmptyExtension, EnabledExtension};
 use super::host::{Frame, RemoteContext};
@@ -48,7 +48,9 @@ use super::web_gl_vertex_array_object::{VertexArrayState, WebGLVertexArrayObject
 use super::web_gl_vertex_array_object_oes::WebGLVertexArrayObjectOES;
 use crate::bindings::interface::{Inherits, Interface, Ref, Wrappable};
 use crate::bindings::{Exception, WebIdlResult};
-use crate::canvas_2d::canvas::{CanvasImageSourceKind, capture_video_frame, image_frame_from_pixels};
+use crate::canvas_2d::canvas::{Canvas, CanvasImageSourceKind, capture_video_frame, image_frame_from_pixels};
+use crate::html::canvas_bitmap::ReadIn;
+use crate::html::html_canvas_element::{self, canvas_element};
 use libcompositing_rust::display_list::canvas_2d_recorder::ColorSpace;
 use libcompositing_rust::webgl::texture_upload::texture_export_format;
 
@@ -255,6 +257,8 @@ pub(crate) struct ContextState {
     #[gc(untraced)]
     max_combined_texture_image_units: Cell<Option<u32>>,
     #[gc(untraced)]
+    max_draw_buffers: Cell<Option<u32>>,
+    #[gc(untraced)]
     max_uniform_buffer_bindings: Cell<Option<u32>>,
     #[gc(untraced)]
     max_transform_feedback_separate_attribs: Cell<Option<u32>>,
@@ -321,6 +325,7 @@ impl ContextState {
             current_vertex_attrib_value_types: RefCell::new(HashMap::new()),
             max_vertex_attribs: Cell::new(None),
             max_combined_texture_image_units: Cell::new(None),
+            max_draw_buffers: Cell::new(None),
             max_uniform_buffer_bindings: Cell::new(None),
             max_transform_feedback_separate_attribs: Cell::new(None),
             uniform_buffer_offset_alignment: Cell::new(None),
@@ -473,6 +478,10 @@ impl ContextState {
         )
     }
 
+    pub(crate) fn max_draw_buffers(&self) -> u32 {
+        self.limit(&self.max_draw_buffers, GL_MAX_DRAW_BUFFERS)
+    }
+
     pub(crate) fn max_uniform_buffer_bindings(&self) -> u32 {
         self.limit(&self.max_uniform_buffer_bindings, GL_MAX_UNIFORM_BUFFER_BINDINGS)
     }
@@ -615,19 +624,18 @@ impl ContextState {
                 }
             },
             TexImageSource::HTMLImageElement(object) => format_and_type_upload_images
-                .then(|| texture_image_frame(object, TexImageSourceKind::HTMLImageElement).map(Frame::Image))
+                .then(|| texture_image_frame(object).map(Frame::Image))
                 .flatten(),
             TexImageSource::HTMLCanvasElement(object) => format_and_type_upload_images
                 .then(|| {
-                    texture_canvas_2d_source(object, TexImageSourceKind::HTMLCanvasElement)
+                    let canvas = canvas_element(object);
+                    html_canvas_element::canvas_id_to_upload(&canvas)
                         .map(Frame::Canvas2D)
-                        .or_else(|| {
-                            texture_image_frame(object, TexImageSourceKind::HTMLCanvasElement).map(Frame::Image)
-                        })
+                        .or_else(|| html_canvas_element::frame(&canvas, ReadIn::Srgb).map(Frame::Image))
                 })
                 .flatten(),
             TexImageSource::OffscreenCanvas(object) => format_and_type_upload_images
-                .then(|| object.get_srgb_frame_from_surface().map(Frame::Image))
+                .then(|| object.frame(ReadIn::Srgb).map(Frame::Image))
                 .flatten(),
             TexImageSource::HTMLVideoElement(object) => format_and_type_upload_images
                 .then(|| capture_video_frame(object).map(Frame::Video))
@@ -897,6 +905,7 @@ impl ContextState {
         self.current_vertex_attrib_value_types.borrow_mut().clear();
         self.max_vertex_attribs.set(None);
         self.max_combined_texture_image_units.set(None);
+        self.max_draw_buffers.set(None);
         self.max_uniform_buffer_bindings.set(None);
         self.max_transform_feedback_separate_attribs.set(None);
         self.uniform_buffer_offset_alignment.set(None);
@@ -932,9 +941,7 @@ fn tex_image_source_is_not_origin_clean(source: &TexImageSource) -> bool {
         TexImageSource::ImageBitmap(image_bitmap) => !image_bitmap.origin_clean(),
         TexImageSource::ImageData(_) => false,
         TexImageSource::HTMLImageElement(object) => CanvasImageSourceKind::HTMLImageElement.is_not_origin_clean(object),
-        TexImageSource::HTMLCanvasElement(object) => {
-            CanvasImageSourceKind::HTMLCanvasElement.is_not_origin_clean(object)
-        }
+        TexImageSource::HTMLCanvasElement(object) => !html_canvas_element::is_origin_clean(&canvas_element(object)),
         TexImageSource::HTMLVideoElement(object) => CanvasImageSourceKind::HTMLVideoElement.is_not_origin_clean(object),
         TexImageSource::OffscreenCanvas(object) => !object.is_origin_clean(),
     }

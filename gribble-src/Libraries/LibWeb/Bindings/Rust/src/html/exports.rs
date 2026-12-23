@@ -21,7 +21,6 @@ use liburl_rust::FfiOrigin;
 use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel, BroadcastChannelMessage};
 use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
-use super::image_bitmap_rendering_context::ImageBitmapRenderingContext;
 use super::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use super::message_port::MessagePort;
 use super::storage::{Storage, StorageType};
@@ -31,6 +30,7 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::Ref;
 use crate::bindings::interface::{InterfaceCell, cell_from_abi, cell_into_abi, wrap};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::pending_exception::completed_normally;
@@ -116,12 +116,6 @@ pub extern "C" fn web_rust_message_port_entangle(port: &InterfaceCell, remote_po
     MessagePort::entangle(vm, port, remote_port);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_entangled_port(port: &InterfaceCell) -> *mut c_void {
-    let port = port.object::<MessagePort>();
-    port.entangled_port().map_or(core::ptr::null_mut(), cell_into_abi)
-}
-
 /// Sets the port's message event target, https://html.spec.whatwg.org/multipage/web-messaging.html#message-event-target
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_message_port_set_message_event_target(
@@ -143,11 +137,6 @@ pub extern "C" fn web_rust_message_port_enable(port: &InterfaceCell) {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_message_port_pending_outgoing_message_count(port: &InterfaceCell) -> usize {
     port.object::<MessagePort>().pending_outgoing_message_count()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_fail_next_transfer_for_testing(port: &InterfaceCell) {
-    port.object::<MessagePort>().fail_next_transfer_for_testing();
 }
 
 /// The transfer steps of the MessagePort of a new channel to a worker, which C++ runs outside
@@ -180,27 +169,6 @@ pub extern "C" fn web_rust_message_port_transfer_steps(
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_message_port_give_up_on_parked_end(token: u64) {
     give_up_on_parked_end(token);
-}
-
-/// How the port reaches the port it is entangled with, as an ASCII string that lives forever, for tests.
-///
-/// # Safety
-///
-/// `port` must be a live cell of a MessagePort, and `out_kind` must be valid for a write.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_message_port_entanglement_kind(
-    port: &InterfaceCell,
-    out_kind: *mut ak::Span<'static, u8>,
-) {
-    let kind = port.object::<MessagePort>().entanglement_kind();
-    // SAFETY: The caller passes a pointer that is valid for a write.
-    unsafe { out_kind.write(ak::Span::new(kind.as_bytes())) };
-}
-
-/// Whether the transport of the port closed, for tests.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_transport_is_closed_for_testing(port: &InterfaceCell) -> bool {
-    port.object::<MessagePort>().transport_is_closed_for_testing()
 }
 
 /// The transfer-receiving steps of a MessagePort that C++ runs outside StructuredDeserializeWithTransfer, which wrap the
@@ -380,9 +348,7 @@ pub unsafe extern "C" fn web_rust_html_storage_for_each_item(
     }
 }
 
-/// The Event of a new StorageEvent whose type is the empty string and whose attributes are their defaults, for
-/// createEvent().
-pub(crate) fn create_storage_event_for_create_event(vm: &Vm, time_stamp: f64) -> *mut c_void {
+pub(crate) fn create_storage_event_for_create_event(vm: &Vm, time_stamp: f64) -> Ref<StorageEvent> {
     let event_init = StorageEventInit {
         parent: EventInit::default(),
         key: None,
@@ -392,13 +358,8 @@ pub(crate) fn create_storage_event_for_create_event(vm: &Vm, time_stamp: f64) ->
         storage_area: None,
     };
     StorageEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), event_init)
-        .event()
-        .as_ptr()
 }
 
-/// The Event of a new trusted MessageEvent whose time stamp is the given one, for C++ to fire. Its origin is the
-/// origin if there is one, and the empty string otherwise.
-///
 /// # Safety
 ///
 /// Each port must be live, and so must the source if it is not null. The type, the port array and the origin are lent
@@ -431,7 +392,7 @@ pub unsafe extern "C" fn web_rust_html_create_message_event(
     let origin = (!origin.is_null()).then(|| unsafe { (*origin).to_origin() });
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
     let event = MessageEvent::create_at(vm, time_stamp, &r#type, event_init, origin);
-    event.event().as_ptr()
+    cell_into_abi(event)
 }
 
 /// # Safety
@@ -461,26 +422,6 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
 
 /// The Gfx::DecodedImageFrame of the output bitmap of the context, which stays valid until the output bitmap changes,
 /// or null for none.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_rendering_context_frame(context: &InterfaceCell) -> *const c_void {
-    context.object::<ImageBitmapRenderingContext>().raw_frame()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_rendering_context_is_blank(context: &InterfaceCell) -> bool {
-    context.object::<ImageBitmapRenderingContext>().is_blank()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_rendering_context_origin_clean(context: &InterfaceCell) -> bool {
-    context.object::<ImageBitmapRenderingContext>().origin_clean()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_bitmap_rendering_context_alpha(context: &InterfaceCell) -> bool {
-    context.object::<ImageBitmapRenderingContext>().alpha()
-}
-
 /// https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_event_source_process_response(
@@ -507,14 +448,6 @@ pub extern "C" fn web_rust_event_source_process_response_end_of_body(
         CppResponseView::from_lent(response),
     );
     EventSource::process_event_source_end_of_body(event_source, vm, response);
-}
-
-/// https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_process_body_chunk(event_source: &InterfaceCell, bytes: ak::Span<'_, u8>) {
-    let vm = event_source.vm();
-    let event_source = event_source.object::<EventSource>();
-    EventSource::process_body_chunk(event_source, vm, bytes.as_slice());
 }
 
 /// https://html.spec.whatwg.org/multipage/server-sent-events.html#concept-eventsource-forcibly-close

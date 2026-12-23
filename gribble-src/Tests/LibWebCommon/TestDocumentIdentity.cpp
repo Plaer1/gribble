@@ -5,6 +5,7 @@
  */
 
 #include <AK/StringBuilder.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibTest/TestCase.h>
 #include <LibWebCommon/Loader/DocumentIdentity.h>
 #include <LibWebCommon/Loader/IdentityClientHints.h>
@@ -236,14 +237,14 @@ TEST_CASE(document_identity_codec_round_trips_compatibility_mode_and_client_hint
 
 TEST_CASE(identity_client_hints_common_derivation_preserves_native_chromium_outputs)
 {
-    auto chrome_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Ladybird/120.3.0"sv;
+    auto chrome_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 " BROWSER_NAME "/120.3.0"sv;
     auto chrome = user_agent_client_hints(nullptr, chrome_ua);
     VERIFY(chrome.has_value());
     EXPECT_EQ(chrome->platform, "Linux"sv);
     EXPECT_EQ(chrome->architecture, "x86"sv);
     EXPECT_EQ(chrome->bitness, "64"sv);
     // Chrome/120 uses GREASE seed 120: punctuation slots 10 and 0 yield "Not_A Brand"; version slot 0 yields 8.
-    EXPECT_EQ(serialize_client_hint_brand_list(chrome->brands), "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Ladybird\";v=\"120\""sv);
+    EXPECT_EQ(serialize_client_hint_brand_list(chrome->brands), "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"" BROWSER_NAME "\";v=\"120\""sv);
 
     auto edge = user_agent_client_hints(nullptr, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0 Edg/125.0.2535.92"sv);
     VERIFY(edge.has_value());

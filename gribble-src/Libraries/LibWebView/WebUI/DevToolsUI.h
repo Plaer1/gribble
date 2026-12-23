@@ -82,6 +82,8 @@ private:
 
     Optional<DevTools::TabDescription> m_bound_tab;
     Vector<u64> m_inspect_listener_tab_ids;
+    u64 m_node_properties_request { 0 };
+    u64 m_style_sheet_request { 0 };
     u64 m_own_view_id { 0 };
     bool m_node_picker_active { false };
     bool m_debugger_attached { false };

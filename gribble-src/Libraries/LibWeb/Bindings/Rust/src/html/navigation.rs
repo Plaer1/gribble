@@ -20,13 +20,15 @@ use libjs_rust::api::{
 };
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
-use libweb_rust::dom::bindings::HookException;
+use libweb_rust::dom::bindings::{self as dom_bindings, HookException, OnMainThreadByContract};
+use libweb_rust::html::navigable::is_document_too_deeply_nested_to_load;
+pub(crate) use libweb_rust::html::navigable::{NavigationHistoryBehavior, UserNavigationInvolvement};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::hook_exception_in_realm;
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
@@ -39,7 +41,9 @@ use crate::bindings::world::{StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_controller::AbortController;
 use crate::dom::document::CppDocument;
+use crate::dom::event::Event;
 use crate::dom::event::EventInit;
+use crate::dom::event::EventInterface;
 use crate::html::exception_reporting::extract_error_information;
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields, dom_exception};
 use crate::html::navigation_activation::NavigationActivation;
@@ -51,22 +55,18 @@ use crate::html::navigation_transition::NavigationTransition;
 use crate::html::navigation_type::NavigationType;
 use crate::html::session_history_entry::SessionHistoryEntry;
 use crate::html::structured_serialize::structured_serialize_for_storage;
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::webidl::quota_exceeded_error;
 use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
     fn web_html_window_navigation(window: *mut c_void) -> *mut c_void;
-    fn web_html_navigation_document_unload_counter_is_positive(document: *mut c_void) -> bool;
-    fn web_html_navigation_document_is_initial_about_blank(document: *mut c_void) -> bool;
-    fn web_html_navigation_is_too_deeply_nested_to_load(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_must_be_a_replace(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_can_have_its_url_rewritten(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_navigate(
         exception: *mut HookException,
         document: *mut c_void,
         url: *const RustUrl,
-        history_handling: u8,
+        history_handling: NavigationHistoryBehavior,
         navigation_api_state: ak::Span<'_, u8>,
         api_method_tracker: *mut c_void,
     ) -> bool;
@@ -84,8 +84,8 @@ unsafe extern "C" {
     fn web_html_navigation_revoke_history_operation(window: *mut c_void, namespace_id: u64, local_id: u64);
     fn web_html_navigation_resume_traverse(
         window: *mut c_void,
-        target_step: i32,
-        user_involvement: u8,
+        check_namespace_id: u64,
+        check_local_id: u64,
         namespace_id: &mut u64,
         local_id: &mut u64,
     );
@@ -106,14 +106,6 @@ unsafe extern "C" {
     ) -> bool;
     fn web_html_navigation_report_navigation_api_state_update(document: *mut c_void, entry: *mut c_void);
     fn web_html_navigation_inform_the_navigation_api_about_aborting_navigation(document: *mut c_void);
-}
-
-/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigationhistorybehavior
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NavigationHistoryBehavior {
-    Auto,
-    Push,
-    Replace,
 }
 
 /// The dictionary NavigationUpdateCurrentEntryOptions of HTML/Navigation.idl.
@@ -150,33 +142,6 @@ impl NavigationResult {
         Self {
             committed: Some(committed),
             finished: Some(finished),
-        }
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#user-navigation-involvement
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UserNavigationInvolvement {
-    BrowserUi,
-    Activation,
-    None,
-}
-
-impl UserNavigationInvolvement {
-    fn from_u8(value: u8) -> Self {
-        match value {
-            0 => Self::BrowserUi,
-            1 => Self::Activation,
-            2 => Self::None,
-            _ => unreachable!("LibWeb passes a UserNavigationInvolvement"),
-        }
-    }
-
-    fn to_u8(self) -> u8 {
-        match self {
-            Self::BrowserUi => 0,
-            Self::Activation => 1,
-            Self::None => 2,
         }
     }
 }
@@ -356,18 +321,11 @@ pub(crate) fn structured_serialize_session_history_state(
 
     let serialized = structured_serialize_for_storage(cx, value)?;
     if serialized.len() > MAXIMUM_SIZE {
-        let fields = QuotaExceededErrorFields {
-            dom_exception: DOMExceptionFields {
-                name: Utf16String::from_utf8("QuotaExceededError"),
-                message: Utf16String::from_utf8(&format!(
-                    "Serialized state is {} bytes, more than the {MAXIMUM_SIZE} bytes a session history entry can hold",
-                    serialized.len()
-                )),
-            },
-            quota: None,
-            requested: None,
-        };
-        let error = quota_exceeded_error::create(cx.realm(), &fields);
+        let message = Utf16String::from_utf8(&format!(
+            "Serialized state is {} bytes, more than the {MAXIMUM_SIZE} bytes a session history entry can hold",
+            serialized.len()
+        ));
+        let error = quota_exceeded_error::create(cx.realm(), message);
         return Err(Exception::Thrown(Throw::new(Value::from_object(error))));
     }
     Ok(serialized)
@@ -545,7 +503,7 @@ impl Navigation {
             navigation_type,
             from,
         );
-        self.event_target.dispatch_event(event.event());
+        self.event_target.dispatch_event(event);
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-transition
@@ -658,14 +616,12 @@ impl Navigation {
         }
 
         // 9. If document's unload counter is greater than 0, then return an early error result for an "InvalidStateError" DOMException.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_unload_counter_is_positive(document.as_ptr()) } {
+        if dom_bindings::document_unload_counter(cx, document.cell()) > 0 {
             return Ok(self.early_error_result(vm, dom_exception("InvalidStateError", "Document already unloaded")));
         }
 
         // AD-HOC: navigate() ignores this navigation, which would leave the promises unsettled.
-        // SAFETY: The Document is live, and the URL is lent for the call.
-        if unsafe { web_html_navigation_is_too_deeply_nested_to_load(document.as_ptr(), &raw const rust_url) } {
+        if is_document_too_deeply_nested_to_load(cx, document.cell(), &url_record) {
             return Ok(self.early_error_result(vm, dom_exception("AbortError", "Frame is nested too deeply")));
         }
 
@@ -685,11 +641,6 @@ impl Navigation {
         //       of the navigation, and we don't need to deal with the allowed by sandboxing to navigate check and its
         //       acccompanying exceptionsEnabled flag. We just treat all navigations as if they come from the Document
         //       corresponding to this Navigation object itself (i.e., document).
-        let history_handling = match options.history {
-            NavigationHistoryBehavior::Auto => 0,
-            NavigationHistoryBehavior::Push => 1,
-            NavigationHistoryBehavior::Replace => 2,
-        };
         let mut exception = HookException::new();
         // SAFETY: The slot holds no exception, the Document and the tracker are live, and the URL and the state are
         //         lent for the call.
@@ -698,7 +649,7 @@ impl Navigation {
                 &raw mut exception,
                 document.as_ptr(),
                 &raw const rust_url,
-                history_handling,
+                options.history,
                 ak::Span::new(&serialized_state),
                 tracker_into_abi(Some(api_method_tracker)),
             )
@@ -752,8 +703,7 @@ impl Navigation {
         }
 
         // 6. If document's unload counter is greater than 0, then return an early error result for an "InvalidStateError" DOMException.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_unload_counter_is_positive(document.as_ptr()) } {
+        if dom_bindings::document_unload_counter(cx, document.cell()) > 0 {
             return Ok(self.early_error_result(vm, dom_exception("InvalidStateError", "Document already unloaded")));
         }
 
@@ -895,8 +845,8 @@ impl Navigation {
         }
 
         // 3. If document's is initial about:blank is true, then return true.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_is_initial_about_blank(document.as_ptr()) } {
+        // SAFETY: Navigation objects live on the main thread.
+        if dom_bindings::document_is_initial_about_blank(unsafe { OnMainThreadByContract::new() }, document.cell()) {
             return true;
         }
 
@@ -1081,8 +1031,7 @@ impl Navigation {
         }
 
         // 3. If document's unload counter is greater than 0, then return an early error result for an "InvalidStateError" DOMException.
-        // SAFETY: The Document is live.
-        if unsafe { web_html_navigation_document_unload_counter_is_positive(document.as_ptr()) } {
+        if dom_bindings::document_unload_counter(cx, document.cell()) > 0 {
             return self.early_error_result(vm, dom_exception("InvalidStateError", "Document already unloaded"));
         }
 
@@ -1164,8 +1113,8 @@ impl Navigation {
 
         // 6. If event's dispatch flag is set, then set event's canceled flag to true.
         // AD-HOC: Only when event's cancelable attribute value is true. See https://github.com/whatwg/html/pull/13321
-        if event.event().dispatched() && event.event().cancelable() {
-            event.event().set_canceled();
+        if event.event().core().dispatch() && event.event().core().cancelable() {
+            event.event().core().set_canceled();
         }
 
         // 7. Abort event given error.
@@ -1208,7 +1157,7 @@ impl Navigation {
             //    according to errorInfo.
             let error_info = extract_error_information(vm, reason);
             let event = error_info.create_error_event(vm, realm, "navigateerror", false);
-            self.event_target.dispatch_event(event.event());
+            self.event_target.dispatch_event(event);
 
             // 8. If navigation's transition is null, then return.
             let Some(transition) = self.transition.get() else {
@@ -1377,8 +1326,8 @@ impl Navigation {
                 event.finish(vm, true);
 
                 // 7. Fire an event named navigatesuccess at navigation.
-                let navigatesuccess = CppEvent::create(navigation.realm(), "navigatesuccess", false, false, false);
-                navigation.event_target.dispatch_event(&navigatesuccess);
+                let navigatesuccess = Event::create(navigation.realm(), "navigatesuccess", false, false, false);
+                navigation.event_target.dispatch_event(navigatesuccess);
 
                 // 8. If navigation's transition is not null, then resolve navigation's transition's finished promise with undefined.
                 if let Some(transition) = navigation.transition.get() {
@@ -1438,6 +1387,7 @@ impl Navigation {
         download_request_filename: Option<Utf16String>,
         classic_history_api_state: Option<Vec<u8>>,
         mut api_method_tracker: Option<TrackerRef>,
+        paused_traversal_check_id: Option<(u64, u64)>,
     ) -> bool {
         // NOTE: Specification assumes that ongoing navigation event is cancelled before dispatching next navigation event.
         if self.ongoing_navigate_event.get().is_some() {
@@ -1525,7 +1475,7 @@ impl Navigation {
         let traverse_can_be_canceled =
             unsafe { web_html_navigation_navigable_is_top_level_traversable(window.as_ptr()) }
                 && destination.is_same_document()
-                && (user_involvement != UserNavigationInvolvement::BrowserUi
+                && (user_involvement != UserNavigationInvolvement::BrowserUI
                 // SAFETY: The Window is live.
                 || unsafe { web_html_navigation_has_history_action_activation(window.as_ptr()) });
 
@@ -1610,6 +1560,7 @@ impl Navigation {
                 has_ua_visual_transition,
                 source_element,
                 classic_history_api_state,
+                paused_traversal_check_id,
             },
         );
 
@@ -1627,7 +1578,7 @@ impl Navigation {
             .set(false);
 
         // 27. Let dispatchResult be the result of dispatching event at navigation.
-        let dispatch_result = self.event_target.dispatch_event(event.event());
+        let dispatch_result = self.event_target.dispatch_event(event);
 
         // 28. If dispatchResult is false:
         if !dispatch_result {
@@ -1790,36 +1741,29 @@ impl Navigation {
                         // 3. If event's userInitiated is true, then set userInvolvement to "activation".
                         // NOTE: At this point after interception, it is not consequential whether the
                         //       activation was a result of browser UI.
-                        let user_involvement_for_resume = if event.is_user_initiated() {
-                            UserNavigationInvolvement::Activation
-                        } else {
-                            UserNavigationInvolvement::None
-                        };
-
                         // 4. Append the following session history traversal steps to navigable's traversable navigable:
                         //    1. Resume applying the traverse history step given event's destination's entry's session history
                         //       entry's step, navigable's traversable navigable, and userInvolvement.
                         // NOTE: When resuming a traverse, we are already past the cancelation, initiator, and source snapshot
                         //       checks, and this traversal has already been determined to be a same-document traversal.
+                        // NB: Only the navigate event fired while checking whether unloading is canceled has a paused
+                        //     traversal to resume.
                         // NB: The committed navigate event remains ongoing until the same-document entry update runs the
                         //     navigate event intercept commit handler steps, so the operation must preserve it.
-                        let destination_entry = event
-                            .destination_object()
-                            .navigation_history_entry()
-                            .expect("a traverse destination has an entry");
-                        let target_step = destination_entry.session_history_entry().step();
-                        let (mut namespace_id, mut local_id) = (0, 0);
-                        // SAFETY: The Window is live.
-                        unsafe {
-                            web_html_navigation_resume_traverse(
-                                window.as_ptr(),
-                                target_step,
-                                user_involvement_for_resume.to_u8(),
-                                &mut namespace_id,
-                                &mut local_id,
-                            );
+                        if let Some((check_namespace_id, check_local_id)) = event.paused_traversal_check_id() {
+                            let (mut namespace_id, mut local_id) = (0, 0);
+                            // SAFETY: The Window is live.
+                            unsafe {
+                                web_html_navigation_resume_traverse(
+                                    window.as_ptr(),
+                                    check_namespace_id,
+                                    check_local_id,
+                                    &mut namespace_id,
+                                    &mut local_id,
+                                );
+                            }
+                            event.set_resume_traversal_operation_id((namespace_id, local_id));
                         }
-                        event.set_resume_traversal_operation_id((namespace_id, local_id));
                     }
 
                     // - "push"
@@ -1828,10 +1772,21 @@ impl Navigation {
                     //   destination's URL, with serializedData set to event's classic history API state and historyHandling set to
                     //   event's navigationType.
                     NavigationType::Push | NavigationType::Replace => {
+                        // INTEROP: Without a classic history API state, the spec gives the pushed entry the state of the
+                        //          active entry. Other engines push it with a null state, as a push without
+                        //          interception does.
+                        let null_state;
+                        let serialized_data = match event.classic_history_api_state() {
+                            None if navigation_type == NavigationType::Push => {
+                                null_state = serialize_null_or_undefined_for_storage(vm, window.realm(), Value::NULL);
+                                Some(null_state.as_slice())
+                            }
+                            state => state,
+                        };
                         perform_url_and_history_update_steps(
                             &document,
                             &event.destination_object().raw_url(),
-                            event.classic_history_api_state(),
+                            serialized_data,
                             navigation_type == NavigationType::Push,
                         );
                     }
@@ -1896,6 +1851,7 @@ impl Navigation {
         vm: &Vm,
         destination_she: SessionHistoryEntry,
         user_involvement: UserNavigationInvolvement,
+        paused_traversal_check_id: Option<(u64, u64)>,
     ) -> bool {
         // 1. Let event be the result of creating an event given NavigateEvent, in navigation's relevant realm.
         // 2. Set event's classic history API state to null.
@@ -1944,6 +1900,7 @@ impl Navigation {
             None,
             None,
             None,
+            paused_traversal_check_id,
         )
     }
 
@@ -2020,6 +1977,7 @@ impl Navigation {
             None,
             classic_history_api_state,
             api_method_tracker,
+            None,
         )
     }
 
@@ -2055,6 +2013,7 @@ impl Navigation {
             source_element,
             None,
             Some(filename),
+            None,
             None,
             None,
         )
@@ -2219,8 +2178,8 @@ impl Navigation {
             for index in 0..disposed_nhes.len() {
                 let disposed_nhe = disposed_nhes.get(index).expect("the index is in bounds");
                 // 1. Fire an event named dispose at disposedNHE.
-                let dispose = CppEvent::create(realm, "dispose", false, false, false);
-                disposed_nhe.event_target().dispatch_event(&dispose);
+                let dispose = Event::create(realm, "dispose", false, false, false);
+                disposed_nhe.event_target().dispatch_event(dispose);
             }
 
             // 14. Run the navigate event intercept commit handler steps given navigation, navigateEvent, and apiMethodTracker.
@@ -2381,15 +2340,20 @@ pub extern "C" fn web_rust_navigation_set_was_initial_about_blank_opened(navigat
 pub extern "C" fn web_rust_navigation_fire_a_traverse_navigate_event(
     navigation: &InterfaceCell,
     destination_she: *mut c_void,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
+    has_paused_traversal_check_id: bool,
+    check_namespace_id: u64,
+    check_local_id: u64,
 ) -> bool {
     let vm = navigation.vm();
     // SAFETY: LibWeb passes a live session history entry.
     let destination_she = unsafe { SessionHistoryEntry::from_raw(destination_she) };
+    let paused_traversal_check_id = has_paused_traversal_check_id.then_some((check_namespace_id, check_local_id));
     navigation.object::<Navigation>().fire_a_traverse_navigate_event(
         vm,
         destination_she,
-        UserNavigationInvolvement::from_u8(user_involvement),
+        user_involvement,
+        paused_traversal_check_id,
     )
 }
 
@@ -2400,7 +2364,7 @@ pub extern "C" fn web_rust_navigation_fire_a_push_replace_reload_navigate_event(
     navigation_type: u8,
     destination_url: &RustUrl,
     is_same_document: bool,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
     source_element: Option<&LentCppCell<cpp_class::Element>>,
     form_data: *mut c_void,
     has_navigation_api_state: bool,
@@ -2423,7 +2387,7 @@ pub extern "C" fn web_rust_navigation_fire_a_push_replace_reload_navigate_event(
             navigation_type_from_u8(navigation_type),
             destination_url,
             is_same_document,
-            UserNavigationInvolvement::from_u8(user_involvement),
+            user_involvement,
             source_element.map(CppCell::from_lent),
             form_data,
             has_navigation_api_state.then(|| navigation_api_state.as_slice().to_vec()),
@@ -2436,7 +2400,7 @@ pub extern "C" fn web_rust_navigation_fire_a_push_replace_reload_navigate_event(
 pub extern "C" fn web_rust_navigation_fire_a_download_request_navigate_event(
     navigation: &InterfaceCell,
     destination_url: &RustUrl,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
     source_element: Option<&LentCppCell<cpp_class::Element>>,
     filename: crate::bindings::lent_string::LentUtf16String<'_>,
 ) -> bool {
@@ -2448,7 +2412,7 @@ pub extern "C" fn web_rust_navigation_fire_a_download_request_navigate_event(
         .fire_a_download_request_navigate_event(
             vm,
             destination_url,
-            UserNavigationInvolvement::from_u8(user_involvement),
+            user_involvement,
             source_element.map(CppCell::from_lent),
             filename.to_utf16_string(),
         )

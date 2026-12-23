@@ -14,9 +14,11 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     RoundingMode, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -40,6 +42,13 @@ use crate::runtime::temporal::plain_time::{
     difference_temporal_plain_time, regulate_time, round_time, time_record_to_string, to_temporal_time,
     to_temporal_time_record,
 };
+
+pub(crate) static HOUR_GETTER: RawNativeFunctionPointer = raw_native!(PlainTimePrototype::hour_getter);
+pub(crate) static MINUTE_GETTER: RawNativeFunctionPointer = raw_native!(PlainTimePrototype::minute_getter);
+pub(crate) static SECOND_GETTER: RawNativeFunctionPointer = raw_native!(PlainTimePrototype::second_getter);
+pub(crate) static MILLISECOND_GETTER: RawNativeFunctionPointer = raw_native!(PlainTimePrototype::millisecond_getter);
+pub(crate) static MICROSECOND_GETTER: RawNativeFunctionPointer = raw_native!(PlainTimePrototype::microsecond_getter);
+pub(crate) static NANOSECOND_GETTER: RawNativeFunctionPointer = raw_native!(PlainTimePrototype::nanosecond_getter);
 
 // 4.3 Properties of the Temporal.PlainTime Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-plaintime-prototype-object
 #[repr(C)]
@@ -75,7 +84,7 @@ impl PlainTimePrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 4.3.2 Temporal.PlainTime.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype-%symbol.tostringtag%
         object.define_direct_property(
@@ -95,12 +104,12 @@ impl PlainTimePrototype {
                 PropertyAttributes::new(Attribute::CONFIGURABLE),
             );
         };
-        define_getter(&names.hour, raw_native!(PlainTimePrototype::hour_getter));
-        define_getter(&names.minute, raw_native!(PlainTimePrototype::minute_getter));
-        define_getter(&names.second, raw_native!(PlainTimePrototype::second_getter));
-        define_getter(&names.millisecond, raw_native!(PlainTimePrototype::millisecond_getter));
-        define_getter(&names.microsecond, raw_native!(PlainTimePrototype::microsecond_getter));
-        define_getter(&names.nanosecond, raw_native!(PlainTimePrototype::nanosecond_getter));
+        define_getter(&names.hour, HOUR_GETTER);
+        define_getter(&names.minute, MINUTE_GETTER);
+        define_getter(&names.second, SECOND_GETTER);
+        define_getter(&names.millisecond, MILLISECOND_GETTER);
+        define_getter(&names.microsecond, MICROSECOND_GETTER);
+        define_getter(&names.nanosecond, NANOSECOND_GETTER);
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |name: &PropertyKey, function, length| {
@@ -352,7 +361,7 @@ impl PlainTimePrototype {
 
             // c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
             round_to
-                .create_data_property_or_throw(vm, &vm.names.smallestUnit, param_string)
+                .create_data_property_or_throw(vm, &NAMES.smallestUnit, param_string)
                 .must();
             round_to
         }
@@ -372,11 +381,10 @@ impl PlainTimePrototype {
         let rounding_mode = get_rounding_mode_option(vm, &round_to, RoundingMode::HalfExpand)?;
 
         // 9. Let smallestUnit be ? GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED).
-        let smallest_unit =
-            get_temporal_unit_valued_option(vm, &round_to, &vm.names.smallestUnit, UnitDefault::Required)?;
+        let smallest_unit = get_temporal_unit_valued_option(vm, &round_to, &NAMES.smallestUnit, UnitDefault::Required)?;
 
         // 10. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
         let UnitValue::Unit(smallest_unit_value) = smallest_unit else {
             unreachable!("the smallest unit was validated");
         };
@@ -437,17 +445,17 @@ impl PlainTimePrototype {
 
         // 7. Let smallestUnit be ? GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", UNSET).
         let smallest_unit =
-            get_temporal_unit_valued_option(vm, &resolved_options, &vm.names.smallestUnit, UnitDefault::Unset)?;
+            get_temporal_unit_valued_option(vm, &resolved_options, &NAMES.smallestUnit, UnitDefault::Unset)?;
 
         // 8. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
 
         // 9. If smallestUnit is HOUR, throw a RangeError exception.
         if smallest_unit == UnitValue::Unit(Unit::Hour) {
             return vm.throw_completion(
                 ErrorKind::RangeError,
                 ErrorType::OptionIsNotValidValue,
-                &[&temporal_unit_to_string(Unit::Hour), &vm.names.smallestUnit],
+                &[&temporal_unit_to_string(Unit::Hour), &NAMES.smallestUnit],
             );
         }
 

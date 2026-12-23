@@ -1,0 +1,17 @@
+[package]
+name = "libweb_content_blocker_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+path = "lib.rs"
+
+[dependencies]
+ak = { path = "../../../AK/Rust" }
+adblock = { path = "../../../Libraries/LibFetch/Rust/vendor/adblock-0.14.0", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+serde_json = "1.0"
+rustc-demangle = "0.1"
+
+[lints]
+workspace = true

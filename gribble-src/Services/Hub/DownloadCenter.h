@@ -116,6 +116,7 @@ private:
     HashMap<u64, size_t> m_private_download_indexes;
     Preferences m_normal_preferences;
     Preferences m_private_preferences;
+    Optional<u64> m_private_session_id;
     String m_state_path;
     ChangeCallback m_on_change;
     RefPtr<Core::Timer> m_change_timer;

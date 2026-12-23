@@ -9,10 +9,8 @@
 
 #include <AK/Utf16String.h>
 #include <LibGC/Ptr.h>
-#include <LibWeb/Bindings/CSSRule.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/CSS/CSSStyleDeclaration.h>
 #include <LibWeb/CSS/Parser/SourcePosition.h>
 #include <LibWeb/CSS/RustRule.h>
 #include <LibWeb/Export.h>
@@ -41,10 +39,6 @@ public:
 
     // https://drafts.csswg.org/cssom-1/#serialize-a-css-rule
     Utf16String serialized() const;
-
-protected:
-    // The CSSStyleDeclaration of the declarations of the rule, which the first call creates.
-    GC::Ref<CSSStyleDeclaration> declarations() const;
 
 private:
     Parser::ValueParserFFI::NativeRule const* native_handle() const;

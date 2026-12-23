@@ -23,6 +23,7 @@ enum class ProcessType : u8 {
     MediaServer,
     AudioServer,
     CameraServer,
+    ScreenCaptureServer,
     VideoDecoderServer,
     WebRTCClient,
 };

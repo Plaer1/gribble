@@ -7,7 +7,7 @@
 #include <UI/Qt/RadialMenuController.h>
 
 #include <AK/Assertions.h>
-#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/RadialHoldTimer.h>
@@ -360,11 +360,14 @@ private:
         auto on_shortcut = [guard, generation](Web::Interaction::RadialMenuEntry const& entry) {
             if (!guard || generation != guard->m_press_generation || !guard->can_dispatch())
                 return;
-            Optional<URL::URL> captured_link;
-            if (guard->m_request.link_navigation.has_value())
-                captured_link = guard->m_request.link_navigation->url;
+            auto captured_link = guard->m_request.link_url;
             auto view = guard->m_view;
-            if (view->on_radial_shortcut) {
+            if (captured_link.has_value() && entry.kind == Web::Interaction::RadialEntryKind::Command
+                && (entry.command == "COMMAND_DOWNLOAD_HOVERED_LINK"sv || entry.command == "COMMAND_SAVE_HOVERED_LINK_AS"sv)) {
+                // Use the Hub's original navigation, including its referrer policy and suggested filename.
+                auto action = entry.command == "COMMAND_SAVE_HOVERED_LINK_AS"sv ? WebView::ContextMenuNavigationAction::SaveAs : WebView::ContextMenuNavigationAction::Download;
+                HubConnection::the().async_view_do_context_menu_navigation_action(guard->m_view_id, guard->m_request.id, WebView::ContextMenuNavigationTarget::Link, action);
+            } else if (view->on_radial_shortcut) {
                 // A shortcut may close its own tab or let a modal dialog run tab teardown.
                 auto dispatch = move(view->on_radial_shortcut);
                 dispatch(entry, move(captured_link));

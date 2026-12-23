@@ -20,15 +20,19 @@ use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::Wrappable;
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world_realms::principal_realm_of_window;
+#[cfg(web_idl_bindings)]
+use crate::bindings::wrapper::web_bindings_wrappable_interface_name;
 use crate::dom::document::CppDocument;
 use crate::event_timing::event_timing::{WindowEventTimingState, WindowEventTimingStateRef};
 use crate::html::window_or_worker_global_scope::CppWindowOrWorkerGlobalScope;
 
 unsafe extern "C" {
     fn web_bindings_for_each_active_window(ctx: *mut c_void, on_window: unsafe extern "C" fn(*mut c_void, *mut c_void));
-    fn web_bindings_window_associated_document(window: *mut c_void) -> *mut c_void;
+    pub(crate) fn web_bindings_window_associated_document(window: *mut c_void) -> *mut c_void;
     fn web_bindings_window_page_id(window: *mut c_void) -> u64;
     fn web_bindings_window_pdf_viewer_supported(window: *mut c_void) -> bool;
+    fn web_bindings_window_is_webdriver_active(window: *mut c_void) -> bool;
+    fn web_bindings_window_media_devices(window: *mut c_void) -> *mut c_void;
     fn web_bindings_window_has_sticky_activation(window: *mut c_void) -> bool;
     fn web_bindings_window_has_transient_activation(window: *mut c_void) -> bool;
     fn web_bindings_window_consume_user_activation(window: *mut c_void);
@@ -61,6 +65,14 @@ unsafe fn cell_if_not_null(cell: *mut c_void) -> Option<CppCell> {
 /// The Bindings::Wrappable that the global object wraps, or null if it wraps none.
 fn wrappable_of_global_object(global_object: Gc<Object>) -> *mut c_void {
     wrappable_of(&global_object).map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// The value of Web::Bindings::InterfaceName of the interface that the global object implements.
+#[cfg(web_idl_bindings)]
+pub(crate) fn interface_name_of_global_object(global_object: Gc<Object>) -> u16 {
+    let wrappable = wrappable_of(&global_object).expect("the global object wraps a global");
+    // SAFETY: The global object keeps the wrappable alive.
+    unsafe { web_bindings_wrappable_interface_name(wrappable.as_ptr()) }
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-global
@@ -200,6 +212,18 @@ impl CppWindow {
         unsafe { web_bindings_window_pdf_viewer_supported(self.0.as_ptr()) }
     }
 
+    /// https://w3c.github.io/webdriver/#dfn-webdriver-active-flag
+    pub(crate) fn is_webdriver_active(&self) -> bool {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_is_webdriver_active(self.0.as_ptr()) }
+    }
+
+    /// https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
+    pub(crate) fn media_devices(&self) -> CppCell {
+        // SAFETY: The Window is live, and LibWeb returns its live MediaDevices.
+        unsafe { CppCell::from_raw(web_bindings_window_media_devices(self.0.as_ptr())) }
+    }
+
     /// https://html.spec.whatwg.org/multipage/interaction.html#sticky-activation
     pub(crate) fn has_sticky_activation(&self) -> bool {
         // SAFETY: The Window is live.
@@ -251,5 +275,12 @@ impl CppWorkerGlobalScope {
     pub(crate) fn is_closing(&self) -> bool {
         // SAFETY: The WorkerGlobalScope is live.
         unsafe { web_bindings_worker_global_scope_is_closing(self.0.as_ptr()) }
+    }
+
+    /// The WorkerGlobalScope as an EventTarget.
+    pub(crate) fn as_event_target(&self) -> CppEventTarget {
+        // SAFETY: The WorkerGlobalScope is live, and is an EventTarget whose cell starts where the WorkerGlobalScope's
+        //         does, as EventTarget is its primary base class.
+        unsafe { CppEventTarget::from_raw(self.0.as_ptr()) }
     }
 }

@@ -6,22 +6,18 @@
 
 #include <AK/ScopeGuard.h>
 #include <AK/Base64.h>
-#include <AK/FixedArray.h>
 #include <AK/Math.h>
 #include <AK/MemoryStream.h>
 #include <AK/TemporaryChange.h>
-#include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/DisplayListPlayerSVG.h>
 #include <Compositor/FontSkia.h>
 #include <Compositor/PaintingSurface.h>
+#include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
-#include <Compositor/VideoFrameSkia.h>
-#include <LibCompositing/DisplayList/DisplayListCommand.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorFilterType.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/Font/Font.h>
-#include <LibGfx/Gradients.h>
 #include <LibGfx/ImageFormats/JPEGWriter.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/PathData.h>
@@ -29,14 +25,11 @@
 #include <core/SkCanvas.h>
 #include <core/SkColorSpace.h>
 #include <core/SkFont.h>
-#include <core/SkImage.h>
 #include <core/SkMatrix.h>
 #include <core/SkPaint.h>
 #include <core/SkPath.h>
 #include <utils/SkParsePath.h>
-#include <core/SkRRect.h>
 #include <core/SkRect.h>
-#include <core/SkTextBlob.h>
 #include <effects/SkGradient.h>
 
 namespace Compositor {
@@ -245,7 +238,7 @@ static void append_single_gradient_stop(StringBuilder& defs, float offset, Color
 static void append_gradient_stops(StringBuilder& defs, ReadonlySpan<Color> colors, ReadonlySpan<float> positions)
 {
     for (size_t i = 0; i < colors.size(); ++i) {
-        float offset = i < positions.size() ? positions[i] : 0.0f;
+        float offset = i < positions.size() ? positions[i] : static_cast<float>(i) / max(static_cast<size_t>(1), colors.size() - 1);
         append_single_gradient_stop(defs, offset, colors[i]);
     }
 }
@@ -277,8 +270,8 @@ static void append_interpolated_gradient_stops(StringBuilder& defs, ReadonlySpan
     auto& canvas = strip_surface->canvas();
 
     for (size_t i = 0; i + 1 < colors.size(); ++i) {
-        float p0 = i < positions.size() ? positions[i] : 0.0f;
-        float p1 = (i + 1) < positions.size() ? positions[i + 1] : 1.0f;
+        float p0 = i < positions.size() ? positions[i] : static_cast<float>(i) / (colors.size() - 1);
+        float p1 = (i + 1) < positions.size() ? positions[i + 1] : static_cast<float>(i + 1) / (colors.size() - 1);
         if (i == 0)
             append_single_gradient_stop(defs, p0, colors[i]);
 
@@ -547,22 +540,13 @@ static bool matrix_is_axis_aligned_2d(Gfx::FloatMatrix4x4 const& m)
     return fabsf(m[1, 0]) < 1e-5f && fabsf(m[0, 1]) < 1e-5f && m[0, 0] > 0.0f && m[1, 1] > 0.0f;
 }
 
-static SkMatrix to_skia_perspective_matrix(Gfx::FloatMatrix4x4 const& m)
-{
-    return SkMatrix::MakeAll(
-        m[0, 0], m[0, 1], m[0, 3],
-        m[1, 0], m[1, 1], m[1, 3],
-        m[3, 0], m[3, 1], m[3, 3]);
-}
-
 static Optional<Gfx::FloatPoint> project_point_through_matrix(Gfx::FloatMatrix4x4 const& m, float px, float py)
 {
-    auto v = m * Gfx::FloatVector4 { px, py, 0.0f, 1.0f };
-    if (v.w() <= 1e-5f)
+    auto mapped = [&](size_t row) { return m[row, 0] * px + m[row, 1] * py + m[row, 3]; };
+    float w = mapped(3);
+    if (w <= 1e-5f)
         return {};
-    if (v.w() != 1.0f)
-        return Gfx::FloatPoint { v.x() / v.w(), v.y() / v.w() };
-    return Gfx::FloatPoint { v.x(), v.y() };
+    return Gfx::FloatPoint { mapped(0) / w, mapped(1) / w };
 }
 
 static Optional<String> projected_rect_svg_path(Gfx::FloatMatrix4x4 const& m, Gfx::FloatRect const& rect)
@@ -585,10 +569,7 @@ static Optional<String> projected_rect_svg_path(Gfx::FloatMatrix4x4 const& m, Gf
 static Gfx::FloatRect map_rect_through_matrix(Gfx::FloatMatrix4x4 const& m, Gfx::FloatRect const& rect)
 {
     auto map_pt = [&](float px, float py) -> Gfx::FloatPoint {
-        auto v = m * Gfx::FloatVector4 { px, py, 0.0f, 1.0f };
-        if (fabsf(v.w()) > 1e-5f && v.w() != 1.0f)
-            return { v.x() / v.w(), v.y() / v.w() };
-        return { v.x(), v.y() };
+        return project_point_through_matrix(m, px, py).value_or(Gfx::FloatPoint {});
     };
     auto p0 = map_pt(rect.left(), rect.top());
     auto p1 = map_pt(rect.right(), rect.top());
@@ -601,32 +582,24 @@ static Gfx::FloatRect map_rect_through_matrix(Gfx::FloatMatrix4x4 const& m, Gfx:
     return { min_x, min_y, max_x - min_x, max_y - min_y };
 }
 
-static bool matrix_is_identity(Gfx::FloatMatrix4x4 const& m)
+static Gfx::FloatMatrix4x4 compose(Gfx::FloatMatrix4x4 const& left, Gfx::FloatMatrix4x4 const& right)
 {
-    if (matrix_has_perspective(m))
-        return false;
-    auto affine = Gfx::extract_2d_affine_transform(m);
-    return affine.is_identity();
+    Gfx::FloatMatrix4x4 result {};
+    for (size_t i = 0; i < 4; ++i)
+        for (size_t j = 0; j < 4; ++j)
+            for (size_t k = 0; k < 4; ++k)
+                result[i, j] += left[i, k] * right[k, j];
+    return result;
 }
 
-static Gfx::FloatMatrix4x4 vertical_glyph_run_rotation_matrix(Gfx::IntRect const& rect, Gfx::GlyphRunOrientation orientation)
+static Gfx::FloatMatrix4x4 placement(float x, float y, float sx = 1, float sy = 1)
 {
-    // Matches DisplayListPlayerSkia::vertical_glyph_run_rotation.
-    Gfx::AffineTransform t;
-    float cx = static_cast<float>(rect.x());
-    float cy = static_cast<float>(rect.y());
-    if (orientation == Gfx::GlyphRunOrientation::VerticalCounterclockwise) {
-        t.translate(0.0f, static_cast<float>(rect.height()));
-        t.translate(cx, cy);
-        t.rotate_radians(AK::to_radians(-90.0f));
-        t.translate(-cx, -cy);
-    } else {
-        t.translate(static_cast<float>(rect.width()), 0.0f);
-        t.translate(cx, cy);
-        t.rotate_radians(AK::to_radians(90.0f));
-        t.translate(-cx, -cy);
-    }
-    return t.to_matrix();
+    auto matrix = Gfx::FloatMatrix4x4::identity();
+    matrix[0, 0] = sx;
+    matrix[1, 1] = sy;
+    matrix[0, 3] = x;
+    matrix[1, 3] = y;
+    return matrix;
 }
 
 // Translates a serialized LibGfx filter graph into SVG filter primitives inside <filter>.
@@ -1038,31 +1011,46 @@ struct DisplayListPlayerSVG::PainterCallbacks {
     {
         return {
             .context = &player,
-            .start = { .matrix = player.canvas_matrix(), .clip_bounds = player.device_clip_bounds() },
+            .start = { .matrix = player.canvas_matrix(), .clip_bounds = player.device_clip_bounds(), .allows_lcd_text = false },
+            .paints_on_gpu = false,
             .set_matrix = [](void* context, Gfx::FloatMatrix4x4 const* matrix) { PainterCallbacks::player(context).set_matrix(*matrix); },
             .push_clip = [](void* context, ReplayClip const* clip) { PainterCallbacks::player(context).push_clip(*clip); },
             .push_clip_path = [](void* context, Gfx::FFI::PathGeometryData const* path, u64 path_identity, Gfx::WindingRule winding_rule) { PainterCallbacks::player(context).push_clip_path(Gfx::PathData::from_ffi(*path), path_identity, winding_rule); },
             .push_layer = [](void* context, ReplayLayer const* layer) { PainterCallbacks::player(context).push_layer(*layer); },
-            .push_mask = [](void* context, ReplayMask const* mask, ReplayLayer const* backdrop) { PainterCallbacks::player(context).push_mask(*mask, backdrop); },
-            .begin_mask_content = [](void* context, ReplayMask const* mask) { PainterCallbacks::player(context).begin_mask_content(*mask); },
-            .pop_mask = [](void* context) { PainterCallbacks::player(context).pop_mask(); },
             .pop = [](void* context) { PainterCallbacks::player(context).pop(); },
             .push_device_space_plane_clip = [](void* context, Gfx::FloatVector3 const* vertices, size_t vertex_count) { PainterCallbacks::player(context).push_device_space_plane_clip({ vertices, vertex_count }); },
             .push_transform = [](void* context, Gfx::AffineTransform const* transform) { PainterCallbacks::player(context).push_transform(*transform); },
-            .push_clip_path_bytes = [](void* context, u8 const* path_bytes, size_t path_bytes_size, Gfx::WindingRule winding_rule, Compositing::ClipMode mode) { PainterCallbacks::player(context).push_clip_path_bytes({ path_bytes, path_bytes_size }, winding_rule, mode); },
-            .play_command = [](void* context, DisplayListCommandType command_type, u8 const* command, u8 const* payload, size_t payload_size) { PainterCallbacks::player(context).play_command_bytes(command_type, command, { payload, payload_size }); },
-            .fill_rect = [](void* context, RustFFI::ResolvedFillRect const* fill) { PainterCallbacks::player(context).fill_rect(*fill); },
-            .fill_rect_with_rounded_corners = [](void* context, RustFFI::ResolvedFillRectWithRoundedCorners const* fill) { PainterCallbacks::player(context).fill_rect_with_rounded_corners(*fill); },
-            .paint_scrollbar = [](void* context, PresentedScrollbar const* scrollbar) { PainterCallbacks::player(context).paint_scrollbar(*scrollbar); },
-            .draw_composited_context = [](void* context, RustFFI::CompositedContextDraw const* draw) { PainterCallbacks::player(context).draw_composited_context(*draw); },
-            .begin_isolated_group = [](void* context, RustFFI::IsolatedGroup const* group) { PainterCallbacks::player(context).begin_isolated_group(*group); },
-            .begin_isolated_group_mask = [](void* context, Gfx::MaskKind kind) { PainterCallbacks::player(context).begin_isolated_group_mask(kind); },
-            .end_isolated_group_mask = [](void* context) { PainterCallbacks::player(context).end_isolated_group_mask(); },
-            .end_isolated_group = [](void* context) { PainterCallbacks::player(context).end_isolated_group(); },
-            .begin_tile_raster = [](void* context, RustFFI::TileRaster const* tile) -> bool { return PainterCallbacks::player(context).begin_tile_raster(*tile); },
-            .end_tile_raster = [](void* context) { PainterCallbacks::player(context).end_tile_raster(); },
-            .begin_vector_image = [](void* context, RustFFI::VectorImagePlacement const* placement, bool requires_direct_replay) { return PainterCallbacks::player(context).begin_vector_image(*placement, requires_direct_replay); },
-            .end_vector_image = [](void* context) { PainterCallbacks::player(context).end_vector_image(); },
+            .push = [](void* context) { PainterCallbacks::player(context).push_state_copy(); },
+            .clip_path_bytes = [](void* context, u8 const* bytes, size_t size, Gfx::WindingRule rule, ClipMode mode) { PainterCallbacks::player(context).push_clip_path_bytes({ bytes, size }, rule, mode); },
+            .draw_glyph_run = [](void* context, RustFFI::GlyphRunDraw const* draw, RustFFI::FfiPaint const* paint) { PainterCallbacks::player(context).draw_glyph_run(*draw, *paint); },
+            .bounds_of_glyph_run = [](void* context, RustFFI::GlyphRunDraw const* draw, Gfx::FloatRect* bounds) { PainterCallbacks::player(context).bounds_of_glyph_run(*draw, *bounds); },
+            .with_image = [](void* context, RustFFI::FfiImageSource const* source, void (*use)(void*, void const*), void* user) {
+                if (source->kind != RustFFI::ImageSourceKind::ImageFrame || PainterCallbacks::player(context).resources().image_frame(source->image_frame.id))
+                    use(user, source);
+            },
+            .draw_image = [](void* context, void const* image, RustFFI::ImageDraw const* draw) { PainterCallbacks::player(context).draw_image(*static_cast<RustFFI::FfiImageSource const*>(image), *draw); },
+            .make_raster = [](void* context, Gfx::IntSize size, RustFFI::CanvasAtStart const* start, void (*paint)(void*, RustFFI::FfiRasterPainter*), void* user) -> void* {
+                auto& svg = PainterCallbacks::player(context);
+                if (size.is_empty() || !svg.check_output_budget())
+                    return nullptr;
+                // Store a reusable vector fragment. Rust keeps the returned handle until the final draw or pattern.
+                svg.m_buffered_groups.empend();
+                svg.push_state_copy();
+                svg.current_state().ctm = start->matrix;
+                svg.current_state().device_clip_bounds = start->clip_bounds.to_type<float>();
+                auto child = for_player(svg);
+                child.start = *start;
+                paint(user, &child);
+                svg.pop();
+                auto group = svg.m_buffered_groups.take_last();
+                auto id = svg.next_id("tile"sv);
+                svg.m_defs.appendff("<g id=\"{}\">{}</g>", id, group.content_buffer.string_view());
+                return new ImageDef { id, size.width(), size.height() };
+            },
+            .draw_raster = [](void* context, void* raster, RustFFI::RasterDraw const* draw) { PainterCallbacks::player(context).draw_raster(*static_cast<ImageDef*>(raster), draw->source_rect.to_type<float>(), draw->destination_rect); },
+            .fill = [](void* context, RustFFI::FfiShape const* shape, RustFFI::FfiPaint const* paint) { PainterCallbacks::player(context).paint_shape(*shape, *paint, nullptr); },
+            .stroke = [](void* context, RustFFI::FfiShape const* shape, RustFFI::Stroke const* stroke, RustFFI::FfiPaint const* paint) { PainterCallbacks::player(context).paint_shape(*shape, *paint, stroke); },
+            .release_raster = [](void* raster) { delete static_cast<ImageDef*>(raster); },
             .draw_surface = [](void* context, RustFFI::SurfaceDraw const* draw) { PainterCallbacks::player(context).draw_surface(*draw); },
         };
     }
@@ -1099,14 +1087,9 @@ bool DisplayListPlayerSVG::check_output_budget(size_t additional_bytes)
 
 DisplayListPlayerSVG::~DisplayListPlayerSVG() = default;
 
-RustFFI::FfiRasterPainter DisplayListPlayerSVG::begin_painting(DrawnFonts const& fonts, DrawnImageFrames const* image_frames, OwnedCanvasSurfaces const* canvas_surfaces, CurrentVideoFrame current_video_frame)
+RustFFI::FfiRasterPainter DisplayListPlayerSVG::begin_painting(PainterResources const& resources)
 {
-    m_resource_stack.append(ResourceScope {
-        .fonts = &fonts,
-        .image_frames = image_frames,
-        .canvas_surfaces = canvas_surfaces,
-        .current_video_frame = move(current_video_frame),
-    });
+    m_resource_stack.append(&resources);
     return PainterCallbacks::for_player(*this);
 }
 
@@ -1214,6 +1197,8 @@ void DisplayListPlayerSVG::push_state_copy()
 {
     auto copy = current_state();
     copy.open_groups = 0;
+    copy.masked = false;
+    copy.writes_mask = false;
     copy.opened_group_start_offset.clear();
     copy.opened_group_end_offset = 0;
     copy.opened_group_buffer_depth = 0;
@@ -1254,16 +1239,12 @@ void DisplayListPlayerSVG::pop_state_and_close_groups()
 
 void DisplayListPlayerSVG::append_transform_attr(StringBuilder& out, Gfx::FloatMatrix4x4 const& matrix) const
 {
-    if (matrix_is_identity(matrix))
-        return;
-    auto affine = Gfx::extract_2d_affine_transform(matrix);
-    if (affine.is_identity_or_translation()) {
-        out.appendff(" transform=\"translate({} {})\"", svg_num(affine.e()), svg_num(affine.f()));
+    if (matrix[0, 0] == 1 && matrix[1, 1] == 1 && matrix[0, 1] == 0 && matrix[1, 0] == 0) {
+        if (matrix[0, 3] != 0 || matrix[1, 3] != 0)
+            out.appendff(" transform=\"translate({} {})\"", svg_num(matrix[0, 3]), svg_num(matrix[1, 3]));
         return;
     }
-    out.appendff(" transform=\"matrix({} {} {} {} {} {})\"",
-        svg_num(affine.a(), 4), svg_num(affine.b(), 4), svg_num(affine.c(), 4), svg_num(affine.d(), 4),
-        svg_num(affine.e()), svg_num(affine.f()));
+    out.appendff(" transform=\"matrix({} {} {} {} {} {})\"", svg_num(matrix[0, 0], 4), svg_num(matrix[1, 0], 4), svg_num(matrix[0, 1], 4), svg_num(matrix[1, 1], 4), svg_num(matrix[0, 3]), svg_num(matrix[1, 3]));
 }
 
 void DisplayListPlayerSVG::append_current_transform_attr(StringBuilder& out) const
@@ -1287,16 +1268,6 @@ void DisplayListPlayerSVG::append_color_attrs(StringBuilder& out, StringView pro
     out.appendff(" {}=\"{}\"", prop, format_hex_color(color));
     if (color.alpha() < 255)
         out.appendff(" {}-opacity=\"{}\"", prop, svg_num(color.alpha() / 255.0f, 4));
-}
-
-ReadonlySpan<Color> DisplayListPlayerSVG::gradient_colors(DisplayListGradientColorStops color_stops) const
-{
-    return inline_objects<Color>(color_stops.colors);
-}
-
-ReadonlySpan<float> DisplayListPlayerSVG::gradient_positions(DisplayListGradientColorStops color_stops) const
-{
-    return inline_objects<float>(color_stops.positions);
 }
 
 String DisplayListPlayerSVG::define_clip_path_rect(Gfx::FloatRect const& rect, Gfx::CornerRadii const& radii, Gfx::FloatMatrix4x4 const& matrix)
@@ -1377,12 +1348,13 @@ String DisplayListPlayerSVG::define_difference_mask_path(StringView path_d, Gfx:
 
 Optional<String> DisplayListPlayerSVG::define_blur_filter_for_radius(float blur_radius)
 {
-    if (blur_radius <= 0.0f || !check_output_budget())
+    if (!isfinite(blur_radius) || blur_radius <= 0.0f || blur_radius > 1e6f || !check_output_budget())
         return {};
     float sigma = blur_radius * 0.5f;
     // Use userSpaceOnUse spanning the capture rect (inflated for blur) so large blurs on thin elements are not clipped.
     int pad = static_cast<int>(ceilf(sigma * 3.0f)) + 8;
-    auto b = m_capture_rect.inflated(pad * 2, pad * 2);
+    auto b = m_capture_rect;
+    b.inflate(pad * 2, pad * 2);
     StringBuilder body;
     body.appendff(" filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">"
                   "<feGaussianBlur stdDeviation=\"{} {}\"/></filter>",
@@ -1397,7 +1369,7 @@ Optional<String> DisplayListPlayerSVG::define_filter_from_bytes(ReadonlyBytes fi
 
     StringBuilder primitives;
     SVGFilterWriter writer(filter_bytes, primitives, [this](u64 image_id) -> Optional<String> {
-        auto const* registered = try_image_frame(ImageFrameResourceId { image_id });
+        auto const* registered = resources().image_frame(ImageFrameResourceId { image_id });
         if (!registered)
             return {};
         auto bitmap = registered->frame().bitmap_sharing_pixels();
@@ -1409,7 +1381,8 @@ Optional<String> DisplayListPlayerSVG::define_filter_from_bytes(ReadonlyBytes fi
 
     // Use userSpaceOnUse spanning the capture rect (with generous padding) so filters on thin elements are not clipped.
     static constexpr int FILTER_USER_SPACE_PADDING = 256;
-    auto b = m_capture_rect.inflated(FILTER_USER_SPACE_PADDING * 2, FILTER_USER_SPACE_PADDING * 2);
+    auto b = m_capture_rect;
+    b.inflate(FILTER_USER_SPACE_PADDING * 2, FILTER_USER_SPACE_PADDING * 2);
     StringBuilder body;
     body.appendff(" filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">{}</filter>",
         b.x(), b.y(), b.width(), b.height(), primitives.string_view());
@@ -1469,10 +1442,10 @@ Optional<DisplayListPlayerSVG::ImageDef> DisplayListPlayerSVG::ensure_image_def(
 {
     if (!check_output_budget())
         return {};
-    auto const* registered = try_image_frame(frame_id);
+    auto const* registered = resources().image_frame(frame_id);
     if (!registered)
         return {};
-    ImageDefKey key { reinterpret_cast<FlatPtr>(resources().image_frames), frame_id.value() };
+    ImageDefKey key { reinterpret_cast<FlatPtr>(registered), frame_id.value() };
     if (auto existing = m_image_defs.get(key); existing.has_value())
         return *existing;
 
@@ -1494,19 +1467,6 @@ void DisplayListPlayerSVG::emit_bitmap_image(Gfx::Bitmap const& bitmap, Gfx::Flo
 {
     if (dst_rect.is_empty() || bitmap.width() <= 0 || bitmap.height() <= 0)
         return;
-
-    if (matrix_has_perspective(current_state().ctm)) {
-        auto src = src_rect.value_or(bitmap.rect().to_type<float>());
-        emit_perspective_rasterized(dst_rect, blend_mode, [&](SkCanvas& canvas) {
-            auto image = Gfx::sk_image_from_bitmap(bitmap, {});
-            if (!image)
-                return;
-            SkPaint paint;
-            paint.setAntiAlias(true);
-            canvas.drawImageRect(image, Gfx::to_skia_rect(src), Gfx::to_skia_rect(dst_rect), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &paint, SkCanvas::kStrict_SrcRectConstraint);
-        });
-        return;
-    }
 
     RefPtr<Gfx::Bitmap const> source_bitmap = bitmap;
     if (src_rect.has_value()) {
@@ -1533,39 +1493,6 @@ void DisplayListPlayerSVG::emit_bitmap_image(Gfx::Bitmap const& bitmap, Gfx::Flo
     out.append("/>"sv);
 }
 
-void DisplayListPlayerSVG::emit_perspective_rasterized(Gfx::FloatRect const& local_bounds, Gfx::CompositingAndBlendingOperator blend_mode, Function<void(SkCanvas&)> const& draw)
-{
-    if (local_bounds.is_empty() || !check_output_budget())
-        return;
-    auto mapped = map_rect_through_matrix(current_state().ctm, local_bounds).inflated(2.0f, 2.0f);
-    auto device_bounds = Gfx::enclosing_int_rect(mapped).intersected(m_capture_rect);
-    if (device_bounds.is_empty()
-        || static_cast<size_t>(device_bounds.width()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION
-        || static_cast<size_t>(device_bounds.height()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION)
-        return;
-
-    auto bitmap_or_error = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, device_bounds.size());
-    if (bitmap_or_error.is_error())
-        return;
-    auto bitmap = bitmap_or_error.release_value();
-    auto surface = Gfx::PaintingSurface::wrap_bitmap(*bitmap);
-    auto& canvas = surface->canvas();
-    canvas.clear(SK_ColorTRANSPARENT);
-    canvas.translate(-device_bounds.x(), -device_bounds.y());
-    canvas.concat(to_skia_perspective_matrix(current_state().ctm));
-    draw(canvas);
-
-    auto data_uri = encode_bitmap_data_uri(*bitmap);
-    if (!data_uri.has_value())
-        return;
-
-    auto& out = current_output();
-    out.appendff("<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{}\"",
-        device_bounds.x(), device_bounds.y(), device_bounds.width(), device_bounds.height(), *data_uri);
-    append_blend_style_attr(out, blend_mode);
-    out.append("/>"sv);
-}
-
 void DisplayListPlayerSVG::emit_painting_surface(Gfx::PaintingSurface const& painting_surface, Gfx::IntRect const& src_rect, Gfx::FloatRect const& dst_rect)
 {
     if (dst_rect.is_empty() || src_rect.is_empty())
@@ -1579,55 +1506,6 @@ void DisplayListPlayerSVG::emit_painting_surface(Gfx::PaintingSurface const& pai
     auto bitmap = bitmap_or_error.release_value();
     painting_surface.read_into_bitmap(*bitmap, clamped.location());
     emit_bitmap_image(*bitmap, dst_rect, {}, Gfx::CompositingAndBlendingOperator::Normal);
-}
-
-void DisplayListPlayerSVG::emit_filled_rect_with_url(Gfx::FloatRect const& rect, StringView url_id, Gfx::CompositingAndBlendingOperator blend_mode)
-{
-    if (rect.is_empty())
-        return;
-    auto& out = current_output();
-    out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"url(#{})\"",
-        svg_num(rect.x()), svg_num(rect.y()), svg_num(rect.width()), svg_num(rect.height()), url_id);
-    append_current_transform_attr(out);
-    append_blend_style_attr(out, blend_mode);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::emit_buffered_group(BufferedGroup&& group)
-{
-    if (group.content_buffer.is_empty())
-        return;
-
-    Optional<String> mask_id;
-    if (group.has_mask && !group.mask_buffer.is_empty()) {
-        mask_id = next_id("mk"sv);
-        auto b = m_capture_rect;
-        m_defs.appendff("<mask id=\"{}\" maskUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" style=\"mask-type:{}\">{}</mask>",
-            *mask_id, b.x(), b.y(), b.width(), b.height(),
-            group.mask_kind == Gfx::MaskKind::Luminance ? "luminance"sv : "alpha"sv,
-            group.mask_buffer.string_view());
-    }
-
-    bool needs_clip = !(matrix_is_axis_aligned_2d(group.entry_ctm)
-        && map_rect_through_matrix(group.entry_ctm, group.clip_rect).contains(current_state().device_clip_bounds));
-    Optional<String> clip_id;
-    if (needs_clip)
-        clip_id = define_clip_path_rect(group.clip_rect, {}, group.entry_ctm);
-
-    auto& out = current_output();
-    out.append("<g"sv);
-    if (clip_id.has_value())
-        out.appendff(" clip-path=\"url(#{})\"", *clip_id);
-    if (group.opacity < 1.0f)
-        out.appendff(" opacity=\"{}\"", svg_num(group.opacity, 4));
-    if (group.filter_id.has_value())
-        out.appendff(" filter=\"url(#{})\"", *group.filter_id);
-    if (mask_id.has_value())
-        out.appendff(" mask=\"url(#{})\"", *mask_id);
-    append_blend_style_attr(out, group.blend_mode);
-    out.append('>');
-    out.append(group.content_buffer.string_view());
-    out.append("</g>"sv);
 }
 
 Optional<String> DisplayListPlayerSVG::ensure_glyph_path_def(Gfx::Font const& gfx_font, float scale, u32 glyph_id)
@@ -1651,321 +1529,12 @@ Optional<String> DisplayListPlayerSVG::ensure_glyph_path_def(Gfx::Font const& gf
     return id;
 }
 
-void DisplayListPlayerSVG::emit_rasterized_glyph_run(Gfx::Font const& gfx_font, float scale, ReadonlySpan<DisplayListGlyph> glyphs, Gfx::IntRect const& rect, Gfx::FloatPoint translation, Gfx::GlyphRunOrientation orientation, Color color, float stroke_width)
-{
-    if (glyphs.is_empty() || rect.is_empty())
-        return;
-    auto maybe_sk_font = Compositor::skia_font(gfx_font, scale, false);
-    if (!maybe_sk_font.has_value())
-        return;
-
-    SkTextBlobBuilder builder;
-    auto const& run = builder.allocRunPos(*maybe_sk_font, glyphs.size());
-    auto font_ascent = gfx_font.pixel_metrics().ascent;
-    for (size_t i = 0; i < glyphs.size(); ++i) {
-        run.glyphs[i] = glyphs[i].glyph_id;
-        run.pos[i * 2] = glyphs[i].position.x() * scale;
-        run.pos[i * 2 + 1] = (glyphs[i].position.y() + font_ascent) * scale;
-    }
-    auto blob = builder.make();
-    if (!blob)
-        return;
-
-    auto bounds = blob->bounds().makeOffset(translation.x(), translation.y());
-    if (orientation != Gfx::GlyphRunOrientation::Horizontal) {
-        auto rot = Gfx::to_skia_matrix(Gfx::extract_2d_affine_transform(vertical_glyph_run_rotation_matrix(rect, orientation)));
-        bounds = rot.mapRect(bounds);
-    }
-    bounds.outset(max(2.0f, stroke_width), max(2.0f, stroke_width));
-    auto int_bounds = Gfx::IntRect {
-        static_cast<int>(floorf(bounds.left())),
-        static_cast<int>(floorf(bounds.top())),
-        static_cast<int>(ceilf(bounds.width())),
-        static_cast<int>(ceilf(bounds.height())),
-    };
-    if (int_bounds.is_empty() || static_cast<size_t>(int_bounds.width()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION || static_cast<size_t>(int_bounds.height()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION)
-        return;
-
-    auto bitmap_or_error = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, int_bounds.size());
-    if (bitmap_or_error.is_error())
-        return;
-    auto bitmap = bitmap_or_error.release_value();
-    auto surface = Gfx::PaintingSurface::wrap_bitmap(*bitmap);
-    auto& canvas = surface->canvas();
-    canvas.clear(SK_ColorTRANSPARENT);
-    canvas.translate(-int_bounds.x(), -int_bounds.y());
-    if (orientation != Gfx::GlyphRunOrientation::Horizontal)
-        canvas.concat(Gfx::to_skia_matrix(Gfx::extract_2d_affine_transform(vertical_glyph_run_rotation_matrix(rect, orientation))));
-
-    SkPaint paint;
-    paint.setColor(Gfx::to_skia_color(color));
-    paint.setAntiAlias(true);
-    if (stroke_width > 0) {
-        paint.setStyle(SkPaint::kStroke_Style);
-        paint.setStrokeWidth(stroke_width);
-        paint.setStrokeMiter(4);
-    }
-    canvas.drawTextBlob(blob.get(), translation.x(), translation.y(), paint);
-
-    // Skip invisible/whitespace glyphs (e.g. spaces whose HarfBuzz draw produces no contours).
-    bool has_visible_pixels = false;
-    for (int y = 0; y < bitmap->height() && !has_visible_pixels; ++y) {
-        auto const* row = bitmap->scanline(y);
-        for (int x = 0; x < bitmap->width(); ++x) {
-            if (row[x] != 0) {
-                has_visible_pixels = true;
-                break;
-            }
-        }
-    }
-    if (!has_visible_pixels)
-        return;
-
-    emit_bitmap_image(*bitmap, int_bounds.to_type<float>(), {}, Gfx::CompositingAndBlendingOperator::Normal);
-}
-
-void DisplayListPlayerSVG::play_command_bytes(DisplayListCommandType command_type, u8 const* command, ReadonlyBytes payload)
-{
-    if (!check_output_budget())
-        return;
-    TemporaryChange current_command_payload_change { m_current_command_payload, payload };
-    switch (command_type) {
-#define PLAY_DISPLAY_LIST_COMMAND(command_type)                                                  \
-    case DisplayListCommandType::command_type:                                                   \
-        play_command(read_display_list_object<command_type>({ command, sizeof(command_type) })); \
-        break;
-        ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED(PLAY_DISPLAY_LIST_COMMAND)
-#undef PLAY_DISPLAY_LIST_COMMAND
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-void DisplayListPlayerSVG::play_command(DrawGlyphRun const& command)
-{
-    auto glyphs = inline_objects<DisplayListGlyph>(command.glyphs);
-    if (glyphs.is_empty() || command.color.alpha() == 0)
-        return;
-
-    auto const* gfx_font_ptr = try_font(command.font_id);
-    if (!gfx_font_ptr || gfx_font_ptr->is_invisible())
-        return;
-    auto const& gfx_font = *gfx_font_ptr;
-
-    if (gfx_font.is_emoji_font() || matrix_has_perspective(current_state().ctm)) {
-        emit_rasterized_glyph_run(gfx_font, command.scale, glyphs, command.rect, command.translation, command.orientation, command.color, command.stroke_width);
-        return;
-    }
-
-    auto effective_matrix = current_state().ctm;
-    if (command.orientation != Gfx::GlyphRunOrientation::Horizontal)
-        effective_matrix = effective_matrix * vertical_glyph_run_rotation_matrix(command.rect, command.orientation);
-
-    auto font_ascent = gfx_font.pixel_metrics().ascent;
-    bool has_any_vector = false;
-    Vector<DisplayListGlyph> fallback_glyphs;
-
-    StringBuilder uses;
-    for (auto const& glyph : glyphs) {
-        auto def_id = ensure_glyph_path_def(gfx_font, command.scale, glyph.glyph_id);
-        if (!def_id.has_value()) {
-            fallback_glyphs.append(glyph);
-            continue;
-        }
-        has_any_vector = true;
-        float gx = command.translation.x() + glyph.position.x() * command.scale;
-        float gy = command.translation.y() + (glyph.position.y() + font_ascent) * command.scale;
-        uses.appendff("<use href=\"#{}\" x=\"{}\" y=\"{}\"/>", *def_id, svg_num(gx), svg_num(gy));
-    }
-
-    if (has_any_vector) {
-        auto& out = current_output();
-        out.append("<g"sv);
-        if (command.stroke_width > 0) {
-            out.append(" fill=\"none\""sv);
-            append_color_attrs(out, "stroke"sv, command.color);
-            out.appendff(" stroke-width=\"{}\" stroke-miterlimit=\"4\"", svg_num(command.stroke_width));
-        } else {
-            append_color_attrs(out, "fill"sv, command.color);
-            if (gfx_font.synthesis().bold) {
-                float synthetic_stroke = max(0.35f, gfx_font.pixel_size() * command.scale * 0.03f);
-                append_color_attrs(out, "stroke"sv, command.color);
-                out.appendff(" stroke-width=\"{}\"", svg_num(synthetic_stroke));
-            }
-        }
-        append_transform_attr(out, effective_matrix);
-        out.append('>');
-        out.append(uses.string_view());
-        out.append("</g>"sv);
-    }
-
-    if (!fallback_glyphs.is_empty())
-        emit_rasterized_glyph_run(gfx_font, command.scale, fallback_glyphs.span(), command.rect, command.translation, command.orientation, command.color, command.stroke_width);
-}
-
-void DisplayListPlayerSVG::fill_rect(RustFFI::ResolvedFillRect const& fill)
-{
-    if (fill.color.alpha() == 0 || fill.rect.is_empty() || !check_output_budget())
-        return;
-    auto& out = current_output();
-    if (matrix_has_perspective(current_state().ctm)) {
-        if (auto projected_d = projected_rect_svg_path(current_state().ctm, fill.rect.to_type<float>()); projected_d.has_value()) {
-            out.appendff("<path d=\"{}\"", *projected_d);
-            append_color_attrs(out, "fill"sv, fill.color);
-            append_blend_style_attr(out, fill.compositing_and_blending_operator);
-            out.append("/>"sv);
-        }
-        return;
-    }
-    out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
-        fill.rect.x(), fill.rect.y(), fill.rect.width(), fill.rect.height());
-    append_color_attrs(out, "fill"sv, fill.color);
-    append_current_transform_attr(out);
-    append_blend_style_attr(out, fill.compositing_and_blending_operator);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::fill_rect_with_rounded_corners(RustFFI::ResolvedFillRectWithRoundedCorners const& fill)
-{
-    if (fill.color.alpha() == 0 || fill.rect.is_empty() || !check_output_budget())
-        return;
-    if (matrix_has_perspective(current_state().ctm)) {
-        if (!fill.corner_radii.has_any_radius()) {
-            if (auto projected_d = projected_rect_svg_path(current_state().ctm, fill.rect.to_type<float>()); projected_d.has_value()) {
-                auto& out = current_output();
-                out.appendff("<path d=\"{}\"", *projected_d);
-                append_color_attrs(out, "fill"sv, fill.color);
-                out.append("/>"sv);
-            }
-            return;
-        }
-        emit_perspective_rasterized(fill.rect.to_type<float>(), Gfx::CompositingAndBlendingOperator::Normal, [&](SkCanvas& canvas) {
-            SkPaint paint;
-            paint.setAntiAlias(true);
-            paint.setColor(Gfx::to_skia_color(fill.color));
-            SkVector radii[4] = {
-                { static_cast<float>(fill.corner_radii.top_left.horizontal_radius), static_cast<float>(fill.corner_radii.top_left.vertical_radius) },
-                { static_cast<float>(fill.corner_radii.top_right.horizontal_radius), static_cast<float>(fill.corner_radii.top_right.vertical_radius) },
-                { static_cast<float>(fill.corner_radii.bottom_right.horizontal_radius), static_cast<float>(fill.corner_radii.bottom_right.vertical_radius) },
-                { static_cast<float>(fill.corner_radii.bottom_left.horizontal_radius), static_cast<float>(fill.corner_radii.bottom_left.vertical_radius) },
-            };
-            SkRRect rrect;
-            rrect.setRectRadii(Gfx::to_skia_rect(fill.rect), radii);
-            canvas.drawRRect(rrect, paint);
-        });
-        return;
-    }
-    auto& out = current_output();
-    if (!fill.corner_radii.has_any_radius()) {
-        out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
-            fill.rect.x(), fill.rect.y(), fill.rect.width(), fill.rect.height());
-    } else {
-        StringBuilder path;
-        append_rounded_rect_path(path, fill.rect.to_type<float>(), fill.corner_radii);
-        out.appendff("<path d=\"{}\"", path.string_view());
-    }
-    append_color_attrs(out, "fill"sv, fill.color);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::play_command(PaintCaret const& command)
-{
-    if (command.color.alpha() == 0 || command.rect.is_empty())
-        return;
-    auto& out = current_output();
-    out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
-        command.rect.x(), command.rect.y(), command.rect.width(), command.rect.height());
-    append_color_attrs(out, "fill"sv, command.color);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::paint_scrollbar(PresentedScrollbar const& scrollbar)
-{
-    if (scrollbar.opacity <= 0.0f)
-        return;
-
-    auto& out = current_output();
-    out.append("<g"sv);
-    if (scrollbar.opacity < 1.0f)
-        out.appendff(" opacity=\"{}\"", svg_num(scrollbar.opacity, 4));
-    append_current_transform_attr(out);
-    out.append('>');
-
-    if (scrollbar.track_color.alpha() > 0 && !scrollbar.gutter_rect.is_empty()) {
-        out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
-            svg_num(scrollbar.gutter_rect.x()), svg_num(scrollbar.gutter_rect.y()),
-            svg_num(scrollbar.gutter_rect.width()), svg_num(scrollbar.gutter_rect.height()));
-        append_color_attrs(out, "fill"sv, scrollbar.track_color);
-        out.append("/>"sv);
-    }
-
-    if (!scrollbar.thumb_rect.is_empty()) {
-        float radius = min(scrollbar.thumb_rect.width(), scrollbar.thumb_rect.height()) * 0.5f;
-        out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\"",
-            svg_num(scrollbar.thumb_rect.x()), svg_num(scrollbar.thumb_rect.y()),
-            svg_num(scrollbar.thumb_rect.width()), svg_num(scrollbar.thumb_rect.height()),
-            svg_num(radius), svg_num(radius));
-        append_color_attrs(out, "fill"sv, scrollbar.thumb_color);
-        if (scrollbar.thumb_outline_color.alpha() > 0) {
-            append_color_attrs(out, "stroke"sv, scrollbar.thumb_outline_color);
-            out.append(" stroke-width=\"1\""sv);
-        }
-        out.append("/>"sv);
-    }
-
-    out.append("</g>"sv);
-}
-
-void DisplayListPlayerSVG::draw_composited_context(RustFFI::CompositedContextDraw const& command)
-{
-    // Fallback when a nested context could not be replayed directly in vector mode.
-    auto* painting_surface = static_cast<Gfx::PaintingSurface*>(command.surface);
-    if (!painting_surface)
-        return;
-    emit_painting_surface(*painting_surface, Gfx::enclosing_int_rect(command.src_rect), command.dst_rect);
-}
-
 void DisplayListPlayerSVG::draw_surface(RustFFI::SurfaceDraw const& draw)
 {
     auto* painting_surface = static_cast<Gfx::PaintingSurface*>(draw.surface);
     if (!painting_surface)
         return;
     emit_painting_surface(*painting_surface, draw.source_rect, draw.target_rect.to_type<float>());
-}
-
-void DisplayListPlayerSVG::play_command(DrawCanvas const& command)
-{
-    auto const* surfaces = resources().canvas_surfaces;
-    if (!surfaces)
-        return;
-    auto* canvas_surface = surfaces->canvas_surface(command.canvas_id);
-    if (!canvas_surface)
-        return;
-    emit_painting_surface(*canvas_surface, canvas_surface->rect(), command.dst_rect.to_type<float>());
-}
-
-void DisplayListPlayerSVG::play_command(DrawVideoFrame const& command)
-{
-    if (!resources().current_video_frame || command.dst_rect.is_empty())
-        return;
-    auto frame = resources().current_video_frame(command.video_sink_handle);
-    if (!frame)
-        return;
-
-    auto image = sk_image_from_video_frame(*frame, nullptr);
-    if (!image || image->width() <= 0 || image->height() <= 0)
-        return;
-
-    auto bitmap_or_error = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { image->width(), image->height() });
-    if (bitmap_or_error.is_error())
-        return;
-    auto bitmap = bitmap_or_error.release_value();
-    auto surface = Gfx::PaintingSurface::wrap_bitmap(*bitmap);
-    surface->canvas().clear(SK_ColorTRANSPARENT);
-    surface->canvas().drawImage(image.get(), 0, 0);
-    emit_bitmap_image(*bitmap, command.dst_rect.to_type<float>(), {}, Gfx::CompositingAndBlendingOperator::Normal);
 }
 
 // The recorder may fold a background blend group with a solid backdrop into its image or gradient.
@@ -1999,838 +1568,308 @@ auto DisplayListPlayerSVG::isolate_backdrop(Optional<Color> const& color, Gfx::F
     });
 }
 
-void DisplayListPlayerSVG::play_command(DrawScaledDecodedImageFrame const& command)
+void DisplayListPlayerSVG::draw_raster(ImageDef const& image, Gfx::FloatRect const& src, Gfx::FloatRect const& dst)
 {
-    if (command.dst_rect.is_empty())
+    if (src.is_empty() || dst.is_empty() || !check_output_budget())
         return;
-
-    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, command.dst_rect);
-    if (command.src_rect.has_value() || matrix_has_perspective(current_state().ctm)) {
-        auto const* registered = try_image_frame(command.frame_id);
-        if (!registered)
-            return;
-        auto bitmap = registered->frame().bitmap_sharing_pixels();
-        emit_bitmap_image(*bitmap, command.dst_rect, command.src_rect, command.compositing_and_blending_operator);
-        return;
-    }
-
-    auto image_def = ensure_image_def(command.frame_id);
-    if (!image_def.has_value() || image_def->width <= 0 || image_def->height <= 0)
-        return;
-
-    float sx = command.dst_rect.width() / static_cast<float>(image_def->width);
-    float sy = command.dst_rect.height() / static_cast<float>(image_def->height);
-    Gfx::AffineTransform placement;
-    placement.translate(command.dst_rect.x(), command.dst_rect.y());
-    placement.scale(sx, sy);
-    auto total = current_state().ctm * placement.to_matrix();
-
     auto& out = current_output();
-    out.appendff("<use href=\"#{}\"", image_def->id);
-    append_transform_attr(out, total);
-    append_blend_style_attr(out, command.compositing_and_blending_operator);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::play_command(DrawRepeatedDecodedImageFrame const& command)
-{
-    if (command.dst_rect.is_empty() || command.clip_rect.is_empty() || !resources().image_frames)
-        return;
-
-    auto image_def = ensure_image_def(command.frame_id);
-    if (!image_def.has_value() || image_def->width <= 0 || image_def->height <= 0)
-        return;
-
-    auto tile_rect = command.dst_rect.to_type<float>();
-    auto clip = command.clip_rect.to_type<float>();
-
-    if (!command.repeat.x && !command.repeat.y) {
-        auto backdrop = isolate_backdrop(command.isolated_backdrop_color, tile_rect.intersected(clip));
-        auto clip_id = define_clip_path_rect(clip, {}, current_state().ctm);
-        float sx = tile_rect.width() / static_cast<float>(image_def->width);
-        float sy = tile_rect.height() / static_cast<float>(image_def->height);
-        Gfx::AffineTransform placement;
-        placement.translate(tile_rect.x(), tile_rect.y());
-        placement.scale(sx, sy);
-        auto& out = current_output();
-        out.appendff("<g clip-path=\"url(#{})\"><use href=\"#{}\"", clip_id, image_def->id);
-        append_transform_attr(out, current_state().ctm * placement.to_matrix());
-        append_blend_style_attr(out, command.compositing_and_blending_operator);
-        out.append("/></g>"sv);
-        return;
-    }
-
-    auto pattern_id = next_id("pt"sv);
-    float sx = tile_rect.width() / static_cast<float>(image_def->width);
-    float sy = tile_rect.height() / static_cast<float>(image_def->height);
-    m_defs.appendff("<pattern id=\"{}\" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">"
-                    "<use href=\"#{}\" transform=\"scale({} {})\"/></pattern>",
-        pattern_id, svg_num(tile_rect.x()), svg_num(tile_rect.y()), svg_num(tile_rect.width()), svg_num(tile_rect.height()),
-        image_def->id, svg_num(sx, 4), svg_num(sy, 4));
-
-    auto fill_rect = clip;
-    if (!command.repeat.x) {
-        fill_rect.set_x(tile_rect.x());
-        fill_rect.set_width(tile_rect.width());
-    }
-    if (!command.repeat.y) {
-        fill_rect.set_y(tile_rect.y());
-        fill_rect.set_height(tile_rect.height());
-    }
-    fill_rect.intersect(clip);
-    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, fill_rect);
-    emit_filled_rect_with_url(fill_rect, pattern_id, command.compositing_and_blending_operator);
-}
-
-void DisplayListPlayerSVG::play_command(DrawTiledDecodedImageFrame const& command)
-{
-    if (command.tile_rect.is_empty() || command.clip_rect.is_empty())
-        return;
-    auto const* registered = try_image_frame(command.frame_id);
-    if (!registered)
-        return;
-    auto bitmap = registered->frame().bitmap_sharing_pixels();
-    auto src_crop = Gfx::enclosing_int_rect(command.src_rect).intersected(bitmap->rect());
-    if (src_crop.is_empty())
-        return;
-    RefPtr<Gfx::Bitmap const> tile_bitmap = bitmap;
-    if (src_crop != bitmap->rect()) {
-        auto cropped = bitmap->cropped(src_crop);
-        if (cropped.is_error())
-            return;
-        tile_bitmap = cropped.release_value();
-    }
-    auto data_uri = encode_bitmap_data_uri(*tile_bitmap);
-    if (!data_uri.has_value())
-        return;
-
-    float step_x = command.tile_step.width() > 0 ? command.tile_step.width() : command.tile_rect.width();
-    float step_y = command.tile_step.height() > 0 ? command.tile_step.height() : command.tile_rect.height();
-    if (step_x <= 0 || step_y <= 0)
-        return;
-
-    auto pattern_id = next_id("pt"sv);
-    m_defs.appendff("<pattern id=\"{}\" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">"
-                    "<image width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{}\"/></pattern>",
-        pattern_id, svg_num(command.tile_rect.x()), svg_num(command.tile_rect.y()), svg_num(step_x), svg_num(step_y),
-        svg_num(command.tile_rect.width()), svg_num(command.tile_rect.height()), *data_uri);
-
-    auto clip = command.clip_rect.to_type<float>();
-    auto fill_rect = clip;
-    if (command.tile_count_x.has_value()) {
-        fill_rect.set_x(command.tile_rect.x());
-        fill_rect.set_width(*command.tile_count_x * step_x);
-    }
-    if (command.tile_count_y.has_value()) {
-        fill_rect.set_y(command.tile_rect.y());
-        fill_rect.set_height(*command.tile_count_y * step_y);
-    }
-    fill_rect.intersect(clip);
-    emit_filled_rect_with_url(fill_rect, pattern_id, Gfx::CompositingAndBlendingOperator::Normal);
-}
-
-void DisplayListPlayerSVG::play_command(DrawRepeatedTile const& command)
-{
-    auto captured = exchange(m_tile_svg_for_next_command, {});
-    if (!captured.has_value() || captured->size.is_empty() || command.dst_rect.is_empty() || command.clip_rect.is_empty())
-        return;
-
-    float step_x = command.tile_step.width() > 0 ? command.tile_step.width() : command.dst_rect.width();
-    float step_y = command.tile_step.height() > 0 ? command.tile_step.height() : command.dst_rect.height();
-    float sx = command.dst_rect.width() / static_cast<float>(captured->size.width());
-    float sy = command.dst_rect.height() / static_cast<float>(captured->size.height());
-
-    auto pattern_id = next_id("pt"sv);
-    m_defs.appendff("<pattern id=\"{}\" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\">"
-                    "<g transform=\"scale({} {})\">{}</g></pattern>",
-        pattern_id, svg_num(command.dst_rect.x()), svg_num(command.dst_rect.y()), svg_num(step_x), svg_num(step_y),
-        svg_num(sx, 4), svg_num(sy, 4), captured->markup);
-
-    auto clip = command.clip_rect.to_type<float>();
-    auto fill_rect = clip;
-    if (!command.repeat.x) {
-        fill_rect.set_x(command.dst_rect.x());
-        fill_rect.set_width(command.dst_rect.width());
-    }
-    if (!command.repeat.y) {
-        fill_rect.set_y(command.dst_rect.y());
-        fill_rect.set_height(command.dst_rect.height());
-    }
-    fill_rect.intersect(clip);
-    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, fill_rect);
-    emit_filled_rect_with_url(fill_rect, pattern_id, command.compositing_and_blending_operator);
-}
-
-bool DisplayListPlayerSVG::begin_tile_raster(RustFFI::TileRaster const& tile)
-{
-    m_tile_svg_for_next_command.clear();
-    if (tile.size.is_empty())
-        return false;
-
-    BufferedGroup group;
-    group.kind = BufferedGroup::Kind::Tile;
-    group.tile_size = tile.size;
-    group.saved_state_depth = m_state_stack.size();
-    m_buffered_groups.append(move(group));
-
-    m_state_stack.append(StateFrame {
-        .ctm = Gfx::FloatMatrix4x4::identity(),
-        .device_clip_bounds = Gfx::FloatRect { 0, 0, static_cast<float>(tile.size.width()), static_cast<float>(tile.size.height()) },
-        .open_groups = 0,
-        .opened_group_start_offset = {},
-        .opened_group_end_offset = 0,
-        .opened_group_buffer_depth = 0,
-    });
-    return true;
-}
-
-void DisplayListPlayerSVG::end_tile_raster()
-{
-    auto group = m_buffered_groups.take_last();
-    VERIFY(group.kind == BufferedGroup::Kind::Tile);
-    while (m_state_stack.size() > group.saved_state_depth) {
-        auto frame = m_state_stack.take_last();
-        for (size_t i = 0; i < frame.open_groups; ++i)
-            group.content_buffer.append("</g>"sv);
-    }
-    m_tile_svg_for_next_command = CapturedTileSVG {
-        .size = group.tile_size,
-        .markup = MUST(group.content_buffer.to_string()),
-    };
-}
-
-void DisplayListPlayerSVG::play_command(PaintLinearGradient const& command)
-{
-    auto colors = gradient_colors(command.color_stops);
-    auto positions = gradient_positions(command.color_stops);
-    if (colors.is_empty() || command.gradient_rect.is_empty())
-        return;
-
-    auto rect = command.gradient_rect.to_type<float>();
-    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, rect);
-    auto length = Gfx::calculate_gradient_length<float>(rect.size(), command.gradient_angle);
-    auto rect_center = rect.center();
-    auto start = rect_center.translated(0, (0.5f - command.first_stop_position) * length);
-    auto end = start.translated(0, command.repeat_length * -length);
-
-    if (matrix_has_perspective(current_state().ctm)) {
-        emit_perspective_rasterized(rect, command.compositing_and_blending_operator, [&](SkCanvas& canvas) {
-            Vector<SkColor4f> sk_colors;
-            sk_colors.ensure_capacity(colors.size());
-            for (auto c : colors)
-                sk_colors.unchecked_append(Gfx::to_skia_color4f(c));
-            SkPoint pts[2] = { Gfx::to_skia_point(start), Gfx::to_skia_point(end) };
-            SkMatrix rot;
-            rot.setRotate(command.gradient_angle, rect_center.x(), rect_center.y());
-            SkGradient gradient {
-                SkGradient::Colors { { sk_colors.data(), sk_colors.size() }, { positions.data(), positions.size() }, command.color_stops.repeating ? SkTileMode::kRepeat : SkTileMode::kClamp, SkColorSpace::MakeSRGB() },
-                to_skia_gradient_interpolation(command.interpolation_method)
-            };
-            SkPaint paint;
-            paint.setAntiAlias(true);
-            paint.setShader(SkShaders::LinearGradient(pts, gradient, &rot));
-            canvas.drawRect(Gfx::to_skia_rect(rect), paint);
-        });
-        return;
-    }
-
-    StringBuilder body;
-    body.appendff(" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" spreadMethod=\"{}\" gradientTransform=\"rotate({} {} {})\">",
-        svg_num(start.x()), svg_num(start.y()), svg_num(end.x()), svg_num(end.y()),
-        command.color_stops.repeating ? "repeat"sv : "pad"sv,
-        svg_num(command.gradient_angle), svg_num(rect_center.x()), svg_num(rect_center.y()));
-    append_interpolated_gradient_stops(body, colors, positions, command.interpolation_method);
-    body.append("</linearGradient>"sv);
-    auto id = intern_def("lg"sv, "linearGradient"sv, body.string_view());
-
-    emit_filled_rect_with_url(rect, id, command.compositing_and_blending_operator);
-}
-
-void DisplayListPlayerSVG::play_command(PaintRadialGradient const& command)
-{
-    auto colors = gradient_colors(command.color_stops);
-    auto positions = gradient_positions(command.color_stops);
-    if (colors.is_empty() || command.rect.is_empty())
-        return;
-
-    auto rect = command.rect.to_type<float>();
-    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, rect);
-    auto center = command.center.translated(command.rect.location()).to_type<float>();
-    auto size = command.size.to_type<float>();
-    float radius = size.height();
-    float aspect_ratio = radius > 0.0f ? (size.width() / radius) : 1.0f;
-    float sx = isinf(aspect_ratio) || isnan(aspect_ratio) ? 1.0f : aspect_ratio;
-
-    if (matrix_has_perspective(current_state().ctm)) {
-        emit_perspective_rasterized(rect, command.compositing_and_blending_operator, [&](SkCanvas& canvas) {
-            Vector<SkColor4f> sk_colors;
-            sk_colors.ensure_capacity(colors.size());
-            for (auto c : colors)
-                sk_colors.unchecked_append(Gfx::to_skia_color4f(c));
-            SkMatrix grad_mat;
-            grad_mat.setScale(sx, 1.0f, center.x(), center.y());
-            SkGradient gradient {
-                SkGradient::Colors { { sk_colors.data(), sk_colors.size() }, { positions.data(), positions.size() }, command.color_stops.repeating ? SkTileMode::kRepeat : SkTileMode::kClamp, SkColorSpace::MakeSRGB() },
-                to_skia_gradient_interpolation(command.interpolation_method)
-            };
-            SkPaint paint;
-            paint.setAntiAlias(true);
-            paint.setShader(SkShaders::RadialGradient(Gfx::to_skia_point(center), max(0.0f, radius), gradient, &grad_mat));
-            canvas.drawRect(Gfx::to_skia_rect(rect), paint);
-        });
-        return;
-    }
-
-    StringBuilder body;
-    body.appendff(" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\" spreadMethod=\"{}\"",
-        svg_num(center.x()), svg_num(center.y()), svg_num(max(0.0f, radius)),
-        command.color_stops.repeating ? "repeat"sv : "pad"sv);
-    if (fabsf(sx - 1.0f) > 1e-4f)
-        body.appendff(" gradientTransform=\"translate({} {}) scale({} 1) translate({} {})\"",
-            svg_num(center.x()), svg_num(center.y()), svg_num(sx, 4), svg_num(-center.x()), svg_num(-center.y()));
-    body.append('>');
-    append_interpolated_gradient_stops(body, colors, positions, command.interpolation_method);
-    body.append("</radialGradient>"sv);
-    auto id = intern_def("rg"sv, "radialGradient"sv, body.string_view());
-
-    emit_filled_rect_with_url(rect, id, command.compositing_and_blending_operator);
-}
-
-void DisplayListPlayerSVG::play_command(PaintConicGradient const& command)
-{
-    // SVG has no native conic gradient; rasterize just this gradient rect and embed as PNG/JPEG.
-    auto color_stop_colors = gradient_colors(command.color_stops);
-    auto color_stop_positions = gradient_positions(command.color_stops);
-    if (color_stop_colors.is_empty() || command.rect.is_empty())
-        return;
-
-    auto rect = command.rect;
-    if (static_cast<size_t>(rect.width()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION || static_cast<size_t>(rect.height()) > MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION)
-        return;
-
-    auto backdrop = isolate_backdrop(command.isolated_backdrop_color, rect.to_type<float>());
-    auto bitmap_or_error = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, rect.size());
-    if (bitmap_or_error.is_error())
-        return;
-    auto bitmap = bitmap_or_error.release_value();
-    auto surface = Gfx::PaintingSurface::wrap_bitmap(*bitmap);
-    auto& canvas = surface->canvas();
-    canvas.clear(SK_ColorTRANSPARENT);
-
-    Vector<SkColor4f> colors;
-    colors.ensure_capacity(color_stop_colors.size());
-    for (auto c : color_stop_colors)
-        colors.unchecked_append(Gfx::to_skia_color4f(c));
-
-    auto local_center = command.position.to_type<float>();
-    SkMatrix matrix;
-    matrix.setRotate(-90 + command.start_angle, local_center.x(), local_center.y());
-    SkGradient gradient {
-        SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, SkTileMode::kRepeat, SkColorSpace::MakeSRGB() },
-        to_skia_gradient_interpolation(command.interpolation_method)
-    };
-    auto start_degrees = command.first_stop_position * 360.0f;
-    auto end_degrees = (command.first_stop_position + command.repeat_length) * 360.0f;
-    auto shader = SkShaders::SweepGradient(Gfx::to_skia_point(local_center), start_degrees, end_degrees, gradient, &matrix);
-
-    SkPaint paint;
-    paint.setAntiAlias(true);
-    paint.setShader(shader);
-    canvas.drawRect(SkRect::MakeIWH(rect.width(), rect.height()), paint);
-
-    emit_bitmap_image(*bitmap, rect.to_type<float>(), {}, command.compositing_and_blending_operator);
-}
-
-void DisplayListPlayerSVG::play_command(PaintOuterBoxShadow const& command)
-{
-    if (command.color.alpha() == 0 || command.shadow_rect.is_empty())
-        return;
-
-    auto mask_id = define_difference_mask_rect(command.device_content_rect.to_type<float>(), command.content_corner_radii, current_state().ctm);
-    auto filter_id = define_blur_filter_for_radius(command.blur_radius);
-
-    StringBuilder path;
-    append_rounded_rect_path(path, command.shadow_rect.to_type<float>(), command.shadow_corner_radii);
-
-    auto& out = current_output();
-    out.appendff("<g mask=\"url(#{})\"><path d=\"{}\"", mask_id, path.string_view());
-    append_color_attrs(out, "fill"sv, command.color);
-    if (filter_id.has_value())
-        out.appendff(" filter=\"url(#{})\"", *filter_id);
+    out.append("<g"sv);
     append_current_transform_attr(out);
-    out.append("/></g>"sv);
+    out.appendff("><svg x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\" preserveAspectRatio=\"none\" overflow=\"hidden\"><use href=\"#{}\"/></svg></g>",
+        svg_num(dst.x()), svg_num(dst.y()), svg_num(dst.width()), svg_num(dst.height()),
+        svg_num(src.x()), svg_num(src.y()), svg_num(src.width()), svg_num(src.height()), image.id);
 }
 
-void DisplayListPlayerSVG::play_command(PaintInnerBoxShadow const& command)
+// Restrict non-vector primitives to the pixels that the draw can change.
+void DisplayListPlayerSVG::rasterize(Gfx::FloatRect const& bounds, Function<void(RustFFI::FfiRasterPainter&)> const& draw)
 {
-    if (command.color.alpha() == 0 || command.device_content_rect.is_empty())
+    auto mapped = map_rect_through_matrix(current_state().ctm, bounds);
+    mapped.inflate(2.f, 2.f);
+    auto rect = Gfx::enclosing_int_rect(mapped.intersected(current_state().device_clip_bounds));
+    if (rect.is_empty() || rect.width() > static_cast<int>(MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION) || rect.height() > static_cast<int>(MAXIMUM_SVG_RASTER_FALLBACK_DIMENSION) || !check_output_budget())
         return;
-
-    auto clip_id = define_clip_path_rect(command.device_content_rect.to_type<float>(), command.content_corner_radii, current_state().ctm);
-    auto filter_id = define_blur_filter_for_radius(command.blur_radius);
-
-    StringBuilder ring_path;
-    append_rounded_rect_path(ring_path, command.outer_shadow_rect.to_type<float>(), command.content_corner_radii);
-    append_rounded_rect_path(ring_path, command.inner_shadow_rect.to_type<float>(), command.inner_shadow_corner_radii);
-
-    auto& out = current_output();
-    out.appendff("<g clip-path=\"url(#{})\"><path d=\"{}\" fill-rule=\"evenodd\"", clip_id, ring_path.string_view());
-    append_color_attrs(out, "fill"sv, command.color);
-    if (filter_id.has_value())
-        out.appendff(" filter=\"url(#{})\"", *filter_id);
-    append_current_transform_attr(out);
-    out.append("/></g>"sv);
-}
-
-void DisplayListPlayerSVG::play_command(PaintPathBoxShadow const& command)
-{
-    if (command.color.alpha() == 0)
+    auto result = Gfx::PaintingSurface::try_create_with_size(rect.size(), Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, resources().skia_backend_context());
+    if (result.is_error())
         return;
-
-    auto shape_d = serialized_path_to_svg_d(inline_data(command.shape_path_data));
-    if (shape_d.is_empty())
-        return;
-
-    auto filter_id = define_blur_filter_for_radius(command.blur_radius);
-
-    auto& out = current_output();
-    if (command.inner) {
-        auto clip_id = define_clip_path_data(shape_d, Gfx::WindingRule::Nonzero, current_state().ctm);
-        float margin = fabsf(command.spread_distance) + fabsf(command.offset.x()) + fabsf(command.offset.y()) + command.blur_radius * 2.0f + 4.0f;
-        auto bounds = command.shape_path_bounding_rect.inflated(margin * 2.0f, margin * 2.0f);
-        StringBuilder inverted;
-        append_rounded_rect_path(inverted, bounds, {});
-        inverted.append(shape_d);
-
-        auto shifted_ctm = current_state().ctm * Gfx::AffineTransform().translate(command.offset.x(), command.offset.y()).to_matrix();
-        out.appendff("<g clip-path=\"url(#{})\"><path d=\"{}\" fill-rule=\"evenodd\"", clip_id, inverted.string_view());
-        append_color_attrs(out, "fill"sv, command.color);
-        if (filter_id.has_value())
-            out.appendff(" filter=\"url(#{})\"", *filter_id);
-        append_transform_attr(out, shifted_ctm);
-        out.append("/></g>"sv);
-    } else {
-        auto mask_id = define_difference_mask_path(shape_d, Gfx::WindingRule::Nonzero, current_state().ctm);
-        auto shifted_ctm = current_state().ctm * Gfx::AffineTransform().translate(command.offset.x(), command.offset.y()).to_matrix();
-        out.appendff("<g mask=\"url(#{})\"><path d=\"{}\"", mask_id, shape_d);
-        append_color_attrs(out, "fill"sv, command.color);
-        if (command.spread_distance > 0) {
-            append_color_attrs(out, "stroke"sv, command.color);
-            out.appendff(" stroke-width=\"{}\" stroke-linejoin=\"miter\"", svg_num(command.spread_distance * 2.0f));
-        }
-        if (filter_id.has_value())
-            out.appendff(" filter=\"url(#{})\"", *filter_id);
-        append_transform_attr(out, shifted_ctm);
-        out.append("/></g>"sv);
+    auto surface = result.release_value();
+    surface->canvas().clear(SK_ColorTRANSPARENT);
+    {
+        SkiaPainter painter(*surface, { compose(placement(-rect.x(), -rect.y()), current_state().ctm), surface->rect(), false }, resources(), { .draws_text_unhinted_and_uncached = true });
+        auto ffi = painter.raster_painter();
+        draw(ffi);
     }
+    TemporaryChange identity { current_state().ctm, Gfx::FloatMatrix4x4::identity() };
+    emit_painting_surface(*surface, surface->rect(), rect.to_type<float>());
 }
 
-void DisplayListPlayerSVG::play_command(PaintTextShadow const& command)
+void DisplayListPlayerSVG::draw_image(RustFFI::FfiImageSource const& source, RustFFI::ImageDraw const& draw)
 {
-    auto glyphs = inline_objects<DisplayListGlyph>(command.glyphs);
-    auto layers = inline_objects<TextShadowLayer>(command.layers);
-    if (glyphs.is_empty() || layers.is_empty())
+    if (draw.dst_rect.is_empty() || !check_output_budget())
         return;
-
-    auto const* gfx_font_ptr = try_font(command.font_id);
-    if (!gfx_font_ptr || gfx_font_ptr->is_invisible() || gfx_font_ptr->is_emoji_font())
-        return;
-    auto const& gfx_font = *gfx_font_ptr;
-
-    auto font_ascent = gfx_font.pixel_metrics().ascent;
-    for (auto const& layer : layers) {
-        if (layer.color.alpha() == 0)
-            continue;
-
-        auto filter_id = define_blur_filter_for_radius(layer.blur_radius);
-
-        auto glyph_rect = command.rect.translated(layer.rounded_offset);
-        auto glyph_translation = command.translation + layer.offset;
-        auto effective_matrix = current_state().ctm;
-        if (command.orientation != Gfx::GlyphRunOrientation::Horizontal)
-            effective_matrix = effective_matrix * vertical_glyph_run_rotation_matrix(glyph_rect, command.orientation);
-
-        StringBuilder uses;
-        bool has_any = false;
-        for (auto const& glyph : glyphs) {
-            auto def_id = ensure_glyph_path_def(gfx_font, command.scale, glyph.glyph_id);
-            if (!def_id.has_value())
-                continue;
-            has_any = true;
-            float gx = glyph_translation.x() + glyph.position.x() * command.scale;
-            float gy = glyph_translation.y() + (glyph.position.y() + font_ascent) * command.scale;
-            uses.appendff("<use href=\"#{}\" x=\"{}\" y=\"{}\"/>", *def_id, svg_num(gx), svg_num(gy));
-        }
-        if (!has_any)
-            continue;
-
+    if (source.kind == RustFFI::ImageSourceKind::ImageFrame && !source.image_frame.apply_force_dark && !matrix_has_perspective(current_state().ctm)) {
+        auto image = ensure_image_def(source.image_frame.id);
+        if (!image.has_value())
+            return;
+        auto backdrop = isolate_backdrop(draw.isolated_backdrop_color, draw.dst_rect);
         auto& out = current_output();
-        out.append("<g"sv);
-        append_color_attrs(out, "fill"sv, layer.color);
-        if (filter_id.has_value())
-            out.appendff(" filter=\"url(#{})\"", *filter_id);
-        append_transform_attr(out, effective_matrix);
+        out.appendff("<g opacity=\"{}\"", svg_num(draw.opacity));
+        append_blend_style_attr(out, draw.compositing_and_blending_operator);
+        if (auto filter = define_filter_from_bytes(draw.filter_bytes); filter.has_value())
+            out.appendff(" filter=\"url(#{})\"", *filter);
         out.append('>');
-        out.append(uses.string_view());
+        draw_raster(*image, draw.src_rect.value_or(Gfx::FloatRect { 0, 0, static_cast<float>(image->width), static_cast<float>(image->height) }), draw.dst_rect);
         out.append("</g>"sv);
-    }
-}
-
-void DisplayListPlayerSVG::play_command(FillRoundedRectRing const& command)
-{
-    if (command.color.alpha() == 0 || command.rect.is_empty())
-        return;
-
-    auto const& rect = command.rect;
-    int top_width = clamp(command.top_width, 0, rect.height());
-    int bottom_width = clamp(command.bottom_width, 0, rect.height() - top_width);
-    int left_width = clamp(command.left_width, 0, rect.width());
-    int right_width = clamp(command.right_width, 0, rect.width() - left_width);
-    Gfx::IntRect inner_rect {
-        rect.x() + left_width,
-        rect.y() + top_width,
-        rect.width() - left_width - right_width,
-        rect.height() - top_width - bottom_width,
-    };
-
-    StringBuilder path;
-    append_rounded_rect_path(path, rect.to_type<float>(), command.corner_radii);
-    if (!inner_rect.is_empty()) {
-        auto inner_corner = [](Gfx::CornerRadius const& outer, int h_edge, int v_edge) {
-            return Gfx::CornerRadius {
-                max(outer.horizontal_radius - h_edge, 0),
-                max(outer.vertical_radius - v_edge, 0),
-            };
-        };
-        Gfx::CornerRadii inner_radii {
-            inner_corner(command.corner_radii.top_left, left_width, top_width),
-            inner_corner(command.corner_radii.top_right, right_width, top_width),
-            inner_corner(command.corner_radii.bottom_right, right_width, bottom_width),
-            inner_corner(command.corner_radii.bottom_left, left_width, bottom_width),
-        };
-        append_rounded_rect_path(path, inner_rect.to_type<float>(), inner_radii);
-    }
-
-    auto& out = current_output();
-    out.appendff("<path d=\"{}\" fill-rule=\"evenodd\"", path.string_view());
-    append_color_attrs(out, "fill"sv, command.color);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-Optional<String> DisplayListPlayerSVG::define_paint_style(DisplayListPaintStyle const& paint_style, Gfx::FloatRect const& bounding_rect)
-{
-    switch (paint_style.paint_style_type) {
-    case DisplayListPaintStyleType::None:
-        return {};
-    case DisplayListPaintStyleType::LinearGradient: {
-        auto colors = gradient_colors(paint_style.gradient.color_stops);
-        auto positions = gradient_positions(paint_style.gradient.color_stops);
-        if (colors.is_empty())
-            return {};
-
-        Gfx::AffineTransform matrix;
-        matrix.translate(bounding_rect.x(), bounding_rect.y());
-        if (paint_style.gradient.gradient_transform.has_value())
-            matrix.multiply(paint_style.gradient.gradient_transform.value());
-
-        StringBuilder body;
-        body.appendff(" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" spreadMethod=\"{}\"",
-            svg_num(paint_style.linear_gradient_start_point.x()), svg_num(paint_style.linear_gradient_start_point.y()),
-            svg_num(paint_style.linear_gradient_end_point.x()), svg_num(paint_style.linear_gradient_end_point.y()),
-            spread_method_to_svg(paint_style.gradient.spread_method));
-        if (!matrix.is_identity())
-            body.appendff(" gradientTransform=\"matrix({} {} {} {} {} {})\"",
-                svg_num(matrix.a(), 4), svg_num(matrix.b(), 4), svg_num(matrix.c(), 4), svg_num(matrix.d(), 4),
-                svg_num(matrix.e()), svg_num(matrix.f()));
-        body.append('>');
-        Gfx::GradientInterpolationMethod method {};
-        method.type = Gfx::GradientInterpolationMethod::Type::Rectangular;
-        method.rectangular_color_space = paint_style.gradient.color_space == Gfx::InterpolationColorSpace::LinearRGB
-            ? Gfx::RectangularColorSpace::SrgbLinear
-            : Gfx::RectangularColorSpace::Srgb;
-        append_interpolated_gradient_stops(body, colors, positions, method);
-        body.append("</linearGradient>"sv);
-        return intern_def("lg"sv, "linearGradient"sv, body.string_view());
-    }
-    case DisplayListPaintStyleType::RadialGradient: {
-        auto colors = gradient_colors(paint_style.gradient.color_stops);
-        auto positions = gradient_positions(paint_style.gradient.color_stops);
-        if (colors.is_empty())
-            return {};
-
-        Gfx::AffineTransform matrix;
-        matrix.translate(bounding_rect.x(), bounding_rect.y());
-        if (paint_style.gradient.gradient_transform.has_value())
-            matrix.multiply(paint_style.gradient.gradient_transform.value());
-
-        StringBuilder body;
-        body.appendff(" gradientUnits=\"userSpaceOnUse\" fx=\"{}\" fy=\"{}\" fr=\"{}\" cx=\"{}\" cy=\"{}\" r=\"{}\" spreadMethod=\"{}\"",
-            svg_num(paint_style.radial_gradient_start_center.x()), svg_num(paint_style.radial_gradient_start_center.y()), svg_num(max(0.0f, paint_style.radial_gradient_start_radius)),
-            svg_num(paint_style.radial_gradient_end_center.x()), svg_num(paint_style.radial_gradient_end_center.y()), svg_num(max(0.0f, paint_style.radial_gradient_end_radius)),
-            spread_method_to_svg(paint_style.gradient.spread_method));
-        if (!matrix.is_identity())
-            body.appendff(" gradientTransform=\"matrix({} {} {} {} {} {})\"",
-                svg_num(matrix.a(), 4), svg_num(matrix.b(), 4), svg_num(matrix.c(), 4), svg_num(matrix.d(), 4),
-                svg_num(matrix.e()), svg_num(matrix.f()));
-        body.append('>');
-        Gfx::GradientInterpolationMethod method {};
-        method.type = Gfx::GradientInterpolationMethod::Type::Rectangular;
-        method.rectangular_color_space = paint_style.gradient.color_space == Gfx::InterpolationColorSpace::LinearRGB
-            ? Gfx::RectangularColorSpace::SrgbLinear
-            : Gfx::RectangularColorSpace::Srgb;
-        append_interpolated_gradient_stops(body, colors, positions, method);
-        body.append("</radialGradient>"sv);
-        return intern_def("rg"sv, "radialGradient"sv, body.string_view());
-    }
-    case DisplayListPaintStyleType::Pattern: {
-        auto captured = exchange(m_tile_svg_for_next_command, {});
-        if (!captured.has_value() || captured->size.is_empty() || paint_style.pattern_tile_rect.is_empty())
-            return {};
-
-        auto const& tile_rect = paint_style.pattern_tile_rect;
-        float sx = tile_rect.width() / static_cast<float>(captured->size.width());
-        float sy = tile_rect.height() / static_cast<float>(captured->size.height());
-
-        auto id = next_id("pt"sv);
-        m_defs.appendff("<pattern id=\"{}\" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"",
-            id, svg_num(tile_rect.x()), svg_num(tile_rect.y()), svg_num(tile_rect.width()), svg_num(tile_rect.height()));
-        if (paint_style.pattern_transform.has_value()) {
-            auto const& t = paint_style.pattern_transform.value();
-            m_defs.appendff(" patternTransform=\"matrix({} {} {} {} {} {})\"",
-                svg_num(t.a(), 4), svg_num(t.b(), 4), svg_num(t.c(), 4), svg_num(t.d(), 4),
-                svg_num(t.e()), svg_num(t.f()));
-        }
-        m_defs.appendff("><g transform=\"scale({} {})\">{}</g></pattern>", svg_num(sx, 4), svg_num(sy, 4), captured->markup);
-        return id;
-    }
-    }
-    return {};
-}
-
-void DisplayListPlayerSVG::play_command(FillPath const& command)
-{
-    auto path_d = serialized_path_to_svg_d(inline_data(command.path_data));
-    if (path_d.is_empty())
-        return;
-
-    auto& out = current_output();
-    if (command.paint_kind == PathPaintKind::PaintStyle) {
-        auto style_id = define_paint_style(command.paint_style, command.path_bounding_rect);
-        if (!style_id.has_value())
-            return;
-        out.appendff("<path d=\"{}\" fill=\"url(#{})\"", path_d, *style_id);
-        if (command.opacity < 1.0f)
-            out.appendff(" fill-opacity=\"{}\"", svg_num(command.opacity, 4));
-    } else {
-        if (command.color.alpha() == 0)
-            return;
-        out.appendff("<path d=\"{}\"", path_d);
-        append_color_attrs(out, "fill"sv, command.color);
-    }
-    if (command.winding_rule == Gfx::WindingRule::EvenOdd)
-        out.append(" fill-rule=\"evenodd\""sv);
-    if (command.should_anti_alias == Gfx::ShouldAntiAlias::No)
-        out.append(" shape-rendering=\"crispEdges\""sv);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::play_command(StrokePath const& command)
-{
-    auto path_d = serialized_path_to_svg_d(inline_data(command.path_data));
-    if (path_d.is_empty() || command.thickness <= 0.0f)
-        return;
-
-    auto& out = current_output();
-    if (command.paint_kind == PathPaintKind::PaintStyle) {
-        auto style_id = define_paint_style(command.paint_style, command.path_bounding_rect);
-        if (!style_id.has_value())
-            return;
-        out.appendff("<path d=\"{}\" fill=\"none\" stroke=\"url(#{})\"", path_d, *style_id);
-        if (command.opacity < 1.0f)
-            out.appendff(" stroke-opacity=\"{}\"", svg_num(command.opacity, 4));
-    } else {
-        if (command.color.alpha() == 0)
-            return;
-        out.appendff("<path d=\"{}\" fill=\"none\"", path_d);
-        append_color_attrs(out, "stroke"sv, command.color);
-    }
-    out.appendff(" stroke-width=\"{}\" stroke-linecap=\"{}\" stroke-linejoin=\"{}\" stroke-miterlimit=\"{}\"",
-        svg_num(command.thickness), cap_style_to_svg(command.cap_style), join_style_to_svg(command.join_style), svg_num(command.miter_limit));
-
-    auto dash_array = inline_objects<float>(command.dash_array);
-    if (!dash_array.is_empty()) {
-        out.append(" stroke-dasharray=\""sv);
-        for (size_t i = 0; i < dash_array.size(); ++i) {
-            if (i > 0)
-                out.append(' ');
-            out.appendff("{}", svg_num(dash_array[i]));
-        }
-        out.append('"');
-        if (command.dash_offset != 0.0f)
-            out.appendff(" stroke-dashoffset=\"{}\"", svg_num(command.dash_offset));
-    }
-    if (command.should_anti_alias == Gfx::ShouldAntiAlias::No)
-        out.append(" shape-rendering=\"crispEdges\""sv);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::play_command(DrawEllipse const& command)
-{
-    if (command.color.alpha() == 0 || command.rect.is_empty() || command.thickness <= 0)
-        return;
-    float cx = command.rect.x() + command.rect.width() * 0.5f;
-    float cy = command.rect.y() + command.rect.height() * 0.5f;
-    float rx = command.rect.width() * 0.5f;
-    float ry = command.rect.height() * 0.5f;
-    auto& out = current_output();
-    out.appendff("<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"none\" stroke-width=\"{}\"",
-        svg_num(cx), svg_num(cy), svg_num(rx), svg_num(ry), command.thickness);
-    append_color_attrs(out, "stroke"sv, command.color);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::play_command(DrawLine const& command)
-{
-    if (command.color.alpha() == 0 || command.thickness <= 0)
-        return;
-
-    float x1 = static_cast<float>(command.from.x());
-    float y1 = static_cast<float>(command.from.y());
-    float x2 = static_cast<float>(command.to.x());
-    float y2 = static_cast<float>(command.to.y());
-    float dx = x2 - x1;
-    float dy = y2 - y1;
-    float len = hypotf(dx, dy);
-
-    auto& out = current_output();
-    StringBuilder dash_attrs;
-    switch (command.style) {
-    case Gfx::LineStyle::Solid:
-        break;
-    case Gfx::LineStyle::Dotted: {
-        if (len > 0) {
-            float dot_count = max(1.0f, floorf(len / (static_cast<float>(command.thickness) * 2.0f)));
-            float interval = len / dot_count;
-            dash_attrs.appendff(" stroke-dasharray=\"0 {}\" stroke-linecap=\"round\"", svg_num(interval));
-        }
-        break;
-    }
-    case Gfx::LineStyle::Dashed: {
-        if (len > 0) {
-            float total = len + command.thickness;
-            float dash_count = floorf(total / static_cast<float>(command.thickness) / 4.0f) * 2.0f + 1.0f;
-            float interval = total / max(1.0f, dash_count);
-            float ux = dx / len;
-            float uy = dy / len;
-            x1 -= ux * (command.thickness * 0.5f);
-            y1 -= uy * (command.thickness * 0.5f);
-            x2 += ux * (command.thickness * 0.5f);
-            y2 += uy * (command.thickness * 0.5f);
-            dash_attrs.appendff(" stroke-dasharray=\"{} {}\"", svg_num(interval), svg_num(interval));
-        }
-        break;
-    }
-    }
-
-    if (matrix_has_perspective(current_state().ctm)) {
-        auto p1 = project_point_through_matrix(current_state().ctm, x1, y1);
-        auto p2 = project_point_through_matrix(current_state().ctm, x2, y2);
-        if (!p1.has_value() || !p2.has_value())
-            return;
-        out.appendff("<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke-width=\"{}\"{}",
-            svg_num(p1->x()), svg_num(p1->y()), svg_num(p2->x()), svg_num(p2->y()), command.thickness, dash_attrs.string_view());
-        append_color_attrs(out, "stroke"sv, command.color);
-        out.append("/>"sv);
         return;
     }
-
-    out.appendff("<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke-width=\"{}\"{}",
-        svg_num(x1), svg_num(y1), svg_num(x2), svg_num(y2), command.thickness, dash_attrs.string_view());
-    append_color_attrs(out, "stroke"sv, command.color);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::play_command(BackdropFilterRegion const&)
-{
-}
-
-void DisplayListPlayerSVG::play_command(DrawRect const& command)
-{
-    if (command.color.alpha() == 0 || command.rect.is_empty())
-        return;
-    auto& out = current_output();
-    out.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke-width=\"1\"",
-        command.rect.x(), command.rect.y(), command.rect.width(), command.rect.height());
-    append_color_attrs(out, "stroke"sv, command.color);
-    append_current_transform_attr(out);
-    out.append("/>"sv);
-}
-
-void DisplayListPlayerSVG::begin_isolated_group(RustFFI::IsolatedGroup const& group)
-{
-    BufferedGroup buffered;
-    buffered.kind = BufferedGroup::Kind::IsolatedGroup;
-    buffered.clip_rect = group.clip_rect;
-    buffered.entry_ctm = current_state().ctm;
-    buffered.opacity = group.opacity;
-    buffered.blend_mode = group.compositing_and_blending_operator;
-    if (group.filter_bytes_size > 0)
-        buffered.filter_id = define_filter_from_bytes({ group.filter_bytes, group.filter_bytes_size });
-    m_buffered_groups.append(move(buffered));
-}
-
-void DisplayListPlayerSVG::begin_isolated_group_mask(Gfx::MaskKind mask_kind)
-{
-    VERIFY(!m_buffered_groups.is_empty());
-    auto& group = m_buffered_groups.last();
-    group.has_mask = true;
-    group.mask_kind = mask_kind;
-    group.writing_mask = true;
-}
-
-void DisplayListPlayerSVG::end_isolated_group_mask()
-{
-    VERIFY(!m_buffered_groups.is_empty());
-    m_buffered_groups.last().writing_mask = false;
-}
-
-void DisplayListPlayerSVG::end_isolated_group()
-{
-    auto group = m_buffered_groups.take_last();
-    VERIFY(group.kind == BufferedGroup::Kind::IsolatedGroup);
-    emit_buffered_group(move(group));
-}
-
-RustFFI::VectorImageReplay DisplayListPlayerSVG::begin_vector_image(RustFFI::VectorImagePlacement const& command, bool)
-{
-    if (command.rect.is_empty() || command.recorded_size.is_empty())
-        return RustFFI::VectorImageReplay::Skipped;
-
-    push_state_copy();
-    auto clip_id = define_clip_path_rect(command.rect, {}, current_state().ctm);
-    open_tracked_group([&](StringBuilder& out) {
-        out.appendff("<g clip-path=\"url(#{})\">", clip_id);
+    rasterize(draw.dst_rect, [&](auto& painter) {
+        struct Use {
+            RustFFI::FfiRasterPainter& painter;
+            RustFFI::ImageDraw const& draw;
+        } use { painter, draw };
+        painter.with_image(painter.context, &source, [](void* data, void const* image) {
+            auto& use = *static_cast<Use*>(data);
+            use.painter.draw_image(use.painter.context, image, &use.draw);
+        }, &use);
     });
-
-    auto mapped_rect = map_rect_through_matrix(current_state().ctm, command.rect);
-    current_state().device_clip_bounds.intersect(mapped_rect);
-
-    Gfx::AffineTransform placement;
-    placement.translate(command.rect.x(), command.rect.y());
-    placement.scale(command.rect.width() / static_cast<float>(command.recorded_size.width()),
-        command.rect.height() / static_cast<float>(command.recorded_size.height()));
-    current_state().ctm = current_state().ctm * placement.to_matrix();
-    return RustFFI::VectorImageReplay::Directly;
 }
 
-void DisplayListPlayerSVG::end_vector_image()
+Optional<String> DisplayListPlayerSVG::define_paint_style(RustFFI::FfiPaint const& paint)
 {
-    pop_state_and_close_groups();
+    StringBuilder body;
+    auto transform = [&](StringView name, Optional<Gfx::AffineTransform> const& matrix) {
+        if (matrix.has_value()) {
+            auto const& m = *matrix;
+            body.appendff(" {}=\"matrix({} {} {} {} {} {})\"", name, svg_num(m.a(), 4), svg_num(m.b(), 4), svg_num(m.c(), 4), svg_num(m.d(), 4), svg_num(m.e()), svg_num(m.f()));
+        }
+    };
+    if (paint.source_kind == RustFFI::PaintSourceKind::Gradient) {
+        auto const& g = paint.gradient;
+        if (g.colors.is_empty())
+            return {};
+        bool linear = g.kind == RustFFI::GradientKind::Linear;
+        auto tag = linear ? "linearGradient"sv : "radialGradient"sv;
+        body.appendff(" gradientUnits=\"userSpaceOnUse\" spreadMethod=\"{}\"", spread_method_to_svg(g.spread_method));
+        if (linear)
+            body.appendff(" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", svg_num(g.start_point.x()), svg_num(g.start_point.y()), svg_num(g.end_point.x()), svg_num(g.end_point.y()));
+        else
+            body.appendff(" fx=\"{}\" fy=\"{}\" fr=\"{}\" cx=\"{}\" cy=\"{}\" r=\"{}\"", svg_num(g.start_point.x()), svg_num(g.start_point.y()), svg_num(g.start_radius), svg_num(g.end_point.x()), svg_num(g.end_point.y()), svg_num(g.end_radius));
+        transform("gradientTransform"sv, g.transform);
+        body.append('>');
+        if (g.interpolates_with_method)
+            append_interpolated_gradient_stops(body, g.colors, g.positions, g.interpolation_method);
+        else
+            append_gradient_stops(body, g.colors, g.positions);
+        body.appendff("</{}>", tag);
+        return intern_def("gradient"sv, tag, body.string_view());
+    }
+    if (paint.source_kind == RustFFI::PaintSourceKind::RasterPattern && !paint.raster)
+        return {};
+    auto image = paint.source_kind == RustFFI::PaintSourceKind::ImageFramePattern
+        ? ensure_image_def(paint.image_frame_id)
+        : Optional<ImageDef> { *static_cast<ImageDef const*>(paint.raster) };
+    if (!image.has_value())
+        return {};
+    auto const& p = paint.pattern;
+    Gfx::FloatRect whole { 0, 0, static_cast<float>(image->width), static_cast<float>(image->height) };
+    auto tile = p.tiles_at_picture_size ? whole : p.tile_rect;
+    auto step = p.tiles_at_picture_size ? whole.size() : p.tile_step;
+    auto src = p.source_rect.value_or(whole);
+    if (tile.is_empty() || step.is_empty() || src.is_empty())
+        return {};
+    body.appendff(" patternUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"", svg_num(tile.x()), svg_num(tile.y()),
+        svg_num(p.repeat.x ? step.width() : max(step.width(), static_cast<float>(m_capture_rect.width()))),
+        svg_num(p.repeat.y ? step.height() : max(step.height(), static_cast<float>(m_capture_rect.height()))));
+    transform("patternTransform"sv, p.transform);
+    body.appendff("><svg width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\" preserveAspectRatio=\"none\" overflow=\"hidden\"><use href=\"#{}\"/></svg></pattern>",
+        svg_num(tile.width()), svg_num(tile.height()), svg_num(src.x()), svg_num(src.y()), svg_num(src.width()), svg_num(src.height()), image->id);
+    return intern_def("pattern"sv, "pattern"sv, body.string_view());
+}
+
+void DisplayListPlayerSVG::paint_shape(RustFFI::FfiShape const& shape, RustFFI::FfiPaint const& paint, RustFFI::Stroke const* stroke)
+{
+    using Kind = RustFFI::ShapeKind;
+    using Source = RustFFI::PaintSourceKind;
+    if (!check_output_budget() || paint.opacity <= 0 || (paint.source_kind == Source::Color && paint.color.alpha() == 0))
+        return;
+    auto rect = shape.rect;
+    if (shape.kind == Kind::RoundedRect || shape.kind == Kind::RoundedRectRing)
+        rect = shape.rounded_rect.rect;
+    if (shape.kind == Kind::EverythingInsideClip) {
+        rect = current_state().device_clip_bounds;
+        auto const& m = current_state().ctm;
+        if (auto inverse = SkMatrix::MakeAll(m[0, 0], m[0, 1], m[0, 3], m[1, 0], m[1, 1], m[1, 3], m[3, 0], m[3, 1], m[3, 3]).invert()) {
+            auto local = inverse->mapRect(Gfx::to_skia_rect(rect));
+            rect = { local.x(), local.y(), local.width(), local.height() };
+        }
+    }
+    auto perspective = matrix_has_perspective(current_state().ctm);
+    bool project = perspective && shape.kind == Kind::Rect && !stroke && paint.source_kind == Source::Color;
+    if (paint.source_kind != Source::RasterPattern && ((perspective && !project) || shape.kind == Kind::SpreadPath
+            || (paint.source_kind == Source::Gradient && paint.gradient.kind == RustFFI::GradientKind::Sweep))) {
+        if (shape.kind == Kind::SpreadPath || shape.kind == Kind::Path) {
+            auto bounds = Gfx::skia_path_from_serialized_bytes(shape.path_bytes).getBounds();
+            rect = shape.cut_out_of.value_or(Gfx::FloatRect { bounds.x(), bounds.y(), bounds.width(), bounds.height() });
+        }
+        if (shape.kind == Kind::Line)
+            rect = { min(shape.from.x(), shape.to.x()), min(shape.from.y(), shape.to.y()), fabsf(shape.to.x() - shape.from.x()), fabsf(shape.to.y() - shape.from.y()) };
+        float padding = 2 * fabsf(shape.spread) + 6 * paint.blur_sigma + (stroke ? stroke->thickness : 0.f);
+        rect.inflate(padding, padding);
+        rasterize(rect, [&](auto& painter) {
+            if (stroke)
+                painter.stroke(painter.context, &shape, stroke, &paint);
+            else
+                painter.fill(painter.context, &shape, &paint);
+        });
+        return;
+    }
+    StringBuilder tag;
+    switch (shape.kind) {
+    case Kind::Rect:
+    case Kind::EverythingInsideClip:
+        if (project) {
+            auto path = projected_rect_svg_path(current_state().ctm, rect);
+            if (!path.has_value())
+                return;
+            tag.appendff("<path d=\"{}\"", *path);
+        } else {
+            tag.appendff("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"", svg_num(rect.x()), svg_num(rect.y()), svg_num(rect.width()), svg_num(rect.height()));
+        }
+        break;
+    case Kind::Path:
+    case Kind::SpreadPath:
+        tag.appendff("<path d=\"{}\"", serialized_path_to_svg_d(shape.path_bytes));
+        if (shape.winding_rule == Gfx::WindingRule::EvenOdd)
+            tag.append(" fill-rule=\"evenodd\""sv);
+        break;
+    case Kind::Line:
+        tag.appendff("<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", svg_num(shape.from.x()), svg_num(shape.from.y()), svg_num(shape.to.x()), svg_num(shape.to.y()));
+        break;
+    case Kind::Ellipse:
+        tag.appendff("<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"", svg_num(rect.center().x()), svg_num(rect.center().y()), svg_num(rect.width() / 2), svg_num(rect.height() / 2));
+        break;
+    case Kind::RoundedRect:
+    case Kind::RoundedRectRing: {
+        auto append = [&](RustFFI::RoundedRect const& rr) {
+            auto radius = [&](size_t i) -> Gfx::CornerRadius {
+                return { AK::round_to<int>(rr.corner_radii[i].width()), AK::round_to<int>(rr.corner_radii[i].height()) };
+            };
+            append_rounded_rect_path(tag, rr.rect, { radius(0), radius(1), radius(2), radius(3) });
+        };
+        tag.append("<path d=\""sv);
+        append(shape.rounded_rect);
+        if (shape.kind == Kind::RoundedRectRing) {
+            append(shape.inner_rounded_rect);
+            tag.append("\" fill-rule=\"evenodd"sv);
+        }
+        tag.append('"');
+        break;
+    }
+    }
+    auto backdrop = isolate_backdrop(paint.isolated_backdrop_color, rect);
+    if (stroke) {
+        tag.appendff(" fill=\"none\" stroke-width=\"{}\" stroke-linecap=\"{}\" stroke-linejoin=\"{}\" stroke-miterlimit=\"{}\"", svg_num(stroke->thickness), cap_style_to_svg(stroke->cap_style), join_style_to_svg(stroke->join_style), svg_num(stroke->miter_limit));
+        if (!stroke->dash_array.is_empty()) {
+            tag.appendff(" stroke-dashoffset=\"{}\" stroke-dasharray=\"", svg_num(stroke->dash_offset));
+            for (auto length : stroke->dash_array)
+                tag.appendff("{} ", svg_num(length));
+            tag.append('"');
+        }
+    }
+    auto property = stroke ? "stroke"sv : "fill"sv;
+    if (paint.source_kind == Source::Color)
+        append_color_attrs(tag, property, paint.color);
+    else if (auto id = define_paint_style(paint); id.has_value())
+        tag.appendff(" {}=\"url(#{})\"", property, *id);
+    else
+        return;
+    if (paint.opacity < 1)
+        tag.appendff(" opacity=\"{}\"", svg_num(paint.opacity));
+    if (!project)
+        append_current_transform_attr(tag);
+    append_blend_style_attr(tag, paint.compositing_and_blending_operator);
+    auto filter = paint.filter_bytes.is_empty() ? define_blur_filter_for_radius(2 * paint.blur_sigma) : define_filter_from_bytes(paint.filter_bytes);
+    if (filter.has_value())
+        tag.appendff(" filter=\"url(#{})\"", *filter);
+    tag.append("/>"sv);
+    current_output().append(tag.string_view());
+}
+
+void DisplayListPlayerSVG::bounds_of_glyph_run(RustFFI::GlyphRunDraw const& draw, Gfx::FloatRect& bounds)
+{
+    auto* font = resources().font(draw.font_id);
+    if (!font || font->is_invisible())
+        return;
+    auto sk_font = skia_font(*font, draw.scale, draw.lcd_antialiased);
+    if (!sk_font.has_value())
+        return;
+    auto ascent = font->pixel_metrics().ascent;
+    sk_font->setScaleX(sk_font->getScaleX() * draw.horizontal_scale);
+    auto box = SkRect::MakeEmpty();
+    for (auto const& glyph : draw.glyphs) {
+        SkGlyphID id = static_cast<SkGlyphID>(glyph.glyph_id);
+        SkRect extent;
+        sk_font->getBounds({ &id, 1 }, { &extent, 1 }, nullptr);
+        box.join(extent.makeOffset(draw.baseline_start.x() + glyph.position.x() * draw.scale * draw.horizontal_scale, draw.baseline_start.y() + (glyph.position.y() + ascent) * draw.scale));
+    }
+    bounds = { box.x(), box.y(), box.width(), box.height() };
+}
+
+void DisplayListPlayerSVG::draw_glyph_run(RustFFI::GlyphRunDraw const& draw, RustFFI::FfiPaint const& paint)
+{
+    auto* font = resources().font(draw.font_id);
+    if (!font || font->is_invisible() || draw.glyphs.is_empty() || !check_output_budget())
+        return;
+    StringBuilder uses;
+    Vector<DisplayListGlyph> missing;
+    float ascent = font->pixel_metrics().ascent;
+    for (auto const& glyph : draw.glyphs) {
+        auto id = ensure_glyph_path_def(*font, draw.scale, glyph.glyph_id);
+        if (!id.has_value()) {
+            missing.append(glyph);
+            continue;
+        }
+        uses.appendff("<use href=\"#{}\" x=\"{}\" y=\"{}\"/>", *id, svg_num(glyph.position.x() * draw.scale), svg_num((glyph.position.y() + ascent) * draw.scale));
+    }
+    if ((font->is_emoji_font() || matrix_has_perspective(current_state().ctm) || uses.is_empty()) && paint.source_kind != RustFFI::PaintSourceKind::RasterPattern) {
+        Gfx::FloatRect bounds;
+        bounds_of_glyph_run(draw, bounds);
+        if (bounds.is_empty())
+            return;
+        auto pad = draw.stroke_width + 6 * paint.blur_sigma;
+        bounds.inflate(pad, pad);
+        rasterize(bounds, [&](auto& painter) { painter.draw_glyph_run(painter.context, &draw, &paint); });
+        return;
+    }
+    if (!missing.is_empty() && paint.source_kind != RustFFI::PaintSourceKind::RasterPattern) {
+        // A mixed run may contain bitmap-only glyphs alongside vector outlines.
+        auto fallback = draw;
+        fallback.glyphs = missing.span();
+        draw_glyph_run(fallback, paint);
+    }
+    auto& out = current_output();
+    out.append("<g"sv);
+    auto property = draw.stroke_width > 0 ? "stroke"sv : "fill"sv;
+    if (draw.stroke_width > 0)
+        out.appendff(" fill=\"none\" stroke-width=\"{}\"", svg_num(draw.stroke_width));
+    if (paint.source_kind == RustFFI::PaintSourceKind::Color) {
+        append_color_attrs(out, property, paint.color);
+        if (draw.stroke_width == 0 && font->synthesis().bold) {
+            append_color_attrs(out, "stroke"sv, paint.color);
+            out.appendff(" stroke-width=\"{}\"", svg_num(max(0.35f, font->pixel_size() * draw.scale * 0.03f)));
+        }
+    } else if (auto id = define_paint_style(paint); id.has_value()) {
+        out.appendff(" {}=\"url(#{})\"", property, *id);
+    } else {
+        out.append(" fill=\"none\""sv);
+    }
+    auto filter = paint.filter_bytes.is_empty() ? define_blur_filter_for_radius(2 * paint.blur_sigma) : define_filter_from_bytes(paint.filter_bytes);
+    if (filter.has_value())
+        out.appendff(" filter=\"url(#{})\"", *filter);
+    if (paint.opacity < 1)
+        out.appendff(" opacity=\"{}\"", svg_num(paint.opacity));
+    append_blend_style_attr(out, paint.compositing_and_blending_operator);
+    append_transform_attr(out, compose(current_state().ctm, placement(draw.baseline_start.x(), draw.baseline_start.y(), draw.horizontal_scale, 1)));
+    out.appendff(">{}</g>", uses.string_view());
 }
 
 void DisplayListPlayerSVG::push_clip(ReplayClip const& clip)
@@ -2873,7 +1912,6 @@ void DisplayListPlayerSVG::push_clip_path(Gfx::PathData const& path, u64, Gfx::W
 
 void DisplayListPlayerSVG::push_clip_path_bytes(ReadonlyBytes path_bytes, Gfx::WindingRule winding_rule, Compositing::ClipMode mode)
 {
-    push_state_copy();
     auto path_d = serialized_path_to_svg_d(path_bytes);
     if (path_d.is_empty())
         return;
@@ -2893,7 +1931,10 @@ void DisplayListPlayerSVG::push_clip_path_bytes(ReadonlyBytes path_bytes, Gfx::W
 void DisplayListPlayerSVG::push_transform(Gfx::AffineTransform const& transform)
 {
     push_state_copy();
-    current_state().ctm = current_state().ctm * transform.to_matrix();
+    auto matrix = placement(transform.e(), transform.f(), transform.a(), transform.d());
+    matrix[0, 1] = transform.c();
+    matrix[1, 0] = transform.b();
+    current_state().ctm = compose(current_state().ctm, matrix);
 }
 
 void DisplayListPlayerSVG::push_layer(ReplayLayer const& layer)
@@ -2904,6 +1945,25 @@ void DisplayListPlayerSVG::push_layer(ReplayLayer const& layer)
     if (layer.filter_bytes_size > 0)
         filter_id = define_filter_from_bytes({ layer.filter_bytes, layer.filter_bytes_size });
 
+    if (layer.shadow_color.has_value()) {
+        auto color = *layer.shadow_color;
+        StringBuilder shadow;
+        shadow.appendff(" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\"><feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\"/>"
+                        "<feOffset dx=\"{}\" dy=\"{}\" result=\"shadow\"/><feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>"
+                        "<feComposite in2=\"shadow\" operator=\"in\"/></filter>",
+            svg_num(layer.shadow_sigma), svg_num(layer.shadow_offset.x()), svg_num(layer.shadow_offset.y()), format_hex_color(color), svg_num(color.alpha() / 255.f));
+        filter_id = intern_def("shadow"sv, "filter"sv, shadow.string_view());
+    }
+    if (layer.is_masked) {
+        current_state().masked = true;
+        m_buffered_groups.empend();
+    }
+    if (layer.blend_mode == Gfx::CompositingAndBlendingOperator::DestinationIn && !m_buffered_groups.is_empty()) {
+        current_state().writes_mask = true;
+        auto& group = m_buffered_groups.last();
+        group.writing_mask = true;
+        group.luminance = layer.color_filter == LayerColorFilter::LuminanceToAlpha;
+    }
     auto blend_css = blend_mode_to_css(layer.blend_mode);
     bool needs_group = layer.opacity < 1.0f || !blend_css.is_empty() || filter_id.has_value();
     if (!needs_group)
@@ -2921,44 +1981,20 @@ void DisplayListPlayerSVG::push_layer(ReplayLayer const& layer)
     });
 }
 
-void DisplayListPlayerSVG::push_mask(ReplayMask const& mask, ReplayLayer const* backdrop)
-{
-    push_state_copy();
-
-    BufferedGroup buffered;
-    buffered.kind = BufferedGroup::Kind::Mask;
-    buffered.clip_rect = mask.rect.to_type<float>();
-    buffered.entry_ctm = current_state().ctm;
-    buffered.mask_kind = mask.kind;
-    if (backdrop) {
-        buffered.opacity = backdrop->opacity;
-        buffered.blend_mode = backdrop->blend_mode;
-    }
-    m_buffered_groups.append(move(buffered));
-}
-
-void DisplayListPlayerSVG::begin_mask_content(ReplayMask const& mask)
-{
-    VERIFY(!m_buffered_groups.is_empty());
-    auto& group = m_buffered_groups.last();
-    group.has_mask = true;
-    group.mask_kind = mask.kind;
-    group.writing_mask = true;
-    push_state_copy();
-}
-
-void DisplayListPlayerSVG::pop_mask()
-{
-    pop_state_and_close_groups();
-    auto group = m_buffered_groups.take_last();
-    VERIFY(group.kind == BufferedGroup::Kind::Mask);
-    emit_buffered_group(move(group));
-    pop_state_and_close_groups();
-}
-
 void DisplayListPlayerSVG::pop()
 {
+    bool masked = current_state().masked;
+    bool writes_mask = current_state().writes_mask;
     pop_state_and_close_groups();
+    if (writes_mask)
+        m_buffered_groups.last().writing_mask = false;
+    if (masked) {
+        auto group = m_buffered_groups.take_last();
+        auto id = next_id("mask"sv);
+        m_defs.appendff("<mask id=\"{}\" maskUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" style=\"mask-type:{}\">{}</mask>",
+            id, m_capture_rect.x(), m_capture_rect.y(), m_capture_rect.width(), m_capture_rect.height(), group.luminance ? "luminance"sv : "alpha"sv, group.mask_buffer.string_view());
+        current_output().appendff("<g mask=\"url(#{})\">{}</g>", id, group.content_buffer.string_view());
+    }
 }
 
 void DisplayListPlayerSVG::push_device_space_plane_clip(ReadonlySpan<Gfx::FloatVector3> polygon_vertices)
@@ -2970,7 +2006,7 @@ void DisplayListPlayerSVG::push_device_space_plane_clip(ReadonlySpan<Gfx::FloatV
     StringBuilder path;
     for (size_t i = 0; i < polygon_vertices.size(); ++i) {
         auto const& v = polygon_vertices[i];
-        path.appendff("{}{} {}", i == 0 ? "M"sv : "L"sv, svg_num(v.x()), svg_num(v.y()));
+        path.appendff("{}{} {}", i == 0 ? "M"sv : "L"sv, svg_num(v.x), svg_num(v.y));
     }
     path.append('Z');
 

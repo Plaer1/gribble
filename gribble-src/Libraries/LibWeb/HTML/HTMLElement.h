@@ -10,7 +10,6 @@
 #include <AK/Optional.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16View.h>
-#include <LibWeb/Bindings/HTMLElement.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -18,6 +17,7 @@
 #include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/HTMLOrSVGOrMathMLElement.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
+#include <LibWebCommon/Bindings/HTMLElement.h>
 
 namespace Web::HTML {
 
@@ -50,7 +50,6 @@ public:
     ContentEditableState content_editable_state() const { return static_cast<ContentEditableState>(m_html_element_state & DOM::RustFFI::HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK); }
 
     Utf16String inner_text();
-    void set_inner_text(Utf16View const&);
 
     GC::Ptr<Element> scroll_parent() const;
 
@@ -105,27 +104,18 @@ public:
     // NB: libweb_rust works out the value of the elements of a class whose C++ class does not override these, see
     //     form_value in Rust/src/dom/element_steps.rs.
     virtual Utf16String form_value() const { return optional_value_from_rust().value_or({}); }
-    virtual Optional<Utf16String> optional_value() const { return optional_value_from_rust(); }
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-    // NB: libweb_rust invokes the reset algorithm of an element, and calls this only for an element whose class
-    //     overrides it, see Rust/src/html/form_controls.rs.
-    virtual void reset_algorithm() { VERIFY_NOT_REACHED(); }
 
     virtual void clear_algorithm();
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
     virtual bool is_mutable() const { return true; }
 
-    virtual Optional<ARIA::Role> default_role() const override;
     virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const override;
     Optional<GC::RootVector<GC::Ref<DOM::Element>>> default_aria_state_or_property_elements(Utf16FlyString const&) const;
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#internal-content-attribute-map
-    OrderedHashMap<Utf16FlyString, Utf16String>& internal_content_attribute_map();
     Optional<Utf16String> internal_content_attribute(Utf16FlyString const&) const;
-
-    WebIDL::ExceptionOr<GC::Ref<ElementInternals>> attach_internals();
+    void set_internal_content_attribute(Utf16FlyString const&, Optional<Utf16String>);
 
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<DOM::Node> old_ancestor) override;
@@ -151,7 +141,7 @@ public:
     bool is_devolvable_widget() const
     {
         if (has_class_category(DOM::RustFFI::HTML_ELEMENT_IS_DEVOLVABLE_WIDGET))
-            return true;
+            return !is_html_button_element() || associated_shadow_host_pseudo_element() != CSS::PseudoElement::WebkitSearchCancelButton;
         return has_class_category(DOM::RustFFI::HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE) && input_element_is_devolvable_widget();
     }
 
@@ -163,9 +153,8 @@ public:
     static u8 rust_aria_step(DOM::Node*, DOM::RustFFI::AriaStep);
     static bool rust_offset_parent_step(void const* read, DOM::Node*, DOM::RustFFI::OffsetParentStep);
 
-    static void update_inertness_after_modal_blocking_change(HTMLElement& dialog);
     static HTMLElement const* blocking_modal_dialog(DOM::Document const&);
-    static void update_inertness_after_assigned_slot_change(DOM::Node& slottable, DOM::Node* old_slot, DOM::Node* new_slot);
+    static void rust_inertness_step(DOM::Node*, DOM::RustFFI::InertnessStep);
 
 protected:
     virtual void did_lose_focus() override;
@@ -178,13 +167,9 @@ protected:
     virtual WebIDL::ExceptionOr<void> cloned(DOM::Node&, bool) const override;
     virtual void inserted() override;
 
-    void set_inert(bool inert) { set_element_core_flag(DOM::RustFFI::ELEMENT_IS_INERT, inert); }
-    static void update_inertness(DOM::Node& root, HTMLElement const* blocking_modal_dialog);
-    static void update_inertness_where_stale(DOM::Node&, HTMLElement const* blocking_modal_dialog);
-
     [[nodiscard]] Utf16String get_the_text_steps();
 
-    static void set_own_inline_style(DOM::Element&, CSS::CSSStyleProperties const& defaults);
+    static void set_own_inline_style(DOM::Element&, CSS::RustDeclarationBlock const& defaults);
 
     virtual void computed_properties_changed() override;
     virtual bool needs_preparation_for_style_computation() const override;
@@ -205,11 +190,6 @@ private:
     RareData& ensure_html_element_rare_data() const;
     RareData* html_element_rare_data();
     RareData const* html_element_rare_data() const;
-
-    friend class FormAssociatedElement;
-    FormAssociatedElement::RareData* form_associated_rare_data();
-    FormAssociatedElement::RareData const* form_associated_rare_data() const;
-    FormAssociatedElement::RareData& ensure_form_associated_rare_data();
 
     virtual void did_receive_focus() override;
 };

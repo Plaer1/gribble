@@ -41,6 +41,8 @@ Optional<ProcessType> process_type_from_name(StringView name)
         return ProcessType::AudioServer;
     if (name == "ladybird-camera"sv)
         return ProcessType::CameraServer;
+    if (name == "ladybird-screen"sv)
+        return ProcessType::ScreenCaptureServer;
     if (name == "ladybird-video"sv)
         return ProcessType::VideoDecoderServer;
     if (name == "ladybird-webrtc"sv)
@@ -76,6 +78,8 @@ StringView process_name_from_type(ProcessType type)
         return "ladybird-audio"sv;
     case ProcessType::CameraServer:
         return "ladybird-camera"sv;
+    case ProcessType::ScreenCaptureServer:
+        return "ladybird-screen"sv;
     case ProcessType::VideoDecoderServer:
         return "ladybird-video"sv;
     case ProcessType::WebRTCClient:
@@ -190,8 +194,10 @@ ChildIdentity ProcessManager::add_process(WebView::Process&& process)
     VERIFY(m_processes.set(child_id, move(process)) == AK::HashSetResult::InsertedNewEntry);
     VERIFY(m_child_ids_by_pid.set(pid, child_id) == AK::HashSetResult::InsertedNewEntry);
     m_statistics.processes.append(make<Core::Platform::ProcessInfo>(pid));
-    if (auto core_process = m_processes.get(child_id)->core_process(); core_process.has_value())
-        m_process_monitor.add_process(*core_process);
+    if (auto core_process = m_processes.get(child_id)->core_process(); core_process.has_value()) {
+        if (auto result = m_process_monitor.add_process(*core_process); result.is_error())
+            warnln("Could not watch process {} for its exit: {}", pid, result.error());
+    }
     return { child_id, pid };
 }
 
@@ -542,6 +548,22 @@ ErrorOr<void> ProcessManager::terminate_child(u64 child_id, Core::Process::Termi
     return process->terminate(mode);
 }
 
+#if !defined(AK_OS_WINDOWS)
+void ProcessManager::handle_exited_processes()
+{
+    verify_event_loop();
+    m_process_monitor.handle_exited_processes();
+}
+#endif
+
+// A child that is no helper, such as a program that an extension has the browser start. It is reaped with the helpers,
+// so only the callback tells that its PID no longer names it.
+ErrorOr<void> ProcessManager::watch_for_exit(Core::Process const& process, Function<void()> on_exit)
+{
+    verify_event_loop();
+    return register_auxiliary_child(process, [on_exit = move(on_exit)](Optional<int>) { on_exit(); });
+}
+
 void ProcessManager::for_each_process(Function<void(Process&)> callback)
 {
     verify_event_loop();
@@ -653,6 +675,12 @@ void ProcessManager::remove_all_processes()
     // table rather than one being destroyed.
     m_child_ids_by_pid.clear();
     auto processes = move(m_processes);
+#if defined(LADYBIRD_PGO_GENERATE)
+    for (auto& entry : processes) {
+        if (auto process = entry.value.take_core_process({}); process.has_value())
+            m_removed_processes.append(process.release_value());
+    }
+#endif
     processes.clear();
 }
 

@@ -14,6 +14,7 @@
 #include <LibDatabase/Database.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/DownloadStore.h>
+#include <LibWebView/Utilities.h>
 
 namespace WebView {
 
@@ -419,6 +420,8 @@ NonnullOwnPtr<DownloadStore> DownloadStore::create_disabled()
     return adopt_own(*new DownloadStore {});
 }
 
+static Atomic<bool> s_has_warned_of_write_failure { false };
+
 DownloadStore::DownloadStore(Database::Database& database, Statements&& statements)
     : m_database(&database)
     , m_statements(move(statements))
@@ -445,7 +448,7 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         request_context = serialized_context.release_value();
     }
 
-    m_database->execute_statement(
+    auto result = m_database->try_execute_statement(
         m_statements.upsert_download,
         {},
         download.id,
@@ -465,6 +468,7 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         download.same_site_context.is_safe_method,
         download.created_time,
         updated_at);
+    warn_of_store_write_failure("download"sv, s_has_warned_of_write_failure, result);
 }
 
 void DownloadStore::save_finished_download(FinishedDownloadRecord const& download)
@@ -473,8 +477,9 @@ void DownloadStore::save_finished_download(FinishedDownloadRecord const& downloa
         return;
     if (!download.status.is_one_of("completed"sv, "failed"sv, "canceled"sv))
         return;
-    m_database->execute_statement(m_statements.save_finished, {}, download.id, download.url, download.destination,
+    auto result = m_database->try_execute_statement(m_statements.save_finished, {}, download.id, download.url, download.destination,
         download.status, download.downloaded_size, download.total_size, download.error, download.created_time);
+    warn_of_store_write_failure("download"sv, s_has_warned_of_write_failure, result);
 }
 
 Vector<FinishedDownloadRecord> DownloadStore::finished_downloads()
@@ -509,8 +514,8 @@ void DownloadStore::remove_download(i64 id)
     if (!m_database)
         return;
 
-    m_database->execute_statement(m_statements.delete_download, {}, id);
-    m_database->execute_statement(m_statements.delete_finished, {}, id);
+    warn_of_store_delete_failure("download"sv, m_database->try_execute_statement(m_statements.delete_download, {}, id));
+    warn_of_store_delete_failure("download"sv, m_database->try_execute_statement(m_statements.delete_finished, {}, id));
 }
 
 Vector<DownloadRecord> DownloadStore::resumable_downloads()

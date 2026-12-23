@@ -10,7 +10,7 @@
 
 //! Shaping and measuring text with HarfBuzz.
 
-use crate::font::{CaseLanguage, CaseMapping, FfiShapeFeature, FfiShapingFont, FontHandle};
+use crate::font::{CaseLanguage, CaseMapping, FfiShapeFeature, FontHandle};
 use crate::harfbuzz::{self, HbBuffer, HbFeature, HbFont, HbGlyphInfo, HbGlyphPosition};
 use crate::text_layout::{JoiningContext, ShapedGlyph, ShapingLanguage, TextType};
 use ak::unicode_utils::code_point_at;
@@ -22,37 +22,6 @@ pub(crate) const TEXT_SHAPING_RESOLUTION: f32 = 64.0;
 unsafe extern "C" {
     fn ladybird_gfx_code_point_has_cursive_script_extension(code_point: u32) -> bool;
     fn ladybird_gfx_code_point_is_default_ignorable(code_point: u32) -> bool;
-}
-
-/// How the code units of a text are stored, as an AK `Utf16View` stores them.
-#[allow(dead_code, reason = "Gfx::Font::width() picks the storage")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TextStorage {
-    /// One byte per code unit, none above U+007F.
-    Ascii,
-    /// One byte per code unit.
-    Latin1,
-    Utf16,
-}
-
-/// The code units of a text, in the storage they have.
-#[derive(Clone, Copy)]
-enum ShapingText<'a> {
-    Ascii(&'a [u8]),
-    Latin1(&'a [u8]),
-    Utf16(&'a [u16]),
-}
-
-impl<'a> ShapingText<'a> {
-    /// A text as layout has it. An empty one is in the storage of an empty `Utf16View`, which is ASCII.
-    fn from_utf16(text: &'a [u16]) -> Self {
-        if text.is_empty() {
-            Self::Ascii(&[])
-        } else {
-            Self::Utf16(text)
-        }
-    }
 }
 
 /// What HarfBuzz needs of a font to shape text with it.
@@ -127,19 +96,11 @@ unsafe extern "C" fn append_case_mapping_edit(
 /// maps its case, where one code point can map to several, as U+00DF LATIN SMALL LETTER SHARP S does to "SS". Each
 /// comes with the offset of the code unit it stands for.
 fn for_each_case_mapped_code_point(
-    text: ShapingText,
+    text: &[u16],
     mapping: CaseMapping,
     language: CaseLanguage,
     mut visit: impl FnMut(u32, u32),
 ) {
-    let widened: Vec<u16>;
-    let text = match text {
-        ShapingText::Utf16(text) => text,
-        ShapingText::Ascii(text) | ShapingText::Latin1(text) => {
-            widened = text.iter().map(|&byte| u16::from(byte)).collect();
-            &widened
-        }
-    };
     // These values mirror Unicode::CaseMapping in LibUnicode/TextMapping.h.
     let mapping = match mapping {
         CaseMapping::Lowercase => 0,
@@ -238,7 +199,7 @@ fn global_feature(tag: u32, value: u32) -> HbFeature {
 /// come with the buffer.
 fn shape_into_buffer(
     font: ShapingFont,
-    text: ShapingText,
+    text: &[u16],
     text_type: TextType,
     letter_spacing: f32,
     joining_context: JoiningContext,
@@ -248,13 +209,8 @@ fn shape_into_buffer(
     // SAFETY: hb_buffer_create() gives a buffer that only this call refers to, or HarfBuzz's inert empty one, which
     //         every call below takes too.
     let buffer = ShapingBuffer(unsafe { harfbuzz::hb_buffer_create() });
-
-    let length = match text {
-        ShapingText::Ascii(bytes) | ShapingText::Latin1(bytes) => bytes.len(),
-        ShapingText::Utf16(units) => units.len(),
-    };
-    // A negative length asks HarfBuzz to scan for NUL beyond the borrowed slice.
-    let Ok(text_length) = c_int::try_from(length) else {
+    // Negative lengths ask HarfBuzz to scan for a NUL beyond the borrowed text.
+    let Some(length) = harfbuzz_length(text.len()) else {
         return (buffer, Vec::new());
     };
 
@@ -266,39 +222,30 @@ fn shape_into_buffer(
     }
 
     let mut case_mapped_text_offsets = Vec::new();
-    // SAFETY: The buffer is live, and each text is as long as the length given with it.
+    // SAFETY: The buffer is live, and the text is as long as the length given with it.
     unsafe {
-        match text {
-            _ if font.case_mapping != CaseMapping::None => {
-                harfbuzz::hb_buffer_set_content_type(buffer.0, harfbuzz::BUFFER_CONTENT_TYPE_UNICODE);
-                // NB: Each case mapped code point is a cluster of its own, so that HarfBuzz merges the clusters of the
-                //     letters that one letter maps to only as it merges those of any other letters: a mark joins the
-                //     cluster of its base, as the caron of "J\u{30C}" for U+01F0 LATIN SMALL LETTER J WITH CARON does,
-                //     and the "SS" for U+00DF LATIN SMALL LETTER SHARP S stays two clusters.
-                for_each_case_mapped_code_point(text, font.case_mapping, font.case_language, |code_point, offset| {
-                    harfbuzz::hb_buffer_add(buffer.0, code_point, case_mapped_text_offsets.len() as c_uint);
-                    case_mapped_text_offsets.push(offset);
-                });
-            }
-            ShapingText::Ascii(text) => {
-                harfbuzz::hb_buffer_add_utf8(buffer.0, text.as_ptr(), text_length, 0, -1);
-            }
-            ShapingText::Latin1(text) => {
-                harfbuzz::hb_buffer_add_latin1(buffer.0, text.as_ptr(), text_length, 0, -1);
-            }
-            ShapingText::Utf16(text) => {
-                harfbuzz::hb_buffer_add_utf16(buffer.0, text.as_ptr(), text_length, 0, -1);
-            }
+        if font.case_mapping != CaseMapping::None {
+            harfbuzz::hb_buffer_set_content_type(buffer.0, harfbuzz::BUFFER_CONTENT_TYPE_UNICODE);
+            // NB: Each case mapped code point is a cluster of its own, so that HarfBuzz merges the clusters of the
+            //     letters that one letter maps to only as it merges those of any other letters: a mark joins the
+            //     cluster of its base, as the caron of "J\u{30C}" for U+01F0 LATIN SMALL LETTER J WITH CARON does,
+            //     and the "SS" for U+00DF LATIN SMALL LETTER SHARP S stays two clusters.
+            for_each_case_mapped_code_point(text, font.case_mapping, font.case_language, |code_point, offset| {
+                harfbuzz::hb_buffer_add(buffer.0, code_point, case_mapped_text_offsets.len() as c_uint);
+                case_mapped_text_offsets.push(offset);
+            });
+        } else {
+            harfbuzz::hb_buffer_add_utf16(buffer.0, text.as_ptr(), length, 0, -1);
         }
         if language != ShapingLanguage::default() {
             harfbuzz::hb_buffer_set_language(buffer.0, language.as_raw());
         }
-        if let ShapingText::Ascii(_) = text {
-            // Fast path for ASCII: we know it's Latin script, LTR direction.
+        if text.is_empty() {
+            // NB: There is no text to guess the script and the direction from.
             harfbuzz::hb_buffer_set_script(buffer.0, harfbuzz::SCRIPT_LATIN);
             harfbuzz::hb_buffer_set_direction(buffer.0, harfbuzz::DIRECTION_LTR);
         } else {
-            // For non-ASCII, set direction from text_type if known, otherwise guess.
+            // Set direction from text_type if known, otherwise guess.
             match text_type {
                 TextType::Ltr => harfbuzz::hb_buffer_set_direction(buffer.0, harfbuzz::DIRECTION_LTR),
                 TextType::Rtl => harfbuzz::hb_buffer_set_direction(buffer.0, harfbuzz::DIRECTION_RTL),
@@ -383,6 +330,9 @@ fn is_word_separator(code_point: u32) -> bool {
 
 // https://drafts.csswg.org/css-text-3/#cursive-script
 fn is_cursive_script(code_point: u32) -> bool {
+    if code_point <= 0x7f {
+        return false;
+    }
     // SAFETY: The default Unicode functions are HarfBuzz's immutable built-in ones, which any thread may use.
     let script = unsafe { harfbuzz::hb_unicode_script(harfbuzz::hb_unicode_funcs_get_default(), code_point) };
     match script {
@@ -470,11 +420,15 @@ pub(crate) fn shape_text(
     vertical_forms: bool,
     language: ShapingLanguage,
 ) -> Shape {
-    let text = if c_int::try_from(text.len()).is_ok() { text } else { &[] };
-    let ascent = font.facts().ascent;
+    let text = if harfbuzz_length(text.len()).is_some() {
+        text
+    } else {
+        &[]
+    };
+    let ascent = font.facts().metrics.ascent;
     let (buffer, case_mapped_text_offsets) = shape_into_buffer(
         ShapingFont::from(font),
-        ShapingText::from_utf16(text),
+        text,
         text_type,
         letter_spacing,
         joining_context,
@@ -530,21 +484,15 @@ pub(crate) fn shape_text(
         }
     };
 
-    let glyph_length_in_code_units = |index: usize| -> usize {
-        if index > 0 && glyph_info[index - 1].cluster == glyph_info[index].cluster {
-            return 0;
-        }
-        cluster_length_in_code_units(index)
-    };
-
     // A glyph is left unpainted only when everything in its cluster is default-ignorable. A cluster that merely starts
     // with one, such as a Hangul syllable whose initial is the choseong filler, still shows its other characters.
-    let should_paint_glyph = |index: usize| -> bool {
+    let should_paint_glyph = |index: usize, cluster_length: usize| -> bool {
         let starting_offset = glyph_info[index].cluster as usize;
-        if starting_offset >= text_length {
+        // No ASCII character is default-ignorable. One such character makes the whole cluster visible.
+        if starting_offset >= text_length || text[starting_offset] <= 0x7f {
             return true;
         }
-        let cluster = &text[starting_offset..starting_offset + cluster_length_in_code_units(index)];
+        let cluster = &text[starting_offset..starting_offset + cluster_length];
         let mut has_hangul_filler = false;
         for code_point in code_points(cluster) {
             if is_hangul_filler(code_point) {
@@ -565,15 +513,20 @@ pub(crate) fn shape_text(
     // NB: HarfBuzz positions glyphs in font space, where y grows upward, so its y offsets and advances are negated
     //     for our coordinates, where y grows downward.
     // NB: The arithmetic is that of Gfx::FloatPoint, operation by operation, so that every position has the same bits.
+    let has_spacing = letter_spacing != 0.0 || word_spacing != 0.0;
     let mut should_paint = true;
     for i in 0..glyph_count {
         let info = &glyph_info[i];
         let position = &positions[i];
-        // Every glyph of a cluster gets the same answer, so it's worked out once, at the cluster's first glyph.
-        if i == 0 || glyph_info[i - 1].cluster != info.cluster {
-            should_paint = should_paint_glyph(i);
-        }
-        let glyph_length = glyph_length_in_code_units(i);
+        // A cluster's first glyph accounts for all its code units. Use that same range to
+        // decide whether to paint the cluster, including the glyphs with zero length.
+        let glyph_length = if i == 0 || glyph_info[i - 1].cluster != info.cluster {
+            let length = cluster_length_in_code_units(i);
+            should_paint = should_paint_glyph(i, length);
+            length
+        } else {
+            0
+        };
         requires_context_for_breaks |=
             glyph_length > 1 || (harfbuzz::glyph_info_glyph_flags(info) & harfbuzz::GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
         let x = (point_x - 0.0) + position.x_offset as f32 / TEXT_SHAPING_RESOLUTION;
@@ -588,15 +541,16 @@ pub(crate) fn shape_text(
         // NB: The clusters are those HarfBuzz shaped, so the letters that a small caps variant shapes for one letter in
         //     another case, such as the "SS" of U+00DF LATIN SMALL LETTER SHARP S, are each a typographic character
         //     unit, with the marks among them in the unit of their base.
-        let is_last_glyph_of_cluster =
-            i + 1 == glyph_count || shaped_clusters[i + 1].cluster != shaped_clusters[i].cluster;
         let mut extra_advance = 0.0f32;
-        if is_last_glyph_of_cluster {
+        if has_spacing && (i + 1 == glyph_count || shaped_clusters[i + 1].cluster != shaped_clusters[i].cluster) {
             if letter_spacing != 0.0 && cluster_takes_letter_spacing(text, info.cluster) {
                 extra_advance = letter_spacing;
             }
             let starting_offset = info.cluster as usize;
-            if starting_offset < text_length && is_word_separator(code_point_at(text, starting_offset)) {
+            if word_spacing != 0.0
+                && starting_offset < text_length
+                && is_word_separator(code_point_at(text, starting_offset))
+            {
                 extra_advance += word_spacing;
             }
         }
@@ -648,9 +602,9 @@ pub(crate) fn shape_text(
 }
 
 /// The advance of the text shaped as a whole, without any spacing.
-fn measure_text_width(font: ShapingFont, text: ShapingText) -> f32 {
+pub(crate) fn measure_utf16_text_width(font: &FontHandle, text: &[u16]) -> f32 {
     let (buffer, _) = shape_into_buffer(
-        font,
+        ShapingFont::from(font),
         text,
         TextType::Common,
         0.0,
@@ -666,44 +620,12 @@ fn measure_text_width(font: ShapingFont, text: ShapingText) -> f32 {
     (point_x / f64::from(TEXT_SHAPING_RESOLUTION)) as f32
 }
 
-pub(crate) fn measure_utf16_text_width(font: &FontHandle, text: &[u16]) -> f32 {
-    measure_text_width(ShapingFont::from(font), ShapingText::from_utf16(text))
+fn harfbuzz_length(length: usize) -> Option<c_int> {
+    c_int::try_from(length).ok()
 }
 
-/// `Gfx::Font::width()`: the advance of the text shaped as a whole with the font.
-///
-/// # Safety
-///
-/// `font` must be what a live `Gfx::Font` lends, and `code_units` must point to `length_in_code_units` code units in
-/// the storage `storage` names. A zero or unrepresentable length does not access `code_units`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ladybird_gfx_font_measure_text_width(
-    font: FfiShapingFont,
-    storage: TextStorage,
-    code_units: *const c_void,
-    length_in_code_units: usize,
-) -> f32 {
-    if c_int::try_from(length_in_code_units).is_err() {
-        return 0.0;
-    }
-    assert!(!font.harfbuzz_font.is_null(), "a Gfx::Font always has a HarfBuzz font");
-    // SAFETY: Guaranteed by the caller, for the duration of the call.
-    let (features, text) = unsafe {
-        let features = ak::slice_from_raw_parts(font.features, font.feature_count);
-        let text = match storage {
-            TextStorage::Ascii => ShapingText::Ascii(ak::slice_from_raw_parts(code_units.cast(), length_in_code_units)),
-            TextStorage::Latin1 => {
-                ShapingText::Latin1(ak::slice_from_raw_parts(code_units.cast(), length_in_code_units))
-            }
-            TextStorage::Utf16 => ShapingText::Utf16(ak::slice_from_raw_parts(code_units.cast(), length_in_code_units)),
-        };
-        (features, text)
-    };
-    let font = ShapingFont {
-        harfbuzz_font: font.harfbuzz_font.cast(),
-        features,
-        case_mapping: CaseMapping::from_raw(font.case_mapping),
-        case_language: CaseLanguage::from_raw(font.case_language),
-    };
-    measure_text_width(font, text)
+#[test]
+fn shaping_rejects_text_longer_than_the_harfbuzz_length() {
+    assert_eq!(harfbuzz_length(c_int::MAX as usize), Some(c_int::MAX));
+    assert_eq!(harfbuzz_length(c_int::MAX as usize + 1), None);
 }

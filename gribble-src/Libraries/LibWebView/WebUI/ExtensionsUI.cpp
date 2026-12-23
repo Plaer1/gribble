@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/HashTable.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -60,6 +61,28 @@ void ExtensionsUI::register_interfaces()
             return;
         Application::the().set_installed_extension_enabled(*id, *enabled);
     });
+    register_interface("setPrivateBrowsingAllowed"sv, [](auto const& data) {
+        auto id = id_of(data);
+        auto allowed = data.is_object() ? data.as_object().get_bool("allowed"sv) : Optional<bool> {};
+        if (!id.has_value() || !allowed.has_value())
+            return;
+        if (!data.as_object().get_bool("fromFolder"sv).value_or(false)) {
+            (void)Application::the().set_installed_extension_private_browsing_allowed(*id, *allowed);
+            return;
+        }
+        // NB: The copy may have stopped since the page showed it, and the installed extension with its ID stays as it is.
+        auto is_loaded = any_of(Application::extension_registry().folder_extensions(), [&](auto const& extension) {
+            return extension.get_string("id"sv) == *id;
+        });
+        if (is_loaded)
+            (void)Application::the().set_extension_private_browsing_allowed(*id, *allowed);
+        else
+            installed_extensions_changed();
+    });
+    register_interface("review"sv, [](auto const& data) {
+        if (auto id = id_of(data); id.has_value())
+            Application::the().begin_extension_install(*id, Application::ExtensionInstallSource::Installed);
+    });
     register_interface("remove"sv, [](auto const& data) {
         auto id = id_of(data);
         if (!id.has_value())
@@ -99,10 +122,18 @@ void ExtensionsUI::load_extensions()
         object.set("version"sv, extension.version);
         object.set("enabled"sv, extension.enabled);
         object.set("loaded"sv, extension.is_loaded);
+        object.set("canReview"sv, extension.can_review);
+        object.set("blocked"sv, extension.is_blocked);
+        object.set("folderCopyLoaded"sv, extension.is_folder_copy_loaded);
+        object.set("installTime"sv, extension.install_time);
+        if (extension.load_error.has_value())
+            object.set("loadError"sv, *extension.load_error);
         object.set("updatePending"sv, extension.is_update_pending);
         object.set("removed"sv, extension.removed);
         object.set("removalPending"sv, extension.is_removal_pending);
-        object.set("hasOptions"sv, extension_with_options_page(extension.id) != nullptr);
+        object.set("privateBrowsingAllowed"sv, extension.private_browsing_allowed);
+        object.set("privateBrowsingRefused"sv, extension.private_browsing_refused);
+        object.set("hasOptions"sv, extension.is_loaded && extension_with_options_page(extension.id) != nullptr);
         // NB: What the extension may do is in the Hub's words, which the page shows as plain text.
         if (auto groups = Application::extension_registry().installed_permissions(extension.id); groups.is_error()) {
             // NB: The page tells only that the permissions are unavailable. The details go to the terminal.
@@ -120,6 +151,10 @@ void ExtensionsUI::load_extensions()
             }
             object.set("permissions"sv, move(permissions));
         }
+        extensions.must_append(move(object));
+    }
+    for (auto& object : Application::extension_registry().folder_extensions()) {
+        object.set("hasOptions"sv, extension_with_options_page(*object.get_string("id"sv)) != nullptr);
         extensions.must_append(move(object));
     }
     async_send_message("loadExtensions"sv, move(extensions));

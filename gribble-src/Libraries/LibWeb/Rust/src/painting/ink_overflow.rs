@@ -14,6 +14,7 @@ use crate::painting::fragment_ownership;
 use crate::painting::paint_order_plan::PaintScope;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::published_frame::PublishedPaintState;
+use crate::painting::record::paint::text_emphasis::EmphasisMarkRun;
 use crate::painting::record::paint::{
     border_image, column_rule, gap_decorations, outline, shadow, table_backgrounds, table_borders, text,
     text_decoration,
@@ -128,6 +129,9 @@ pub(crate) fn own_ink_overflow(
         ink.rect.unite(fragment_ink.rect);
         ink.unbounded |= fragment_ink.unbounded;
     }
+    // Marker contents can extend beyond the shape's bounds.
+    ink.unbounded |=
+        paintable_geometry::committed_svg_path(source, owner).is_some_and(|path| !path.marker_placements.is_empty());
     ink.unbounded |= style_queries::node_is_root_element(source, owner);
     if source.node_kind_if_live(owner) == Some(NodeKind::SVGSVGBox) {
         ink.unbounded |= source
@@ -450,6 +454,13 @@ fn include_text_paint_effects(
             });
         }
     }
+    if let Some(marks) = EmphasisMarkRun::of(source, root, index, 0..fragment.length_in_code_units(), None) {
+        let ink = marks.ink_rect();
+        bounds.unite(ink);
+        for &(reach, offset_x, offset_y) in &shadows {
+            bounds.unite(inflated(ink, reach).translated(offset_x, offset_y));
+        }
+    }
     if state.spelling_errors.by_node.contains_key(&fragment.layout_node) {
         highlights.push(text::HighlightOverlay {
             highlight: text::HighlightLayer::TextFragmentIndication,
@@ -477,7 +488,7 @@ fn include_text_paint_effects(
     let span = text::RenderSpan {
         fragment_index: index,
         start_code_unit: 0,
-        end_code_unit: fragment.length_in_code_units,
+        end_code_unit: fragment.length_in_code_units(),
         text_color: style.current_color(),
         shadow_layers: Vec::new(),
         highlights,
@@ -670,10 +681,11 @@ fn recalculated_ink_overflow(
     let own = own_ink_overflow(source, state, node);
     let mut ink = own;
     let padding = paintable_geometry::first_fragment_padding_box_rect(source, node);
-    if let Some(link) = source.with_committed_fragment_link(node, |link| link.cloned()) {
+    source.with_committed_fragment_link(node, |link| {
+        let Some(link) = link else { return };
         let later_fragments = source.committed_side_data(node);
         let fragments =
-            std::iter::once(&link).chain(later_fragments.box_fragments().iter().map(|fragment| &fragment.link));
+            std::iter::once(link).chain(later_fragments.box_fragments().iter().map(|fragment| &fragment.link));
         for (fragment_index, link) in fragments.enumerate() {
             for child_link in source.links_in_containing_block_fragment(node, link, fragment_index as u32) {
                 let child = child_link.fragment.node;
@@ -705,7 +717,7 @@ fn recalculated_ink_overflow(
                 );
             }
         }
-    }
+    });
     if let Some(clip) = overflow_clip_ranges(source, node) {
         clip_content_to_overflow_clip(&mut ink, own, &clip);
     }
@@ -839,21 +851,30 @@ impl crate::layout::LayoutNodeArena {
     /// Recalculates the requested rows, descendants before the containing blocks that gather them, and follows
     /// every changed value up to its containing block. Returns how many rows it recalculated.
     fn recalculate_requested_ink_overflow(&mut self, state: &PublishedPaintState) -> usize {
-        let mut requests = std::mem::take(&mut self.paintable_rows.ink_overflow_requests);
-        requests.retain(|node| self.slot_is_live(*node) && self.paintable_row_is_populated(*node));
-        requests.sort_unstable_by_key(|node| self.node_pre_order_label(*node));
+        let mut requests: Vec<_> = std::mem::take(&mut self.paintable_rows.ink_overflow_requests)
+            .into_iter()
+            .filter(|&node| self.slot_is_live(node) && self.paintable_row_is_populated(node))
+            .map(|node| (self.node_pre_order_label(node), node.index))
+            .collect();
+        requests.sort_unstable();
         let mut source = self.paintable_rows_mut();
         // Warm ancestors before descendants: a first layout requests every row, and resolving
         // absolute geometry in the reverse order would repeatedly walk their containing blocks.
-        for &node in &requests {
-            paintable_geometry::absolute_rect(&source, node);
+        for &(_, index) in &requests {
+            paintable_geometry::absolute_rect(&source, NodeSlotId { index });
         }
-        let mut queue: std::collections::BinaryHeap<_> = requests
-            .into_iter()
-            .map(|node| (source.node_pre_order_label(node), node.index))
-            .collect();
+
+        // The requests are already in tree order. Read them backwards, merging
+        // in only the containing blocks that the walk adds to the work.
+        let mut propagated = std::collections::BinaryHeap::new();
         let mut recalculated = 0;
-        while let Some((_, index)) = queue.pop() {
+        loop {
+            let next = if requests.last() > propagated.peek() {
+                requests.pop()
+            } else {
+                propagated.pop()
+            };
+            let Some((_, index)) = next else { break };
             let node = NodeSlotId { index };
             let index = node.slot_index() as usize;
             source.paintable_rows.ink_overflow_dirty[index] = false;
@@ -876,7 +897,7 @@ impl crate::layout::LayoutNodeArena {
                 && source.paintable_row_is_populated(block)
                 && source.paintable_rows.mark_ink_overflow_dirty(block)
             {
-                queue.push((source.node_pre_order_label(block), block.index));
+                propagated.push((source.node_pre_order_label(block), block.index));
             }
         }
         recalculated
@@ -1099,10 +1120,7 @@ mod tests {
         arena
             .paintable_rows
             .take_committed_fragment_link(root.slot_index(), root.generation());
-        Arc::get_mut(&mut root_link.fragment)
-            .unwrap()
-            .children
-            .push(child_link.clone());
+        Arc::get_mut(&mut root_link.fragment).unwrap().children = Box::new([child_link.clone()]);
         arena.set_committed_fragment_link(root, root_link, None);
         arena.settle_ink_overflow();
         assert_eq!(arena.stored_ink_overflow(root).rect, rect(-200, 0, 300, 320));
@@ -1167,7 +1185,7 @@ mod tests {
         arena
             .paintable_rows
             .take_committed_fragment_link(root.slot_index(), root.generation());
-        Arc::get_mut(&mut root_link.fragment).unwrap().children.push(child_link);
+        Arc::get_mut(&mut root_link.fragment).unwrap().children = Box::new([child_link]);
         arena.set_committed_fragment_link(root, root_link, None);
         arena.settle_ink_overflow();
         assert_eq!(arena.stored_ink_overflow(root).rect, rect(-200, 0, 300, 320));

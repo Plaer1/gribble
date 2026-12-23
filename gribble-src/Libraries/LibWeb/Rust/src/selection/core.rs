@@ -6,7 +6,7 @@
 
 //! The state of a selection and the algorithms that change it, https://w3c.github.io/selection-api/#selection-interface
 //!
-//! A selection holds its document, its range, which is a DOM::Range of the C++ code, its direction, and the caret
+//! A selection holds its document, its range, which is a Range of the Rust bindings, its direction, and the caret
 //! state that caret navigation keeps: the affinity of its focus and the preferred inline coordinate of vertical moves.
 //! The Rust bindings embed the core in the Selection object of the IDL, and the document holds that object, so the
 //! editing algorithms read and change the selection of a document without leaving Rust. Making a range and what
@@ -23,7 +23,7 @@ use libgc_api::Trace;
 
 use crate::dom::hooks;
 use crate::dom::node::NodeCell;
-use crate::dom::node_core::{DOCUMENT_EDITING_HAS_BROWSING_CONTEXT, NodeMember, NodeType};
+use crate::dom::node_core::{NodeMember, NodeType};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::range::{
@@ -112,10 +112,7 @@ pub(crate) fn selection_object_of(document: NodeRef) -> Option<&'static Selectio
 pub(crate) fn get_selection(document: NodeRef) -> Option<&'static SelectionCore> {
     // The method must return the selection associated with this if this has an associated browsing context, and it must
     // return null otherwise.
-    if !document
-        .document_core()
-        .has_editing_flag(DOCUMENT_EDITING_HAS_BROWSING_CONTEXT)
-    {
+    if !document.document_core().has_browsing_context() {
         return None;
     }
     selection_object_of(document)

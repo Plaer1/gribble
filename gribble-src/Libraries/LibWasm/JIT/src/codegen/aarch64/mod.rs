@@ -11,7 +11,8 @@
 //! no literal pool.
 //!
 //! x16 and x17 are the scratch registers, v30 and v31 the vector ones; the allocator never gives them out. x17 only
-//! ever holds an address being formed (`operand()`), so a lowering may keep a value in x16 across an access.
+//! ever holds an address being formed (`operand()`), or the new value in the loop of an atomic read-modify-write on a
+//! CPU without LSE (`gc`), so a lowering may keep a value in x16 across an access.
 //! Frame slots are addressed from sp, which is fp minus the frame size everywhere but in tail calls, so that their
 //! offsets are positive and fit the scaled immediate forms.
 
@@ -149,6 +150,8 @@ pub struct CodeGenerator<'a> {
     allocation: &'a Allocation,
     runtime: &'a RuntimeInfo,
     asm: Assembler<'a>,
+    /// Whether atomic read-modify-writes may use the LSE instructions, which ARMv8.0 CPUs do not have.
+    lse: bool,
     block_labels: Vec<Label>,
     trap_labels: Vec<Option<Label>>,
     /// The trap with the code in x0, for the runtime's functions that return one.
@@ -166,6 +169,7 @@ impl<'a> CodeGenerator<'a> {
         func: &'a Func,
         allocation: &'a Allocation,
         runtime: &'a RuntimeInfo,
+        options: &crate::Options,
         memory: &'a mut crate::CodeMemory,
     ) -> Self {
         let size = convention::FRAME_HEADER_SIZE as u32 + 8 * allocation.slot_count + allocation.outgoing_size;
@@ -174,6 +178,7 @@ impl<'a> CodeGenerator<'a> {
             allocation,
             runtime,
             asm: Assembler::new(&mut memory.code, &memory.work),
+            lse: !options.no_lse && std::arch::is_aarch64_feature_detected!("lse"),
             block_labels: Vec::new(),
             trap_labels: vec![None; 32],
             dynamic_trap: None,
@@ -261,7 +266,13 @@ impl<'a> CodeGenerator<'a> {
         self.asm.cmp(Width::W64, ADDRESS, SCRATCH);
         let overflow = self.trap_label(libwasm_module::abi::TRAP_STACK_EXHAUSTED);
         self.asm.b_cond(Cond::Lo, overflow);
-        self.asm.mov_sp(SP, ADDRESS);
+        // NB: The header is in place already, at the stack pointer.
+        let below = self.frame_size as i32 - 16 - header as i32;
+        if crate::asm::stack_probes::needs_stack_probes(below) {
+            self.asm.move_stack_pointer_down_to(ADDRESS, Some(below));
+        } else {
+            self.asm.mov_sp(SP, ADDRESS);
+        }
         // Values arriving in registers that have slots.
         let data = func.blocks[0];
         for value in data.start..data.end {
@@ -791,7 +802,8 @@ pub fn generate(
     allocation: &Allocation,
     runtime: &RuntimeInfo,
     _stack_limit: u64,
+    options: &crate::Options,
     memory: &mut crate::CodeMemory,
 ) -> Result<Generated, crate::CompileFailure> {
-    CodeGenerator::new(func, allocation, runtime, memory).generate()
+    CodeGenerator::new(func, allocation, runtime, options, memory).generate()
 }

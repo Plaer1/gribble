@@ -10,16 +10,19 @@
 #include <AK/ByteString.h>
 #include <AK/RefCounted.h>
 #include <AK/Mutex.h>
+#include <AK/Optional.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/Directory.h>
+#include <LibCore/DirIterator.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibGfx/SystemTheme.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibHTTP/NetworkIsolationKey.h>
@@ -39,6 +42,8 @@
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/Utilities.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,6 +153,14 @@ public:
 
     u16 port() const { return m_port; }
 
+    void hold_responses(bool hold) { m_hold_responses.store(hold); }
+
+    void answer_next_request_with(ByteString response)
+    {
+        MutexLocker locker { m_mutex };
+        m_next_response = move(response);
+    }
+
     Vector<ByteString> range_requests()
     {
         MutexLocker locker { m_mutex };
@@ -238,8 +251,16 @@ private:
                 m_range_requests.append(*range_header);
             m_request_headers.append(move(request_headers));
             m_request_cookies.append(move(cookie_header));
+
+            if (auto response = exchange(m_next_response, {}); response.has_value()) {
+                (void)write_all(client, response->bytes());
+                return true;
+            }
         }
         auto const& response_body = request_index > 0 && m_subsequent_body.has_value() ? *m_subsequent_body : m_body;
+
+        while (m_hold_responses.load() && !m_shutting_down.load())
+            (void)Core::System::sleep_ms(10);
 
         if (m_redirect_location.has_value()) {
             StringBuilder redirect;
@@ -382,6 +403,8 @@ private:
         Vector<NonnullRefPtr<Threading::Thread>> m_stalled_connection_threads;
         StallBehavior m_stall_behavior { StallBehavior::None };
         Atomic<bool> m_shutting_down { false };
+        Atomic<bool> m_hold_responses { false };
+        Optional<ByteString> m_next_response;
         Atomic<bool> m_stall_pending { false };
         Optional<ByteString> m_redirect_location;
         Optional<ByteString> m_content_encoding;
@@ -536,6 +559,14 @@ private:
 
     void expect_file_matches(StringView path, ReadonlyBytes expected);
 
+void retry_download(u64 id)
+{
+    // The canceled or failed attempt is removed from the event loop.
+    Core::EventLoop::current().pump(Core::EventLoop::WaitMode::PollForEvents);
+    WebView::Application::the().file_downloader().retry_download(id);
+    VERIFY(WebView::Application::the().file_downloader().download(id)->status == WebView::FileDownloader::DownloadStatus::InProgress);
+}
+
     void expect_response_metadata_renames_before_body_and_cancels_safely(StringView destination_directory)
     {
         auto& downloader = WebView::Application::the().file_downloader();
@@ -596,6 +627,7 @@ private:
         canceled_watcher.watch(canceled_download_id);
         Core::EventLoop::current().spin_until([&] { return canceled_watcher.is_finished(); });
         VERIFY(canceled_watcher.status() == WebView::FileDownloader::DownloadStatus::Canceled);
+        VERIFY(!downloader.download(canceled_download_id)->can_retry);
         VERIFY(cancel_callback_count == 1);
         VERIFY(cancel_callback_had_id);
         VERIFY(cancel_server.request_count() == 1);
@@ -1706,13 +1738,13 @@ void expect_leased_request_is_torn_down_when_transferred_after_finishing(TestHtt
     VERIFY(delivered_size == expected_body_size);
 }
 
-ByteString run_adopted_cross_site_download(TestHttpServer& server, StringView destination_directory, StringView destination_name, ByteBuffer const& body, WebView::FileDownloader::MayIssueOwnRequests may_issue_own_requests)
+ByteString run_adopted_cross_site_download(TestHttpServer& server, StringView destination_directory, StringView destination_name, ByteBuffer const& body, WebView::FileDownloader::MayIssueOwnRequests may_issue_own_requests, Optional<WebView::FileDownloader::RequestCredentials> retry_credentials = {}, Function<void(u64)> during_download = {}, WebView::BrowsingSession& session = WebView::Application::default_session())
 {
-    auto& request_client = *MUST(WebView::Application::request_server_client());
+    auto& request_client = *MUST(WebView::Application::request_server_client(session));
     auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
     VERIFY(url.has_value());
 
-    auto& cookie_jar = *WebView::Application::default_session().cookie_jar;
+    auto& cookie_jar = *session.cookie_jar;
     for (auto cookie_string : { "strict=1; SameSite=Strict"sv, "lax=1; SameSite=Lax"sv }) {
         auto cookie = HTTP::Cookie::parse_cookie(*url, cookie_string);
         VERIFY(cookie.has_value());
@@ -1739,15 +1771,56 @@ ByteString run_adopted_cross_site_download(TestHttpServer& server, StringView de
 
     DownloadWatcher watcher;
     auto destination = LexicalPath::join(destination_directory, destination_name);
-    auto download_id = WebView::Application::the().file_downloader().adopt_download(WebView::IsPrivate::No, *url, destination, body.size(), cross_site_navigation, request_client.request_server_client_id(), request->id(), request_client.request_server_client_id(), may_issue_own_requests);
+    auto download_id = WebView::Application::the().file_downloader().adopt_download(session, *url, destination, body.size(), cross_site_navigation, request_client.request_server_client_id(), request->id(), request_client.request_server_client_id(), may_issue_own_requests, retry_credentials);
     watcher.watch(download_id);
 
+    if (during_download)
+        during_download(download_id);
+
     Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
-    VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Completed);
 
     return destination.string();
 }
 
+}
+
+TEST_CASE(private_download_outlives_its_windows)
+{
+    Test::HeadlessTestEnvironment environment { "TestPrivateDownload"sv };
+    auto const& test_directory = environment.directory();
+    signal(SIGPIPE, SIG_IGN);
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto body = make_body(12 * MiB);
+    TestHttpServer server { body, RangeSupport::Yes };
+    server.hold_responses(true);
+    auto& downloader = app->file_downloader();
+    auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port())).release_value();
+    auto path = LexicalPath::join(test_directory, "ongoing-private.bin"sv);
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    WeakPtr<WebView::BrowsingSession> original;
+    u64 id;
+    {
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+        original = view->session().make_weak_ptr();
+        auto cookie = HTTP::Cookie::parse_cookie(url, "marker=original"sv).release_value();
+        original->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
+        id = downloader.download_file(view->session(), url, path);
+    }
+    Core::EventLoop::current().spin_until([] { return !WebView::Application::private_session_if_open(); });
+    VERIFY(original);
+    VERIFY(downloader.has_detached_downloads());
+    auto next = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    VERIFY(next->session().cookie_jar->get_cookie(url, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site()).is_empty());
+    VERIFY(downloader.downloads_of_session(WebView::IsPrivate::Yes).is_empty());
+
+    server.hold_responses(false);
+    Core::EventLoop::current().spin_until([&] { return !original; });
+    expect_file_matches(path.string(), body.bytes());
+    VERIFY(!downloader.has_detached_downloads());
+    VERIFY(!server.range_requests().is_empty());
+    for (auto const& cookies : server.request_cookies())
+        VERIFY(cookies == "marker=original"sv);
+    VERIFY(!downloader.download(id).has_value());
 }
 
 TEST_CASE(file_downloader)
@@ -1809,19 +1882,66 @@ TEST_CASE(file_downloader)
         outln("release request from finish callback");
     }
 
-#if defined(AK_OS_MACOS)
     {
         auto response_body = make_body(4 * KiB);
         TestHttpServer server { response_body, RangeSupport::No };
 
-        expect_file_is_quarantined(run_download(server, test_directory, "quarantined.bin"sv), QuarantineEvent::Yes);
-        outln("quarantine as web download");
+        auto private_download_session = [] {
+            WeakPtr<WebView::BrowsingSession> session;
+            WebView::Application::request_server_manager().for_each_instance([&](auto& instance) {
+                if (instance.session()->is_private() == WebView::IsPrivate::Yes)
+                    session = instance.session()->make_weak_ptr();
+                return IterationDecision::Continue;
+            });
+            return session;
+        };
+        WeakPtr<WebView::BrowsingSession> session;
+        auto during_download = [&](auto, auto&) {
+            session = private_download_session();
+            VERIFY(session);
+            VERIFY(!WebView::Application::private_session_if_open());
+        };
+        auto private_path = run_download(server, test_directory, "private.bin"sv, move(during_download), {}, WebView::IsPrivate::Yes);
+        expect_file_matches(private_path, response_body.bytes());
+        Core::EventLoop::current().spin_until([&] { return !session; });
+        outln("private download without a private window");
 
-        auto private_path = run_download(server, test_directory, "quarantined-private.bin"sv, {}, {}, WebView::IsPrivate::Yes);
+        auto& downloader = WebView::Application::the().file_downloader();
+        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port())).release_value();
+        auto id = downloader.download_file(WebView::IsPrivate::Yes, url, LexicalPath::join(test_directory, "cancel-private.bin"sv));
+        session = private_download_session();
+        VERIFY(session);
+        downloader.cancel_download(id);
+        Core::EventLoop::current().spin_until([&] { return !session; });
+        outln("cancel private download without a private window");
+
+        {
+            auto window_session = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+            retry_download(id);
+            session = private_download_session();
+            VERIFY(session && session.ptr() != window_session.ptr());
+            downloader.cancel_download(id);
+            Core::EventLoop::current().spin_until([&] { return !session; });
+
+            id = downloader.download_file(WebView::IsPrivate::Yes, url, LexicalPath::join(test_directory, "retry-private.bin"sv));
+            downloader.cancel_download(id);
+            retry_download(id);
+            downloader.cancel_download(id);
+        }
+        Core::EventLoop::current().pump(Core::EventLoop::WaitMode::PollForEvents);
+        auto next_session = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+        downloader.retry_download(id);
+        VERIFY(!downloader.download(id).has_value());
+        outln("private retries never switch to a later window's session");
+
+#if defined(AK_OS_MACOS)
         expect_file_is_quarantined(private_path, QuarantineEvent::No);
         outln("quarantine private download without an event");
-    }
+
+        expect_file_is_quarantined(run_download(server, test_directory, "quarantined.bin"sv), QuarantineEvent::Yes);
+        outln("quarantine as web download");
 #endif
+    }
 
     {
         auto response_body = make_body(4 * KiB);
@@ -1862,8 +1982,16 @@ TEST_CASE(file_downloader)
 
     {
         TestHttpServer server { body, RangeSupport::No };
+        auto& downloader = WebView::Application::the().file_downloader();
+        Optional<u64> id;
+        auto path = run_download(server, test_directory, "no-ranges.bin"sv, [&](u64 active_id, DownloadWatcher&) {
+            id = active_id;
+            downloader.remove_inactive_download(active_id);
+            VERIFY(downloader.download(active_id).has_value());
+        });
 
-        auto path = run_download(server, test_directory, "no-ranges.bin"sv);
+        downloader.remove_inactive_download(id.value());
+        VERIFY(!downloader.download(id.value()).has_value());
         expect_file_matches(path, body.bytes());
 
         outln("single connection: {} requests, {} of them ranged", server.request_count(), server.range_requests().size());
@@ -1883,6 +2011,44 @@ TEST_CASE(file_downloader)
         expect_file_matches(destination, late_file_contents.bytes());
         expect_file_matches(LexicalPath::join(test_directory, "late (1).bin"sv).string(), body.bytes());
         outln("download beside a file created while downloading");
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::Yes };
+        auto& downloader = app->file_downloader();
+        auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port())).release_value();
+        RefPtr<WebView::BrowsingSession> original = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+        app->reset_private_browsing_session();
+        auto current = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+        auto other_id = downloader.download_file(*current, url, LexicalPath::join(test_directory, "other-private.bin"sv));
+        downloader.cancel_download(other_id);
+
+        auto has_partial_file = [&] {
+            Core::DirIterator files(test_directory, Core::DirIterator::SkipParentAndBaseDir);
+            while (files.has_next()) {
+                if (files.next_path().starts_with("paused-private.bin."sv))
+                    return true;
+            }
+            return false;
+        };
+
+        DownloadWatcher watcher;
+        auto id = downloader.download_file(*original, url, LexicalPath::join(test_directory, "paused-private.bin"sv));
+        watcher.watch(id);
+        watcher.on_update = [&](auto const& download) {
+            if (download.status == WebView::FileDownloader::DownloadStatus::InProgress && download.can_resume && download.downloaded_size >= 1 * MiB) {
+                VERIFY(!download.can_resume_after_quit());
+                downloader.pause_download(id);
+            }
+        };
+        Core::EventLoop::current().spin_until([&] { return watcher.status() == WebView::FileDownloader::DownloadStatus::Paused || watcher.is_finished(); });
+        VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Paused);
+        VERIFY(has_partial_file());
+        original = nullptr;
+        VERIFY(!has_partial_file());
+        VERIFY(!downloader.download(id).has_value());
+        VERIFY(downloader.download(other_id).has_value());
+        outln("ending a private session removes only its own paused downloads and partial files");
     }
 
     {
@@ -2073,6 +2239,19 @@ TEST_CASE(file_downloader)
     }
 
     {
+        auto original = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+        app->reset_private_browsing_session();
+        auto current = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+        TestHttpServer server { body, RangeSupport::Yes };
+        auto path = run_adopted_cross_site_download(server, test_directory, "adopted-private.bin"sv, body, WebView::FileDownloader::MayIssueOwnRequests::Yes, {}, {}, *original);
+        expect_file_matches(path, body.bytes());
+        VERIFY(!server.range_requests().is_empty());
+        for (auto const& cookies : server.request_cookies())
+            VERIFY(cookies == "lax=1"sv);
+        outln("adopted private ranges use the original window's cookies after a reset");
+    }
+
+    {
         TestHttpServer server { body, RangeSupport::Yes };
 
         auto path = run_adopted_cross_site_download(server, test_directory, "adopted-cross-site.bin"sv, body, WebView::FileDownloader::MayIssueOwnRequests::Yes);
@@ -2136,6 +2315,64 @@ TEST_CASE(file_downloader)
         auto range_requests = server.range_requests();
         outln("changed validator: {} requests, {} of them ranged", server.request_count(), range_requests.size());
         VERIFY(range_requests.size() >= 1);
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::Yes };
+        auto& downloader = WebView::Application::the().file_downloader();
+        server.answer_next_request_with("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"sv);
+
+        auto path = run_download(server, test_directory, "retried.bin"sv, [&](u64 id, DownloadWatcher& watcher) {
+            Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
+            VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Failed);
+            VERIFY(downloader.download(id)->can_retry);
+
+            retry_download(id);
+            VERIFY(!downloader.download(id)->can_retry);
+            VERIFY(!downloader.download(id)->error.has_value());
+        });
+        expect_file_matches(path, body.bytes());
+        outln("retry after failing: {} requests", server.request_count());
+    }
+
+    {
+        using Credentials = WebView::FileDownloader::RequestCredentials;
+        struct RetriedDownload {
+            StringView file_name;
+            Credentials credentials;
+            StringView cookies;
+            StringView cookies_after_redirect;
+        };
+        for (auto const& test : {
+                 RetriedDownload { "retried-include.bin"sv, Credentials::Include, "lax=1"sv, "lax=1"sv },
+                 RetriedDownload { "retried-same-origin.bin"sv, Credentials::SameOrigin, "lax=1"sv, ""sv },
+                 RetriedDownload { "retried-omit.bin"sv, Credentials::Omit, ""sv, ""sv },
+             }) {
+            TestHttpServer server { body, RangeSupport::No };
+            TestHttpServer other_server { body, RangeSupport::No };
+
+            auto path = run_adopted_cross_site_download(server, test_directory, test.file_name, body, WebView::FileDownloader::MayIssueOwnRequests::No, test.credentials, [&](u64 id) {
+                WebView::Application::the().file_downloader().cancel_download(id);
+                server.answer_next_request_with(ByteString::formatted("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", other_server.port()));
+                retry_download(id);
+            });
+            expect_file_matches(path, body.bytes());
+
+            VERIFY(server.request_cookies().last() == test.cookies);
+            VERIFY(other_server.request_cookies().last() == test.cookies_after_redirect);
+        }
+        outln("retry with the credentials of the first request");
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::No };
+        auto& downloader = WebView::Application::the().file_downloader();
+
+        run_adopted_cross_site_download(server, test_directory, "not-retriable.bin"sv, body, WebView::FileDownloader::MayIssueOwnRequests::Yes, {}, [&](u64 id) {
+            downloader.cancel_download(id);
+            VERIFY(!downloader.download(id)->can_retry);
+        });
+        outln("no retry of a request that is not repeatable");
     }
 
     outln("PASS");

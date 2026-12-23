@@ -4,16 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/FontFaceSet.h>
+#include <LibGC/RootHashTable.h>
 #include <LibWeb/CSS/Invalidation/MediaQueryInvalidator.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 
 namespace Web::CSS::Invalidation {
 
@@ -27,7 +27,7 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
 {
     HTML::note_rendering_trace_event("media rules evaluated"sv);
 
-    HashTable<StyleScope*> scopes_with_changed_layer_order;
+    GC::RootHashTable<GC::Ref<DOM::Node>> scopes_with_changed_layer_order;
     // OPTIMIZATION: A sheet that many shadow roots adopt is evaluated once, not once per root. Its evaluation is the
     //               same for every scope that owns it, and the changes it finds go to all of them below.
     HashTable<StyleSheetState*> evaluated_author_sheets;
@@ -38,14 +38,14 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
         if (!style_sheet.evaluate_media_queries(document, result))
             return;
         if (result.font_rule_inputs_changed)
-            style_sheet.reload_fonts_after_media_query_change();
+            StyleEngineFFI::rust_sheet_fonts_changed(style_sheet.native_sheet().handle(), nullptr, StyleEngineFFI::FfiSheetFontsChange::MediaQueries);
         // The evaluation recorded the changed rule conditions already; publish the sheet gate too.
-        style_sheet.record_conditions_for_owners();
-        style_sheet.for_each_owning_style_scope([&](StyleScope& style_scope) {
+        StyleEngineFFI::rust_sheet_record_conditions_for_owners(style_sheet.native_sheet().handle());
+        style_sheet.for_each_owning_style_scope([&](StyleScope const& style_scope) {
             if (result.style_cache_inputs_changed)
-                invalidate_rule_cache_after_style_sheet_change(style_scope, style_sheet);
+                StyleEngineFFI::rust_style_scope_sheet_changed(&style_scope.node(), style_sheet.has_counter_style_rules());
             if (result.layer_order_inputs_changed)
-                scopes_with_changed_layer_order.set(&style_scope);
+                scopes_with_changed_layer_order.set(style_scope.node());
         });
     };
     document.style_scope().for_each_active_css_style_sheet(evaluate_author_sheet);
@@ -53,21 +53,13 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
     for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User }) {
         document.style_scope().for_each_stylesheet(origin, [&](CSS::StyleSheetState& style_sheet) {
             auto changed = style_sheet.evaluate_media_queries(document);
-            record_stylesheet_rule_conditions(style_sheet, document);
-
-            for (auto const& entry : document.style_computer().non_author_style_sheets()) {
-                if (entry.sheet.ptr() == &style_sheet) {
-                    StyleEngineFFI::style_engine_set_sheet_conditions_hold(document.style_computer().style_engine().host(),
-                        entry.sheet_id, !style_sheet.disabled() && style_sheet.native_media_list().matches());
-                    break;
-                }
-            }
+            StyleEngineFFI::rust_sheet_record_rule_conditions(style_sheet.native_sheet().handle(), &document);
 
             if (!changed)
                 return;
             document.style_scope().invalidate_style_cache();
             document.style_scope().invalidate_counter_style_cache();
-            style_sheet.reload_fonts_after_media_query_change();
+            StyleEngineFFI::rust_sheet_fonts_changed(style_sheet.native_sheet().handle(), nullptr, StyleEngineFFI::FfiSheetFontsChange::MediaQueries);
         });
     }
 
@@ -75,15 +67,18 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
         shadow_root.style_scope().for_each_active_css_style_sheet(evaluate_author_sheet);
     });
 
-    for (auto const& entry : document.style_computer().shared_compiled_style_sheets()) {
-        if (entry.value)
-            entry.value->contents().evaluate_media_queries(document);
-    }
+    Parser::ValueParserFFI::rust_style_sheets_evaluate_shared_compiled_media(document.style_computer().style_engine().host(), &document,
+        [](void* document_pointer, void* evaluate, void (*call)(void*, Parser::ValueParserFFI::FfiMediaEnvironment)) {
+            auto& document = *static_cast<DOM::Document*>(document_pointer);
+            document.flush_deferred_style_change_event();
+            MediaEnvironmentSnapshot environment { document };
+            call(evaluate, environment.ffi_environment(&document.steady_viewport_for_media_rules()));
+        });
 
-    for (auto* style_scope : scopes_with_changed_layer_order)
-        style_scope->publish_cascade_layer_order();
-    if (scopes_with_changed_layer_order.contains(&document.style_scope()))
-        document.fonts()->synchronize_css_connected_font_order();
+    for (auto scope : scopes_with_changed_layer_order)
+        StyleEngineFFI::rust_style_scope_publish_cascade_layer_order(scope.ptr());
+    if (scopes_with_changed_layer_order.contains(document))
+        StyleEngineFFI::rust_sheet_fonts_changed(nullptr, &document, StyleEngineFFI::FfiSheetFontsChange::ConnectedFontOrder);
 }
 
 }

@@ -72,6 +72,7 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
     args_parser.add_option(test_dry_run, "List the tests that would be run, without running them", "dry-run");
     args_parser.add_option(rebaseline, "Rebaseline any executed layout or text tests", "rebaseline");
     args_parser.add_option(shuffle, "Shuffle the order of tests before running them", "shuffle", 's');
+    args_parser.add_option(run_extension_tests, "Run only the WebExtension tests", "run-extension-tests");
     args_parser.add_option(run_ui_process_session_history_tests, "Run tests that require UI-process session history seeding",
         "run-ui-process-session-history-tests");
     args_parser.add_option(verify_style, "Enable all style engine verification modes", "verify-style");
@@ -190,6 +191,7 @@ ErrorOr<void> Application::load_test_extensions()
         TestExtension { "packed.xpi"sv, "packed@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000002"sv },
         TestExtension { "outside-popup"sv, "outside-popup@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000003"sv },
         TestExtension { "manifest-v3"sv, "manifest-v3@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000004"sv },
+        TestExtension { "native-messaging"sv, "native-messaging@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000005"sv },
     };
 
     for (auto const& test_extension : test_extensions) {
@@ -202,7 +204,7 @@ ErrorOr<void> Application::load_test_extensions()
             warnln("Unable to pin the UUID of the test extension {}: {}", test_extension.id, result.error());
             return Error::from_string_literal("Unable to pin the UUID of a test extension");
         }
-        auto extension = load_extension(path);
+        auto extension = load_extension_with_new_id_for_testing(path);
         if (extension.is_error()) {
             warnln("Unable to load the test extension in {}: {}", path, extension.error());
             return Error::from_string_literal("Unable to load a test extension");
@@ -215,6 +217,11 @@ ErrorOr<void> Application::load_test_extensions()
 
 Optional<ByteString> Application::test_extension_directory(StringView name) const
 {
+    if (!run_extension_tests) {
+        outln("test-web: internals.loadTestExtension() requires --run-extension-tests and a test in WebExtensions/");
+        return {};
+    }
+
     // NB: A test names the extension, so only a plain name is taken, which names a directory in Extensions.
     if (name.is_empty() || !all_of(name, [](char c) { return is_ascii_lower_alpha(c) || is_ascii_digit(c) || c == '-'; }))
         return {};
@@ -222,6 +229,16 @@ Optional<ByteString> Application::test_extension_directory(StringView name) cons
     if (!FileSystem::is_directory(path))
         return {};
     return path;
+}
+
+Vector<ByteString> Application::native_messaging_host_directories() const
+{
+    if (!native_messaging_host_directory.has_value())
+        return {};
+    return {
+        LexicalPath::join(*native_messaging_host_directory, "first"sv).string(),
+        LexicalPath::join(*native_messaging_host_directory, "second"sv).string(),
+    };
 }
 
 ErrorOr<void> Application::wait_for_test_extensions(Function<bool()> const& should_stop)

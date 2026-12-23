@@ -6,8 +6,10 @@
  */
 
 #include <AK/StringView.h>
+#include <AK/TemporaryChange.h>
 #include <AK/kmalloc.h>
 #include <LibURL/InternalURLs.h>
+#include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/URL.h>
@@ -40,7 +42,6 @@
 #include <QResizeEvent>
 #include <QStyle>
 #include <QStyleHints>
-#include <QTextLayout>
 #include <QTimer>
 #include <QToolButton>
 #include <QVariantAnimation>
@@ -231,8 +232,9 @@ class InUseChip final : public QToolButton {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    InUseChip(QWidget* parent, ChromeIcon icon, QString const& text, QString const& tool_tip)
+    InUseChip(QWidget* parent, Optional<WebView::TabIndicator> indicator, ChromeIcon icon, QString const& text, QString const& tool_tip)
         : QToolButton(parent)
+        , m_indicator(indicator)
         , m_icon(icon)
         , m_collapse_timer(new QTimer(this))
     {
@@ -255,6 +257,19 @@ public:
             if (on_size_change)
                 on_size_change();
         });
+    }
+
+    WebView::TabIndicator indicator() const { return m_indicator.value(); }
+
+    void set_description(QString const& text, QString const& tool_tip)
+    {
+        setToolTip(tool_tip);
+        if (text == this->text())
+            return;
+        setText(text);
+        update_form();
+        if (on_size_change)
+            on_size_change();
     }
 
     void set_in_use(bool in_use, bool announce = true)
@@ -376,6 +391,7 @@ private:
         }
     }
 
+    Optional<WebView::TabIndicator> m_indicator;
     ChromeIcon m_icon;
     QTimer* m_collapse_timer { nullptr };
     bool m_says_in_words { false };
@@ -387,6 +403,26 @@ private:
 LocationEdit::LocationEdit(QWidget* parent, WebView::IsPrivate is_private, Optional<WebView::SessionWindowId> session_window_id, Optional<WebView::SessionTabId> current_tab_id)
     : LocationEdit(parent, Application::settings(), is_private, make<SuggestionProvider>(is_private, false, session_window_id, current_tab_id))
 {
+}
+
+// The chips stand in this order before the zoom chip, the first one nearest to it.
+static Vector<InUseChip*> create_in_use_chips(QWidget* parent)
+{
+    Vector<InUseChip*> chips;
+    chips.append(new InUseChip(parent, WebView::TabIndicator::UsingLocation, ChromeIcon::Location, "Using your location", "This page is using your location"));
+    for (auto device : WebView::CAPTURE_DEVICES) {
+        auto indicator = WebView::tab_indicator_of(device);
+        switch (device) {
+        case WebView::CaptureDevice::Microphone:
+            chips.append(new InUseChip(parent, indicator, ChromeIcon::Microphone, "Using your microphone", "This page is using your microphone"));
+            break;
+        case WebView::CaptureDevice::Camera:
+            chips.append(new InUseChip(parent, indicator, ChromeIcon::Camera, "Using your camera", "This page is using your camera"));
+            break;
+        }
+    }
+    chips.append(new InUseChip(parent, WebView::TabIndicator::SharingDisplay, ChromeIcon::Display, "Sharing your screen", "This page is sharing your screen"));
+    return chips;
 }
 
 LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, NonnullOwnPtr<WebView::OmniboxSuggestionProvider> suggestion_provider)
@@ -505,14 +541,12 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
             on_zoom_requested();
     });
 
-    m_location_in_use_chip = new InUseChip(this, ChromeIcon::Location, QObject::tr("Using your location"), QObject::tr("This page is using your location"));
-    m_microphone_in_use_chip = new InUseChip(this, ChromeIcon::Microphone, QObject::tr("Using your microphone"), QObject::tr("This page is using your microphone"));
-    m_site_skin_chip = new InUseChip(this, ChromeIcon::Moon, tr("Force dark mode"), tr("Open Force dark controls for this site."));
+    m_site_skin_chip = new InUseChip(this, {}, ChromeIcon::Moon, tr("Force dark mode"), tr("Open Force dark controls for this site."));
     m_site_skin_chip->setAccessibleName(tr("Force dark mode. Open site controls"));
     m_site_skin_chip->setFocusPolicy(Qt::TabFocus);
     m_site_skin_chip->setCursor(Qt::PointingHandCursor);
     m_site_skin_chip->set_pinned(true);
-    m_adblock_chip = new InUseChip(this, ChromeIcon::ContentBlocking, tr("Content blocking"), tr("Open content blocking controls for this site."));
+    m_adblock_chip = new InUseChip(this, {}, ChromeIcon::ContentBlocking, tr("Content blocking"), tr("Open content blocking controls for this site."));
     m_adblock_chip->setAccessibleName(tr("Content blocking. Open site controls"));
     m_adblock_chip->setFocusPolicy(Qt::TabFocus);
     m_adblock_chip->setCursor(Qt::PointingHandCursor);
@@ -523,12 +557,30 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
     m_scripts_styles_button->setCursor(Qt::PointingHandCursor);
     m_scripts_styles_button->setFixedHeight(LOCATION_PILL_HEIGHT);
     m_scripts_styles_button->show();
-    m_camera_in_use_chip = new InUseChip(this, ChromeIcon::Camera, QObject::tr("Using your camera"), QObject::tr("This page is using your camera"));
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip }) {
+    m_in_use_chips = create_in_use_chips(this);
+    for (auto* chip : m_in_use_chips) {
         chip->on_size_change = [this] {
             update_text_margins();
             update_trailing_item_positions();
         };
+        connect(chip, &QToolButton::clicked, this, [this, chip] {
+            switch (chip->indicator()) {
+            case WebView::TabIndicator::PlayingAudio:
+                VERIFY_NOT_REACHED();
+            case WebView::TabIndicator::UsingLocation:
+            case WebView::TabIndicator::UsingMicrophone:
+            case WebView::TabIndicator::UsingCamera:
+                if (on_site_settings_requested)
+                    on_site_settings_requested();
+                break;
+            // NB: The user's choice in the system's picker is all the consent that sharing has, so no site setting
+            //     covers it, and the chip offers to stop it instead.
+            case WebView::TabIndicator::SharingDisplay:
+                if (on_display_sharing_menu_requested)
+                    on_display_sharing_menu_requested();
+                break;
+            }
+        });
     }
     // Moon gets its own Force dark popup; the other chips open site settings.
     connect(m_site_skin_chip, &QToolButton::clicked, this, [this] {
@@ -543,22 +595,28 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
         else if (on_site_settings_requested)
             on_site_settings_requested();
     });
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip }) {
-        connect(chip, &QToolButton::clicked, this, [this] {
-            if (on_site_settings_requested)
-                on_site_settings_requested();
-        });
+    for (auto* chip : { m_site_skin_chip, m_adblock_chip }) {
+        chip->on_size_change = [this] {
+            update_text_margins();
+            update_trailing_item_positions();
+        };
     }
     update_in_use_chip_icons();
 
-    for (auto* button : { m_leading_icon_button, m_trailing_action_button, m_translate_button, m_zoom_indicator_button, static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip), static_cast<QToolButton*>(m_site_skin_chip), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_scripts_styles_button) })
+    for (auto* button : { m_leading_icon_button, m_trailing_action_button, m_translate_button, m_zoom_indicator_button, static_cast<QToolButton*>(m_site_skin_chip), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_scripts_styles_button) })
         button->installEventFilter(this);
+    for (auto* chip : m_in_use_chips)
+        chip->installEventFilter(this);
 
     update_text_margins();
     setPlaceholderText(QObject::tr("Search or enter address"));
     update_location_icon();
 
     m_omnibox.on_display_change = [this](WebView::Omnibox::Display const& display) {
+        // Changing the text would end a composition.
+        if (m_is_composing)
+            return;
+
         auto display_text = qstring_from_ak_string(display.text);
         if (text() != display_text)
             setText(display_text);
@@ -566,8 +624,7 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
         if (display.selection_start.has_value()) {
             auto selection_start = qstring_offset_for_byte_offset(display.text, *display.selection_start);
             auto selection_length = static_cast<int>(display_text.length()) - selection_start;
-            setCursorPosition(static_cast<int>(display_text.length()));
-            cursorBackward(true, selection_length);
+            setSelection(static_cast<int>(display_text.length()), -selection_length);
         } else {
             deselect();
             setCursorPosition(static_cast<int>(display_text.length()));
@@ -597,17 +654,22 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
         if (on_local_tab_suggestion_activated)
             on_local_tab_suggestion_activated(target);
     };
-    m_omnibox.on_commit = [this](String const& input) {
-        if (Application::settings().resolve_local_search_query(input).has_value()) {
+    m_omnibox.on_commit = [this](String const& committed_text) {
+        if (Application::settings().resolve_local_search_query(committed_text).has_value()) {
             clearFocus();
             if (on_local_scope_submitted_without_result)
                 on_local_scope_submitted_without_result();
             return;
         }
         auto destination_kind = m_omnibox.destination_kind_for_last_commit();
-        auto input_text = qstring_from_ak_string(input);
+        auto input_text = qstring_from_ak_string(committed_text);
         if (text() != input_text)
             setText(input_text);
+
+        // An unchanged address is not reparsed from its decoded form.
+        auto input = committed_text;
+        if (m_url.has_value() && destination_kind == WebView::OmniboxDestinationKind::URL && !input_text.isEmpty() && input_text == editing_url())
+            input = m_url->serialize();
 
         clearFocus();
 
@@ -656,6 +718,8 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
             || classified_input.classification != WebView::UserInputClassification::ExternalURL)
             set_url(url);
 
+        if (append_tld == WebView::AppendTLD::Yes && classified_input.classification == WebView::UserInputClassification::InternalURL)
+            destination_kind = WebView::OmniboxDestinationKind::URL;
         if (on_navigation)
             on_navigation(input, AK::move(url), destination_kind, AK::move(prepared_navigation));
     };
@@ -668,16 +732,10 @@ LocationEdit::LocationEdit(QWidget* parent, WebView::Settings& settings, WebView
         m_omnibox.popup_dismissed();
     });
 
-    connect(this, &QLineEdit::textEdited, this, [this] {
-        if (m_url_is_hidden)
-            m_has_user_edited_hidden_url = true;
-
-        bool cursor_at_end = !hasSelectedText() && cursorPosition() == text().length();
-        m_omnibox.text_edited(ak_string_from_qstring(text()), cursor_at_end);
-        update_completion_title();
-    });
+    connect(this, &QLineEdit::textEdited, this, &LocationEdit::text_was_edited);
 
     connect(this, &QLineEdit::textChanged, this, [this] {
+        m_word_drag.clear();
         highlight_location();
         update_location_icon();
     });
@@ -981,6 +1039,15 @@ void LocationEdit::contextMenuEvent(QContextMenuEvent* event)
     auto* menu = createStandardContextMenu();
     m_context_menu = menu;
 
+    if (auto* cut_action = menu->findChild<QAction*>(QStringLiteral("edit-cut"), Qt::FindDirectChildrenOnly)) {
+        disconnect(cut_action, &QAction::triggered, this, nullptr);
+        connect(cut_action, &QAction::triggered, this, &LocationEdit::cut_selected_text);
+    }
+    if (auto* copy_action = menu->findChild<QAction*>(QStringLiteral("edit-copy"), Qt::FindDirectChildrenOnly)) {
+        disconnect(copy_action, &QAction::triggered, this, nullptr);
+        connect(copy_action, &QAction::triggered, this, &LocationEdit::copy_selected_text);
+    }
+
     auto* paste_action = menu->findChild<QAction*>(QStringLiteral("edit-paste"), Qt::FindDirectChildrenOnly);
 
     auto qt_clipboard_text = QGuiApplication::clipboard()->text();
@@ -1088,7 +1155,7 @@ void LocationEdit::focusInEvent(QFocusEvent* event)
     m_should_show_full_url_on_mouse_release = should_defer_full_url;
 
     if (!should_defer_full_url && m_url.has_value() && text() == display_url())
-        setText(serialized_url());
+        setText(editing_url());
 
     m_omnibox.begin_editing(ak_string_from_qstring(text()));
 
@@ -1126,7 +1193,7 @@ void LocationEdit::focusOutEvent(QFocusEvent* event)
         set_url_is_hidden(false);
         if (text().isEmpty() && m_url.has_value())
             setText(display_url());
-    } else if (m_url.has_value() && text() == serialized_url()) {
+    } else if (m_url.has_value() && (text() == editing_url() || text() == serialized_url())) {
         setText(display_url());
     }
 
@@ -1195,16 +1262,21 @@ void LocationEdit::hide_focus_ring()
     update_focus_ring(0);
 }
 
-void LocationEdit::native_text_editing_command_will_execute(Web::TextEditingCommand const& command)
+void LocationEdit::apply_text_editing_command(Web::TextEditingCommand const& command)
 {
     if (command.extend_selection) {
         auto focus = cursorPosition();
         auto anchor = hasSelectedText() ? (focus == selectionStart() ? selectionEnd() : selectionStart()) : focus;
         m_omnibox.accept_completion();
         setSelection(anchor, focus - anchor);
-        return;
+        return NativeTextEditingLineEdit::apply_text_editing_command(command);
     }
     using Type = Web::TextEditingCommand::Type;
+    if (command.type == Type::MoveDown && m_omnibox.select_next_suggestion())
+        return;
+    if (command.type == Type::MoveUp && m_omnibox.select_previous_suggestion())
+        return;
+
     switch (command.type) {
     case Type::DeleteBackward:
     case Type::DeleteForward:
@@ -1226,17 +1298,37 @@ void LocationEdit::native_text_editing_command_will_execute(Web::TextEditingComm
         m_omnibox.cursor_moved(false);
         break;
     }
+    NativeTextEditingLineEdit::apply_text_editing_command(command);
 }
 
 void LocationEdit::keyPressEvent(QKeyEvent* event)
 {
     if (handle_native_text_editing_key(*event))
         return;
+#ifdef AK_OS_MACOS
+    // Qt reports the physical Control key as Meta on macOS.
+    if (event->modifiers() == Qt::MetaModifier && (event->key() == Qt::Key_N || event->key() == Qt::Key_P)) {
+        using Type = Web::TextEditingCommand::Type;
+        apply_text_editing_command({ event->key() == Qt::Key_N ? Type::MoveDown : Type::MoveUp });
+        event->accept();
+        return;
+    }
+#endif
+    if (event->matches(QKeySequence::Copy)) {
+        copy_selected_text();
+        event->accept();
+        return;
+    }
+    if (event->matches(QKeySequence::Cut)) {
+        cut_selected_text();
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Escape) {
         if (m_omnibox.escape_pressed() == WebView::Omnibox::EscapeAction::ClosedPopup)
             return;
         if (m_url.has_value())
-            setText(serialized_url());
+            setText(editing_url());
         clearFocus();
         emit focus_return_requested();
         return;
@@ -1265,18 +1357,76 @@ void LocationEdit::keyPressEvent(QKeyEvent* event)
         return;
     }
 
+#ifdef AK_OS_MACOS
+    if ((event->modifiers() & ~Qt::ShiftModifier) == Qt::ControlModifier && (event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Delete)) {
+        if (event->key() == Qt::Key_Backspace && !isReadOnly() && (hasSelectedText() || cursorPosition() > 0)) {
+            m_omnibox.will_delete_text();
+            if (!hasSelectedText())
+                home(true);
+            del();
+        }
+        event->accept();
+        return;
+    }
+#endif
+
     if (event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Delete)
         m_omnibox.will_delete_text();
 
     QLineEdit::keyPressEvent(event);
 }
 
+void LocationEdit::mousePressEvent(QMouseEvent* event)
+{
+    if (event->button() == Qt::LeftButton)
+        m_word_drag.clear();
+    QLineEdit::mousePressEvent(event);
+}
+
+void LocationEdit::mouseDoubleClickEvent(QMouseEvent* event)
+{
+    QLineEdit::mouseDoubleClickEvent(event);
+    if (event->button() == Qt::LeftButton && hasSelectedText())
+        m_word_drag.emplace(selectionStart(), selectionEnd(), text());
+}
+
+void LocationEdit::mouseMoveEvent(QMouseEvent* event)
+{
+    if (!m_word_drag.has_value() || !(event->buttons() & Qt::LeftButton))
+        return QLineEdit::mouseMoveEvent(event);
+
+    auto const& drag = *m_word_drag;
+    auto position = cursorPositionAt(event->position().toPoint());
+    auto contents = drag.layout.text();
+    auto start = drag.layout.previousCursorPosition(min(position + 1, contents.length()), QTextLayout::SkipWords);
+    if (position < drag.start) {
+        setSelection(drag.end, start - drag.end);
+        return;
+    }
+
+    auto end = drag.layout.nextCursorPosition(start, QTextLayout::SkipWords);
+    while (end > position && contents.at(end - 1).isSpace())
+        --end;
+    setSelection(drag.start, max(end, drag.end) - drag.start);
+}
+
 void LocationEdit::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (event->button() == Qt::LeftButton)
+        m_word_drag.clear();
     QLineEdit::mouseReleaseEvent(event);
 
-    if (event->button() == Qt::LeftButton && m_should_show_full_url_on_mouse_release)
+    if (event->button() != Qt::LeftButton)
+        return;
+
+    auto selection_was_made_with_mouse = hasSelectedText();
+    if (m_should_show_full_url_on_mouse_release)
         show_full_url_preserving_display_selection(event->position().x());
+
+    if (auto* clipboard = QGuiApplication::clipboard(); selection_was_made_with_mouse && clipboard->supportsSelection()) {
+        if (auto url = selected_url_to_copy(); url.has_value())
+            clipboard->setText(*url, QClipboard::Selection);
+    }
 }
 
 void LocationEdit::resizeEvent(QResizeEvent* event)
@@ -1308,10 +1458,8 @@ QSize LocationEdit::minimumSizeHint() const
 int LocationEdit::in_use_chips_width_beyond_icons() const
 {
     auto width = 0;
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip }) {
-        if (chip)
-            width += chip->width_beyond_icon();
-    }
+    for (auto* chip : m_in_use_chips)
+        width += chip->width_beyond_icon();
     return width;
 }
 
@@ -1321,10 +1469,10 @@ void LocationEdit::fit_in_use_chips()
 {
     auto margins = textMargins();
     auto width_for_words = NativeTextEditingLineEdit::minimumSizeHint().width() - margins.left() - margins.right() + m_text_leading_margin + trailing_text_margin();
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip })
+    for (auto* chip : m_in_use_chips)
         width_for_words += chip->width_missing_for_words();
 
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip })
+    for (auto* chip : m_in_use_chips)
         chip->set_words_fit(width() >= width_for_words);
 }
 
@@ -1364,9 +1512,9 @@ void LocationEdit::update_trailing_item_positions()
     auto chip_x = items_x;
     if (!m_zoom_indicator_button->isHidden())
         chip_x -= LOCATION_ZOOM_CHIP_GAP + zoom_button_size.width();
-    for (auto* chip : { static_cast<QToolButton*>(m_scripts_styles_button), static_cast<QToolButton*>(m_site_skin_chip), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_trailing_action_button), static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip) }) {
+    auto place_chip = [&](QToolButton* chip) {
         if (!chip)
-            continue;
+            return;
         auto chip_size = chip->size();
         if (chip_size.isEmpty())
             chip_size = chip->sizeHint();
@@ -1374,7 +1522,13 @@ void LocationEdit::update_trailing_item_positions()
         chip->raise();
         if (!chip->isHidden())
             chip_x -= LOCATION_ZOOM_CHIP_GAP + chip_size.width();
-    }
+    };
+    place_chip(m_scripts_styles_button);
+    place_chip(m_site_skin_chip);
+    place_chip(m_adblock_chip);
+    place_chip(m_trailing_action_button);
+    for (auto* chip : m_in_use_chips)
+        place_chip(chip);
     m_trailing_action_button->raise();
 }
 
@@ -1392,7 +1546,7 @@ void LocationEdit::search_engine_settings_changed()
 
 void LocationEdit::update_text_margins()
 {
-    if (m_location_in_use_chip && m_microphone_in_use_chip && m_camera_in_use_chip)
+    if (!m_in_use_chips.is_empty())
         fit_in_use_chips();
 
     auto leading_margin = m_text_leading_margin;
@@ -1446,8 +1600,12 @@ int LocationEdit::trailing_text_margin() const
         margin += m_translate_button->width();
     if (m_zoom_indicator_button && !m_zoom_indicator_button->isHidden())
         margin += m_zoom_indicator_button->width() + LOCATION_ZOOM_CHIP_GAP;
-    for (auto* chip : { static_cast<QToolButton*>(m_scripts_styles_button), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_site_skin_chip), static_cast<QToolButton*>(m_location_in_use_chip), static_cast<QToolButton*>(m_microphone_in_use_chip), static_cast<QToolButton*>(m_camera_in_use_chip) }) {
+    for (QToolButton* chip : { static_cast<QToolButton*>(m_scripts_styles_button), static_cast<QToolButton*>(m_adblock_chip), static_cast<QToolButton*>(m_site_skin_chip) }) {
         if (chip && !chip->isHidden())
+            margin += chip->width() + LOCATION_ZOOM_CHIP_GAP;
+    }
+    for (auto* chip : m_in_use_chips) {
+        if (!chip->isHidden())
             margin += chip->width() + LOCATION_ZOOM_CHIP_GAP;
     }
 
@@ -1682,14 +1840,18 @@ void LocationEdit::update_zoom_indicator()
     update_trailing_item_positions();
 }
 
-void LocationEdit::set_location_in_use(bool in_use)
+InUseChip& LocationEdit::in_use_chip_for(WebView::TabIndicator indicator) const
 {
-    m_location_in_use_chip->set_in_use(in_use);
+    for (auto* chip : m_in_use_chips) {
+        if (chip->indicator() == indicator)
+            return *chip;
+    }
+    VERIFY_NOT_REACHED();
 }
 
-void LocationEdit::set_microphone_in_use(bool in_use)
+void LocationEdit::set_in_use(WebView::TabIndicator indicator, bool in_use)
 {
-    m_microphone_in_use_chip->set_in_use(in_use);
+    in_use_chip_for(indicator).set_in_use(in_use);
 }
 
 QWidget& LocationEdit::force_dark_chip() const
@@ -1738,14 +1900,26 @@ void LocationEdit::set_adblock_active(bool active)
     m_adblock_chip->set_pinned(true);
 }
 
-void LocationEdit::set_camera_in_use(bool in_use)
+void LocationEdit::describe_in_use(WebView::TabIndicator indicator, QString const& text, QString const& tool_tip)
 {
-    m_camera_in_use_chip->set_in_use(in_use);
+    in_use_chip_for(indicator).set_description(text, tool_tip);
+}
+
+QWidget& LocationEdit::in_use_chip(WebView::TabIndicator indicator) const
+{
+    return in_use_chip_for(indicator);
+}
+
+void LocationEdit::follow_in_use_menu(WebView::TabIndicator indicator, QWidget& menu)
+{
+    follow_panel(*this, menu, in_use_chip_for(indicator));
 }
 
 void LocationEdit::update_in_use_chip_icons()
 {
-    for (auto* chip : { m_location_in_use_chip, m_microphone_in_use_chip, m_camera_in_use_chip, m_site_skin_chip, m_adblock_chip }) {
+    for (auto* chip : m_in_use_chips)
+        chip->update_icon(Theme::chrome_palette(*this));
+    for (auto* chip : { m_site_skin_chip, m_adblock_chip }) {
         if (chip)
             chip->update_icon(Theme::chrome_palette(*this));
     }
@@ -1753,6 +1927,10 @@ void LocationEdit::update_in_use_chip_icons()
 
 void LocationEdit::highlight_location()
 {
+    // The event that carries the formatting would replace the text being composed with nothing.
+    if (m_is_composing)
+        return;
+
     auto url = ak_string_from_qstring(text());
     QList<QInputMethodEvent::Attribute> attributes;
 
@@ -1771,49 +1949,44 @@ void LocationEdit::highlight_location()
     highlight_attributes.setForeground(text_color);
 
     auto append_attributes = [&](StringView scheme_and_subdomain, StringView effective_tld_plus_one, StringView remainder) {
+        auto scheme_and_subdomain_length = static_cast<int>(qstring_from_ak_string(scheme_and_subdomain).length());
+        auto effective_tld_plus_one_length = static_cast<int>(qstring_from_ak_string(effective_tld_plus_one).length());
+        auto remainder_length = static_cast<int>(qstring_from_ak_string(remainder).length());
+
         attributes.append({
             QInputMethodEvent::TextFormat,
             -cursorPosition(),
-            static_cast<int>(scheme_and_subdomain.length()),
+            scheme_and_subdomain_length,
             dark_attributes,
         });
 
         attributes.append({
             QInputMethodEvent::TextFormat,
-            static_cast<int>(scheme_and_subdomain.length() - cursorPosition()),
-            static_cast<int>(effective_tld_plus_one.length()),
+            scheme_and_subdomain_length - cursorPosition(),
+            effective_tld_plus_one_length,
             highlight_attributes,
         });
 
         attributes.append({
             QInputMethodEvent::TextFormat,
-            static_cast<int>(scheme_and_subdomain.length() + effective_tld_plus_one.length() - cursorPosition()),
-            static_cast<int>(remainder.length()),
+            scheme_and_subdomain_length + effective_tld_plus_one_length - cursorPosition(),
+            remainder_length,
             dark_attributes,
         });
     };
 
-    if (m_url.has_value() && text() == display_url() && m_url->scheme().is_one_of("http"sv, "https"sv)) {
-        auto serialized_url = m_url->serialize();
-        if (auto url_parts = WebView::break_url_into_parts(serialized_url); url_parts.has_value()) {
-            auto scheme_and_subdomain = url_parts->scheme_and_subdomain;
-            auto remainder = url_parts->remainder;
-
-            auto scheme_prefix_length = m_url->scheme().length() + "://"sv.length();
-            if (scheme_and_subdomain.length() >= scheme_prefix_length)
-                scheme_and_subdomain = scheme_and_subdomain.substring_view(scheme_prefix_length);
-            if (scheme_and_subdomain.starts_with("www."sv, CaseSensitivity::CaseInsensitive))
-                scheme_and_subdomain = scheme_and_subdomain.substring_view(4);
-            if (remainder == "/"sv || m_shows_host_only)
-                remainder = {};
-
-            append_attributes(scheme_and_subdomain, url_parts->effective_tld_plus_one, remainder);
+    if (m_url.has_value() && text() == display_url() && !editing_url().startsWith(text())) {
+        auto url_with_scheme = MUST(String::formatted("{}://{}", m_url->scheme(), url));
+        if (auto url_parts = WebView::break_url_into_parts(url_with_scheme); url_parts.has_value()) {
+            auto subdomain = url_parts->scheme_and_subdomain.substring_view(m_url->scheme().length() + "://"sv.length());
+            append_attributes(subdomain, url_parts->effective_tld_plus_one, url_parts->remainder);
         }
     } else if (auto url_parts = WebView::break_url_into_parts(url); url_parts.has_value()) {
         append_attributes(url_parts->scheme_and_subdomain, url_parts->effective_tld_plus_one, url_parts->remainder);
     }
 
     QInputMethodEvent event(QString(), attributes);
+    TemporaryChange change { m_is_highlighting_location, true };
     QCoreApplication::sendEvent(this, &event);
 }
 
@@ -1822,6 +1995,9 @@ void LocationEdit::highlight_location()
 void LocationEdit::set_text_and_restart_editing(QString const& text)
 {
     setText(text);
+    // Qt ends a composition here without sending an event. The text was not highlighted while it lasted.
+    if (exchange(m_is_composing, false))
+        highlight_location();
     // The parked cursor and selection belonged to the text that was just replaced.
     if (m_parked_editing_session.has_value())
         m_parked_editing_session = ParkedEditingSession {};
@@ -1847,7 +2023,7 @@ void LocationEdit::set_url(Optional<URL::URL> url)
     } else if (m_url.has_value()) {
         // NB: A parked editing session still owns the omnibox, so it gets the text a focused omnibox would.
         auto is_editing = hasFocus() || m_parked_editing_session.has_value();
-        set_text_and_restart_editing(is_editing ? serialized_url() : display_url());
+        set_text_and_restart_editing(is_editing ? editing_url() : display_url());
         setCursorPosition(0);
     }
 
@@ -1868,12 +2044,12 @@ void LocationEdit::show_full_url_preserving_display_selection(qreal click_x)
     auto selection_length = selectedText().length();
     auto text_area = contentsRect().marginsRemoved(textMargins());
 
-    set_text_and_restart_editing(serialized_url());
+    set_text_and_restart_editing(editing_url());
 
     if (selection_start != -1) {
-        auto serialized_selection_start = serialized_url_position_for_display_position(selection_start);
-        auto serialized_selection_end = serialized_url_position_for_display_position(selection_start + selection_length);
-        setSelection(serialized_selection_start, serialized_selection_end - serialized_selection_start);
+        auto editing_selection_start = editing_url_position_for_display_position(selection_start);
+        auto editing_selection_end = editing_url_position_for_display_position(selection_start + selection_length);
+        setSelection(editing_selection_start, editing_selection_end - editing_selection_start);
     } else if ((click_x - text_area.left()) * 3 < text_area.width()) {
         auto length = static_cast<int>(text().size());
         setSelection(length, -length);
@@ -1884,80 +2060,31 @@ void LocationEdit::show_full_url_preserving_display_selection(qreal click_x)
     highlight_location();
 }
 
-int LocationEdit::serialized_url_position_for_display_position(int display_position) const
+int LocationEdit::editing_url_position_for_display_position(int display_position) const
 {
     VERIFY(m_url.has_value());
 
     auto display = display_url();
-    auto serialized = serialized_url();
+    auto editing = editing_url();
     display_position = qBound(0, display_position, display.length());
 
-    if (display == serialized || !m_url->scheme().is_one_of("http"sv, "https"sv))
-        return min(display_position, serialized.length());
+    if (editing.startsWith(display))
+        return display_position;
 
-    int display_index = 0;
-    int last_serialized_position = 0;
-    auto map_visible_range = [&](int serialized_start, int length) -> Optional<int> {
-        if (length <= 0)
-            return {};
+    auto scheme_length = static_cast<int>(m_url->scheme().length() + "://"sv.length());
 
-        if (display_position < display_index + length)
-            return serialized_start + display_position - display_index;
-
-        display_index += length;
-        last_serialized_position = serialized_start + length;
-        return {};
-    };
-
-    auto serialized_index = qstring_from_ak_string(m_url->scheme()).length() + "://"sv.length();
-
+    int userinfo_length = 0;
     if (!m_url->username().is_empty() || !m_url->password().is_empty()) {
-        auto username = qstring_from_ak_string(m_url->username());
-        auto password = qstring_from_ak_string(m_url->password());
-        auto userinfo_length = username.length() + 1;
-        if (!password.isEmpty())
-            userinfo_length += 1 + password.length();
-
-        if (auto position = map_visible_range(serialized_index, userinfo_length); position.has_value())
-            return *position;
-        serialized_index += userinfo_length;
+        userinfo_length = static_cast<int>(m_url->username().length()) + 1;
+        if (!m_url->password().is_empty())
+            userinfo_length += 1 + static_cast<int>(m_url->password().length());
     }
 
-    auto host = qstring_from_ak_string(m_url->serialized_host());
-    auto host_offset = host.startsWith("www.", Qt::CaseInsensitive) ? 4 : 0;
-    if (auto position = map_visible_range(serialized_index + host_offset, host.length() - host_offset); position.has_value())
-        return *position;
-    serialized_index += host.length();
+    if (display_position < userinfo_length)
+        return scheme_length + display_position;
 
-    if (auto port = m_url->port(); port.has_value()) {
-        auto port_text = QString::number(*port);
-        auto port_length = 1 + port_text.length();
-        if (auto position = map_visible_range(serialized_index, port_length); position.has_value())
-            return *position;
-        serialized_index += port_length;
-    }
-
-    auto path = qstring_from_ak_string(m_url->serialize_path());
-    if (path != "/" || m_url->query().has_value() || m_url->fragment().has_value()) {
-        if (auto position = map_visible_range(serialized_index, path.length()); position.has_value())
-            return *position;
-    }
-    serialized_index += path.length();
-
-    if (m_url->query().has_value()) {
-        auto query_length = 1 + qstring_from_ak_string(*m_url->query()).length();
-        if (auto position = map_visible_range(serialized_index, query_length); position.has_value())
-            return *position;
-        serialized_index += query_length;
-    }
-
-    if (m_url->fragment().has_value()) {
-        auto fragment_length = 1 + qstring_from_ak_string(*m_url->fragment()).length();
-        if (auto position = map_visible_range(serialized_index, fragment_length); position.has_value())
-            return *position;
-    }
-
-    return last_serialized_position;
+    auto www_length = m_url->serialized_host().starts_with("www."sv, CaseSensitivity::CaseInsensitive) ? 4 : 0;
+    return min(scheme_length + www_length + display_position, editing.length());
 }
 
 // The field never shows the address of the new tab page, so that it is empty there, ready to be typed in. A website
@@ -1970,13 +2097,127 @@ QString LocationEdit::serialized_url() const
     return qstring_from_ak_string(m_url->serialize());
 }
 
+void LocationEdit::text_was_edited()
+{
+    if (m_url_is_hidden)
+        m_has_user_edited_hidden_url = true;
+
+    bool cursor_at_end = !hasSelectedText() && cursorPosition() == text().length();
+    m_omnibox.text_edited(ak_string_from_qstring(text()), cursor_at_end);
+    update_completion_title();
+}
+
+void LocationEdit::inputMethodEvent(QInputMethodEvent* event)
+{
+    if (m_is_highlighting_location) {
+        NativeTextEditingLineEdit::inputMethodEvent(event);
+        return;
+    }
+
+    auto was_composing = m_is_composing;
+    m_is_composing = !event->preeditString().isEmpty();
+    NativeTextEditingLineEdit::inputMethodEvent(event);
+
+    // A composition that ends without text leaves the field without the completion that was held back.
+    if (was_composing && !m_is_composing && event->commitString().isEmpty())
+        text_was_edited();
+
+    if (was_composing && !m_is_composing)
+        highlight_location();
+}
+
+Optional<URL::URL> LocationEdit::url_shown_for_editing() const
+{
+    Optional<WebView::AutocompleteSuggestion const&> previewed_suggestion;
+    if (auto selected_suggestion = m_omnibox.selected_suggestion(); m_omnibox.is_row_preview() && selected_suggestion.has_value())
+        previewed_suggestion = m_omnibox.suggestions()[*selected_suggestion];
+
+    // A previewed search is text to search for, also when it reads like the address of the page.
+    if (previewed_suggestion.has_value() && (previewed_suggestion->source == WebView::AutocompleteSuggestionSource::Search || previewed_suggestion->source == WebView::AutocompleteSuggestionSource::ChooseSearchEngine))
+        return {};
+
+    if (previewed_suggestion.has_value()) {
+        auto suggestion_url = URL::Parser::basic_parse(previewed_suggestion->text);
+        if (suggestion_url.has_value() && qstring_from_ak_string(WebView::url_for_editing(*suggestion_url)) == text())
+            return suggestion_url;
+    }
+
+    if (!m_url.has_value())
+        return {};
+    auto is_unedited_display_url = m_should_show_full_url_on_mouse_release && text() == display_url();
+    if (text() == editing_url() || is_unedited_display_url)
+        return m_url;
+    return {};
+}
+
+Optional<QString> LocationEdit::selected_url_to_copy() const
+{
+    auto shown_url = url_shown_for_editing();
+    if (!shown_url.has_value() || selectionStart() != 0)
+        return {};
+
+    auto selected_text = selectedText();
+    if (selected_text == text())
+        return qstring_from_ak_string(shown_url->serialize());
+
+    auto selected_url_text = ak_string_from_qstring(selected_text);
+    if (selected_url_text.is_ascii())
+        return {};
+
+    auto selected_url = URL::Parser::basic_parse(selected_url_text);
+    if (!selected_url.has_value() || !selected_url->host().has_value() || selected_url->host() != shown_url->host())
+        return {};
+
+    // A prefix that the parser reads as another address, such as one that ends in "..", is copied as it is shown.
+    auto reads_back_as_selected = [&](StringView suffix) {
+        return WebView::url_for_editing(*selected_url) == MUST(String::formatted("{}{}", selected_url_text, suffix));
+    };
+    if (!reads_back_as_selected(""sv) && !reads_back_as_selected("/"sv))
+        return {};
+    return qstring_from_ak_string(selected_url->serialize());
+}
+
+void LocationEdit::copy_selected_text()
+{
+    if (auto url = selected_url_to_copy(); url.has_value()) {
+        QGuiApplication::clipboard()->setText(*url);
+    } else {
+        copy();
+    }
+}
+
+void LocationEdit::cut_selected_text()
+{
+    if (isReadOnly() || !hasSelectedText())
+        return;
+    copy_selected_text();
+    m_omnibox.will_delete_text();
+    del();
+}
+
+QString LocationEdit::editing_url() const
+{
+    VERIFY(m_url.has_value());
+    if (m_settings.is_builtin_new_tab_page(*m_url))
+        return {};
+    return qstring_from_ak_string(WebView::url_for_editing(*m_url));
+}
+
 QString LocationEdit::display_url() const
 {
     VERIFY(m_url.has_value());
     if (m_settings.is_builtin_new_tab_page(*m_url))
         return {};
-    if (m_shows_host_only && m_url->scheme().is_one_of("http"sv, "https"sv))
-        return qstring_from_ak_string(WebView::authority_for_display(*m_url));
+    if (m_shows_host_only && m_url->scheme().is_one_of("http"sv, "https"sv)) {
+        auto authority = qstring_from_ak_string(WebView::authority_for_display(*m_url));
+        if (!authority.isRightToLeft())
+            return authority;
+
+        // A host that starts with right-to-left text is shown with its scheme.
+        auto address = editing_url();
+        auto scheme_length = static_cast<qsizetype>(m_url->scheme().length() + "://"sv.length());
+        return address.left(address.indexOf('/', scheme_length));
+    }
     return qstring_from_ak_string(WebView::url_for_display(*m_url));
 }
 

@@ -9,6 +9,7 @@
 /// This is the main entry point for using the regex engine.
 use crate::bytecode::NamedGroupEntry;
 use crate::copy_out;
+use crate::literal_alternatives::index_literal_alternatives;
 use crate::vm;
 use crate::vm::{
     CompactMatchList, CompactMatchPair, FindAllError, LimitExceeded, MatchPair, MatchSink,
@@ -16,7 +17,6 @@ use crate::vm::{
 };
 use crate::work_zone::with_work_zone;
 use ak::Zone;
-use ak::unicode_utils::{is_utf16_high_surrogate, is_utf16_low_surrogate};
 use libregex_compiler::ast::Flags;
 use libregex_compiler::compiler;
 use libregex_compiler::literal_hints;
@@ -120,11 +120,19 @@ impl Regex {
                     .map(|alternatives| LiteralFastPath::Alternatives(copy_out::literal_alternatives(alternatives)))
             });
 
-        let program = copy_out::program(&zone_program);
-        let hints = vm::analyze_pattern(
+        let mut program = copy_out::program(&zone_program);
+        let mut hints = vm::analyze_pattern(
             &program,
             required_literal_hint.as_ref().map(copy_out::required_literal_hint),
+            literal_fast_path.is_none().then_some(&parsed),
         );
+        if literal_fast_path.is_none() {
+            hints.find_start_characters_if_no_other_start_hint(&program);
+        }
+        // NB: The analysis above looks at the splits that this replaces.
+        if literal_fast_path.is_none() || flags.sticky {
+            index_literal_alternatives(&mut program);
+        }
 
         Ok(Self {
             program,
@@ -441,17 +449,6 @@ impl Regex {
     /// Get the named capture groups (in order of appearance in the pattern).
     pub fn named_groups(&self) -> &[NamedGroupEntry] {
         &self.program.named_groups
-    }
-
-    pub fn is_single_non_bmp_literal(&self) -> bool {
-        let Some(LiteralFastPath::Literal(literal)) = &self.literal_fast_path else {
-            return false;
-        };
-        (self.flags.unicode || self.flags.unicode_sets)
-            && matches!(
-                literal.as_slice(),
-                [high, low] if is_utf16_high_surrogate(*high) && is_utf16_low_surrogate(*low)
-            )
     }
 
     /// Find the non-overlapping matches starting from `start`, appending them to `matches`.

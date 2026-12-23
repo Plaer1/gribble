@@ -55,10 +55,22 @@ pub fn create_directories(directory: &Path) -> std::io::Result<()> {
 const LOCK_ATTEMPTS: u32 = 200;
 const LOCK_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Takes the lock of the file at the path, which is a file of its own, and is released when the returned file closes.
+#[derive(Debug)]
+pub struct FileLock {
+    file: File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A child can keep a copy of the descriptor until exec, so closing ours alone might not release the lock.
+        self.file.unlock().ok();
+    }
+}
+
+/// Takes the lock until the returned guard is dropped.
 /// Another process holds the lock only while it changes a file, so one that holds it for longer is stuck, and this
 /// gives up rather than wait on it for good.
-pub fn lock(lock_path: &Path, missing_directory: MissingDirectory) -> Result<File, String> {
+pub fn lock(lock_path: &Path, missing_directory: MissingDirectory) -> Result<FileLock, String> {
     take_lock(open_lock(lock_path, missing_directory)?, lock_path)
 }
 
@@ -80,7 +92,7 @@ fn open_lock(lock_path: &Path, missing_directory: MissingDirectory) -> Result<Fi
         .map_err(|error| lock_error(lock_path, error))
 }
 
-fn take_lock(lock: File, lock_path: &Path) -> Result<File, String> {
+fn take_lock(lock: File, lock_path: &Path) -> Result<FileLock, String> {
     let mut attempts = 0;
     loop {
         match lock.try_lock() {
@@ -112,13 +124,24 @@ fn take_lock(lock: File, lock_path: &Path) -> Result<File, String> {
             return Err(lock_error(lock_path, std::io::ErrorKind::NotFound.into()));
         }
     }
-    Ok(lock)
+    Ok(FileLock { file: lock })
 }
 
 /// Replaces the file at the path with the contents, through a temporary file of a name that no other write uses, which
 /// is flushed to the disk before it takes the file's place, so that the file has either what it had or the contents,
 /// even if the system goes down meanwhile.
 pub fn replace(path: &Path, contents: &[u8], missing_directory: MissingDirectory) -> std::io::Result<()> {
+    replace_with_temporary_prefix(path, contents, missing_directory, "")
+}
+
+// Package writes share the staging prefix so that the owner can discard
+// interrupted writes along with unanswered install prompts at startup.
+pub(super) fn replace_with_temporary_prefix(
+    path: &Path,
+    contents: &[u8],
+    missing_directory: MissingDirectory,
+    prefix: &str,
+) -> std::io::Result<()> {
     static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent() else {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -126,7 +149,8 @@ pub fn replace(path: &Path, contents: &[u8], missing_directory: MissingDirectory
     if missing_directory == MissingDirectory::Create {
         create_directories(parent)?;
     }
-    let mut temporary_name = path.file_name().unwrap_or_default().to_os_string();
+    let mut temporary_name = std::ffi::OsString::from(prefix);
+    temporary_name.push(path.file_name().unwrap_or_default());
     temporary_name.push(format!(
         ".tmp-{}-{}",
         std::process::id(),
@@ -169,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_is_held_until_its_file_closes() {
+    fn a_lock_is_held_until_its_guard_is_dropped() {
         let directory = TemporaryDirectory::new("profile-files");
         let lock_path = directory.path.join("local.json.lock");
         assert!(
@@ -180,6 +204,8 @@ mod tests {
             .is_err()
         );
         let held = lock(&lock_path, MissingDirectory::Fail).unwrap();
+        #[cfg(unix)]
+        let _inherited_by_child = held.file.try_clone().unwrap();
         let other = File::options().write(true).open(&lock_path).unwrap();
         assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(held);

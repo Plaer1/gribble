@@ -25,7 +25,6 @@
 #include <AK/kmalloc.h>
 #include <LibGfx/Color.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/CalculationResolutionContext.h>
 #include <LibWeb/CSS/Keyword.h>
 #include <LibWeb/CSS/Length.h>
 #include <LibWeb/CSS/SerializationMode.h>
@@ -40,13 +39,13 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
 #define ENUMERATE_CSS_STYLE_VALUE_TYPES                                                                \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Anchor, anchor, StyleValue)                                       \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(AnchorSize, anchor_size, StyleValue)                              \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Angle, angle, AngleStyleValue)                                    \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Angle, angle, StyleValue)                                         \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BackgroundSize, background_size, StyleValue)                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BasicShape, basic_shape, StyleValue)                              \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderImageSlice, border_image_slice, StyleValue)                 \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderRadius, border_radius, StyleValue)                          \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(BorderRadiusRect, border_radius_rect, StyleValue)                 \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Calculated, calculated, CalculatedStyleValue)                     \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Calculated, calculated, StyleValue)                               \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorInterpolationMethod, color_interpolation_method, StyleValue) \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ColorScheme, color_scheme, StyleValue)                            \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Color, color, ColorStyleValue)                                    \
@@ -97,28 +96,19 @@ WEB_API Utf16FlyString css_string_from_rust(StyleValueFFI::CssString const*);
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ScrollbarColor, scrollbar_color, StyleValue)                      \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ScrollbarGutter, scrollbar_gutter, StyleValue)                    \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Shadow, shadow, StyleValue)                                       \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Shorthand, shorthand, ShorthandStyleValue)                        \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(String, string, StringStyleValue)                                 \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Shorthand, shorthand, StyleValue)                                 \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(String, string, StyleValue)                                       \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Superellipse, superellipse, StyleValue)                           \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(TextIndent, text_indent, StyleValue)                              \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(TextUnderlinePosition, text_underline_position, StyleValue)       \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Time, time, StyleValue)                                           \
-    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Transformation, transformation, TransformationStyleValue)         \
+    __ENUMERATE_CSS_STYLE_VALUE_TYPE(Transformation, transformation, StyleValue)                       \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(TreeCountingFunction, tree_counting_function, StyleValue)         \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Tuple, tuple, StyleValue)                                         \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(UnicodeRange, unicode_range, StyleValue)                          \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(Unresolved, unresolved, StyleValue)                               \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(URL, url, StyleValue)                                             \
     __ENUMERATE_CSS_STYLE_VALUE_TYPE(ValueList, value_list, StyleValueList)
-
-// The facts of the element a value computes for, which Rust asks for only when a value needs them. The pointers in
-// the FFI form point at this, which must outlive their use.
-struct ElementFactsForRust {
-    Length::ResolutionContext const* length_resolution_context { nullptr };
-    Optional<DOM::AbstractElement> abstract_element;
-
-    StyleValueFFI::FfiElementFacts to_ffi() const;
-};
 
 // The computed style a <color> resolves against, named by its InheritedUIValues and InheritedTextValues group
 // payloads: Rust reads the used color-scheme and the color currentcolor names from them. Default-constructed, it
@@ -165,11 +155,6 @@ public:
 
     Type type() const { return m_type; }
 
-    bool is_abstract_image() const
-    {
-        return AK::first_is_one_of(type(), Type::Image, Type::ImageSet, Type::LinearGradient, Type::ConicGradient, Type::RadialGradient);
-    }
-
 #define __ENUMERATE_CSS_STYLE_VALUE_TYPE(title_case, snake_case, style_value_class_name) \
     bool is_##snake_case() const { return type() == Type::title_case; }                  \
     style_value_class_name const& as_##snake_case() const;                               \
@@ -179,14 +164,13 @@ public:
 
     // https://www.w3.org/TR/css-values-4/#common-keywords
     // https://drafts.csswg.org/css-cascade-4/#valdef-all-revert
-    bool is_css_wide_keyword() const { return is_inherit() || is_initial() || is_revert() || is_unset() || is_revert_layer(); }
+    bool is_css_wide_keyword() const { return is_inherit() || is_initial() || is_revert() || is_unset() || is_revert_layer() || is_revert_rule(); }
     bool is_inherit() const { return to_keyword() == Keyword::Inherit; }
     bool is_initial() const { return to_keyword() == Keyword::Initial; }
     bool is_revert() const { return to_keyword() == Keyword::Revert; }
     bool is_revert_layer() const { return to_keyword() == Keyword::RevertLayer; }
+    bool is_revert_rule() const { return to_keyword() == Keyword::RevertRule; }
     bool is_unset() const { return to_keyword() == Keyword::Unset; }
-
-    ValueComparingNonnullRefPtr<StyleValue const> absolutized(ComputationContext const&) const;
 
     Optional<Color> to_color(ColorResolutionStyle) const;
     Keyword to_keyword() const;
@@ -214,7 +198,6 @@ public:
     Utf16String to_utf16_string(SerializationMode) const;
     void serialize(StringBuilder&, SerializationMode) const;
     void serialize(Utf16StringBuilder&, SerializationMode) const;
-    StyleValueVector subdivide_into_iterations(PropertyNameAndID const&) const;
 
     bool equals(StyleValue const& other) const;
 
@@ -223,10 +206,6 @@ public:
         return this->equals(other);
     }
 
-    // https://drafts.css-houdini.org/css-properties-values-api/#computationally-independent
-    // A property value is computationally independent if it can be converted into a computed value using only the value
-    // of the property on the element, and "global" information that cannot be changed by CSS.
-    bool is_computationally_independent() const;
     bool color_depends_on_context() const;
 
     bool contains_anchor_function() const;
@@ -257,7 +236,6 @@ struct StyleValueWithDefaultOperators : public StyleValue {
     using Base = StyleValue;
 };
 
-double number_from_style_value(NonnullRefPtr<StyleValue const> const& style_value, Optional<double> percentage_basis);
 Utf16FlyString string_from_style_value(NonnullRefPtr<StyleValue const> const& style_value);
 
 }

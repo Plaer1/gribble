@@ -38,10 +38,9 @@ private:
     virtual void die() override;
 
     virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw(IPC::RawMessage&) override;
-    virtual void take_frame_snapshot(Web::CompositorContextId, u64 request_id) override;
-    virtual void take_svg_screenshot(Web::CompositorContextId, u64 request_id, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page) override;
-
     virtual void set_upscaling_algorithms(u8 video, u8 canvas, bool interpolate) override;
+    virtual void take_svg_screenshot(Web::CompositorContextId, Gfx::IntRect capture_rect, double device_pixel_ratio, bool full_page, IPC::Reply<Optional<Core::AnonymousBuffer>>) override;
+    virtual void take_frame_snapshot(Web::CompositorContextId, IPC::Reply<Optional<Gfx::ShareableBitmap>>) override;
 
     bool is_bound_to(Web::CompositorContextId) const;
     bool m_video_frame_generation { false };

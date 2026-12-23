@@ -17,7 +17,7 @@
 use super::node_data::{CompositorAnimationFrameKind, FfiNodeLink, NodeSlotId};
 use super::row_reads::{RowIdentities, RowSnapshot};
 use crate::css::style::tree::StyleNodeID;
-use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
+use crate::painting::paint_read::{PaintRead, PaintSource};
 use crate::render_state::{BegunRead, DocumentHost, RenderWait};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -180,31 +180,6 @@ pub extern "C" fn layout_row_bound_to_style_node(host: &DocumentHost, read: &Beg
         .unwrap_or(NodeSlotId::INVALID)
 }
 
-/// The content size of the committed box of the row the element with `style_node` is bound to, or none where the
-/// element has no row or its row no committed box. It makes no layout node, so a host callback a layout round makes
-/// on the render owner may ask it.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_bound_committed_content_size(
-    host: &DocumentHost,
-    read: &BegunRead,
-    style_node: u32,
-    size: &mut crate::layout::FfiCssPixelSize,
-) -> bool {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return false;
-    };
-    let Some(row) = identities(host, read).bound_row(style_node) else {
-        return false;
-    };
-    host.read_rows(read, false, |rows| {
-        if !rows.paintable_row_is_populated(row) {
-            return false;
-        }
-        *size = crate::painting::paintable_geometry::committed_content_size(rows, row);
-        true
-    })
-}
-
 /// The layout node of the row the pseudo-element of kind `generated_for` on the element with `style_node` is bound to,
 /// made if nothing has asked for it yet, or null.
 #[unsafe(no_mangle)]
@@ -304,6 +279,20 @@ pub extern "C" fn layout_row_effective_z_index(host: &DocumentHost, id: NodeSlot
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_row_order_for_painting(host: &DocumentHost, id: NodeSlotId) -> i32 {
     read_rows(host, |rows| crate::painting::paint_order::order_for_painting(rows, id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_row_background_samples(
+    host: &DocumentHost,
+    id: NodeSlotId,
+    viewport: &super::FfiCssPixelRect,
+    image_samples: &mut u64,
+) -> u64 {
+    let (color, images) = read_rows(host, |rows| {
+        crate::painting::record::paint::background_resolution::background_samples(rows, id, (*viewport).into())
+    });
+    *image_samples = images;
+    color
 }
 
 #[unsafe(no_mangle)]
